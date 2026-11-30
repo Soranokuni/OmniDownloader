@@ -888,20 +888,26 @@ async fn main() -> Result<()> {
         }
         Some(Commands::RunService) => {
             let paths = paths.clone();
+            // The Event Log line of a failure passes the log's secret set too (P17.2).
+            let failure_redactions = log_redactions.clone();
             omni_service::run_service(move |shutdown_rx| {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
                     .expect("Failed to build Tokio runtime for Windows Service");
-                rt.block_on(async {
-                    if let Err(e) = run_daemon(&paths, Some(shutdown_rx), log_redactions).await {
+                let daemon = rt.block_on(async {
+                    let daemon = run_daemon(&paths, Some(shutdown_rx), log_redactions).await;
+                    if let Err(e) = &daemon {
                         error!("Daemon error inside Windows Service: {:?}", e);
                     }
+                    daemon
                 });
                 // Dropping the runtime waits without limit for blocking tasks
                 // (a stuck mail fetch); SCM must hear SERVICE_STOPPED within
                 // the wait hint the stop reported (P2.15).
                 rt.shutdown_timeout(Duration::from_secs(20));
+                // A failure reaches the service so Windows starts it again (P17.2).
+                daemon.map_err(|e| anyhow::anyhow!(service_failure_text(&e, failure_redactions.as_ref())))
             })?;
         }
         Some(Commands::Setup { answer, force }) => {
@@ -1141,6 +1147,43 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The longest daemon error the Event Log is given, in characters (P17.2).
+const SERVICE_FAILURE_MAX_CHARS: usize = 600;
+
+/// A daemon error as the service's Event Log line takes it (P17.2): the whole
+/// chain on one line, without any secret the log knows, and short enough that
+/// the line stays readable in Event Viewer.
+fn service_failure_text(e: &anyhow::Error, redactions: Option<&Redactions>) -> String {
+    let one_line = format!("{e:#}").replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let clean = match redactions {
+        Some(r) => r.apply(&one_line),
+        None => one_line,
+    };
+    clean.chars().take(SERVICE_FAILURE_MAX_CHARS).collect()
+}
+
+/// The folders the daemon works in (P17.2). Temp and bin are its own and must
+/// exist: a failure is fatal and names the folder. The watchfolder is usually
+/// a share on another machine; one that is down at start-up must not keep the
+/// queue from starting: the watchfolder check reports it and finished videos
+/// wait for it.
+async fn prepare_folders(temp: &std::path::Path, watchfolder: &std::path::Path, bin: &std::path::Path) -> Result<()> {
+    tokio::fs::create_dir_all(temp)
+        .await
+        .with_context(|| format!("Failed creating the temp folder {temp:?}"))?;
+    // A scratch cookie jar left by a crash (P3.5): nothing is using one yet.
+    omni_broadcast::cookie_file::sweep_scratch(temp);
+    if let Err(e) = tokio::fs::create_dir_all(watchfolder).await {
+        warn!(
+            "The watchfolder {watchfolder:?} could not be created at start-up ({e}); the queue starts anyway and the watchfolder health line says when it is back"
+        );
+    }
+    tokio::fs::create_dir_all(bin)
+        .await
+        .with_context(|| format!("Failed creating the tools folder (bin) {bin:?}"))?;
+    Ok(())
+}
+
 async fn run_daemon(
     paths: &AppPaths,
     mut service_shutdown_rx: Option<tokio::sync::mpsc::Receiver<()>>,
@@ -1215,11 +1258,7 @@ async fn run_daemon(
     let watchfolder_path = paths.resolve(&config.watchfolder_path);
     let bin_dir = paths.resolve(&config.bin_dir);
 
-    tokio::fs::create_dir_all(&temp_path).await?;
-    // A scratch cookie jar left by a crash (P3.5): nothing is using one yet.
-    omni_broadcast::cookie_file::sweep_scratch(&temp_path);
-    tokio::fs::create_dir_all(&watchfolder_path).await?;
-    tokio::fs::create_dir_all(&bin_dir).await?;
+    prepare_folders(&temp_path, &watchfolder_path, &bin_dir).await?;
 
     info!("Initializing SQLite database at: {:?}", db_path);
     // One live-update bus: the repository announces job changes on it, the web server streams it (P1.10).
@@ -3610,6 +3649,52 @@ mod tests {
         let health = HealthState::new();
         lock_down_install(false, &[dir], &health).await;
         assert!(health.get(checks::LOCKDOWN).is_none(), "a console run must not touch permissions or report on it");
+    }
+
+    /// P17.2: a watchfolder share that is down at start-up let the daemon exit;
+    /// it must start, while temp and bin stay fatal and say which folder failed.
+    #[tokio::test]
+    async fn an_unreachable_watchfolder_does_not_stop_start_up_but_temp_and_bin_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.txt");
+        std::fs::write(&file, b"not a folder").unwrap();
+        let temp = dir.path().join("temp");
+        let bin = dir.path().join("bin");
+
+        super::prepare_folders(&temp, &file.join("wf"), &bin)
+            .await
+            .expect("a watchfolder that cannot be created is not fatal");
+        assert!(temp.is_dir() && bin.is_dir());
+
+        let err = super::prepare_folders(&file.join("temp"), &dir.path().join("wf"), &dir.path().join("bin2"))
+            .await
+            .expect_err("a temp folder that cannot be created is fatal");
+        let text = format!("{err:#}");
+        assert!(text.contains("temp folder") && text.contains("x.txt"), "{text}");
+
+        let err = super::prepare_folders(&temp, &dir.path().join("wf"), &file.join("bin"))
+            .await
+            .expect_err("a bin folder that cannot be created is fatal");
+        let text = format!("{err:#}");
+        assert!(text.contains("tools folder") && text.contains("x.txt"), "{text}");
+    }
+
+    /// P17.2: what the Event Log is given is one line, without a known secret,
+    /// at most 600 characters, and cut safely inside non-ASCII text.
+    #[test]
+    fn the_service_failure_text_is_one_redacted_bounded_line() {
+        let secret = "Zq9-test-only-secret-value";
+        let redactions = Redactions::new(vec![secret.to_string()]);
+        let e = anyhow::anyhow!("token {secret} was refused\r\nby the test server").context("Failed loading configuration\nfrom C:\\OmniTest\\config.json");
+        let text = super::service_failure_text(&e, Some(&redactions));
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\r'), "{text}");
+        assert!(text.contains("Failed loading configuration") && text.contains("by the test server"), "{text}");
+
+        let long = anyhow::anyhow!("Αποτυχία φόρτωσης ρυθμίσεων ".repeat(60));
+        let text = super::service_failure_text(&long, None);
+        assert_eq!(text.chars().count(), super::SERVICE_FAILURE_MAX_CHARS);
+        assert!(super::SERVICE_FAILURE_MAX_CHARS <= 600);
     }
 
     use super::*;

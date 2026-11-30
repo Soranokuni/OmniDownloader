@@ -1125,6 +1125,13 @@ installation folder (a refusal or a cancel, which change nothing, write
 nothing; after an uninstall with the data, there is none). Each job's step-by-step history
 is also on its card under «Τεχνικές λεπτομέρειες».
 
+**The service does not start, or stops by itself:** open Event Viewer →
+Windows Logs → Application. An Error from **OmniIngestService** gives the reason (for
+example a `config.json` that cannot be read). Windows starts the service again
+by itself after 1 minute, again after 1 minute, then every 5 minutes until the
+cause is fixed; the full detail is in `logs\`. A Stop by an administrator, an
+upgrade or the panel's restart is never answered by such an automatic start.
+
 **Rollback:** the installer keeps the previous release, and the
 pre-migration database backup is in `data\backups\`. A restored backup needs
 the matching older program (the database schema only moves forward).
@@ -1140,6 +1147,9 @@ the matching older program (the database schema only moves forward).
 - A waiting video whose saved file cannot be read for 2 hours goes to review
   with `PIPELINE_FAILED`.
 - The `watchfolder` health line turns red while the share does not answer.
+- A share that is down when the service starts does not stop the service:
+  it starts, the `watchfolder` health line is red, and finished videos wait
+  as above.
 - A video whose delivery was interrupted (a restart or an error during the
   copy) and whose arrival cannot be confirmed goes to review with
   `DELIVERY_UNCONFIRMED`. Check in Dalet whether it is already there: if it

@@ -28,7 +28,7 @@ mod windows_impl {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 
-    static DAEMON_RUNNER: Mutex<Option<Box<dyn FnOnce(tokio::sync::mpsc::Receiver<()>) + Send>>> =
+    static DAEMON_RUNNER: Mutex<Option<Box<dyn FnOnce(tokio::sync::mpsc::Receiver<()>) -> Result<()> + Send>>> =
         Mutex::new(None);
 
     define_windows_service!(ffi_service_main, my_service_main);
@@ -59,9 +59,18 @@ mod windows_impl {
     /// (os error 109) and the daemon never logs that it was asked to stop.
     /// `try_send` never blocks; a second Stop while the first is queued is
     /// the same request and is dropped.
-    pub(crate) fn on_control(control: ServiceControl, shutdown_tx: &tokio::sync::mpsc::Sender<()>) -> ServiceControlHandlerResult {
+    ///
+    /// A Stop or Shutdown also sets `stop_requested` (P17.2), before the
+    /// daemon can see the request: a daemon error after it is then never
+    /// answered by Windows' automatic restart.
+    pub(crate) fn on_control(
+        control: ServiceControl,
+        shutdown_tx: &tokio::sync::mpsc::Sender<()>,
+        stop_requested: &std::sync::atomic::AtomicBool,
+    ) -> ServiceControlHandlerResult {
         match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
+                stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = shutdown_tx.try_send(());
                 ServiceControlHandlerResult::NoError
             }
@@ -82,8 +91,67 @@ mod windows_impl {
         }
     }
 
+    /// The last status a run reports (P17.2). A non-zero exit code is what
+    /// makes Windows run the restart actions `configure_registered` set.
+    pub(crate) fn stopped_status(exit_code: ServiceExitCode) -> ServiceStatus {
+        ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Stopped,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code,
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        }
+    }
+
+    /// How a run ends: the exit code SCM hears and the Event Log line.
+    #[derive(Debug)]
+    pub(crate) struct Ending {
+        pub(crate) exit_code: ServiceExitCode,
+        pub(crate) level: crate::eventlog::EventLevel,
+        pub(crate) message: String,
+    }
+
+    /// The ending for what the daemon returned (P17.2). A failure nobody asked
+    /// for reports a service-specific error, so Windows starts the service
+    /// again; a failure after an administrator's Stop (or Windows shutting
+    /// down, or an upgrade) reports success, so that Stop is never answered by
+    /// an automatic restart.
+    pub(crate) fn ending(daemon: &Result<()>, stop_requested: bool) -> Ending {
+        use crate::eventlog::EventLevel;
+        match daemon {
+            Ok(()) => Ending {
+                exit_code: ServiceExitCode::Win32(0),
+                level: EventLevel::Info,
+                message: format!("{SERVICE_DISPLAY_NAME} stopped."),
+            },
+            Err(e) if stop_requested => Ending {
+                exit_code: ServiceExitCode::Win32(0),
+                level: EventLevel::Error,
+                message: format!(
+                    "{SERVICE_DISPLAY_NAME} stopped with an error while it was being stopped: {e:#}. \
+                     It was asked to stop, so Windows does not start it again; see logs\\ in the installation folder."
+                ),
+            },
+            Err(e) => Ending {
+                exit_code: ServiceExitCode::ServiceSpecific(1),
+                level: EventLevel::Error,
+                message: format!(
+                    "{SERVICE_DISPLAY_NAME} stopped after an error: {e:#}. \
+                     Windows starts it again by itself; if this repeats, see logs\\ in the installation folder."
+                ),
+            },
+        }
+    }
+
     fn run_service_impl() -> Result<()> {
         let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+        // Whether SCM asked for the stop (P17.2): a daemon error after that is
+        // not a reason to be restarted. `on_control` sets it: only an atomic
+        // store, on the dispatcher thread inside the runtime.
+        let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler_stop = stop_requested.clone();
         // Set once registered: the handler reports STOP_PENDING itself, so SCM
         // waits for the drain instead of calling the service hung. Taken back
         // under the same lock before STOPPED, so a late STOP_PENDING can never
@@ -98,7 +166,7 @@ mod windows_impl {
                     let _ = h.set_service_status(stop_pending());
                 }
             }
-            on_control(control_event, &shutdown_tx)
+            on_control(control_event, &shutdown_tx, &handler_stop)
         };
 
         let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)
@@ -128,36 +196,28 @@ mod windows_impl {
             &format!("{SERVICE_DISPLAY_NAME} started."),
         );
 
-        if let Some(run_fn) = runner {
-            run_fn(shutdown_rx);
-        }
+        // No runner registered: nothing ran, a clean stop as before.
+        let daemon = match runner {
+            Some(run_fn) => run_fn(shutdown_rx),
+            None => Ok(()),
+        };
 
-        crate::eventlog::report(
-            crate::eventlog::EventLevel::Info,
-            &format!("{SERVICE_DISPLAY_NAME} stopped."),
-        );
+        let end = ending(&daemon, stop_requested.load(std::sync::atomic::Ordering::SeqCst));
+        crate::eventlog::report(end.level, &end.message);
 
         let _no_more_pending = {
             let mut cell = handle_cell.lock().unwrap_or_else(|p| p.into_inner());
             cell.take();
             cell
         };
-        status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Stopped,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })?;
+        status_handle.set_service_status(stopped_status(end.exit_code))?;
 
         Ok(())
     }
 
     pub fn run_service<F>(runner: F) -> Result<()>
     where
-        F: FnOnce(tokio::sync::mpsc::Receiver<()>) + Send + 'static,
+        F: FnOnce(tokio::sync::mpsc::Receiver<()>) -> Result<()> + Send + 'static,
     {
         {
             let mut lock = DAEMON_RUNNER.lock().unwrap();
@@ -473,7 +533,7 @@ mod non_windows_impl {
 
     pub fn run_service<F>(_runner: F) -> Result<()>
     where
-        F: FnOnce(tokio::sync::mpsc::Receiver<()>) + Send + 'static,
+        F: FnOnce(tokio::sync::mpsc::Receiver<()>) -> Result<()> + Send + 'static,
     {
         anyhow::bail!("Windows Service execution is only supported on Windows OS.");
     }
@@ -497,9 +557,12 @@ mod non_windows_impl {
     }
 }
 
+/// Run as the Windows service. `runner` is the daemon; an `Err` it returns
+/// without a Stop having been asked for ends the service with a failure, so
+/// Windows' restart actions start it again (P17.2).
 pub fn run_service<F>(runner: F) -> Result<()>
 where
-    F: FnOnce(tokio::sync::mpsc::Receiver<()>) + Send + 'static,
+    F: FnOnce(tokio::sync::mpsc::Receiver<()>) -> Result<()> + Send + 'static,
 {
     #[cfg(windows)]
     return windows_impl::run_service(runner);
@@ -905,19 +968,50 @@ mod tests {
         use windows_service::service::ServiceControl;
         use windows_service::service_control_handler::ServiceControlHandlerResult;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let stop = std::sync::atomic::AtomicBool::new(false);
         for c in [ServiceControl::Stop, ServiceControl::Shutdown, ServiceControl::Stop] {
             // The channel holds one: the second and third find it full and
             // must return at once rather than wait for the daemon.
-            assert!(matches!(windows_impl::on_control(c, &tx), ServiceControlHandlerResult::NoError));
+            assert!(matches!(windows_impl::on_control(c, &tx, &stop), ServiceControlHandlerResult::NoError));
         }
         assert!(rx.try_recv().is_ok(), "the stop request reaches the daemon");
         assert!(matches!(
-            windows_impl::on_control(ServiceControl::Interrogate, &tx),
+            windows_impl::on_control(ServiceControl::Interrogate, &tx, &stop),
             ServiceControlHandlerResult::NoError
         ));
         // A daemon that already returned (receiver gone) is no reason to panic either.
         drop(rx);
-        assert!(matches!(windows_impl::on_control(ServiceControl::Stop, &tx), ServiceControlHandlerResult::NoError));
+        assert!(matches!(windows_impl::on_control(ServiceControl::Stop, &tx, &stop), ServiceControlHandlerResult::NoError));
+    }
+
+    /// P17.2: a Stop or Shutdown marks the stop as asked for, before the daemon
+    /// can receive it, so a daemon error after an administrator's Stop (or an
+    /// upgrade's) never makes Windows restart the service. Nothing else does.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_or_shutdown_marks_the_stop_as_asked_for_before_the_daemon_sees_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_service::service::ServiceControl;
+        use windows_service::service_control_handler::ServiceControlHandlerResult;
+
+        for c in [ServiceControl::Stop, ServiceControl::Shutdown] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+            let stop = AtomicBool::new(false);
+            windows_impl::on_control(c, &tx, &stop);
+            assert!(rx.try_recv().is_ok(), "{c:?} reaches the daemon");
+            assert!(stop.load(Ordering::SeqCst), "{c:?} is marked as asked for by the time the daemon receives it");
+        }
+
+        for c in [ServiceControl::Interrogate, ServiceControl::Pause] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+            let stop = AtomicBool::new(false);
+            let r = windows_impl::on_control(c, &tx, &stop);
+            assert!(!stop.load(Ordering::SeqCst), "{c:?} is not a stop");
+            assert!(rx.try_recv().is_err(), "{c:?} does not reach the daemon");
+            if c == ServiceControl::Pause {
+                assert!(matches!(r, ServiceControlHandlerResult::NotImplemented));
+            }
+        }
     }
 
     /// P2.15: restart-on-failure was refused at install (access denied shown
@@ -929,6 +1023,47 @@ mod tests {
         assert!(windows_impl::INSTALL_ACCESS.contains(ServiceAccess::CHANGE_CONFIG));
         assert!(windows_impl::INSTALL_ACCESS.contains(ServiceAccess::START));
         assert!(windows_impl::STOP_WAIT_HINT.as_secs() >= 50, "covers the 25 s delivery wait plus the 20 s runtime shutdown");
+    }
+
+    /// P17.2: a daemon that fails on its own reports a non-zero exit code, the
+    /// only thing that makes Windows run the restart actions; one that fails
+    /// after an administrator's Stop (or an upgrade's) must not be restarted.
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_failure_ends_the_service_with_an_error_unless_a_stop_was_asked_for() {
+        use crate::eventlog::EventLevel;
+        use windows_service::service::ServiceExitCode;
+        let failed = || -> Result<()> { Err(anyhow::anyhow!("config.json cannot be used: test-only reason")) };
+
+        let e = windows_impl::ending(&failed(), false);
+        assert_eq!(e.exit_code, ServiceExitCode::ServiceSpecific(1), "a failure nobody asked for is restarted by Windows");
+        assert_eq!(e.level, EventLevel::Error);
+        assert!(e.message.contains("config.json cannot be used: test-only reason"), "{}", e.message);
+        assert!(e.message.contains(SERVICE_DISPLAY_NAME), "{}", e.message);
+
+        let e = windows_impl::ending(&failed(), true);
+        assert_eq!(e.exit_code, ServiceExitCode::Win32(0), "an administrator's Stop is never answered by a restart");
+        assert_eq!(e.level, EventLevel::Error);
+        assert!(e.message.contains("test-only reason"), "{}", e.message);
+
+        for stop in [false, true] {
+            let e = windows_impl::ending(&Ok(()), stop);
+            assert_eq!(e.exit_code, ServiceExitCode::Win32(0));
+            assert_eq!(e.level, EventLevel::Info);
+            assert_eq!(e.message, format!("{SERVICE_DISPLAY_NAME} stopped."));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_stopped_status_carries_the_exit_code_and_accepts_no_controls() {
+        use windows_service::service::{ServiceControlAccept, ServiceExitCode, ServiceState};
+        for code in [ServiceExitCode::Win32(0), ServiceExitCode::ServiceSpecific(1)] {
+            let s = windows_impl::stopped_status(code);
+            assert_eq!(s.current_state, ServiceState::Stopped);
+            assert_eq!(s.controls_accepted, ServiceControlAccept::empty());
+            assert_eq!(s.exit_code, code);
+        }
     }
 
     /// P13.1b2 B1: a change always names the account and a password, never
