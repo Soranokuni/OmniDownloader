@@ -1025,18 +1025,25 @@ struct Line {
 /// Every link in `text`, in order: with a scheme or `www.`, then bare ones
 /// on known hosts. Returns each match's byte range and cleaned URL.
 fn find_urls(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
-    let mut found: Vec<(std::ops::Range<usize>, String)> = RE_URL
+    let ranges: Vec<std::ops::Range<usize>> = RE_URL
         .find_iter(text)
         .flat_map(|m| split_glued(m.as_str()).into_iter().map(move |r| (m.start() + r.start)..(m.start() + r.end)))
-        .filter_map(|r| clean_url(&text[r.clone()]).map(|u| (r, u)))
         .collect();
+    // A token longer than MAX_URL_LEN is not a link, and is blanked below
+    // with the links so no bare match starts inside it either.
+    let (long, ranges): (Vec<_>, Vec<_>) = ranges.into_iter().partition(|r| r.len() > MAX_URL_LEN);
+    let mut found: Vec<(std::ops::Range<usize>, String)> =
+        ranges.into_iter().filter_map(|r| clean_url(&text[r.clone()]).map(|u| (r, u))).collect();
     // Blank what was found (same byte length), so a bare match cannot start
     // inside a full URL.
     let mut masked = text.to_string();
-    for (r, _) in &found {
+    for r in found.iter().map(|(r, _)| r).chain(&long) {
         masked.replace_range(r.clone(), &" ".repeat(r.len()));
     }
     for m in RE_BARE_URL.find_iter(&masked) {
+        if m.len() > MAX_URL_LEN {
+            continue;
+        }
         // `press@x.com/…`, `./youtube.com/…`: part of something else.
         let before = masked[..m.start()].chars().next_back();
         if before.is_some_and(|c| matches!(c, '@' | '.' | '/' | '-' | '_' | ':' | '=')) {
@@ -1078,6 +1085,10 @@ fn continues_wrapped_url(prev: &str, next: &str) -> bool {
     let is_url_char = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
     let next = next.trim();
     let prev_trim = prev.trim_end();
+    // Already longer than any link: never joined further (P17.1).
+    if prev_trim.len() > MAX_URL_LEN {
+        return false;
+    }
     let ends_in_url = find_urls(prev_trim).last().is_some_and(|(r, _)| r.end == prev_trim.len());
     let continues = !next.is_empty()
         && next.chars().all(is_url_char)
@@ -1310,8 +1321,13 @@ fn link_bounds(raw: &str) -> std::ops::Range<usize> {
     let start = raw.len() - raw.trim_start_matches(['*', '_']).len();
     let mut u = raw[start..].trim_end_matches(TRAILING);
     // A closing parenthesis belongs to the URL only if it opened one.
-    while u.ends_with(')') && u.matches(')').count() > u.matches('(').count() {
+    // Counted once (P17.1): TRAILING holds no parenthesis, so each pass
+    // removes exactly one ')' and no '('.
+    let opens = u.matches('(').count();
+    let mut closes = u.matches(')').count();
+    while u.ends_with(')') && closes > opens {
         u = u[..u.len() - 1].trim_end_matches(TRAILING);
+        closes -= 1;
     }
     let with_scheme = if u.to_ascii_lowercase().starts_with("www.") { format!("https://{u}") } else { u.to_string() };
     if let Some(cut) = trailing_annotation(&with_scheme) {
@@ -1328,20 +1344,34 @@ fn link_bounds(raw: &str) -> std::ops::Range<usize> {
     start..start + u.len()
 }
 
+/// Wrappers unwrapped around one link (P17.1): real clients nest two or three
+/// (Safe Links around Facebook around Google); a deeper chain is hostile.
+const MAX_REDIRECT_DEPTH: usize = 4;
+
+/// Longest link read, in bytes (P17.1): a longer token is not a link, so one
+/// mail cannot make the link code's work or memory grow without limit.
+const MAX_URL_LEN: usize = 8192;
+
 /// Trim punctuation a sentence glued to the link, add the scheme to a bare
 /// `www.` link, and unwrap redirect wrappers so the real target is queued.
+/// A link still wrapped after [`MAX_REDIRECT_DEPTH`] unwraps is not a link.
 fn clean_url(raw: &str) -> Option<String> {
-    let mut u = raw[link_bounds(raw)].to_string();
-    if u.to_ascii_lowercase().starts_with("www.") {
-        u = format!("https://{u}");
+    let mut raw = raw.to_string();
+    for depth in 0..=MAX_REDIRECT_DEPTH {
+        let mut u = raw[link_bounds(&raw)].to_string();
+        if u.to_ascii_lowercase().starts_with("www.") {
+            u = format!("https://{u}");
+        }
+        let parsed = Url::parse(&u).ok()?;
+        parsed.host_str()?;
+        match unwrap_redirect(&parsed, &u) {
+            // A wrapper inside a wrapper (Safe Links around a Facebook link).
+            Some(target) if depth < MAX_REDIRECT_DEPTH => raw = target,
+            Some(_) => return None,
+            None => return Some(u),
+        }
     }
-    let parsed = Url::parse(&u).ok()?;
-    parsed.host_str()?;
-    if let Some(target) = unwrap_redirect(&parsed, &u) {
-        // A wrapper inside a wrapper (Safe Links around a Facebook link).
-        return clean_url(&target);
-    }
-    Some(u)
+    None
 }
 
 fn host_matches(host: &str, domain: &str) -> bool {
@@ -3602,6 +3632,163 @@ https://youtu.be/sent-on";
         assert_eq!(clean_url("www.lifo.gr/a,").as_deref(), Some("https://www.lifo.gr/a"));
         let safe = "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fyoutu.be%2Fabc&data=05%7C01";
         assert_eq!(clean_url(safe).as_deref(), Some("https://youtu.be/abc"));
+    }
+
+    /// P17.1: thousands of wrappers in one token neither recurse nor become
+    /// a link. The stack is smaller than a tokio worker's on purpose.
+    #[test]
+    fn a_deep_chain_of_redirect_wrappers_is_not_a_link_and_does_not_recurse() {
+        let chain = "https://www.google.com/url?q=".repeat(3000) + "https://youtu.be/x";
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || clean_url(&chain))
+            .unwrap();
+        assert_eq!(handle.join().expect("clean_url must not panic"), None);
+    }
+
+    /// P17.1: up to MAX_REDIRECT_DEPTH wrappers are unwrapped as before; one
+    /// more and the token is not a link.
+    #[test]
+    fn redirect_wrappers_are_unwrapped_up_to_the_depth_limit() {
+        let enc = |s: &str| {
+            s.bytes()
+                .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect::<String>()
+        };
+        let google = |inner: &str| format!("https://www.google.com/url?q={}&sa=D", enc(inner));
+        let nest = |n: usize| (0..n).fold("https://youtu.be/x".to_string(), |inner, _| google(&inner));
+        assert_eq!(clean_url(&nest(4)).as_deref(), Some("https://youtu.be/x"));
+        assert_eq!(clean_url(&nest(5)), None);
+
+        // Safe Links around Facebook around Google, as clients encode them.
+        let fb = format!("https://l.facebook.com/l.php?u={}&h=AT0x", enc(&google("https://vimeo.com/77")));
+        let safe = format!("https://eur01.safelinks.protection.outlook.com/?url={}&data=05", enc(&fb));
+        assert_eq!(clean_url(&safe).as_deref(), Some("https://vimeo.com/77"));
+    }
+
+    /// P17.1: a token longer than MAX_URL_LEN is not a link; the other links
+    /// on its line still are.
+    #[test]
+    fn a_token_longer_than_the_url_limit_is_not_a_link() {
+        let urls = |line: &str| find_urls(line).into_iter().map(|(_, u)| u).collect::<Vec<_>>();
+        let long = format!("https://news.example/{}", "a".repeat(9000));
+        assert_eq!(urls(&format!("{long} https://youtu.be/ok")), ["https://youtu.be/ok"]);
+        // Nor does a bare link start inside it.
+        assert_eq!(urls(&format!("{long}+youtube.com/watch?v=in https://youtu.be/ok")), ["https://youtu.be/ok"]);
+
+        let prefix = "https://news.example/";
+        let at_limit = format!("{prefix}{}", "a".repeat(MAX_URL_LEN - prefix.len()));
+        assert_eq!(at_limit.len(), MAX_URL_LEN);
+        assert_eq!(urls(&at_limit), [at_limit.clone()]);
+        assert_eq!(urls(&format!("{at_limit}a")), Vec::<String>::new());
+    }
+
+    /// P17.1: a whole mail with a hostile chain in it is parsed, on a stack
+    /// the size of a tokio worker's, and only the real link becomes a job.
+    #[test]
+    fn a_mail_with_a_huge_wrapper_chain_still_parses_its_real_link() {
+        let body = "https://www.google.com/url?q=".repeat(100_000)
+            + "https://youtu.be/x\nhttps://www.youtube.com/watch?v=abc";
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || parse(&mail("ΘΕΜΑ ΓΙΑ ΠΑΠΑΔΑΚΗ", "a.papadaki@example.gr", &body), &roster(), &ParserConfig::default()))
+            .unwrap();
+        let p = handle.join().expect("parse must not panic");
+        let links: Vec<&str> = p.jobs().map(|j| j.url.as_str()).chain(p.ignored_urls.iter().map(|u| u.as_str())).collect();
+        assert_eq!(links, ["https://www.youtube.com/watch?v=abc"]);
+    }
+
+    /// `link_bounds` as it was before P17.1, with the parentheses recounted
+    /// on every pass: the reference the linear one must match exactly.
+    fn link_bounds_reference(raw: &str) -> std::ops::Range<usize> {
+        let start = raw.len() - raw.trim_start_matches(['*', '_']).len();
+        let mut u = raw[start..].trim_end_matches(TRAILING);
+        while u.ends_with(')') && u.matches(')').count() > u.matches('(').count() {
+            u = u[..u.len() - 1].trim_end_matches(TRAILING);
+        }
+        let with_scheme = if u.to_ascii_lowercase().starts_with("www.") { format!("https://{u}") } else { u.to_string() };
+        if let Some(cut) = trailing_annotation(&with_scheme) {
+            let cut = cut - (with_scheme.len() - u.len());
+            u = u[..cut].trim_end_matches(TRAILING);
+        }
+        if u.ends_with("/-") && !u.contains(['?', '#']) {
+            u = &u[..u.len() - 1];
+        }
+        start..start + u.len()
+    }
+
+    /// P17.1: counting the parentheses once changes no link's bounds.
+    #[test]
+    fn link_bounds_match_the_recounting_reference() {
+        // The linear count relies on this: trimming never removes a parenthesis.
+        assert!(!TRAILING.contains(&'(') && !TRAILING.contains(&')'));
+        let wiki = "https://en.wikipedia.org/wiki/Crete_(island)";
+        let cases = [
+            wiki.to_string(),
+            format!("{wiki})"),
+            format!("{wiki})."),
+            format!("{wiki}))."),
+            format!("{wiki}),"),
+            "(https://youtu.be/abc)".into(),
+            "https://x.example/a(b(c))".into(),
+            "https://x.example/a(b))))".into(),
+            "https://x.example/a).).).".into(),
+            "https://x.example/a(b).).).\u{2019}".into(),
+            ")))))".into(),
+            "...".into(),
+            "*https://youtu.be/abc).*".into(),
+            "www.lifo.gr/a,".into(),
+            "www.news.example/a-b-c/-".into(),
+            "https://news.example/arthro/-ΒΙΝΤΕΟ".into(),
+            "https://news.example/arthro/-ΒΙΝΤΕΟ).".into(),
+            "https://news.example/a-b-c/-".into(),
+        ];
+        for raw in &cases {
+            assert_eq!(link_bounds(raw), link_bounds_reference(raw), "{raw}");
+        }
+    }
+
+    /// P17.1: a token of millions of closing parentheses is trimmed in
+    /// linear time (the recounting loop would need ~10^12 char tests).
+    #[test]
+    fn link_bounds_are_linear_in_closing_parentheses() {
+        let n = 2_000_000;
+        let raw = format!("https://a.example/{}", ")".repeat(n));
+        assert_eq!(link_bounds(&raw), 0.."https://a.example/".len());
+    }
+
+    /// P17.1: blocks of a link and wrap-width lines of `)` are each joined
+    /// only up to the URL limit.
+    #[test]
+    fn wrapped_lines_of_parentheses_are_not_joined_past_the_url_limit() {
+        let block = std::iter::once(format!("https://a.example/{}", ")".repeat(52)))
+            .chain(std::iter::repeat_n(")".repeat(76), 107))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(block.lines().next().unwrap().len(), 70);
+        let body = vec![block; 20].join("\n");
+        let out = rejoin_wrapped_urls(&body);
+        assert!(out.lines().all(|l| l.len() <= MAX_URL_LEN + 80));
+        assert_eq!(out.lines().filter(|l| l.starts_with("https://a.example/")).count(), 20);
+    }
+
+    /// P17.1: a link followed by thousands of wrap-width lines of URL
+    /// characters is not joined past MAX_URL_LEN.
+    #[test]
+    fn wrapped_lines_are_not_joined_past_the_url_limit() {
+        let longest = |body: &str| rejoin_wrapped_urls(body).lines().map(str::len).max().unwrap_or(0);
+        let first = format!("https://news.example/a/{}", "x".repeat(70));
+
+        let rest = "abc-def/gh".repeat(8)[..76].to_string();
+        let body = std::iter::once(first.clone()).chain(std::iter::repeat_n(rest, 5000)).collect::<Vec<_>>().join("\n");
+        assert!(longest(&body) <= MAX_URL_LEN + 80, "{}", longest(&body));
+
+        // Lines that each glue a new link on (`…bhttps://…`): every link is
+        // short, so only the length of the joined line stops the joining.
+        let glued = format!("abchttps://news.example/{}", "b".repeat(52));
+        assert_eq!(glued.len(), 76);
+        let body = std::iter::once(first).chain(std::iter::repeat_n(glued, 300)).collect::<Vec<_>>().join("\n");
+        assert!(longest(&body) <= MAX_URL_LEN + 80, "{}", longest(&body));
     }
 
     /// P15.10: file types, camera file names, numbers and transfer-notice
