@@ -31,6 +31,7 @@ pub mod site_videos;
 pub mod slug;
 pub mod taxonomy;
 pub mod selftest;
+pub mod setup_mark;
 pub mod timestamps;
 pub mod translit;
 pub mod update_gate;

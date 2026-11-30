@@ -1131,6 +1131,9 @@ example a `config.json` that cannot be read). Windows starts the service again
 by itself after 1 minute, again after 1 minute, then every 5 minutes until the
 cause is fixed; the full detail is in `logs\`. A Stop by an administrator, an
 upgrade or the panel's restart is never answered by such an automatic start.
+Setup can be run while the service is in that restart cycle: while Setup works
+the service does not start (an Information event says so), Windows keeps
+trying, and Setup starts the service when it is done.
 
 **Rollback:** the installer keeps the previous release, and the
 pre-migration database backup is in `data\backups\`. A restored backup needs

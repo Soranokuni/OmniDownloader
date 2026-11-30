@@ -134,6 +134,17 @@ mod windows_impl {
                      It was asked to stop, so Windows does not start it again; see logs\\ in the installation folder."
                 ),
             },
+            // Declined for Setup (P17.2b): not a failure, but not a clean stop
+            // either, so Windows keeps trying; a Setup that dies before its own
+            // start then leaves a service that starts at the next attempt.
+            Err(e) if e.downcast_ref::<crate::StartDeclined>().is_some() => Ending {
+                exit_code: ServiceExitCode::ServiceSpecific(2),
+                level: EventLevel::Info,
+                message: format!(
+                    "{SERVICE_DISPLAY_NAME} did not start: Setup is working on this installation. \
+                     Windows tries again by itself, and Setup starts the service when it is done."
+                ),
+            },
             Err(e) => Ending {
                 exit_code: ServiceExitCode::ServiceSpecific(1),
                 level: EventLevel::Error,
@@ -402,6 +413,38 @@ mod windows_impl {
         Ok(())
     }
 
+    /// Start and see that it stays up for `settle` (P17.2b, [`crate::settle_start`]).
+    pub fn start_and_settle(settle: Duration) -> Result<()> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .context("Failed opening Service Manager")?;
+        let service = manager
+            .open_service(SERVICE_NAME, ServiceAccess::START | ServiceAccess::QUERY_STATUS)
+            .context("Failed opening service for starting")?;
+        let poll = Duration::from_millis(500);
+        let polls = (settle.as_millis() / poll.as_millis()).max(1) as u32;
+        let mut start = || {
+            service.start(&[] as &[OsString]).map_err(|e| crate::StartRefusal {
+                os_error: match &e {
+                    windows_service::Error::Winapi(io) => io.raw_os_error(),
+                    _ => None,
+                },
+                error: anyhow::anyhow!("Failed starting service ({})", winapi_detail(&e)),
+            })
+        };
+        let mut state = || {
+            service.query_status().ok().map(|s| match s.current_state {
+                ServiceState::Stopped => crate::ScmState::Stopped,
+                ServiceState::StopPending => crate::ScmState::StopPending,
+                ServiceState::StartPending => crate::ScmState::StartPending,
+                ServiceState::Running => crate::ScmState::Running,
+                _ => crate::ScmState::Other,
+            })
+        };
+        crate::settle_start(&mut start, &mut state, &mut || std::thread::sleep(poll), polls)?;
+        info!("Windows Service {} started and stays running", SERVICE_NAME);
+        Ok(())
+    }
+
     /// The handle `install` configures the new service through. Restart
     /// failure actions need SERVICE_START as well as SERVICE_CHANGE_CONFIG
     /// (ChangeServiceConfig2, SERVICE_CONFIG_FAILURE_ACTIONS); without it the
@@ -497,8 +540,20 @@ mod windows_impl {
         let _ = service.stop();
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
-            if service.query_status()?.current_state == ServiceState::Stopped {
-                return Ok(());
+            let state = match service.query_status()?.current_state {
+                ServiceState::Stopped => crate::ScmState::Stopped,
+                ServiceState::StopPending => crate::ScmState::StopPending,
+                ServiceState::StartPending => crate::ScmState::StartPending,
+                ServiceState::Running => crate::ScmState::Running,
+                _ => crate::ScmState::Other,
+            };
+            match crate::stop_step(state) {
+                crate::StopStep::Done => return Ok(()),
+                // Refused while it was starting (P17.2b): asked again.
+                crate::StopStep::SendAgain => {
+                    let _ = service.stop();
+                }
+                crate::StopStep::Wait => {}
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -773,6 +828,97 @@ pub fn start_refusal_is_success(os_error: Option<i32>, state_after: Option<ScmSt
     os_error == Some(ERROR_SERVICE_ALREADY_RUNNING) || matches!(state_after, Some(ScmState::StartPending | ScmState::Running))
 }
 
+/// The daemon runner's answer when Setup holds its mark (P17.2b): the run ends
+/// with a service-specific code, so Windows' restart cycle goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartDeclined;
+
+impl std::fmt::Display for StartDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Setup is working on this installation")
+    }
+}
+
+impl std::error::Error for StartDeclined {}
+
+/// What a stop that waits does at one poll (P17.2b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopStep {
+    /// Stopped.
+    Done,
+    /// Stopping, or a state to wait out: nothing is sent.
+    Wait,
+    /// Starting or running: the SCM refuses a Stop while a service starts, so
+    /// the first one may have been lost; sent again.
+    SendAgain,
+}
+
+/// The poll decision of a stop that waits, for the state just read. Never a
+/// second Stop to a service that already answered STOP_PENDING.
+pub fn stop_step(state: ScmState) -> StopStep {
+    match state {
+        ScmState::Stopped => StopStep::Done,
+        ScmState::StartPending | ScmState::Running => StopStep::SendAgain,
+        ScmState::StopPending | ScmState::Other => StopStep::Wait,
+    }
+}
+
+/// A start the SCM refused: its OS error, if any, and the error to report.
+#[derive(Debug)]
+pub struct StartRefusal {
+    pub os_error: Option<i32>,
+    pub error: anyhow::Error,
+}
+
+/// How many times [`settle_start`] starts a service it sees stop again.
+const SETTLE_STARTS: u32 = 2;
+
+/// Start the service and see that it stays up (P17.2b), over an injected SCM.
+///
+/// A start refused because it already runs or is starting counts as started
+/// ([`start_refusal_is_success`]); any other refusal is the error. Then the
+/// state is read `polls` times, `pause` before each: an instance that was on
+/// its way out (it saw Setup's mark and declined) shows as `Stopped`, and the
+/// service is started once more and watched again. Stopped a second time: it
+/// does not stay running.
+pub fn settle_start(
+    start: &mut dyn FnMut() -> std::result::Result<(), StartRefusal>,
+    state: &mut dyn FnMut() -> Option<ScmState>,
+    pause: &mut dyn FnMut(),
+    polls: u32,
+) -> Result<()> {
+    for _ in 0..SETTLE_STARTS {
+        if let Err(refused) = start() {
+            if !start_refusal_is_success(refused.os_error, state()) {
+                return Err(refused.error);
+            }
+        }
+        let stopped = (0..polls).any(|_| {
+            pause();
+            state() == Some(ScmState::Stopped)
+        });
+        if !stopped {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "{SERVICE_NAME} does not stay running: it stopped again right after it was started. \
+         See logs\\ in the installation folder and Event Viewer → Windows Logs → Application"
+    )
+}
+
+/// Setup's start (P17.2b): [`settle_start`] against the SCM, watching for
+/// `settle` (polled every 500 ms). `start_service` keeps the plain start.
+pub fn start_service_and_settle(settle: std::time::Duration) -> Result<()> {
+    #[cfg(windows)]
+    return windows_impl::start_and_settle(settle);
+    #[cfg(not(windows))]
+    {
+        let _ = settle;
+        return non_windows_impl::start();
+    }
+}
+
 /// `omni-ingest service restart-self` (P13.2): wait until the service has
 /// stopped, up to `timeout`, and start it again.
 pub fn start_service_after_stop(timeout: std::time::Duration) -> Result<()> {
@@ -876,6 +1022,65 @@ mod restart_tests {
         assert_eq!(restart_step(StartPending, true), AlreadyStarted);
         assert_eq!(restart_step(Running, true), AlreadyStarted);
         assert_eq!(restart_step(StartPending, false), Wait);
+    }
+
+    /// Runs [`settle_start`] over scripted answers: one per start (`None` =
+    /// accepted, `Some(os_error)` = refused), one state per read (the last one
+    /// repeats). How many starts were made, and the result.
+    fn settle(starts: &[Option<i32>], states: &[ScmState]) -> (usize, Result<()>) {
+        let mut made = 0;
+        let mut read = 0;
+        let r = settle_start(
+            &mut || {
+                made += 1;
+                match starts.get(made - 1).copied().flatten() {
+                    None => Ok(()),
+                    Some(code) => Err(StartRefusal { os_error: Some(code), error: anyhow::anyhow!("refused {code} (test)") }),
+                }
+            },
+            &mut || {
+                read += 1;
+                Some(states[(read - 1).min(states.len() - 1)])
+            },
+            &mut || {},
+            8,
+        );
+        (made, r)
+    }
+
+    /// P17.2b: Setup's start meets a service Windows is restarting, or one on
+    /// its way out after it saw Setup's mark.
+    #[test]
+    fn setup_s_start_settles_a_service_that_runs_or_stops_once() {
+        use ScmState::*;
+        // Already running (a restart Windows fired) and stays up.
+        let (made, r) = settle(&[Some(ERROR_SERVICE_ALREADY_RUNNING)], &[Running]);
+        assert!(r.is_ok() && made == 1, "{r:?}");
+        // Started, then the instance that saw the mark stops: started once more, stays up.
+        let (made, r) = settle(&[None, None], &[Running, Stopped, StartPending, Running]);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(made, 2, "exactly one more start");
+        // Stopped again: it does not stay running.
+        let (made, r) = settle(&[None, None], &[Running, Stopped, Running, Stopped]);
+        assert_eq!(made, 2);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("does not stay running") && e.contains("Event Viewer"), "{e}");
+        // Any other refusal is the error, with no second start.
+        let (made, r) = settle(&[Some(5)], &[Stopped]);
+        assert_eq!(made, 1);
+        assert_eq!(r.unwrap_err().to_string(), "refused 5 (test)");
+    }
+
+    /// P17.2b: a Stop the SCM refused while the service was starting is sent
+    /// again; one that answered STOP_PENDING is never sent a second.
+    #[test]
+    fn a_stop_that_waits_asks_again_only_while_the_service_starts_or_runs() {
+        use ScmState::*;
+        assert_eq!(stop_step(Stopped), StopStep::Done);
+        assert_eq!(stop_step(StopPending), StopStep::Wait);
+        assert_eq!(stop_step(Other), StopStep::Wait);
+        assert_eq!(stop_step(StartPending), StopStep::SendAgain);
+        assert_eq!(stop_step(Running), StopStep::SendAgain);
     }
 
     #[test]
@@ -1045,6 +1250,19 @@ mod tests {
         assert_eq!(e.exit_code, ServiceExitCode::Win32(0), "an administrator's Stop is never answered by a restart");
         assert_eq!(e.level, EventLevel::Error);
         assert!(e.message.contains("test-only reason"), "{}", e.message);
+
+        // P17.2b: declined for Setup: Info, and a non-zero code so Windows keeps
+        // trying; after a Stop, a clean end like any other.
+        let declined = || -> Result<()> { Err(anyhow::Error::new(StartDeclined)) };
+        let e = windows_impl::ending(&declined(), false);
+        assert_eq!(e.exit_code, ServiceExitCode::ServiceSpecific(2), "Windows' restart cycle goes on");
+        assert_eq!(e.level, EventLevel::Info);
+        assert!(e.message.contains("did not start: Setup is working on this installation"), "{}", e.message);
+        assert!(!e.message.contains("stopped after an error"), "{}", e.message);
+        assert_eq!(windows_impl::ending(&declined(), true).exit_code, ServiceExitCode::Win32(0));
+        // A real failure that merely mentions Setup is still a failure.
+        let e = windows_impl::ending(&Err(anyhow::anyhow!("Setup is working on this installation")), false);
+        assert_eq!(e.exit_code, ServiceExitCode::ServiceSpecific(1));
 
         for stop in [false, true] {
             let e = windows_impl::ending(&Ok(()), stop);

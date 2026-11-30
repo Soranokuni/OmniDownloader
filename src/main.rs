@@ -891,6 +891,15 @@ async fn main() -> Result<()> {
             // The Event Log line of a failure passes the log's secret set too (P17.2).
             let failure_redactions = log_redactions.clone();
             omni_service::run_service(move |shutdown_rx| {
+                // Setup is replacing this installation (P17.2b): a start Windows
+                // fired from its restart actions ends at once, as declined, so
+                // Windows keeps trying (a Setup that dies leaves no stopped
+                // service behind); Setup starts the service when done. The
+                // service writes the Event Log line.
+                if setup_holds_the_service(|| omni_core::setup_mark::look(&paths.root), || std::thread::sleep(Duration::from_secs(1))) {
+                    info!("Setup is working on this installation; the service does not start now");
+                    return Err(anyhow::Error::new(omni_service::StartDeclined));
+                }
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
@@ -1145,6 +1154,24 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether the service may start, by Setup's mark (P17.2b): not while Setup
+/// holds it; a mark nobody holds (a killed Setup, a power cut) never stops it.
+fn service_may_start(mark: omni_core::setup_mark::Mark) -> bool {
+    !matches!(mark, omni_core::setup_mark::Mark::Held)
+}
+
+/// Whether the service declines to start because Setup holds its mark
+/// (P17.2b). Declining is a clean exit Windows does not follow with a restart,
+/// so a mark seen held is looked at again after `pause`: a scanner or backup
+/// agent opening a leftover file for an instant must not keep ingest down.
+fn setup_holds_the_service(mut look: impl FnMut() -> omni_core::setup_mark::Mark, mut pause: impl FnMut()) -> bool {
+    if service_may_start(look()) {
+        return false;
+    }
+    pause();
+    !service_may_start(look())
 }
 
 /// The longest daemon error the Event Log is given, in characters (P17.2).
@@ -3677,6 +3704,38 @@ mod tests {
             .expect_err("a bin folder that cannot be created is fatal");
         let text = format!("{err:#}");
         assert!(text.contains("tools folder") && text.contains("x.txt"), "{text}");
+    }
+
+    /// P17.2b: the service declines to start only while Setup holds its mark.
+    #[test]
+    fn the_service_starts_unless_setup_holds_its_mark() {
+        use omni_core::setup_mark::Mark;
+        assert!(!super::service_may_start(Mark::Held), "Setup is replacing the installation");
+        assert!(super::service_may_start(Mark::Absent));
+        assert!(super::service_may_start(Mark::Stale), "a leftover mark never keeps the service down");
+    }
+
+    /// P17.2b: a held mark is confirmed once, a second later, before the
+    /// service declines; anything else starts it.
+    #[test]
+    fn the_service_declines_only_when_the_mark_is_held_twice() {
+        use omni_core::setup_mark::Mark;
+        let decide = |seen: &[Mark]| {
+            let (mut looks, mut pauses) = (0usize, 0usize);
+            let declines = super::setup_holds_the_service(
+                || {
+                    looks += 1;
+                    seen[looks - 1]
+                },
+                || pauses += 1,
+            );
+            (declines, looks, pauses)
+        };
+        assert_eq!(decide(&[Mark::Held, Mark::Held]), (true, 2, 1));
+        assert_eq!(decide(&[Mark::Held, Mark::Absent]), (false, 2, 1), "held for an instant by another program");
+        assert_eq!(decide(&[Mark::Held, Mark::Stale]), (false, 2, 1));
+        assert_eq!(decide(&[Mark::Absent]), (false, 1, 0), "no pause when nothing holds it");
+        assert_eq!(decide(&[Mark::Stale]), (false, 1, 0));
     }
 
     /// P17.2: what the Event Log is given is one line, without a known secret,
