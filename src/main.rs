@@ -3902,6 +3902,123 @@ mod tests {
         assert_eq!(tie, super::DaemonStop::Requested, "a normal stop was taken for a failure");
     }
 
+    /// The source without its test module and without whole-line `//` comments.
+    fn scan_code(src: &str) -> String {
+        let end = src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).unwrap_or(src.len());
+        src[..end].lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The text of `fn {name}` (at `indent`), up to the next item at that indent.
+    fn fn_text<'a>(code: &'a str, indent: &str, name: &str) -> &'a str {
+        let start = ["fn", "async fn", "pub async fn", "pub fn"]
+            .iter()
+            .flat_map(|kw| ["(", "<"].map(|open| format!("\n{indent}{kw} {name}{open}")))
+            .filter_map(|h| code.find(h.as_str()).map(|i| i + 1))
+            .min()
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let rest = &code[start + 1..];
+        let end = ["fn ", "async fn ", "pub fn ", "pub async fn ", "pub(crate) fn ", "#[", "/// "]
+            .iter()
+            .filter_map(|h| rest.find(&format!("\n{indent}{h}")))
+            .min()
+            .unwrap_or(rest.len());
+        &code[start..start + 1 + end]
+    }
+
+    /// The first `n` arguments of every `{callee}(` call in `code`, whitespace collapsed.
+    fn call_args(code: &str, callee: &str, n: usize) -> Vec<Vec<String>> {
+        let needle = format!("{callee}(");
+        let mut calls = Vec::new();
+        for (i, _) in code.match_indices(needle.as_str()) {
+            if code[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let (mut args, mut cur, mut depth, mut in_str, mut esc) = (Vec::new(), String::new(), 0_i32, false, false);
+            for c in code[i + needle.len()..].chars() {
+                if in_str {
+                    cur.push(c);
+                    match (esc, c) {
+                        (true, _) => esc = false,
+                        (false, '\\') => esc = true,
+                        (false, '"') => in_str = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => {
+                        in_str = true;
+                        cur.push(c);
+                    }
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    ')' | ']' | '}' if depth == 0 => break,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        cur.push(c);
+                    }
+                    ',' if depth == 0 => {
+                        args.push(std::mem::take(&mut cur));
+                        if args.len() == n {
+                            break;
+                        }
+                    }
+                    _ => cur.push(c),
+                }
+            }
+            if args.len() < n && !cur.trim().is_empty() {
+                args.push(cur);
+            }
+            calls.push(args.into_iter().map(|a| a.split_whitespace().collect::<Vec<_>>().join(" ")).collect());
+        }
+        calls
+    }
+
+    /// P17.3b: the panic guards stay wired. Without one of them the original
+    /// defect (a background task that dies silently on a panic) comes back
+    /// with every other test green.
+    #[test]
+    fn every_background_task_and_mail_stays_under_its_panic_guard() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let guarded: Vec<String> = call_args(daemon, "guarded", 3).into_iter().filter_map(|a| a.get(2).cloned()).collect();
+        for (task, times) in [
+            ("Deno install", 1),
+            ("browser check", 1),
+            ("metrics upkeep", 1),
+            ("model check", 1),
+            ("scheduler", 2),
+            ("alerts", 1),
+            ("queue reaper", 1),
+            ("share watch", 1),
+        ] {
+            let found = guarded.iter().filter(|a| **a == format!("\"{task}\"")).count();
+            assert_eq!(found, times, "`{task}` is not run under guarded(…) in run_daemon {times} time(s); guarded tasks: {guarded:?}");
+        }
+        let daemon_flat = daemon.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(daemon_flat.contains("let mut worker_loop = tokio::spawn("), "the worker loop's handle is not kept");
+        assert!(daemon_flat.contains("wait_for_stop(stop_requested, &mut worker_loop)"), "run_daemon does not wait on the worker loop");
+
+        let entry = fn_text(&main, "", "main").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            entry.contains("if matches!(cli.command, None | Some(Commands::Run) | Some(Commands::RunService)) { panics::install("),
+            "main() does not install the panic hook for the daemon modes"
+        );
+
+        let watcher = scan_code(include_str!("../crates/omni-email/src/watcher.rs"));
+        let polling = fn_text(&watcher, "    ", "start_polling_loop");
+        assert!(
+            call_args(polling, "guarded", 4).iter().any(|a| a.get(2).map(String::as_str) == Some("\"mail\"") && a.get(3).is_some_and(|f| f.contains("poll_and_report("))),
+            "the mail poll is not run under guarded(…, \"mail\", …)"
+        );
+        for name in ["handle", "reprocess_requested"] {
+            let n = fn_text(&watcher, "    ", name).matches("panic_as_error(caught(").count();
+            assert_eq!(n, 2, "`{name}` has {n} panic_as_error(caught(…)) instead of 2 (the fetch and the reading of a mail)");
+        }
+    }
+
     use super::*;
     use omni_core::health::Health;
     use omni_core::models::QueueWatch;
