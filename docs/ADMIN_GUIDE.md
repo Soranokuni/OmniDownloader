@@ -981,7 +981,8 @@ Green = ok, amber = degraded, red = down.
 | `config` | `config.json` has a key no setting reads (amber; usually a typo, named with the closest known key, e.g. `watchfoldr_path` → `watchfolder_path`), or a value outside the range the service reads it in (§5). Correct the file and restart the service |
 | `maintenance` | a scheduled task failed on its last run (amber), named in the line; its next good run clears it (§7) |
 | `database` | shown once the weekly integrity check has run, with the last backup; amber when the check could not run, red when it finds the database damaged: restore the newest backup (§7) |
-| `workers` | a job run hit an internal error in the last 24 hours (amber). Before delivery the job goes back to the queue once (after 30 s), then to review; during delivery it is never queued again: it is finished as delivered when its file is in the watchfolder, otherwise it goes to review with `DELIVERY_UNCONFIRMED`. If it repeats, send `logs\` to support |
+| `workers` | a job run hit an internal error in the last 24 hours (amber). Before delivery the job goes back to the queue once (after 30 s), then to review; during delivery it is never queued again: it is finished as delivered when its file is in the watchfolder, otherwise it goes to review with `DELIVERY_UNCONFIRMED`. If it repeats, send `logs\` to support. Red: the queue worker loop itself stopped; the service stops with an error, Windows starts it again, and start-up recovery judges the jobs that were running |
+| `tasks` | a background task (mail polling, the scheduler, the lease reaper, the share watch, the alerts, the model check, the metrics upkeep, or the Deno and browser checks at start-up) hit an internal error in the last 24 hours (amber; the line names it and the time, and the task keeps running), or one task did so 3 times in 10 minutes (red). The log has the details; if it repeats, restart the service and send `logs\` to support |
 
 ---
 

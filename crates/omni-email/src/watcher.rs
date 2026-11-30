@@ -11,6 +11,7 @@ use omni_core::config::AppConfig;
 use omni_core::health::{Check, HealthState};
 use omni_core::models::{Enqueued, JobStatus, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS, MAIL_KEEP_DAYS};
+use omni_core::task_faults::{caught, guarded, TaskFaults};
 
 use crate::assist::{Assist, LiveAssist};
 use crate::graph::{GraphMailSource, RetryAfter};
@@ -160,6 +161,9 @@ pub struct EmailWatcher {
     /// Where the poll result is reported (plan P6.2). `None` in tests and in
     /// any caller that does not care.
     health: Option<HealthState>,
+    /// The daemon's background-task faults (P17.3): with `health`, a poll runs
+    /// under [`guarded`], so a panic in it does not end the loop.
+    faults: Option<TaskFaults>,
     /// Failed processing attempts per message id, since start-up.
     attempts: Arc<Mutex<HashMap<String, u32>>>,
     /// Second opinion on journalist and keywords (plan P4.4).
@@ -189,6 +193,13 @@ pub struct PollReport {
     pub retrying: usize,
     /// Gave up: marked failed on the server.
     pub failed: usize,
+}
+
+/// A panic while reading one mail, as an ordinary error for that mail (P17.3):
+/// its attempt is counted, and after [`MAX_PROCESS_ATTEMPTS`] it is recorded
+/// FAILED and shown in the Email tab, instead of the same mail ending every poll.
+fn panic_as_error<T>(caught: std::result::Result<Result<T>, String>) -> Result<T> {
+    caught.unwrap_or_else(|text| Err(anyhow::anyhow!("internal error while reading this mail: {text}")))
 }
 
 /// Reduce an error chain to one line an operator can act on.
@@ -235,6 +246,7 @@ impl EmailWatcher {
             secret_expires,
             live,
             health: None,
+            faults: None,
             attempts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -273,6 +285,18 @@ impl EmailWatcher {
     pub fn with_health(mut self, health: HealthState) -> Self {
         self.health = Some(health);
         self
+    }
+
+    /// Note a panic in a poll in the daemon's background-task faults (P17.3).
+    pub fn with_task_faults(mut self, faults: TaskFaults) -> Self {
+        self.faults = Some(faults);
+        self
+    }
+
+    /// The failed attempts per message id. A poisoned lock is still used: one
+    /// caught panic must not make every later poll panic too (P17.3).
+    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.attempts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn report_health(&self, check: Check) {
@@ -324,7 +348,12 @@ impl EmailWatcher {
                 continue;
             }
             idle = false;
-            poll.poll_and_report(&mut backoff, poll_interval).await;
+            match (&self.faults, &self.health) {
+                (Some(faults), Some(health)) => {
+                    guarded(faults, health, "mail", poll.poll_and_report(&mut backoff, poll_interval)).await;
+                }
+                _ => poll.poll_and_report(&mut backoff, poll_interval).await,
+            }
         }
     }
 
@@ -415,7 +444,8 @@ impl EmailWatcher {
                 let _ = self.repo.finish_mail_reprocess(&key);
                 let _ = self.repo.log_audit("ERROR", "EMAIL", &format!("Could not reprocess {key}: {why}"));
             };
-            let mail = match self.source.fetch_mail(&source_id).await {
+            // A panic while fetching or reading this mail fails this mail only (P17.3).
+            let mail = match panic_as_error(caught(self.source.fetch_mail(&source_id)).await) {
                 Ok(m) => m,
                 Err(e) if e.chain().any(|c| c.is::<MailGone>()) => {
                     give_up("it is no longer in the mailbox");
@@ -434,7 +464,7 @@ impl EmailWatcher {
             let automatic = self.repo.mail_reprocess_is_automatic(&key)?;
             let previous = self.repo.get_processed_mail(&key)?;
             self.repo.forget_processed_mail(&key)?;
-            match self.process_mail_as(&mail, automatic).await {
+            match panic_as_error(caught(self.process_mail_as(&mail, automatic)).await) {
                 Ok(_) => {
                     self.repo.finish_mail_reprocess(&key)?;
                     let now = self.repo.get_processed_mail(&key)?;
@@ -558,11 +588,12 @@ impl EmailWatcher {
         }
 
         report.fetched += 1;
-        let result = match self.source.fetch_mail(&h.id).await {
-            Ok(mail) => self.process_mail(&mail).await.map(|handled| (mail, handled)),
+        // A panic while fetching or reading this mail fails this mail only (P17.3).
+        let result = match panic_as_error(caught(self.source.fetch_mail(&h.id)).await) {
+            Ok(mail) => panic_as_error(caught(self.process_mail(&mail)).await).map(|handled| (mail, handled)),
             Err(e) if e.chain().any(|c| c.is::<MailGone>()) => {
                 info!("EmailWatcher: '{}' left the inbox before it was read; skipped", h.subject);
-                self.attempts.lock().unwrap().remove(&h.id);
+                self.attempts().remove(&h.id);
                 return Ok(true);
             }
             Err(e) => Err(e),
@@ -570,7 +601,7 @@ impl EmailWatcher {
         match result {
             Ok((_, Handled::GaveUpEarlier)) => Ok(true),
             Ok((mail, Handled::Done)) => {
-                self.attempts.lock().unwrap().remove(&h.id);
+                self.attempts().remove(&h.id);
                 if let Err(e) = self.source.mark_processed(&mail.id, MailOutcome::Processed).await {
                     // The jobs and the processed_mail row exist; marking is
                     // only a courtesy to people reading the mailbox.
@@ -588,7 +619,7 @@ impl EmailWatcher {
     /// it is now settled.
     async fn note_failure(&self, h: &MailHeader, key: &str, e: &anyhow::Error, report: &mut PollReport) -> bool {
         let n = {
-            let mut attempts = self.attempts.lock().unwrap();
+            let mut attempts = self.attempts();
             let n = attempts.entry(h.id.clone()).or_insert(0);
             *n += 1;
             *n
@@ -622,7 +653,7 @@ impl EmailWatcher {
             report.retrying += 1;
             return false;
         }
-        self.attempts.lock().unwrap().remove(&h.id);
+        self.attempts().remove(&h.id);
         if let Err(e) = self.source.mark_processed(&h.id, MailOutcome::Failed).await {
             warn!("EmailWatcher: could not mark message {} failed: {e:#}", h.id);
         }

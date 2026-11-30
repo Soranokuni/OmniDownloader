@@ -16,6 +16,7 @@ use omni_core::repository::Repository;
 use omni_core::secrets::SecretStore;
 use omni_core::health::HealthState;
 use omni_core::logging::{LogGuard, Redactions};
+use omni_core::task_faults::{guarded, TaskFaults};
 use omni_core::update_gate::UpdateGate;
 use omni_email::watcher::EmailWatcher;
 use omni_web::server::WebServer;
@@ -27,6 +28,7 @@ mod canary;
 mod cookies_cli;
 mod early_update;
 mod egress;
+mod panics;
 mod repair;
 mod report_cli;
 mod selfcheck;
@@ -877,6 +879,10 @@ async fn main() -> Result<()> {
     let _log_guard = init_logging(&cli, &paths)?;
     // The log's redaction set, so cookie jars (P3.5) can join it once the database is open.
     let log_redactions = _log_guard.as_ref().map(|g| g.redactions());
+    // Every panic in the daemon leaves a line in the log; under the service, the Event Log too (P17.3).
+    if matches!(cli.command, None | Some(Commands::Run) | Some(Commands::RunService)) {
+        panics::install(matches!(cli.command, Some(Commands::RunService)), log_redactions.clone());
+    }
     info!("Install root: {:?}", paths.root);
 
     // The adblock cache must be absolute before any sniff can run.
@@ -1181,7 +1187,13 @@ const SERVICE_FAILURE_MAX_CHARS: usize = 600;
 /// chain on one line, without any secret the log knows, and short enough that
 /// the line stays readable in Event Viewer.
 fn service_failure_text(e: &anyhow::Error, redactions: Option<&Redactions>) -> String {
-    let one_line = format!("{e:#}").replace("\r\n", " ").replace(['\r', '\n'], " ");
+    one_safe_line(&format!("{e:#}"), redactions)
+}
+
+/// `text` as an Event Log line takes it: on one line, without any secret the
+/// log knows, at most [`SERVICE_FAILURE_MAX_CHARS`] characters (P17.2, P17.3).
+fn one_safe_line(text: &str, redactions: Option<&Redactions>) -> String {
+    let one_line = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
     let clean = match redactions {
         Some(r) => r.apply(&one_line),
         None => one_line,
@@ -1556,6 +1568,10 @@ async fn run_daemon(
             omni_core::health::Check::degraded(config_notes.join(" "))
         },
     );
+    // The background tasks' internal errors (P17.3): each loop's iteration runs
+    // under `guarded`, which catches a panic, logs it and keeps the loop going.
+    let faults = TaskFaults::new();
+    health.set(omni_core::health::checks::TASKS, faults.check(chrono::Utc::now()));
 
     // Everything the self-test finds used to surface as a *job* failure,
     // attributed to whatever link happened to be at the front of the queue —
@@ -1609,11 +1625,14 @@ async fn run_daemon(
     // background when it is missing, so a fresh install or a deleted
     // bin/deno.exe repairs itself instead of failing YouTube jobs.
     {
-        let health = health.clone();
+        let (health, faults) = (health.clone(), faults.clone());
         let bin_dir = bin_dir.clone();
         let auto = config.ytdl_auto_update_nightly;
         tokio::spawn(async move {
-            ensure_deno(&DependencyManager::new(&bin_dir), &health, auto).await;
+            let done = guarded(&faults, &health, "Deno install", ensure_deno(&DependencyManager::new(&bin_dir), &health, auto)).await;
+            if done.is_none() {
+                health.set(omni_core::health::checks::DENO, one_shot_failed());
+            }
         });
     }
 
@@ -1622,9 +1641,11 @@ async fn run_daemon(
     selfcheck::refresh_health(&repo, &health, &bin_dir);
     omni_core::site_health::refresh_health(&repo, &health);
     {
-        let health = health.clone();
+        let (health, faults) = (health.clone(), faults.clone());
         tokio::spawn(async move {
-            selfcheck::check_browser(&health).await;
+            if guarded(&faults, &health, "browser check", selfcheck::check_browser(&health)).await.is_none() {
+                health.set(omni_core::health::checks::BROWSER, one_shot_failed());
+            }
         });
     }
 
@@ -1686,12 +1707,15 @@ async fn run_daemon(
     if let Some(handle) = metrics_handle.clone() {
         // Histograms need their housekeeping now and then, or they grow without bound.
         let mut upkeep_rx = shutdown_tx.subscribe();
+        let (upkeep_faults, upkeep_health) = (faults.clone(), health.clone());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tokio::select! {
                     _ = upkeep_rx.recv() => break,
-                    _ = tick.tick() => handle.run_upkeep(),
+                    _ = tick.tick() => {
+                        guarded(&upkeep_faults, &upkeep_health, "metrics upkeep", async { handle.run_upkeep() }).await;
+                    }
                 }
             }
         });
@@ -1780,6 +1804,7 @@ async fn run_daemon(
                 .with_live_mail(live_mail.clone())
                 .with_attachments_dir(temp_path.join("attachments"))
                 .with_health(health.clone())
+                .with_task_faults(faults.clone())
                 .with_live_assist(live_llm.clone()),
         );
         let email_rx = shutdown_tx.subscribe();
@@ -1796,6 +1821,7 @@ async fn run_daemon(
     // of that constraint, and the status must not imply otherwise.
     {
         let llm_health = health.clone();
+        let llm_faults = faults.clone();
         let live = live_llm.clone();
         let mut llm_rx = shutdown_tx.subscribe();
 
@@ -1805,20 +1831,23 @@ async fn run_daemon(
                 tokio::select! {
                     _ = llm_rx.recv() => break,
                     _ = tick.tick() => {
-                        // The current settings each time: the panel may
-                        // have changed them since the last tick.
-                        let assist = live.current();
-                        let check = if assist.mode() == omni_core::config::LlmMode::Off {
-                            omni_core::health::Check::disabled("LLM assist")
-                        } else if assist.client().ping().await {
-                            omni_core::health::Check::ok(assist.describe())
-                        } else {
-                            omni_core::health::Check::degraded(format!(
-                                "{} unreachable or key refused; parsing continues without it",
-                                assist.describe()
-                            ))
-                        };
-                        llm_health.set_if_changed(omni_core::health::checks::LLM, check);
+                        guarded(&llm_faults, &llm_health, "model check", async {
+                            // The current settings each time: the panel may
+                            // have changed them since the last tick.
+                            let assist = live.current();
+                            let check = if assist.mode() == omni_core::config::LlmMode::Off {
+                                omni_core::health::Check::disabled("LLM assist")
+                            } else if assist.client().ping().await {
+                                omni_core::health::Check::ok(assist.describe())
+                            } else {
+                                omni_core::health::Check::degraded(format!(
+                                    "{} unreachable or key refused; parsing continues without it",
+                                    assist.describe()
+                                ))
+                            };
+                            llm_health.set_if_changed(omni_core::health::checks::LLM, check);
+                        })
+                        .await;
                     }
                 }
             }
@@ -1860,6 +1889,7 @@ async fn run_daemon(
             mail: live_mail.clone(),
         };
         let mut early_ytdl_rx = early_ytdl_rx;
+        let sched_faults = faults.clone();
 
         tokio::spawn(async move {
             // A minute is fine: these tasks are nightly, and the cost of a tick
@@ -1870,15 +1900,23 @@ async fn run_daemon(
                 tokio::select! {
                     _ = sched_rx.recv() => break,
                     _ = tick.tick() => {
-                        omni_core::cookies::refresh_health_if_changed(&repo_sched, &ctx.health, &mut jars_seen);
-                        run_due_tasks(&repo_sched, &specs, &ctx).await;
+                        guarded(&sched_faults, &ctx.health, "scheduler", async {
+                            omni_core::cookies::refresh_health_if_changed(&repo_sched, &ctx.health, &mut jars_seen);
+                            run_due_tasks(&repo_sched, &specs, &ctx).await;
+                        })
+                        .await;
                     }
                     // In this loop, so never beside a nightly task; a request that waited
                     // for one is dropped by the 6-hour rule (P11.4d).
                     Some(platform) = early_ytdl_rx.recv() => {
-                        ctx.early_ytdl
-                            .run_requested(&repo_sched, platform, chrono::Utc::now(), |drain| early_ytdl_update(&repo_sched, &ctx, drain))
-                            .await;
+                        guarded(
+                            &sched_faults,
+                            &ctx.health,
+                            "scheduler",
+                            ctx.early_ytdl
+                                .run_requested(&repo_sched, platform, chrono::Utc::now(), |drain| early_ytdl_update(&repo_sched, &ctx, drain)),
+                        )
+                        .await;
                     }
                 }
             }
@@ -1893,30 +1931,36 @@ async fn run_daemon(
         let mut alerts_rx = shutdown_tx.subscribe();
         let event_log = service_shutdown_rx.is_some();
         let mut alerter = alerts::Alerter::new(config.alerts.waiting_for_person_mins).with_redactions(log_redactions.clone());
+        let alerts_faults = faults.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tokio::select! {
                     _ = alerts_rx.recv() => break,
                     _ = tick.tick() => {
-                        let waiting = match repo_alerts.jobs_waiting_for_person() {
-                            Ok(w) => Some(w),
-                            Err(e) => {
-                                warn!("Alerts: could not read the jobs waiting for a person: {e:#}");
-                                None
+                        // Outside the guarded body, so faults age out even while it fails.
+                        health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
+                        guarded(&alerts_faults, &health_alerts, "alerts", async {
+                            let waiting = match repo_alerts.jobs_waiting_for_person() {
+                                Ok(w) => Some(w),
+                                Err(e) => {
+                                    warn!("Alerts: could not read the jobs waiting for a person: {e:#}");
+                                    None
+                                }
+                            };
+                            let checks = health_alerts.all();
+                            let snapshot = alerts::Snapshot {
+                                now: chrono::Utc::now(),
+                                checks: &checks,
+                                last_mail_poll: health_alerts.last_mail_poll(),
+                                started_at: health_alerts.started_at(),
+                                waiting: waiting.as_deref(),
+                            };
+                            for alert in alerter.tick(&snapshot) {
+                                alerts::write(&alert, event_log);
                             }
-                        };
-                        let checks = health_alerts.all();
-                        let snapshot = alerts::Snapshot {
-                            now: chrono::Utc::now(),
-                            checks: &checks,
-                            last_mail_poll: health_alerts.last_mail_poll(),
-                            started_at: health_alerts.started_at(),
-                            waiting: waiting.as_deref(),
-                        };
-                        for alert in alerter.tick(&snapshot) {
-                            alerts::write(&alert, event_log);
-                        }
+                        })
+                        .await;
                     }
                 }
             }
@@ -1968,48 +2012,52 @@ async fn run_daemon(
         let reaper_temp = temp_path.clone();
         let reaper_desks = desks.clone();
         let mut reaper_rx = shutdown_tx.subscribe();
+        let reaper_faults = faults.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(LEASE_REAP_INTERVAL);
             loop {
                 tokio::select! {
                     _ = reaper_rx.recv() => break,
                     _ = interval.tick() => {
-                        match repo_reaper.reap_expired_leases() {
-                            Ok((0, 0)) => {}
-                            Ok((requeued, review)) => warn!(
-                                "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
-                            ),
-                            Err(e) => error!("Lease reaper failed: {e:?}"),
-                        }
-                        // Videos held for approval (P10.5): their clocks run only while an MCR
-                        // desk has been connected (P11.10); then expire, supersede, tidy.
-                        let (sweep_repo, sweep_temp, sweep_desks) = (repo_reaper.clone(), reaper_temp.clone(), reaper_desks.clone());
-                        match tokio::task::spawn_blocking(move || {
-                            // A failed accounting expires nothing this tick (P11.10b).
-                            omni_core::held::reaper_tick(&sweep_repo, &sweep_temp, &sweep_desks, chrono::Utc::now(), held_clock_max_gap())
-                        })
-                        .await
-                        {
-                            Ok(Ok(r)) if r.is_empty() => {}
-                            Ok(Ok(r)) => info!(
-                                "Held-video sweep: {} expired, {} superseded, {} forgotten, {} stray folder(s) removed",
-                                r.expired.len(), r.superseded.len(), r.forgotten.len(), r.dirs_removed
-                            ),
-                            Ok(Err(e)) => warn!("Held-video sweep failed: {e:?}"),
-                            Err(e) => warn!("Held-video sweep did not finish: {e:?}"),
-                        }
-                        match repo_reaper.queue_watch(chrono::Utc::now()) {
-                            Ok(w) => {
-                                let was_degraded = queue_health
-                                    .get(omni_core::health::checks::QUEUE)
-                                    .is_some_and(|c| c.state == omni_core::health::Health::Degraded);
-                                queue_health.set_if_changed(
-                                    omni_core::health::checks::QUEUE,
-                                    queue_check(&w, was_degraded),
-                                );
+                        guarded(&reaper_faults, &queue_health, "queue reaper", async {
+                            match repo_reaper.reap_expired_leases() {
+                                Ok((0, 0)) => {}
+                                Ok((requeued, review)) => warn!(
+                                    "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
+                                ),
+                                Err(e) => error!("Lease reaper failed: {e:?}"),
                             }
-                            Err(e) => warn!("Queue check could not read the queue: {e:?}"),
-                        }
+                            // Videos held for approval (P10.5): their clocks run only while an MCR
+                            // desk has been connected (P11.10); then expire, supersede, tidy.
+                            let (sweep_repo, sweep_temp, sweep_desks) = (repo_reaper.clone(), reaper_temp.clone(), reaper_desks.clone());
+                            match tokio::task::spawn_blocking(move || {
+                                // A failed accounting expires nothing this tick (P11.10b).
+                                omni_core::held::reaper_tick(&sweep_repo, &sweep_temp, &sweep_desks, chrono::Utc::now(), held_clock_max_gap())
+                            })
+                            .await
+                            {
+                                Ok(Ok(r)) if r.is_empty() => {}
+                                Ok(Ok(r)) => info!(
+                                    "Held-video sweep: {} expired, {} superseded, {} forgotten, {} stray folder(s) removed",
+                                    r.expired.len(), r.superseded.len(), r.forgotten.len(), r.dirs_removed
+                                ),
+                                Ok(Err(e)) => warn!("Held-video sweep failed: {e:?}"),
+                                Err(e) => warn!("Held-video sweep did not finish: {e:?}"),
+                            }
+                            match repo_reaper.queue_watch(chrono::Utc::now()) {
+                                Ok(w) => {
+                                    let was_degraded = queue_health
+                                        .get(omni_core::health::checks::QUEUE)
+                                        .is_some_and(|c| c.state == omni_core::health::Health::Degraded);
+                                    queue_health.set_if_changed(
+                                        omni_core::health::checks::QUEUE,
+                                        queue_check(&w, was_degraded),
+                                    );
+                                }
+                                Err(e) => warn!("Queue check could not read the queue: {e:?}"),
+                            }
+                        })
+                        .await;
                     }
                 }
             }
@@ -2029,6 +2077,7 @@ async fn run_daemon(
         // the one watched from the next tick, and the old one is never looked at again.
         let (state, wf_health, wf_paths) = (watchfolder_state.clone(), health.clone(), delivery_paths.clone());
         let mut watch_rx = shutdown_tx.subscribe();
+        let watch_faults = faults.clone();
         tokio::spawn(async move {
             use omni_core::selftest::ShareCheck;
             let mut tick = tokio::time::interval(omni_core::selftest::WATCHFOLDER_PROBE_EVERY);
@@ -2038,32 +2087,35 @@ async fn run_daemon(
                 tokio::select! {
                     _ = watch_rx.recv() => break,
                     _ = tick.tick() => {
-                        let wf = wf_paths.watchfolder();
-                        let (check, mut running) = match probe.take() {
-                            Some((check, p)) if !p.is_finished() => (check, p),
-                            _ => {
-                                let (path, check) = (wf.clone(), ShareCheck::for_state(state.reachable()));
-                                (check, tokio::task::spawn_blocking(move || check.run(&path)))
+                        guarded(&watch_faults, &wf_health, "share watch", async {
+                            let wf = wf_paths.watchfolder();
+                            let (check, mut running) = match probe.take() {
+                                Some((check, p)) if !p.is_finished() => (check, p),
+                                _ => {
+                                    let (path, check) = (wf.clone(), ShareCheck::for_state(state.reachable()));
+                                    (check, tokio::task::spawn_blocking(move || check.run(&path)))
+                                }
+                            };
+                            let answered = tokio::time::timeout(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, &mut running).await;
+                            let result = match answered {
+                                Ok(Ok(r)) => Some(r),
+                                Ok(Err(e)) => Some(Err(format!("the check did not finish: {e}"))),
+                                Err(_) => {
+                                    probe = Some((check, running));
+                                    None
+                                }
+                            };
+                            let was = state.reachable();
+                            let now = omni_core::selftest::record_watchfolder(&wf_health, &state, &wf, check, result.as_ref());
+                            if was != now {
+                                if now {
+                                    info!("The watchfolder answers again; videos waiting for it are delivered");
+                                } else {
+                                    warn!("The watchfolder does not answer; finished videos wait for it");
+                                }
                             }
-                        };
-                        let answered = tokio::time::timeout(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, &mut running).await;
-                        let result = match answered {
-                            Ok(Ok(r)) => Some(r),
-                            Ok(Err(e)) => Some(Err(format!("the check did not finish: {e}"))),
-                            Err(_) => {
-                                probe = Some((check, running));
-                                None
-                            }
-                        };
-                        let was = state.reachable();
-                        let now = omni_core::selftest::record_watchfolder(&wf_health, &state, &wf, check, result.as_ref());
-                        if was != now {
-                            if now {
-                                info!("The watchfolder answers again; videos waiting for it are delivered");
-                            } else {
-                                warn!("The watchfolder does not answer; finished videos wait for it");
-                            }
-                        }
+                        })
+                        .await;
                     }
                 }
             }
@@ -2146,7 +2198,9 @@ async fn run_daemon(
     let worker_ctx = worker::JobRunCtx::new(repo_worker.clone(), engine_worker.clone(), worker_health.clone());
     worker_health.set(omni_core::health::checks::WORKERS, omni_core::health::Check::ok("running"));
 
-    tokio::spawn(async move {
+    // Not under `guarded` (it holds permits across awaits): its handle is kept,
+    // and a loop that ends without a stop request ends the daemon (P17.3).
+    let mut worker_loop = tokio::spawn(async move {
         info!("Queue worker pool active ({max_concurrency} downloads, {max_encoders} encoders)");
         let mut worker_seq: u64 = 0;
 
@@ -2311,20 +2365,35 @@ async fn run_daemon(
 
     info!("OmniDownloader daemon running. Press Ctrl+C to terminate.");
 
-    // Wait for shutdown signal
-    if let Some(mut rx) = service_shutdown_rx {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("Ctrl+C received. Initiating graceful shutdown...");
+    // Wait for shutdown signal, or for the queue worker loop to stop by itself (P17.3).
+    let stop_requested = async {
+        if let Some(mut rx) = service_shutdown_rx {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Ctrl+C received. Initiating graceful shutdown...");
+                }
+                _ = rx.recv() => {
+                    info!("Windows Service Control Manager shutdown requested.");
+                }
             }
-            _ = rx.recv() => {
-                info!("Windows Service Control Manager shutdown requested.");
-            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Ctrl+C received. Initiating graceful shutdown...");
         }
-    } else {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("Ctrl+C received. Initiating graceful shutdown...");
-    }
+    };
+    let worker_loop_failure = match wait_for_stop(stop_requested, &mut worker_loop).await {
+        DaemonStop::Requested => None,
+        DaemonStop::WorkerLoop(reason) => {
+            // Without it no job is leased again: stop, so Windows starts the
+            // service again and start-up recovery judges the jobs that were running.
+            error!("The queue worker loop stopped: {reason}. The daemon stops so that it is started again.");
+            health.set(
+                omni_core::health::checks::WORKERS,
+                omni_core::health::Check::down(format!("the queue worker loop stopped: {reason}")),
+            );
+            Some(reason)
+        }
+    };
 
     // First, so no job still encoding starts a copy the stop below would cut.
     broadcast_engine.stop_new_deliveries();
@@ -2347,9 +2416,48 @@ async fn run_daemon(
     if left > 0 {
         info!("{left} job(s) in flight are left to start-up recovery");
     }
+    if let Some(reason) = worker_loop_failure {
+        // Under the service this ends as a failure (exit code 1), and Windows starts it again (P17.2).
+        return Err(anyhow::anyhow!("the queue worker loop stopped: {reason}"));
+    }
     info!("OmniDownloader shutdown complete. Goodbye!");
 
     Ok(())
+}
+
+/// Why `run_daemon`'s wait ended (P17.3).
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonStop {
+    /// Ctrl+C or the service's stop.
+    Requested,
+    /// The queue worker loop ended by itself, and why.
+    WorkerLoop(String),
+}
+
+/// Wait for `stop`, or for the queue worker loop to end. A stop that is ready
+/// wins over a loop that ended at the same moment (`biased`): a normal stop
+/// must never be reported as a failure.
+async fn wait_for_stop(stop: impl std::future::Future<Output = ()>, workers: &mut tokio::task::JoinHandle<()>) -> DaemonStop {
+    tokio::select! {
+        biased;
+        _ = stop => DaemonStop::Requested,
+        joined = workers => DaemonStop::WorkerLoop(worker_loop_stop_reason(joined)),
+    }
+}
+
+/// What ended the queue worker loop, for the log, the `workers` line and the error.
+fn worker_loop_stop_reason(joined: Result<(), tokio::task::JoinError>) -> String {
+    match joined {
+        Ok(()) => "it returned without a stop being asked for".to_string(),
+        Err(e) if e.is_panic() => format!("internal error (panic): {}", omni_core::task_faults::panic_text(e.into_panic().as_ref())),
+        Err(_) => "it was cancelled".to_string(),
+    }
+}
+
+/// A one-shot start-up check whose run hit an internal error (P17.3): its line
+/// must not stay on its start-up placeholder.
+fn one_shot_failed() -> omni_core::health::Check {
+    omni_core::health::Check::degraded("could not be checked: internal error, see the log")
 }
 
 /// A ready video waiting, or one step running, longer than this is a warning.
@@ -3754,6 +3862,44 @@ mod tests {
         let text = super::service_failure_text(&long, None);
         assert_eq!(text.chars().count(), super::SERVICE_FAILURE_MAX_CHARS);
         assert!(super::SERVICE_FAILURE_MAX_CHARS <= 600);
+    }
+
+    /// P17.3: why the queue worker loop ended, from its join result.
+    #[tokio::test]
+    async fn the_worker_loop_reason_names_a_panic_or_a_return() {
+        let panicked = tokio::spawn(async {
+            panic!("lease row had no id at https://news.example.gr/a/1?token=T0K");
+        })
+        .await;
+        let reason = super::worker_loop_stop_reason(panicked);
+        assert!(reason.starts_with("internal error (panic): lease row had no id"), "{reason}");
+        assert!(!reason.contains("token="), "{reason}");
+        assert!(super::worker_loop_stop_reason(Ok(())).contains("returned"));
+        let aborted = tokio::spawn(std::future::pending::<()>());
+        aborted.abort();
+        assert_eq!(super::worker_loop_stop_reason(aborted.await), "it was cancelled");
+    }
+
+    /// P17.3: `run_daemon`'s wait sees a worker loop that died, and a stop
+    /// request that is ready wins over a loop that ended at the same moment.
+    #[tokio::test]
+    async fn the_daemon_wait_sees_a_dead_worker_loop_and_a_stop_wins_a_tie() {
+        let limit = Duration::from_secs(5);
+        let mut workers = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            panic!("the worker loop broke");
+        });
+        let seen = tokio::time::timeout(limit, super::wait_for_stop(std::future::pending::<()>(), &mut workers))
+            .await
+            .expect("the wait never saw the dead worker loop");
+        assert!(matches!(&seen, super::DaemonStop::WorkerLoop(r) if r.contains("the worker loop broke")), "{seen:?}");
+
+        let mut ended = tokio::spawn(async {});
+        while !ended.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let tie = tokio::time::timeout(limit, super::wait_for_stop(std::future::ready(()), &mut ended)).await.unwrap();
+        assert_eq!(tie, super::DaemonStop::Requested, "a normal stop was taken for a failure");
     }
 
     use super::*;

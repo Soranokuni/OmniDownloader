@@ -19,6 +19,8 @@ use omni_core::models::{JobStage, JobStatus};
 use omni_core::repository::{DeliverySettled, Repository};
 use omni_core::health::HealthState;
 use omni_core::site_health::{SiteOutcome, SiteState};
+// Shared with the panic hook and the background tasks (P17.3).
+use omni_core::task_faults::panic_text;
 
 use crate::{canary, egress, repair, site_memory};
 
@@ -338,59 +340,6 @@ async fn after_panic(ctx: &JobRunCtx, job_id: i64, owner: &str, payload: Box<dyn
         }
         None => info!("Job #{job_id}: no longer ours after the internal error; nothing written"),
     }
-}
-
-/// A panic's message, for the log and the job: at most 300 characters, every
-/// address cut to host and path (a slicing panic quotes its string; JSON
-/// escapes `/` as `\/`), and the query, password and fragment a `url::Url`
-/// prints with `{:?}` left out.
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    let raw = if let Some(s) = payload.downcast_ref::<&str>() {
-        s.to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".to_string()
-    };
-    let raw = without_debug_url_parts(raw);
-    let scrubbed: Vec<String> = raw
-        .split_whitespace()
-        .map(|w| {
-            if w.contains(r":\/\/") {
-                omni_core::cookies::host_and_path(&w.replace(r"\/", "/"))
-            } else if w.contains("://") {
-                omni_core::cookies::host_and_path(w)
-            } else {
-                w.to_string()
-            }
-        })
-        .collect();
-    scrubbed.join(" ").chars().take(300).collect()
-}
-
-/// `query: Some("…")`, `password: Some("…")` and `fragment: Some("…")` of a
-/// `url::Url` printed with `{:?}`, with the value left out.
-fn without_debug_url_parts(mut s: String) -> String {
-    for key in [r#"query: Some(""#, r#"password: Some(""#, r#"fragment: Some(""#] {
-        let mut from = 0;
-        while let Some(at) = s[from..].find(key) {
-            let start = from + at + key.len();
-            // The closing `")`, not an escaped quote inside the value.
-            let mut end = s.len();
-            let mut look = start;
-            while let Some(i) = s[look..].find("\")") {
-                let i = look + i;
-                if !s[..i].ends_with('\\') {
-                    end = i;
-                    break;
-                }
-                look = i + 1;
-            }
-            s.replace_range(start..end, "…");
-            from = start + "…".len();
-        }
-    }
-    s
 }
 
 /// A repaired video a trusted recipe delivered without approval (P10.16a): the

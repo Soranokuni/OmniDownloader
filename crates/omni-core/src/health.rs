@@ -162,6 +162,8 @@ pub mod checks {
     pub const MAINTENANCE: &str = "maintenance";
     /// The weekly integrity check of `omni.db` and the last backup (P11.13).
     pub const DATABASE: &str = "database";
+    /// A background task (mail, scheduler, reaper, alerts...) hit an internal error (a panic) in the last 24 h (P17.3).
+    pub const TASKS: &str = "tasks";
 }
 
 impl Default for HealthState {

@@ -38,6 +38,10 @@ struct FakeSource {
     fail_fetch: Mutex<HashSet<String>>,
     /// These ids are listed but gone by the time they are fetched.
     vanished: Mutex<HashSet<String>>,
+    /// Fetching these ids panics (a poison mail, P17.3).
+    panic_fetch: Mutex<HashSet<String>>,
+    /// Every attachment download panics (inside `process_mail`, P17.3).
+    panic_downloads: std::sync::atomic::AtomicBool,
 }
 
 impl FakeSource {
@@ -115,6 +119,11 @@ impl MailSource for FakeSource {
         if self.fail_fetch.lock().unwrap().contains(id) {
             bail!("Graph returned 500 Internal Server Error: fetching {id}");
         }
+        // Decided first, so the panic leaves none of the fake's own locks poisoned.
+        let poison = self.panic_fetch.lock().unwrap().contains(id);
+        if poison {
+            panic!("byte index 7 is not a char boundary in the body of {id}");
+        }
         let inbox = self.inbox.lock().unwrap();
         match inbox.iter().rev().find(|e| e.mail.id == id) {
             Some(e) => Ok(e.mail.clone()),
@@ -129,6 +138,9 @@ impl MailSource for FakeSource {
     async fn download_attachment(&self, _: &str, att: &str, dest: &Path) -> Result<PathBuf> {
         if self.fail_downloads.load(std::sync::atomic::Ordering::SeqCst) {
             bail!("connection reset while downloading {att}");
+        }
+        if self.panic_downloads.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("attempt to subtract with overflow while saving {att}");
         }
         std::fs::create_dir_all(dest.parent().unwrap())?;
         std::fs::write(dest, format!("video {att}"))?;
@@ -754,4 +766,84 @@ async fn the_locker_switches_decide_what_a_worker_takes() {
         assert_eq!(got, want.to_vec(), "direct_shares {direct_shares}, browser_capture {browser_capture}");
         assert!(jobs.iter().all(|j| j.extraction_method.as_deref() == Some("locker")));
     }
+}
+
+// ---------------------------------------------------------------------------
+// P17.3: a mail that makes the daemon panic fails that mail, not the poll.
+// ---------------------------------------------------------------------------
+
+/// A poison mail: every fetch of it panics. Each poll still ends `Ok`, the
+/// healthy mail beside it is processed, and after MAX_PROCESS_ATTEMPTS the
+/// poison one is recorded FAILED (it shows in the Email tab) instead of ending
+/// every poll for ever. A later poll is not tripped by a poisoned lock.
+#[tokio::test]
+async fn a_mail_that_panics_is_counted_and_given_up_while_the_others_go_on() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![mail("p1", "ΘΕΜΑ", BODY), numbered(1)]);
+    source.panic_fetch.lock().unwrap().insert("p1".into());
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+
+    let first = watcher.poll_once().await.expect("the panic left the poll");
+    assert_eq!((first.processed, first.retrying), (1, 1), "{first:?}");
+    assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_some(), "the healthy mail was not processed");
+    for attempt in 2..MAX_PROCESS_ATTEMPTS {
+        let r = watcher.poll_once().await.expect("the panic left the poll");
+        assert_eq!(r.retrying, 1, "attempt {attempt}: {r:?}");
+    }
+    let last = watcher.poll_once().await.expect("the panic left the poll");
+    assert_eq!(last.failed, 1, "{last:?}");
+    assert_eq!(repo.get_processed_mail("<p1@example.gr>").unwrap().unwrap().outcome, "FAILED");
+    assert!(source.marks().contains(&("p1".to_string(), MailOutcome::Failed)), "{:?}", source.marks());
+
+    // Settled: not fetched again, and the next poll works.
+    let fetches = source.fetches().len();
+    let after = watcher.poll_once().await.expect("a later poll failed");
+    assert_eq!((after.fetched, after.failed, after.retrying), (0, 0, 0), "{after:?}");
+    assert_eq!(source.fetches().len(), fetches);
+}
+
+/// A panic inside `process_mail` (here the attachment download) is an ordinary
+/// failure of that mail: the poll ends `Ok`, the attempt is counted, the mail
+/// beside it is processed, and after MAX_PROCESS_ATTEMPTS it is recorded FAILED.
+#[tokio::test]
+async fn a_panic_while_reading_a_mail_fails_that_mail_only() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("v1"), numbered(2)]);
+    source.panic_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+
+    let first = watcher.poll_once().await.expect("the panic left the poll");
+    assert_eq!((first.fetched, first.processed, first.retrying), (2, 1, 1), "{first:?}");
+    assert!(repo.get_processed_mail("<v1@example.gr>").unwrap().is_none(), "recorded as handled after a panic");
+    assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_some(), "the healthy mail was not processed");
+
+    for attempt in 2..MAX_PROCESS_ATTEMPTS {
+        let r = watcher.poll_once().await.expect("the panic left the poll");
+        assert_eq!(r.retrying, 1, "attempt {attempt}: {r:?}");
+    }
+    let last = watcher.poll_once().await.expect("the panic left the poll");
+    assert_eq!(last.failed, 1, "{last:?}");
+    assert_eq!(repo.get_processed_mail("<v1@example.gr>").unwrap().unwrap().outcome, "FAILED");
+    let after = watcher.poll_once().await.expect("a later poll failed");
+    assert_eq!((after.fetched, after.failed, after.retrying), (0, 0, 0), "{after:?}");
+}
+
+/// A re-read an operator asked for (P4.25) whose fetch panics is counted like
+/// a failed fetch: the old record stays, and after MAX_PROCESS_ATTEMPTS the
+/// request is dropped.
+#[tokio::test]
+async fn a_reread_that_panics_keeps_the_old_record_and_is_dropped_after_its_attempts() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", BODY)]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    source.panic_fetch.lock().unwrap().insert("m1".into());
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    for attempt in 1..=MAX_PROCESS_ATTEMPTS {
+        let r = watcher.poll_once().await.expect("the panic left the poll");
+        assert_eq!(r.reprocessed, 0, "attempt {attempt}");
+    }
+    assert!(repo.pending_mail_reprocess().unwrap().is_empty(), "the request was not dropped");
+    assert_eq!(repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().outcome, "JOBS", "the old record was lost");
 }

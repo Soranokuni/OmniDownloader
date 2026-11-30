@@ -17,8 +17,8 @@
  */
 
 import { el } from '/static/app.js?v=6';
-import { toast } from '/static/toast.js?v=11';
-import { t } from '/static/text.js?v=10';
+import { toast } from '/static/toast.js?v=12';
+import { t } from '/static/text.js?v=11';
 
 export const UNDO_MS = 8000;
 

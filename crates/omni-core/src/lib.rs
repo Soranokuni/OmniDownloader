@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod site_health;
 pub mod site_videos;
 pub mod slug;
+pub mod task_faults;
 pub mod taxonomy;
 pub mod selftest;
 pub mod setup_mark;
