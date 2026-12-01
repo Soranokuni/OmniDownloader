@@ -1223,6 +1223,31 @@ async fn prepare_folders(temp: &std::path::Path, watchfolder: &std::path::Path, 
     Ok(())
 }
 
+/// The `config` health line, the log and the Event Log when the daemon runs on
+/// the last good copy of config.json (P17.9a).
+/// A missing config.json is copied back: under the service account a panel
+/// save cannot create it.
+fn last_good_note(used: &omni_core::config::LastGoodUsed, config_path: &std::path::Path) -> String {
+    if used.missing {
+        format!(
+            "config.json is missing; the service runs on its last good copy, {}. Copy that file to {} and restart the service.",
+            used.copy.display(),
+            config_path.display()
+        )
+    } else {
+        format!(
+            "config.json could not be used ({}); the service runs on its last good copy, {}. Correct config.json and restart the service; a save from the admin panel replaces config.json with the settings now in use.",
+            used.error,
+            used.copy.display()
+        )
+    }
+}
+
+/// The `config` health line when the last good copy could not be written at start (P17.9a).
+fn last_good_not_written_note(error: &std::io::Error) -> String {
+    format!("The last good copy of config.json could not be written ({error}); a config.json that cannot be used would then stop the service.")
+}
+
 async fn run_daemon(
     paths: &AppPaths,
     mut service_shutdown_rx: Option<tokio::sync::mpsc::Receiver<()>>,
@@ -1250,8 +1275,13 @@ async fn run_daemon(
         Ok(None) => {}
         Err(e) => warn!("config.json was not upgraded to the v2 layout ({e:#}); its v1 keys are still read"),
     }
-    let mut config = AppConfig::load_from_file(&config_path)
+    // A config.json that cannot be used (missing, not valid, or with a value the
+    // service cannot start with) runs on its last good copy, and says so (P17.9a).
+    // One another program holds open is not replaced: its read error stops the start.
+    let loaded = omni_core::config::load_or_last_good(&config_path)
         .with_context(|| format!("Failed loading configuration from {:?}", config_path))?;
+    let mut config = loaded.config;
+    let last_good = loaded.last_good;
     let fatal = omni_core::config_v2::fatal(&config);
     if !fatal.is_empty() {
         let lines: Vec<String> = fatal.iter().map(|p| p.to_string()).collect();
@@ -1259,11 +1289,22 @@ async fn run_daemon(
     }
     // What is ignored or read differently: logged now, and the `config` health line (P13.4b).
     let mut config_notes: Vec<String> = Vec::new();
+    if let Some(used) = &last_good {
+        let note = last_good_note(used, &config_path);
+        // One line in the file log (alerts::write), and the Event Log's copy on one line, cleaned.
+        let message = alerts::mask_addresses(&one_safe_line(&note, log_redactions.as_ref()));
+        alerts::write(
+            &alerts::Alert { level: omni_service::eventlog::EventLevel::Warning, message },
+            service_shutdown_rx.is_some(),
+        );
+        config_notes.push(note);
+    }
     for p in omni_core::config_v2::problems(&config) {
         warn!("config.json: {p}");
         config_notes.push(p.to_string());
     }
-    for u in omni_core::config_v2::unknown_keys_in_file(&config_path) {
+    let read_from = last_good.as_ref().map_or(config_path.as_path(), |used| used.copy.as_path());
+    for u in omni_core::config_v2::unknown_keys_in_file(read_from) {
         warn!("config.json: {u}");
         config_notes.push(u.to_string());
     }
@@ -1281,6 +1322,14 @@ async fn run_daemon(
             .save_to_file(&config_path)
             .context("Failed rewriting config.json without the plaintext secret")?;
         info!("Rewrote {:?} without the plaintext mailbox password", config_path);
+    }
+    // The last good copy holds the configuration of this start (P17.9a), before
+    // the environment's values are applied, so none of them is written.
+    if last_good.is_none() {
+        if let Err(e) = config.refresh_last_good(&config_path) {
+            warn!("The last good copy of config.json was not written: {e}");
+            config_notes.push(last_good_not_written_note(&e));
+        }
     }
     // Console / development runs may take the Graph settings from the
     // environment (plan P4.9). Names only in the log, never values.
@@ -4283,6 +4332,62 @@ mod tests {
             let n = fn_text(&watcher, "    ", name).matches("panic_as_error(caught(").count();
             assert_eq!(n, 2, "`{name}` has {n} panic_as_error(caught(…)) instead of 2 (the fetch and the reading of a mail)");
         }
+    }
+
+    /// P17.9a: a config.json that cannot be read starts the daemon on its last
+    /// good copy, said on the `config` line, in the log and in the Event Log;
+    /// a normal start refreshes the copy before the environment is applied.
+    #[test]
+    fn a_start_on_the_last_good_copy_is_said_and_a_normal_start_refreshes_it() {
+        let config_path = std::path::PathBuf::from(r"C:\Station\config.json");
+        let mut used = omni_core::config::LastGoodUsed {
+            copy: std::path::PathBuf::from(r"C:\Station\data\backups\config\config.json.last-good"),
+            error: "config.json is not valid JSON: EOF while parsing".into(),
+            missing: false,
+        };
+        assert_eq!(
+            super::last_good_note(&used, &config_path),
+            r"config.json could not be used (config.json is not valid JSON: EOF while parsing); the service runs on its last good copy, C:\Station\data\backups\config\config.json.last-good. Correct config.json and restart the service; a save from the admin panel replaces config.json with the settings now in use."
+        );
+        used.missing = true;
+        used.error = "config.json is missing".into();
+        assert_eq!(
+            super::last_good_note(&used, &config_path),
+            r"config.json is missing; the service runs on its last good copy, C:\Station\data\backups\config\config.json.last-good. Copy that file to C:\Station\config.json and restart the service."
+        );
+        assert_eq!(
+            super::last_good_not_written_note(&std::io::Error::other("disk full")),
+            "The last good copy of config.json could not be written (disk full); a config.json that cannot be used would then stop the service."
+        );
+
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(daemon.contains("omni_core::config::load_or_last_good(&config_path)"), "run_daemon does not read config.json through load_or_last_good");
+        assert!(!daemon.contains("AppConfig::load_from_file(&config_path)"), "run_daemon fails on an unreadable config.json");
+        let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
+        assert!(at("let note = last_good_note(used, &config_path);") < at("config_notes.push(note);"), "the note does not reach the `config` line");
+        assert!(
+            daemon.contains("let message = alerts::mask_addresses(&one_safe_line(&note, log_redactions.as_ref()));")
+                && daemon.contains("level: omni_service::eventlog::EventLevel::Warning, message }"),
+            "no cleaned Warning for the Event Log"
+        );
+        assert!(!daemon.contains("error!(\"{note}\")"), "the note is logged twice");
+        assert!(daemon.contains("unknown_keys_in_file(read_from)"), "the unknown keys are read from the unreadable file");
+        assert!(
+            at("config_v2::fatal(&config)") < at("config.refresh_last_good(&config_path)")
+                && at(".adopt_secrets(&secret_store)") < at("config.refresh_last_good(&config_path)")
+                && at("config.refresh_last_good(&config_path)") < at("apply_env_overrides("),
+            "the copy is not refreshed after the checks and the secrets, and before the environment"
+        );
+        assert!(daemon.contains("if last_good.is_none() { if let Err(e) = config.refresh_last_good(&config_path)"), "the copy is refreshed from itself");
+        assert!(
+            daemon.contains("warn!(\"The last good copy of config.json was not written: {e}\"); config_notes.push(last_good_not_written_note(&e));"),
+            "a copy not written at start does not reach the `config` line"
+        );
+        assert!(
+            at("config_notes.push(last_good_not_written_note(&e));") < at("omni_core::health::checks::CONFIG,"),
+            "the note is pushed after the `config` line is set"
+        );
     }
 
     use super::*;

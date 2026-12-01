@@ -577,6 +577,19 @@ copy that holds the previous settings. The
 service log lists each key it moved. If a key is in both places, the one in
 the section is kept.
 
+**A config.json that cannot be used.** If `config.json` cannot be used at
+start (it is missing, it is not valid after a power cut during a save or a
+mistake in a hand edit, or it has a value the service cannot start with), the
+service starts on its last good copy, `data\backups\config\config.json.last-good`:
+the settings of the last start or panel save that worked. It says so on the
+configuration health line and with a Warning in the Event Log. If `config.json`
+is missing, copy the last good copy back as `config.json` and restart the
+service. Otherwise correct `config.json` and restart the service; a save from
+the admin panel replaces `config.json` with the settings now in use. A
+`config.json` that another program holds open (a backup or antivirus agent) is
+not replaced by the copy: the service stops with "Failed reading config file
+at …" and Windows starts it again.
+
 **A value that cannot be used.** The service names the key, the value and the
 fix, in the log and in the error when it refuses to start, for example
 ``config.json: `web_port` = (text, 6 characters) cannot be read (expected
@@ -585,8 +598,10 @@ the default.`` A wrong number or yes/no is shown as written; text written
 where a number or yes/no belongs is described by its length only (it may be
 a key pasted in the wrong place); the value of a password, secret, key,
 token, cookie or credential is `<removed>`; and a section, a list, a mode or
-a path in the wrong place is named without its value. It refuses to start with a value of the
-wrong kind, a `web_port` of 0 or an empty `watchfolder_path`. A value outside
+a path in the wrong place is named without its value. A `config.json` with a
+value of the wrong kind, a `web_port` of 0 or an empty `watchfolder_path` is
+not used: the service starts on the last good copy when there is one (and says
+so, as above), and refuses to start only when there is none. A value outside
 the range the service reads it in (concurrent downloads 1–10, concurrent
 encodes 1–8, `mail.poll_interval_secs` 10–3600, `retry.max_age_mins`
 30–360, `pacing.per_host_concurrency` 1–4, `pacing.min_gap_secs` 0–120) is
