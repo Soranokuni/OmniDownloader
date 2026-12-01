@@ -1780,11 +1780,19 @@ async fn run_daemon(
     let web_host = config.web_host.clone();
     let web_port = config.web_port;
     let web_rx = shutdown_tx.subscribe();
+    // A server that cannot start (port taken, address not up yet, certificate
+    // unreadable) is tried again; an outage of a minute goes to the Event Log (P17.4).
+    let mut web_alerts = alerts::WebAlerts::default();
+    let web_redactions = log_redactions.clone();
+    let web_event_log = service_shutdown_rx.is_some();
 
     tokio::spawn(async move {
-        if let Err(e) = WebServer::run(web_state, &web_host, web_port, web_rx).await {
-            error!("Web server terminated with error: {:?}", e);
-        }
+        WebServer::run_until_stopped(web_state, &web_host, web_port, web_rx, omni_web::server::Retry::daemon(), |event| {
+            if let Some(alert) = web_alerts.on(&event, web_redactions.as_ref()) {
+                alerts::write(&alert, web_event_log);
+            }
+        })
+        .await;
     });
 
     // 2. Start Email Monitoring Watchdog
@@ -4000,6 +4008,9 @@ mod tests {
         let daemon_flat = daemon.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(daemon_flat.contains("let mut worker_loop = tokio::spawn("), "the worker loop's handle is not kept");
         assert!(daemon_flat.contains("wait_for_stop(stop_requested, &mut worker_loop)"), "run_daemon does not wait on the worker loop");
+        // P17.4: the panels' server is retried, never started once and forgotten.
+        assert!(daemon.contains("WebServer::run_until_stopped("), "run_daemon does not run the web server under its retry loop");
+        assert!(!daemon.contains("WebServer::run("), "run_daemon starts the web server once, with no retry");
 
         let entry = fn_text(&main, "", "main").split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(

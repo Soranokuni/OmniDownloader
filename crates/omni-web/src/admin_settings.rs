@@ -717,7 +717,8 @@ pub async fn api_admin_save_advanced(
             } else {
                 new_tls_password.to_string()
             };
-            check_pkcs12(current.resolve_path(&cert), password).await.map_err(ApiError::bad_request)?;
+            // The install the web server resolves it against at the next start (P17.4).
+            check_pkcs12(state.install().resolve(&cert), password).await.map_err(ApiError::bad_request)?;
         }
     }
 

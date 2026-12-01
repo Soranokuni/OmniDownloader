@@ -492,6 +492,18 @@ impl AppState {
         self
     }
 
+    /// The install the daemon runs from (never the working directory).
+    pub fn install(&self) -> omni_core::paths::AppPaths {
+        match &self.delivery {
+            Some(live) => live.install.clone(),
+            None => {
+                let root = self.config_path.parent().map(PathBuf::from).unwrap_or_default();
+                let name = self.config_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.json".into());
+                omni_core::paths::AppPaths::with_root(root, &name)
+            }
+        }
+    }
+
     /// The service restart behind «Επανεκκίνηση υπηρεσίας» (P13.2).
     pub fn with_restarter(mut self, restarter: Arc<dyn crate::admin_delivery::ServiceRestarter>) -> Self {
         self.restarter = Some(restarter);
@@ -570,5 +582,30 @@ mod tests {
         let b: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(a, serde_json::json!({"type": "x"}));
         assert_eq!(b, serde_json::json!({"type": "job_updated", "id": 12}));
+    }
+
+    /// P17.4: the daemon's install (its delivery's), else the config's folder; never the CWD.
+    #[test]
+    fn install_is_the_deliverys_install_else_the_configs_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let state = AppState::new(repo, AppConfig::default(), dir.path().join("site").join("dev.json"));
+
+        let fallback = state.install();
+        let expected = omni_core::paths::AppPaths::with_root(dir.path().join("site"), "dev.json");
+        assert_eq!(fallback.root, expected.root);
+        assert_eq!(fallback.config, expected.config);
+        assert!(fallback.config.ends_with("site/dev.json"), "{:?}", fallback.config);
+
+        let other = dir.path().join("install");
+        let install = omni_core::paths::AppPaths::with_root(&other, "sub/config.json");
+        let live = crate::admin_delivery::LiveDelivery::new(
+            omni_broadcast::pipeline::DeliveryPaths::new(dir.path().join("watch"), None),
+            install.clone(),
+        );
+        let with = state.with_delivery(live).install();
+        assert_eq!(with.root, install.root);
+        assert_eq!(with.config, install.config);
+        assert_ne!(with.root, expected.root);
     }
 }

@@ -9,15 +9,12 @@
 //! else (busy, signed out, an error) is a short page that says what happened
 //! and links back, never a JSON body the browser would save as a `.zip`.
 
-use std::path::PathBuf;
-
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 
 use omni_core::dependencies::DependencyManager;
 use omni_core::diagnostics::{self, Limits, Sources};
-use omni_core::paths::AppPaths;
 
 use crate::auth::{ApiError, RequireAdmin};
 use crate::state::AppState;
@@ -39,18 +36,6 @@ fn error_page(e: ApiError) -> Response {
         e.code
     );
     (e.status, [(header::CACHE_CONTROL, "no-store")], Html(body)).into_response()
-}
-
-/// The install the daemon runs from (never the working directory).
-fn install(state: &AppState) -> AppPaths {
-    match &state.delivery {
-        Some(live) => live.install.clone(),
-        None => {
-            let root = state.config_path.parent().map(PathBuf::from).unwrap_or_default();
-            let name = state.config_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.json".into());
-            AppPaths::with_root(root, &name)
-        }
-    }
 }
 
 /// Every secret value the daemon knows, to be written as `***`.
@@ -80,7 +65,7 @@ async fn make(admin: omni_core::models::User, state: AppState) -> Result<Respons
     let Ok(one) = state.diagnostics_lock.clone().try_lock_owned() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "BUSY", "Ένα διαγνωστικό πακέτο ετοιμάζεται ήδη· περιμένετε να κατέβει και δοκιμάστε ξανά."));
     };
-    let paths = install(&state);
+    let paths = state.install();
     let out_dir = state.temp_dir.clone().unwrap_or_else(|| paths.temp.clone()).join("diagnostics");
     std::fs::create_dir_all(&out_dir).map_err(|e| ApiError::internal(format!("Could not create {}: {e}", out_dir.display())))?;
 
