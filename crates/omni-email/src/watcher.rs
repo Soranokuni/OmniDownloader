@@ -421,6 +421,22 @@ impl EmailWatcher {
         }
     }
 
+    /// The mails held for a temporary fetch error (P17.8) for at least
+    /// [`HELD_MAIL_VISIBLE_AFTER`], on either lane, as a Degraded line: they
+    /// are not on the desk while held. Counts and minutes only.
+    fn held_mail_check(&self) -> Option<Check> {
+        let now = (self.clock)();
+        let visible = chrono::Duration::from_std(HELD_MAIL_VISIBLE_AFTER).unwrap_or(chrono::Duration::minutes(15));
+        let map = self.temporary_fetches();
+        let held: Vec<DateTime<Utc>> = map.values().map(|p| p.first).filter(|first| now - *first >= visible).collect();
+        let oldest = held.iter().min()?;
+        Some(Check::degraded(format!(
+            "{} mail(s) could not be fetched from the mailbox for {} min; they are tried again by themselves",
+            held.len(),
+            (now - *oldest).num_minutes()
+        )))
+    }
+
     fn report_health(&self, check: Check) {
         if let Some(h) = &self.health {
             // `set_if_changed` keeps `last_ok` meaning "when this last worked".
@@ -509,10 +525,13 @@ impl EmailWatcher {
                 }
                 // A secret about to expire outranks "working" (P11.11d): the day it
                 // expires, mail stops with no other warning.
+                // Then mails held for a temporary fetch error (P17.8b): not on the desk while held.
                 let today = chrono::Local::now().date_naive();
-                self.report_health(secret_expiry_check(self.secret_expires, today).unwrap_or_else(|| {
-                    Check::ok(format!("polling {} every {}s", self.source.describe(), poll_interval.as_secs()))
-                }));
+                self.report_health(
+                    secret_expiry_check(self.secret_expires, today).or_else(|| self.held_mail_check()).unwrap_or_else(
+                        || Check::ok(format!("polling {} every {}s", self.source.describe(), poll_interval.as_secs())),
+                    ),
+                );
                 if let Some(cause) = self.live.take_failed_retry() {
                     if let Err(e) = self.request_failed_mail_retry(&cause) {
                         // Kept for the next good poll: the database was busy, not the mail.
@@ -1207,6 +1226,10 @@ struct Paced {
     next_try: DateTime<Utc>,
 }
 
+/// How long a mail is held for a temporary fetch error before the `mail` health
+/// line says so (P17.8b): shorter holds are blips the pacing absorbs.
+const HELD_MAIL_VISIBLE_AFTER: Duration = Duration::from_secs(15 * 60);
+
 /// The first wait after a temporary fetch failure; it doubles with each one.
 const PACING_FIRST: Duration = Duration::from_secs(60);
 /// The longest wait between two tries of a message that fails temporarily.
@@ -1780,5 +1803,171 @@ mod tests {
 
         b.succeeded();
         assert_eq!(b.next_wait(poll), poll);
+    }
+
+    /// Lists one mail; its fetch answers 503 while `down` is set (P17.8b).
+    struct Flaky {
+        mail: InboundMail,
+        modified_at: DateTime<Utc>,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MailSource for Flaky {
+        fn describe(&self) -> String {
+            "flaky".into()
+        }
+        fn checkpoint_key(&self) -> String {
+            "flaky:test".into()
+        }
+        fn is_configured(&self) -> bool {
+            true
+        }
+        async fn list_changed(&self, since: DateTime<Utc>, _: usize) -> Result<Vec<MailHeader>> {
+            if self.modified_at < since {
+                return Ok(Vec::new());
+            }
+            Ok(vec![MailHeader {
+                id: self.mail.id.clone(),
+                internet_message_id: self.mail.internet_message_id.clone(),
+                subject: self.mail.subject.clone(),
+                from_address: self.mail.from_address.clone(),
+                received_at: self.mail.received_at,
+                modified_at: self.modified_at,
+            }])
+        }
+        async fn fetch_mail(&self, _: &str) -> Result<InboundMail> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::graph::GraphError {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    message: "Example error message".into(),
+                }
+                .into());
+            }
+            Ok(self.mail.clone())
+        }
+        async fn mark_processed(&self, _: &str, _: MailOutcome) -> Result<()> {
+            Ok(())
+        }
+        async fn download_attachment(&self, _: &str, _: &str, _: &std::path::Path) -> Result<PathBuf> {
+            anyhow::bail!("none")
+        }
+        async fn reply(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn health(&self) -> crate::source::MailHealth {
+            crate::source::MailHealth { ok: true, detail: "flaky".into() }
+        }
+    }
+
+    /// A clock the test moves by hand.
+    fn hand_clock() -> (Arc<Mutex<DateTime<Utc>>>, Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) {
+        let now = Arc::new(Mutex::new(Utc::now()));
+        let reader = now.clone();
+        (now, Arc::new(move || *reader.lock().unwrap()))
+    }
+
+    fn mail_line(health: &HealthState) -> Check {
+        health.all().into_iter().find(|(n, _)| n == omni_core::health::checks::MAIL).unwrap().1
+    }
+
+    /// P17.8b: a mail held for a temporary fetch error is not on the desk, so the
+    /// `mail` line turns Degraded once it has been held for 15 minutes, and Ok again
+    /// once it is read.
+    #[tokio::test]
+    async fn a_mail_held_for_a_temporary_error_shows_on_the_mail_line_after_fifteen_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let health = HealthState::new();
+        let mail = InboundMail {
+            id: "held-1".into(),
+            internet_message_id: "<held-1@news.example>".into(),
+            from_address: "stranger@elsewhere.example".into(),
+            subject: "Πλάνα".into(),
+            received_at: Some(Utc::now() - chrono::Duration::minutes(5)),
+            body_text: "Καλημέρα\n".into(),
+            ..Default::default()
+        };
+        let source = Arc::new(Flaky {
+            mail,
+            modified_at: Utc::now() - chrono::Duration::minutes(5),
+            down: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (now, clock) = hand_clock();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo.clone(), source.clone())
+            .with_health(health.clone())
+            .with_clock(clock);
+        let (mut backoff, every) = (Backoff::default(), Duration::from_secs(30));
+        let start = *now.lock().unwrap();
+
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert_eq!(mail_line(&health).state, Health::Ok, "{:?}", mail_line(&health));
+
+        *now.lock().unwrap() = start + chrono::Duration::minutes(14);
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert_eq!(mail_line(&health).state, Health::Ok, "a 14-minute hold is not shown: {:?}", mail_line(&health));
+
+        *now.lock().unwrap() = start + chrono::Duration::minutes(16);
+        watcher.poll_and_report(&mut backoff, every).await;
+        let line = mail_line(&health);
+        assert_eq!(line.state, Health::Degraded, "{line:?}");
+        assert_eq!(
+            line.detail.as_deref(),
+            Some("1 mail(s) could not be fetched from the mailbox for 16 min; they are tried again by themselves")
+        );
+
+        source.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        *now.lock().unwrap() = start + chrono::Duration::minutes(30);
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert!(repo.get_processed_mail("<held-1@news.example>").unwrap().is_some(), "the mail was read");
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert_eq!(mail_line(&health).state, Health::Ok, "{:?}", mail_line(&health));
+    }
+
+    fn hold(watcher: &EmailWatcher, lane: Lane, id: &str, since: DateTime<Utc>) {
+        watcher.temporary_fetches().insert((lane, id.into()), Paced { first: since, tries: 3, next_try: since });
+    }
+
+    #[tokio::test]
+    async fn a_secret_about_to_expire_outranks_a_held_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let health = HealthState::new();
+        let source = Arc::new(ScriptedSource { fail: std::sync::atomic::AtomicBool::new(false) });
+        let soon = chrono::Local::now().date_naive() + chrono::Duration::days(20);
+        let live = LiveMail::new(MailSettings { source, secret_expires: Some(soon) });
+        let (now, clock) = hand_clock();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, named("unused"))
+            .with_live_mail(live)
+            .with_health(health.clone())
+            .with_clock(clock);
+        let t = *now.lock().unwrap();
+        hold(&watcher, Lane::Listing, "id1", t - chrono::Duration::minutes(40));
+        assert!(watcher.held_mail_check().is_some(), "both apply");
+
+        watcher.poll_and_report(&mut Backoff::default(), Duration::from_secs(30)).await;
+        let line = mail_line(&health);
+        let detail = line.detail.unwrap_or_default();
+        assert!(detail.contains("client secret expires"), "{detail}");
+        assert!(!detail.contains("could not be fetched"), "{detail}");
+    }
+
+    #[test]
+    fn only_the_mails_held_past_the_threshold_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let (now, clock) = hand_clock();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, named("unused")).with_clock(clock);
+        let t = *now.lock().unwrap();
+        assert!(watcher.held_mail_check().is_none(), "nothing held");
+        hold(&watcher, Lane::Listing, "id1", t - chrono::Duration::minutes(2));
+        assert!(watcher.held_mail_check().is_none(), "a 2-minute hold is not shown");
+        hold(&watcher, Lane::Reread, "id2", t - chrono::Duration::minutes(20));
+        let check = watcher.held_mail_check().unwrap();
+        assert_eq!(check.state, Health::Degraded);
+        assert_eq!(
+            check.detail.as_deref(),
+            Some("1 mail(s) could not be fetched from the mailbox for 20 min; they are tried again by themselves")
+        );
     }
 }
