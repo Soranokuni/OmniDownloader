@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -173,6 +174,12 @@ pub struct EmailWatcher {
     /// Not under `temp/jobs`, which start-up sweeps for every job that is
     /// not running — a queued attachment job would lose its only source.
     attachments_dir: PathBuf,
+    /// Set when the daemon is stopping (P17.7): a poll finishes the mail in
+    /// hand and takes no further one. Never set for a watcher with no signal.
+    stop: Arc<AtomicBool>,
+    /// The shutdown signal, looked at between mails; given by
+    /// [`Self::start_polling_loop`] to each poll it runs.
+    stop_signal: Option<Arc<Mutex<tokio::sync::broadcast::Receiver<()>>>>,
 }
 
 /// What one poll did, for health and tests.
@@ -248,6 +255,35 @@ impl EmailWatcher {
             health: None,
             faults: None,
             attempts: Arc::new(Mutex::new(HashMap::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_signal: None,
+        }
+    }
+
+    /// Stop taking mails once `stop` is set (P17.7): the mail in hand is
+    /// finished first. The daemon's loop sets it from its shutdown signal.
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Whether a stop was asked: the flag, or the shutdown signal arrived.
+    fn stop_asked(&self) -> bool {
+        if self.stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(signal) = &self.stop_signal else {
+            return false;
+        };
+        let mut rx = signal.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.try_recv() {
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => false,
+            // A signal, a lagged one, or a sender gone: the loop's own receiver
+            // ends the loop on each of them.
+            _ => {
+                self.stop.store(true, Ordering::SeqCst);
+                true
+            }
         }
     }
 
@@ -317,6 +353,9 @@ impl EmailWatcher {
         // The mail given up on before this start gets its one more try (P11.11b).
         self.live.arm_failed_retry(RETRY_AFTER_RESTART);
         let mut idle = false;
+        // A poll is never cut in the middle of a mail; it hears a stop between
+        // two mails through its own receiver (P17.7), and this loop then ends here.
+        let stop_signal = Arc::new(Mutex::new(shutdown_rx.resubscribe()));
 
         loop {
             let wait = backoff.next_wait(poll_interval);
@@ -337,7 +376,8 @@ impl EmailWatcher {
                 }
                 _ = tokio::time::sleep(wait) => {}
             }
-            let poll = self.snapshot();
+            let mut poll = self.snapshot();
+            poll.stop_signal = Some(stop_signal.clone());
             if !poll.source.is_configured() {
                 // Once, not every poll: a station may run without mail for good.
                 if !idle {
@@ -430,16 +470,26 @@ impl EmailWatcher {
     pub async fn poll_once(&self) -> Result<PollReport> {
         let mut reprocessed = 0;
         self.reprocess_requested(&mut reprocessed).await?;
+        if self.stop_asked() {
+            return Ok(PollReport { reprocessed, ..Default::default() });
+        }
         let mut report = self.poll_changed().await?;
         report.reprocessed = reprocessed;
         Ok(report)
     }
 
-    /// Mail an operator asked to have read again (plan P4.25): fetched by
-    /// its mailbox id and parsed as new. Jobs it already has are not queued
-    /// twice (URL dedup); only what is missing is added.
+    /// Mail an operator asked to have read again (plan P4.25), or the system's
+    /// own re-read of a mail it gave up on (P11.11b): fetched by its mailbox id
+    /// and parsed as new. For an operator's request only URL dedup applies (a
+    /// link whose job is no longer active is queued again); the system's own
+    /// re-read also finds the mail's existing jobs (P17.7). A stop asked between
+    /// two mails leaves the rest for later.
     async fn reprocess_requested(&self, done: &mut usize) -> Result<()> {
         for (key, source_id, attempts) in self.repo.pending_mail_reprocess()? {
+            if self.stop_asked() {
+                info!("EmailWatcher: stopping; the other mails asked for again wait for the next start");
+                break;
+            }
             let give_up = |why: &str| {
                 let _ = self.repo.finish_mail_reprocess(&key);
                 let _ = self.repo.log_audit("ERROR", "EMAIL", &format!("Could not reprocess {key}: {why}"));
@@ -461,10 +511,14 @@ impl EmailWatcher {
                 }
             };
             // The system's own re-read (P11.11b) never delivers a link delivered under any name.
-            let automatic = self.repo.mail_reprocess_is_automatic(&key)?;
+            let reading = if self.repo.mail_reprocess_is_automatic(&key)? {
+                Reading::AutomaticAgain
+            } else {
+                Reading::OperatorAgain
+            };
             let previous = self.repo.get_processed_mail(&key)?;
             self.repo.forget_processed_mail(&key)?;
-            match panic_as_error(caught(self.process_mail_as(&mail, automatic)).await) {
+            match panic_as_error(caught(self.process_mail_as(&mail, reading)).await) {
                 Ok(_) => {
                     self.repo.finish_mail_reprocess(&key)?;
                     let now = self.repo.get_processed_mail(&key)?;
@@ -536,6 +590,12 @@ impl EmailWatcher {
         let mut advance_to = checkpoint;
         let mut held = false;
         for h in &headers {
+            // Between two mails, never inside one (P17.7): what was settled
+            // still moves the checkpoint, the rest waits for the next start.
+            if self.stop_asked() {
+                info!("EmailWatcher: stopping; the mails not yet read wait for the next start");
+                break;
+            }
             let settled = self.handle(h, received_floor, undated_too_old, &mut report).await?;
             if !settled {
                 held = true;
@@ -644,7 +704,7 @@ impl EmailWatcher {
             outcome: MailOutcome::Failed.as_str().into(),
             from_address: Some(h.from_address.clone()),
             subject: Some(h.subject.clone()),
-            jobs_json: "[]".into(),
+            jobs_json: self.jobs_made_by(key),
             received_at: h.received_at,
             ..Default::default()
         }) {
@@ -659,6 +719,30 @@ impl EmailWatcher {
         }
         report.failed += 1;
         true
+    }
+
+    /// The `jobs_json` of a mail given up on (P17.7): the jobs its failed
+    /// readings did queue, so the desk sees them under it. `"[]"` when they
+    /// cannot be read: the mail must still be recorded FAILED.
+    fn jobs_made_by(&self, key: &str) -> String {
+        let listed = self.repo.jobs_of_mail(key).and_then(|jobs| {
+            let records: Vec<QueuedFromMail> = jobs
+                .into_iter()
+                .map(|j| QueuedFromMail {
+                    index_str: j.index_str,
+                    slug: j.slug,
+                    url: j.url,
+                    status: j.status.as_str().to_string(),
+                    result: Enqueued::Created { id: j.id },
+                    attachment_id: None,
+                })
+                .collect();
+            Ok(serde_json::to_string(&records)?)
+        });
+        listed.unwrap_or_else(|e| {
+            warn!("EmailWatcher: could not list the jobs of {key}, recorded as failed without them: {e:#}");
+            "[]".into()
+        })
     }
 
     /// Handle one mail that did not come from a listing, such as a saved
@@ -676,15 +760,17 @@ impl EmailWatcher {
     /// Parse one message and queue its jobs (plan P4.5).
     ///
     /// Returns only after every job is persisted; any error leaves the
-    /// message for the next poll. A retry after a partial failure is safe: the
-    /// jobs already created come back from `enqueue` as `DuplicateActive`.
+    /// message for the next poll. A retry after a partial failure is safe
+    /// (P17.7): when the system reads a mail again by itself, a link of that
+    /// mail that already has a job gets no second one (found by
+    /// [`Repository::job_of_mail`], in any status, and reported as
+    /// `DuplicateActive`), and an attachment job still waiting for its file gets it.
     async fn process_mail(&self, mail: &InboundMail) -> Result<Handled> {
-        self.process_mail_as(mail, false).await
+        self.process_mail_as(mail, Reading::First).await
     }
 
-    /// [`Self::process_mail`]; `automatic`: the system's own re-read of a mail it
-    /// gave up on, whose jobs are queued with [`Repository::enqueue_automatic`].
-    async fn process_mail_as(&self, mail: &InboundMail, automatic: bool) -> Result<Handled> {
+    /// [`Self::process_mail`] for one kind of [`Reading`].
+    async fn process_mail_as(&self, mail: &InboundMail, reading: Reading) -> Result<Handled> {
         let key = mail_key(mail);
 
         // E-07: the server can show a message as unread again (a lost flag,
@@ -708,7 +794,7 @@ impl EmailWatcher {
             .find(|j| j.surname == parsed.journalist.surname)
             .map(|j| j.default_priority)
             .unwrap_or(0);
-        let mut records = self.enqueue_parsed(mail, &parsed, default_priority, automatic)?;
+        let mut records = self.enqueue_parsed(mail, &parsed, default_priority, reading)?;
         self.fetch_attachments(mail, &mut records).await;
 
         info!(
@@ -755,9 +841,15 @@ impl EmailWatcher {
     /// Never fails the message: the jobs already exist, and retrying the mail
     /// would only find them again. A failed download leaves its job as
     /// MANUAL_DOWNLOAD with an event saying why, which is where a human looks.
+    /// An attachment job an interrupted reading of this mail left without its
+    /// file gets it now (P17.7); a download is written over whatever that
+    /// reading left at the same path.
     async fn fetch_attachments(&self, mail: &InboundMail, records: &mut [QueuedFromMail]) {
         for rec in records.iter_mut() {
-            let (Some(att_id), Enqueued::Created { id }) = (rec.attachment_id.clone(), rec.result.clone()) else {
+            let Some(att_id) = rec.attachment_id.clone() else {
+                continue;
+            };
+            let Some(id) = self.attachment_job_to_fill(mail, &rec.result) else {
                 continue;
             };
             let name = mail
@@ -793,12 +885,37 @@ impl EmailWatcher {
         }
     }
 
+    /// The attachment job whose file is to be downloaded now: one just queued,
+    /// or (P17.7) one of this mail still parked as MANUAL_DOWNLOAD with no
+    /// source. One that has its source, that MCR moved on, or that another mail
+    /// made is left as it is.
+    fn attachment_job_to_fill(&self, mail: &InboundMail, result: &Enqueued) -> Option<i64> {
+        match result {
+            Enqueued::Created { id } => Some(*id),
+            Enqueued::DuplicateActive { existing_id } => match self.repo.get_job(*existing_id) {
+                Ok(Some(j))
+                    if j.status == JobStatus::ManualDownload
+                        && j.source_path.is_none()
+                        && j.email_message_id.as_deref() == Some(mail_key(mail).as_str()) =>
+                {
+                    Some(j.id)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    warn!("EmailWatcher: could not read job #{existing_id} to save its attachment: {e:#}");
+                    None
+                }
+            },
+            Enqueued::DuplicateRecent { .. } => None,
+        }
+    }
+
     fn enqueue_parsed(
         &self,
         mail: &InboundMail,
         parsed: &ParsedEmail,
         default_priority: i32,
-        automatic: bool,
+        reading: Reading,
     ) -> Result<Vec<QueuedFromMail>> {
         let journalist = &parsed.journalist.surname;
         let mut notes = format!("Email: {}", mail.subject);
@@ -842,20 +959,42 @@ impl EmailWatcher {
                 parent_job_id: None,
                 queued_by_operator: false,
             };
-            let result = if automatic {
-                self.repo.enqueue_automatic(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
-            } else {
-                self.repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
+            // When the system reads a mail again by itself, a link of that mail
+            // that already has a job gets no second one (P17.7): an interrupted
+            // reading (a stop, a crash, a failed record) made it, and `enqueue`
+            // would not see it once it left PENDING (a locker link waiting for
+            // MCR, an attachment without its file). An operator's reprocess
+            // queues as before, with URL dedup only.
+            let made = match reading {
+                Reading::First | Reading::AutomaticAgain => self.repo.job_of_mail(&mail_key(mail), &job.url)?,
+                Reading::OperatorAgain => None,
             };
-            match &result {
-                Enqueued::Created { id } => info!("EmailWatcher: queued job #{id} {slug} ({})", status.as_str()),
-                Enqueued::DuplicateActive { existing_id } => {
-                    info!("EmailWatcher: a link on {} already queued as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+            let (result, status) = match made {
+                Some((existing_id, now)) => {
+                    info!(
+                        "EmailWatcher: a link on {} already queued from this mail as job #{existing_id}",
+                        omni_core::urlnorm::site_for_log(&job.url)
+                    );
+                    (Enqueued::DuplicateActive { existing_id }, now)
                 }
-                Enqueued::DuplicateRecent { existing_id } => {
-                    info!("EmailWatcher: a link on {} delivered recently as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+                None => {
+                    let result = if reading == Reading::AutomaticAgain {
+                        self.repo.enqueue_automatic(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
+                    } else {
+                        self.repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
+                    };
+                    match &result {
+                        Enqueued::Created { id } => info!("EmailWatcher: queued job #{id} {slug} ({})", status.as_str()),
+                        Enqueued::DuplicateActive { existing_id } => {
+                            info!("EmailWatcher: a link on {} already queued as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+                        }
+                        Enqueued::DuplicateRecent { existing_id } => {
+                            info!("EmailWatcher: a link on {} delivered recently as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+                        }
+                    }
+                    (result, status)
                 }
-            }
+            };
             out.push(QueuedFromMail {
                 index_str: job.index_str.clone(),
                 slug,
@@ -872,6 +1011,20 @@ impl EmailWatcher {
 /// Priority added to jobs from a mail whose subject is urgent (plan P4.5).
 /// Defined in omni-core, where the desk's "late" rule needs it too (P11.3b).
 pub use omni_core::models::URGENT_PRIORITY_BOOST;
+
+/// Which reading of a mail this is (P17.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// The poll, or `ingest`: a mail not recorded yet (perhaps read before and
+    /// interrupted).
+    First,
+    /// The system's own re-read of a mail it gave up on (P11.11b): queued with
+    /// [`Repository::enqueue_automatic`].
+    AutomaticAgain,
+    /// An operator asked for the mail to be read again (P4.25): queued with
+    /// [`Repository::enqueue`], URL dedup only.
+    OperatorAgain,
+}
 
 enum Handled {
     Done,
@@ -1099,6 +1252,27 @@ mod tests {
         repo.set_mail_checkpoint("list:test", Utc::now() - checkpoint_age).unwrap();
         let watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }));
         watcher.poll_changed().await.unwrap()
+    }
+
+    /// P17.7: the daemon's shutdown signal reaches a poll between two mails
+    /// through the receiver the loop gives it; with no signal, never a stop.
+    #[tokio::test]
+    async fn the_shutdown_signal_is_heard_between_mails_and_only_once_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let headers = vec![header(1, Some(chrono::Duration::minutes(1)))];
+        let mut watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }));
+        assert!(!watcher.stop_asked(), "a watcher with no signal stopped");
+
+        let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+        watcher.stop_signal = Some(Arc::new(Mutex::new(rx)));
+        assert!(!watcher.stop_asked(), "stopped before the signal");
+        tx.send(()).unwrap();
+        assert!(watcher.stop_asked());
+        assert!(watcher.stop_asked(), "a stop heard once is kept");
+        // The headers after it are not taken.
+        let r = watcher.poll_changed().await.unwrap();
+        assert_eq!(r.fetched, 0);
     }
 
     #[tokio::test]

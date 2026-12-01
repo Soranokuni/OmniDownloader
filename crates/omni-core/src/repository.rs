@@ -6266,6 +6266,56 @@ impl Repository {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The job mail `email_message_id` already made for `url`, in any status and
+    /// under any journalist (P17.7): the oldest, with its status; `None` when
+    /// there is none. When the system reads a mail again by itself, a link of
+    /// that mail that already has a job gets no second one: the watcher asks
+    /// this before [`Self::enqueue`], whose duplicate rule only sees active jobs.
+    ///
+    /// An `attachment://` link is compared exactly (the column's default BINARY
+    /// collation): a provider's attachment id may differ only in letter case,
+    /// and [`crate::urlnorm::normalize`] lower-cases it. Any other link is
+    /// compared by its normalised form, as `enqueue` stores it.
+    pub fn job_of_mail(&self, email_message_id: &str, url: &str) -> Result<Option<(i64, JobStatus)>> {
+        let conn = self.pool.get()?;
+        let map = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+        let found = if url.starts_with("attachment://") {
+            conn.query_row(
+                "SELECT id, status FROM queue WHERE email_message_id = ? AND url = ? ORDER BY id ASC LIMIT 1",
+                params![email_message_id, url],
+                map,
+            )
+        } else {
+            conn.query_row(
+                "SELECT id, status FROM queue WHERE email_message_id = ? AND url_normalized = ? ORDER BY id ASC LIMIT 1",
+                params![email_message_id, crate::urlnorm::normalize(url)],
+                map,
+            )
+        }
+        .optional()?;
+        Ok(found.map(|(id, status)| {
+            // As `map_job_row` reads it: one odd row must not fail the mail.
+            let parsed = JobStatus::parse(&status).unwrap_or_else(|| {
+                warn!(job_id = id, status = %status, "Unrecognised job status in database; treating as REQUIRES_REVIEW");
+                JobStatus::RequiresReview
+            });
+            (id, parsed)
+        }))
+    }
+
+    /// The jobs mail `email_message_id` made itself, oldest first (P17.7): the
+    /// videos found in an article (`parent_job_id` set) are not among them.
+    pub fn jobs_of_mail(&self, email_message_id: &str) -> Result<Vec<Job>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM queue
+             WHERE email_message_id = ? AND (parent_job_id IS NULL OR parent_job_id = id)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![email_message_id], Self::map_job_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// A job added by hand and the videos found in its article.
     pub fn jobs_with_children(&self, id: i64) -> Result<Vec<Job>> {
         let conn = self.pool.get()?;
@@ -10593,6 +10643,109 @@ mod own_job_tests {
             "SELECT notify_on_completion FROM users WHERE email='old@example.test'", [], |r| r.get(0))?;
         assert_eq!(n, 0);
         assert_eq!(migrations::current_version(&conn)?, migrations::target_version());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mail_job_tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    const MAIL: &str = "<p177@news.example>";
+
+    /// A job of mail `key` for `url` under `journalist`, then put in `status`.
+    fn job_of(repo: &Repository, key: &str, url: &str, journalist: &str, status: JobStatus) -> Result<i64> {
+        let mut new = NewJob::new(url, "1_TEST_P177", journalist);
+        new.email_message_id = Some(key.to_string());
+        let id = repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+        repo.pool.get()?.execute("UPDATE queue SET status = ? WHERE id = ?", params![status.as_str(), id])?;
+        Ok(id)
+    }
+
+    /// P17.7: a mail's job is found in every status and under any journalist,
+    /// the oldest first; the same link in another mail is not this mail's job.
+    #[test]
+    fn job_of_mail_finds_the_mails_own_job_in_any_status() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let statuses = [
+            JobStatus::Pending,
+            JobStatus::ManualDownload,
+            JobStatus::RequiresReview,
+            JobStatus::Completed,
+            JobStatus::Cancelled,
+        ];
+        for (i, status) in statuses.into_iter().enumerate() {
+            let url = format!("https://www.youtube.com/watch?v=p177mail{i:03}");
+            let id = job_of(&repo, MAIL, &url, "KOSTAKI", status)?;
+            assert_eq!(repo.job_of_mail(MAIL, &url)?, Some((id, status)), "{status:?}");
+        }
+
+        // The link as written another way is the same link.
+        let first = repo.job_of_mail(MAIL, "https://www.youtube.com/watch?v=p177mail000")?;
+        assert_eq!(repo.job_of_mail(MAIL, "https://youtu.be/p177mail000?si=abc")?, first);
+
+        // Another mail's job with the same link: not found.
+        let url = "https://www.youtube.com/watch?v=p177other";
+        job_of(&repo, "<other@news.example>", url, "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, url)?, None);
+
+        // Under another journalist (a second reading named someone else): the same job.
+        let theirs = job_of(&repo, MAIL, "https://we.tl/t-p177", "MAVRAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, "https://we.tl/t-p177")?, Some((theirs, JobStatus::ManualDownload)));
+
+        // Two jobs of the mail for one link: the oldest.
+        job_of(&repo, MAIL, "https://we.tl/t-p177", "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, "https://we.tl/t-p177")?, Some((theirs, JobStatus::ManualDownload)));
+        Ok(())
+    }
+
+    /// P17.7: an attachment id may differ only in letter case; those are two
+    /// attachments, and each link finds only its own job.
+    #[test]
+    fn job_of_mail_compares_attachment_links_exactly() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let upper = "attachment://p177@news.example/AAMkAtt+Q=";
+        let lower = "attachment://p177@news.example/aamkatt+q=";
+        let a = job_of(&repo, MAIL, upper, "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, lower)?, None, "another attachment found this one's job");
+        let b = job_of(&repo, MAIL, lower, "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_ne!(a, b);
+        assert_eq!(repo.job_of_mail(MAIL, upper)?.map(|f| f.0), Some(a));
+        assert_eq!(repo.job_of_mail(MAIL, lower)?.map(|f| f.0), Some(b));
+        Ok(())
+    }
+
+    /// P17.7: a status this build does not know reads as REQUIRES_REVIEW, as
+    /// `map_job_row` reads it; one odd row must not fail the mail.
+    #[test]
+    fn job_of_mail_reads_an_unknown_status_as_requires_review() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let url = "https://www.youtube.com/watch?v=p177bad";
+        let id = job_of(&repo, MAIL, url, "KOSTAKI", JobStatus::Pending)?;
+        repo.pool.get()?.execute("UPDATE queue SET status = 'FROM_THE_FUTURE' WHERE id = ?", params![id])?;
+        assert_eq!(repo.job_of_mail(MAIL, url)?, Some((id, JobStatus::RequiresReview)));
+        Ok(())
+    }
+
+    /// P17.7: what a mail made itself, oldest first; not another mail's jobs,
+    /// not the videos found in its article.
+    #[test]
+    fn jobs_of_mail_lists_the_mails_own_jobs_oldest_first() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let a = job_of(&repo, MAIL, "https://www.youtube.com/watch?v=p177list1", "KOSTAKI", JobStatus::Pending)?;
+        let b = job_of(&repo, MAIL, "https://we.tl/t-p177list2", "KOSTAKI", JobStatus::ManualDownload)?;
+        job_of(&repo, "<other@news.example>", "https://www.youtube.com/watch?v=p177list3", "KOSTAKI", JobStatus::Pending)?;
+        let child = job_of(&repo, MAIL, "https://www.youtube.com/watch?v=p177list4", "KOSTAKI", JobStatus::Pending)?;
+        repo.pool.get()?.execute("UPDATE queue SET parent_job_id = ? WHERE id = ?", params![a, child])?;
+
+        let ids: Vec<i64> = repo.jobs_of_mail(MAIL)?.iter().map(|j| j.id).collect();
+        assert_eq!(ids, vec![a, b]);
+        assert!(repo.jobs_of_mail("<nobody@news.example>")?.is_empty());
         Ok(())
     }
 }

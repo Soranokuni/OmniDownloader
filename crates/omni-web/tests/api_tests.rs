@@ -680,6 +680,35 @@ async fn a_direct_locker_link_from_a_mail_is_queued_for_the_pipeline() -> Result
     Ok(())
 }
 
+/// P17.7: the watcher's "this mail already made this job" rule is not MCR's.
+/// A link whose job of the same mail is not filed under it in the view (here a
+/// locker job waiting for MCR, missing from the mail's record) is queued again
+/// when MCR asks: a new job, not the old one.
+#[tokio::test]
+async fn mcr_queueing_a_link_of_a_mail_that_has_a_job_for_it_still_makes_a_job() -> Result<()> {
+    let app = App::new()?;
+    let body = "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=api00000017\nΚαι εδώ: https://we.tl/t-desk00017";
+    seed_mail(&app, "<m17@example.gr>", body, "https://www.youtube.com/watch?v=api00000017")?;
+    let mut old = omni_core::models::NewJob::new("https://we.tl/t-desk00017", "2_GEORGIOU_SEISMOS", "GEORGIOU");
+    old.status = JobStatus::ManualDownload;
+    old.email_message_id = Some("<m17@example.gr>".into());
+    let old_id = app.repo.enqueue(&old, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert_eq!(
+        app.repo.job_of_mail("<m17@example.gr>", "https://we.tl/t-desk00017")?,
+        Some((old_id, JobStatus::ManualDownload))
+    );
+
+    let (status, body) = app
+        .send("POST", "/api/mails/queue-link", &app.mcr_token, Some(json!({ "key": "<m17@example.gr>", "url": "https://we.tl/t-desk00017" })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["duplicate"], false, "{body}");
+    let new_id = body["job_id"].as_i64().unwrap();
+    assert_ne!(new_id, old_id, "MCR's queue-link reused the mail's old job");
+    assert_eq!(app.repo.get_job(new_id)?.unwrap().email_message_id.as_deref(), Some("<m17@example.gr>"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_a_mail_the_watcher_gave_up_on_can_be_read_again_from_the_desk() -> Result<()> {
     let app = App::new()?;

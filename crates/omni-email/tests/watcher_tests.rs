@@ -42,6 +42,12 @@ struct FakeSource {
     panic_fetch: Mutex<HashSet<String>>,
     /// Every attachment download panics (inside `process_mail`, P17.3).
     panic_downloads: std::sync::atomic::AtomicBool,
+    /// Every attachment download writes part of the file, then panics (P17.7).
+    partial_downloads: std::sync::atomic::AtomicBool,
+    /// Attachment downloads started, whatever their end (P17.7).
+    downloads: std::sync::atomic::AtomicUsize,
+    /// Set by every fetch: the daemon is asked to stop while a mail is read (P17.7).
+    stop_on_fetch: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl FakeSource {
@@ -113,6 +119,9 @@ impl MailSource for FakeSource {
     }
     async fn fetch_mail(&self, id: &str) -> Result<InboundMail> {
         self.fetches.lock().unwrap().push(id.to_string());
+        if let Some(stop) = self.stop_on_fetch.lock().unwrap().as_ref() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.vanished.lock().unwrap().contains(id) {
             return Err(anyhow::Error::new(MailGone(id.to_string())));
         }
@@ -136,6 +145,12 @@ impl MailSource for FakeSource {
         Ok(())
     }
     async fn download_attachment(&self, _: &str, att: &str, dest: &Path) -> Result<PathBuf> {
+        self.downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.partial_downloads.load(std::sync::atomic::Ordering::SeqCst) {
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            std::fs::write(dest, "vid")?;
+            panic!("the service stopped while saving {att}");
+        }
         if self.fail_downloads.load(std::sync::atomic::Ordering::SeqCst) {
             bail!("connection reset while downloading {att}");
         }
@@ -846,4 +861,222 @@ async fn a_reread_that_panics_keeps_the_old_record_and_is_dropped_after_its_atte
     }
     assert!(repo.pending_mail_reprocess().unwrap().is_empty(), "the request was not dropped");
     assert_eq!(repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().outcome, "JOBS", "the old record was lost");
+}
+
+// ---------------------------------------------------------------------------
+// P17.7: a mail that is read again does not duplicate its jobs.
+// ---------------------------------------------------------------------------
+
+/// A locker link a worker does not take (MANUAL_DOWNLOAD under the default
+/// switches) and a video attachment.
+fn mail_with_locker_and_video(id: &str) -> InboundMail {
+    let mut m = mail_with_video(id);
+    m.body_text = "1. ΚΑΥΣΩΝΑΣ\nhttps://we.tl/t-p177w001".into();
+    m
+}
+
+/// The record step fails: what a crash between queueing and recording leaves.
+fn break_mail_record(dir: &tempfile::TempDir) {
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER p177_no_record BEFORE INSERT ON processed_mail BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    )
+    .unwrap();
+}
+
+fn mend_mail_record(dir: &tempfile::TempDir) {
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    conn.execute_batch("DROP TRIGGER p177_no_record;").unwrap();
+}
+
+fn jobs_sorted(repo: &Repository) -> Vec<omni_core::models::Job> {
+    let mut jobs = repo.get_all_jobs().unwrap();
+    jobs.sort_by_key(|j| j.id);
+    jobs
+}
+
+/// The job ids a mail's record lists.
+fn recorded_ids(repo: &Repository, key: &str) -> Vec<i64> {
+    let row = repo.get_processed_mail(key).unwrap().expect("the mail is recorded");
+    let list: Vec<serde_json::Value> = serde_json::from_str(&row.jobs_json).unwrap();
+    list.iter().map(|q| q["result"]["id"].as_i64().or(q["result"]["existing_id"].as_i64()).unwrap()).collect()
+}
+
+/// Test 1: the jobs were queued, then recording the mail failed. The next
+/// reading finds them: no second job for the locker link or the attachment.
+#[tokio::test]
+async fn a_mail_read_again_after_its_record_failed_queues_nothing_twice() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_locker_and_video("m1")]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+
+    break_mail_record(&dir);
+    let first = watcher.poll_once().await.unwrap();
+    assert_eq!(first.retrying, 1, "{first:?}");
+    assert!(repo.get_processed_mail("<m1@example.gr>").unwrap().is_none());
+    let before = jobs_sorted(&repo);
+    assert_eq!(before.len(), 2);
+
+    mend_mail_record(&dir);
+    let second = watcher.poll_once().await.unwrap();
+    assert_eq!(second.processed, 1, "{second:?}");
+
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 2, "a second reading queued again: {:?}", jobs.iter().map(|j| (&j.url, j.status)).collect::<Vec<_>>());
+    let locker = jobs.iter().find(|j| j.extraction_method.as_deref() == Some("locker")).unwrap();
+    let video = jobs.iter().find(|j| j.extraction_method.as_deref() == Some("attachment")).unwrap();
+    assert_eq!((locker.status, locker.updated_at), (JobStatus::ManualDownload, before[0].updated_at), "the locker job was touched");
+    assert_eq!(video.status, JobStatus::Pending);
+    assert!(PathBuf::from(video.source_path.as_deref().unwrap()).exists());
+    assert_eq!(source.downloads.load(std::sync::atomic::Ordering::SeqCst), 1, "a job with its file was downloaded again");
+
+    let mut ids = recorded_ids(&repo, "<m1@example.gr>");
+    ids.sort_unstable();
+    assert_eq!(ids, vec![jobs[0].id, jobs[1].id]);
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_str(&row.jobs_json).unwrap();
+    let statuses: Vec<&str> = list.iter().map(|q| q["status"].as_str().unwrap()).collect();
+    assert!(statuses.contains(&"MANUAL_DOWNLOAD") && statuses.contains(&"PENDING"), "{statuses:?}");
+}
+
+/// Test 2: the service stopped in the middle of the attachment's download (here
+/// a panic after part of the file was written). The next reading finishes that
+/// job: the whole file, not the part, and the job released to the workers.
+#[tokio::test]
+async fn an_attachment_job_left_without_its_file_gets_it_on_the_next_reading() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.partial_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    let jobs = jobs_sorted(&repo);
+    assert_eq!((jobs.len(), jobs[0].status), (1, JobStatus::ManualDownload));
+    let dest = dir.path().join("attachments").join(jobs[0].id.to_string()).join("source.mp4");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "vid", "the fake left its part");
+
+    source.partial_downloads.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 1, "the attachment was queued twice");
+    assert_eq!(jobs[0].status, JobStatus::Pending, "the job was left without its file");
+    let saved = PathBuf::from(jobs[0].source_path.clone().expect("source_path recorded"));
+    assert_eq!(saved, dest);
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "video att/1+x=", "the job got the part");
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert!(row.jobs_json.contains("\"status\":\"PENDING\""), "{}", row.jobs_json);
+}
+
+/// Test 3: an attachment job MCR acted on between two readings (here: cancelled)
+/// is reported as it is, and its file is not fetched for it. (One that already
+/// has its file: test 1 counts its downloads.)
+#[tokio::test]
+async fn an_attachment_job_mcr_changed_is_not_downloaded_again() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.panic_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    let id = jobs_sorted(&repo)[0].id;
+    repo.update_job_status(id, JobStatus::Cancelled, None, None, None).unwrap();
+
+    source.panic_downloads.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    assert_eq!(source.downloads.load(std::sync::atomic::Ordering::SeqCst), 1, "downloaded for a cancelled job");
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 1, "a cancelled attachment was queued again");
+    assert_eq!((jobs[0].status, jobs[0].source_path.as_deref()), (JobStatus::Cancelled, None));
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert!(row.jobs_json.contains("\"status\":\"CANCELLED\""), "{}", row.jobs_json);
+}
+
+/// Test 4: three readings that each queue and then fail. The jobs do not grow
+/// from one reading to the next, and the mail given up on lists them.
+#[tokio::test]
+async fn a_mail_given_up_on_lists_the_jobs_it_made_and_made_them_once() {
+    let (dir, repo) = repo();
+    let mut m = mail_with_video("m1");
+    m.body_text = "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=p177g001".into();
+    let source = FakeSource::with(vec![m]);
+    source.panic_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+    for _ in 0..MAX_PROCESS_ATTEMPTS {
+        watcher.poll_once().await.unwrap();
+    }
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!(row.outcome, "FAILED");
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 2, "the readings queued again: {:?}", jobs.iter().map(|j| (&j.url, j.status)).collect::<Vec<_>>());
+    assert_eq!(recorded_ids(&repo, "<m1@example.gr>"), vec![jobs[0].id, jobs[1].id]);
+}
+
+/// Test 5a: the system's second reading of an interrupted mail names another
+/// journalist (here the sender joined the roster in between; the LLM assist can
+/// do the same). The mail and the link identify the job: no second one.
+#[tokio::test]
+async fn a_second_reading_by_the_system_under_another_journalist_makes_no_second_job() {
+    let (dir, repo) = repo();
+    let mut m = mail("m1", "ΘΕΜΑΤΑ", "1. ΚΑΥΣΩΝΑΣ\nhttps://we.tl/t-p177j001");
+    m.from_address = "e.mavraki@example.org".into();
+    let source = FakeSource::with(vec![m]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+
+    break_mail_record(&dir);
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!((jobs[0].journalist.as_str(), jobs[0].status), ("MCR", JobStatus::ManualDownload));
+
+    mend_mail_record(&dir);
+    repo.save_journalist("MAVRAKI", "Eleni Mavraki", &["e.mavraki@example.org".into()], 0).unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let jobs = jobs_sorted(&repo);
+    let names: Vec<&str> = jobs.iter().map(|j| j.journalist.as_str()).collect();
+    assert_eq!(names, vec!["MCR"], "a second job for the same link of the same mail");
+    let parse = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().parse_json.unwrap();
+    assert!(parse.contains("MAVRAKI"), "the second reading did not name the new journalist: {parse}");
+    assert_eq!(recorded_ids(&repo, "<m1@example.gr>"), vec![jobs[0].id]);
+}
+
+/// Test 5b: an operator's reprocess (P4.25) queues as it always did, with URL
+/// dedup only: a link whose job waits for MCR (MANUAL_DOWNLOAD) gets a second job.
+#[tokio::test]
+async fn an_operators_reprocess_queues_as_before() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", "1. ΚΑΥΣΩΝΑΣ\nhttps://we.tl/t-p177o001")]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let first = jobs_sorted(&repo);
+    assert_eq!((first.len(), first[0].status), (1, JobStatus::ManualDownload));
+
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 2, "an operator's reprocess no longer queues as before: {jobs:?}");
+    assert!(jobs.iter().all(|j| j.url == "https://we.tl/t-p177o001"));
+}
+
+/// Test 7: a stop asked while the first of three mails is read. That mail is
+/// finished and recorded; the other two are not fetched; the checkpoint covers
+/// only the first; the poll ends `Ok`.
+#[tokio::test]
+async fn a_stop_between_mails_finishes_the_mail_in_hand_and_takes_no_other() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=3).map(numbered).collect());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *source.stop_on_fetch.lock().unwrap() = Some(stop.clone());
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_stop(stop);
+
+    let r = watcher.poll_once().await.expect("a stop is not a failed poll");
+    assert_eq!((r.fetched, r.processed), (1, 1), "{r:?}");
+    assert_eq!(source.fetches(), vec!["r1".to_string()]);
+    assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_some());
+    assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_none());
+    assert_eq!(repo.get_all_jobs().unwrap().len(), 1);
+    let r1_changed = source.inbox.lock().unwrap()[0].modified_at;
+    assert_eq!(repo.get_mail_checkpoint(&source.checkpoint_key()).unwrap(), Some(r1_changed));
 }
