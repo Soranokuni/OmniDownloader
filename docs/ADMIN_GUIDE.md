@@ -632,7 +632,10 @@ with a placeholder until you add the person (§6.3).
 
 **A mail that could not be read.** The watcher tries a mail three times, then
 records it as failed and leaves it for a person (the desk's «Εισερχόμενα» tab,
-filter «Θέλουν προσοχή»). Once, automatically, it reads such a mail again: after the
+filter «Θέλουν προσοχή»). A temporary answer from the mailbox (busy, throttled,
+unreachable) does not count as one of the three: the mail is tried again after
+a wait that grows from 1 to 10 minutes, for at most `retry.max_age_mins` (2 hours by default), and only after that is each
+such failure counted. Once, automatically, it reads such a mail again: after the
 first good mail check that follows a restart of the service or a tool update
 (yt-dlp or Deno kept after the nightly check, or a tool installed or updated
 from the Admin page). Only mail received within `retry.max_age_mins` (2 hours)

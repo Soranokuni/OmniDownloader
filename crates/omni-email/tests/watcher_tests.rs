@@ -10,16 +10,17 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use omni_core::config::AppConfig;
 use omni_core::models::JobStatus;
 use omni_core::repository::Repository;
+use omni_email::graph::{GraphError, RetryAfter};
 use omni_email::mail::{AttachmentMeta, InboundMail};
 use omni_email::source::{MailGone, MailHeader, MailHealth, MailOutcome, MailSource};
-use omni_email::watcher::{EmailWatcher, FIRST_RUN_LOOKBACK, MAX_PROCESS_ATTEMPTS, URGENT_PRIORITY_BOOST};
+use omni_email::watcher::{Backoff, EmailWatcher, FIRST_RUN_LOOKBACK, MAX_PROCESS_ATTEMPTS, URGENT_PRIORITY_BOOST};
 
 struct Entry {
     mail: InboundMail,
@@ -48,6 +49,29 @@ struct FakeSource {
     downloads: std::sync::atomic::AtomicUsize,
     /// Set by every fetch: the daemon is asked to stop while a mail is read (P17.7).
     stop_on_fetch: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Fetching these ids fails with the error given (P17.8).
+    fetch_errors: Mutex<HashMap<String, FetchError>>,
+}
+
+/// An error a Graph fetch can end with (P17.8).
+#[derive(Clone, Copy)]
+enum FetchError {
+    /// 429, or 503 with `Retry-After`: wait this many seconds.
+    RetryAfter(u64),
+    /// Any other error status.
+    Status(u16),
+}
+
+impl FetchError {
+    fn build(self) -> anyhow::Error {
+        match self {
+            FetchError::RetryAfter(s) => anyhow::Error::new(RetryAfter(std::time::Duration::from_secs(s))),
+            FetchError::Status(code) => anyhow::Error::new(GraphError {
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                message: "Example error message".into(),
+            }),
+        }
+    }
 }
 
 impl FakeSource {
@@ -84,6 +108,13 @@ impl FakeSource {
     fn redeliver(&self, mut mail: InboundMail, new_id: &str) {
         mail.id = new_id.into();
         self.arrive(mail);
+    }
+    /// Every fetch of `id` fails with `e` until [`Self::mend`].
+    fn fail_with(&self, id: &str, e: FetchError) {
+        self.fetch_errors.lock().unwrap().insert(id.into(), e);
+    }
+    fn mend(&self, id: &str) {
+        self.fetch_errors.lock().unwrap().remove(id);
     }
 }
 
@@ -127,6 +158,9 @@ impl MailSource for FakeSource {
         }
         if self.fail_fetch.lock().unwrap().contains(id) {
             bail!("Graph returned 500 Internal Server Error: fetching {id}");
+        }
+        if let Some(e) = self.fetch_errors.lock().unwrap().get(id) {
+            return Err(e.build());
         }
         // Decided first, so the panic leaves none of the fake's own locks poisoned.
         let poison = self.panic_fetch.lock().unwrap().contains(id);
@@ -1079,4 +1113,473 @@ async fn a_stop_between_mails_finishes_the_mail_in_hand_and_takes_no_other() {
     assert_eq!(repo.get_all_jobs().unwrap().len(), 1);
     let r1_changed = source.inbox.lock().unwrap()[0].modified_at;
     assert_eq!(repo.get_mail_checkpoint(&source.checkpoint_key()).unwrap(), Some(r1_changed));
+}
+
+// ---------------------------------------------------------------------------
+// P17.8: a mailbox blip does not use up a mail's three attempts.
+// ---------------------------------------------------------------------------
+
+fn has_retry_after(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<RetryAfter>().is_some())
+}
+
+/// A clock the test moves by hand, for the pacing and the retry limit.
+struct Clock(Arc<Mutex<DateTime<Utc>>>);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Utc::now())))
+    }
+    fn reader(&self) -> Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> {
+        let now = self.0.clone();
+        Arc::new(move || *now.lock().unwrap())
+    }
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+/// Polls `watcher` once and returns how many times `id` was fetched in it.
+async fn fetched_in_one_poll(watcher: &EmailWatcher, source: &FakeSource, id: &str) -> usize {
+    let before = source.fetches().iter().filter(|f| *f == id).count();
+    let _ = watcher.poll_once().await;
+    source.fetches().iter().filter(|f| *f == id).count() - before
+}
+
+/// Test 1: a mailbox that throttles the fetch for five polls. The first
+/// throttled fetch ends its poll with the server's `Retry-After` in the chain,
+/// which the backoff honours; later ones only pace the mail (round 3), so the
+/// polls after it end `Ok`. Throughout, the mail is fetched at every poll (the
+/// clock moves past its pacing), neither counted nor recorded, and holds the
+/// checkpoint; once the mailbox answers it is processed as usual.
+#[tokio::test]
+async fn a_throttled_fetch_counts_no_attempt_and_its_wait_is_honoured() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    source.fail_with("r1", FetchError::RetryAfter(300));
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let key = source.checkpoint_key();
+
+    let e = watcher.poll_once().await.expect_err("the first throttled fetch did not end the poll");
+    assert!(has_retry_after(&e), "{e:#}");
+    let mut backoff = Backoff::default();
+    backoff.failed(&e, std::time::Instant::now());
+    let wait = backoff.next_wait(std::time::Duration::from_secs(20));
+    assert!(wait >= std::time::Duration::from_secs(300), "the server's wait was not honoured: {wait:?}");
+    for poll in 1..=5 {
+        if poll > 1 {
+            let r = watcher.poll_once().await.expect("a throttled mail already known ended the poll");
+            assert_eq!((r.fetched, r.retrying, r.failed), (1, 1, 0), "poll {poll}: {r:?}");
+        }
+        clock.advance(Duration::seconds(601));
+        assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_none(), "poll {poll}: the mail was recorded");
+        assert_eq!(repo.get_mail_checkpoint(&key).unwrap(), None, "poll {poll}: the checkpoint passed the mail");
+    }
+    assert!(source.marks().is_empty(), "{:?}", source.marks());
+
+    source.mend("r1");
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!((r.processed, r.failed), (1, 0), "{r:?}");
+    assert_eq!(repo.get_processed_mail("<r1@example.gr>").unwrap().unwrap().outcome, "JOBS");
+    assert!(repo.get_mail_checkpoint(&key).unwrap().is_some());
+}
+
+/// Test 2: one mail the mailbox cannot serve (503) does not block the mail
+/// behind it, is never given up on, and holds the checkpoint.
+#[tokio::test]
+async fn a_mail_the_mailbox_cannot_serve_does_not_block_the_mail_behind_it() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1), numbered(2)]);
+    source.fail_with("r1", FetchError::Status(503));
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let key = source.checkpoint_key();
+
+    let r = watcher.poll_once().await.expect("one unanswered fetch ended the poll");
+    assert_eq!(r.processed, 1, "{r:?}");
+    assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_some(), "the mail behind it was not processed");
+    for poll in 2..=5 {
+        let r = watcher.poll_once().await.expect("one unanswered fetch ended the poll");
+        assert_eq!(r.failed, 0, "poll {poll}: {r:?}");
+    }
+    assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_none(), "the mail was given up on");
+    assert_eq!(repo.get_mail_checkpoint(&key).unwrap(), None, "the checkpoint passed a mail not yet read");
+    assert!(!source.marks().iter().any(|(id, _)| id == "r1"), "{:?}", source.marks());
+}
+
+/// Test 3: a mailbox that answers 500 to every fetch is asked twice in a poll,
+/// not once per listed mail, and the poll fails.
+#[tokio::test]
+async fn a_mailbox_that_is_not_answering_is_not_asked_for_every_mail() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=3).map(numbered).collect());
+    for id in ["r1", "r2", "r3"] {
+        source.fail_with(id, FetchError::Status(500));
+    }
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+
+    let e = watcher.poll_once().await.expect_err("the poll did not fail");
+    assert!(format!("{e:#}").contains("not answering"), "{e:#}");
+    assert_eq!(source.fetches(), vec!["r1".to_string(), "r2".to_string()]);
+    assert_eq!(repo.get_mail_checkpoint(&source.checkpoint_key()).unwrap(), None);
+}
+
+/// Test 4: a refused request (400) is a failure of the mail: counted, and
+/// FAILED at the third poll, as before. (A plain error: see
+/// `a_mail_still_being_retried_holds_the_checkpoint_but_not_the_mail_after_it`.)
+#[tokio::test]
+async fn a_refused_fetch_still_counts_and_is_given_up_after_its_attempts() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    source.fail_with("r1", FetchError::Status(400));
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    for attempt in 1..MAX_PROCESS_ATTEMPTS {
+        let r = watcher.poll_once().await.unwrap();
+        assert_eq!((r.retrying, r.failed), (1, 0), "attempt {attempt}: {r:?}");
+    }
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.failed, 1, "{r:?}");
+    assert_eq!(repo.get_processed_mail("<r1@example.gr>").unwrap().unwrap().outcome, "FAILED");
+}
+
+/// Test 5: a mail the mailbox cannot serve for longer than the retry limit is
+/// counted from then on, and given up on after its three attempts. Each poll
+/// is put where the mail's pacing makes it due (round 2): at the third try the
+/// wait is 240 s, then 480 s, then 600 s.
+#[tokio::test]
+async fn a_mail_unreadable_for_longer_than_the_retry_limit_is_counted() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    source.fail_with("r1", FetchError::Status(503));
+    let config = test_config();
+    let limit = config.retry.max_age_mins.clamp(30, 360);
+    let start = Utc::now();
+    let now = Arc::new(Mutex::new(start));
+    let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = {
+        let now = now.clone();
+        Arc::new(move || *now.lock().unwrap())
+    };
+    let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock);
+
+    // Within the limit, to its last minute: nothing counted.
+    for minute in [0, limit / 2, limit] {
+        *now.lock().unwrap() = start + Duration::minutes(minute);
+        let r = watcher.poll_once().await.unwrap();
+        assert_eq!((r.fetched, r.failed), (1, 0), "minute {minute}: {r:?}");
+    }
+    assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_none(), "given up on within the limit");
+
+    for (attempt, minute) in (1..MAX_PROCESS_ATTEMPTS).zip([limit + 11, limit + 22]) {
+        *now.lock().unwrap() = start + Duration::minutes(minute);
+        let r = watcher.poll_once().await.unwrap();
+        assert_eq!((r.fetched, r.retrying, r.failed), (1, 1, 0), "attempt {attempt}: {r:?}");
+    }
+    *now.lock().unwrap() = start + Duration::minutes(limit + 33);
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.failed, 1, "{r:?}");
+    assert_eq!(repo.get_processed_mail("<r1@example.gr>").unwrap().unwrap().outcome, "FAILED");
+}
+
+/// Test 6: a fetch that works between two temporary failures resets "in a row":
+/// all three mails are fetched and the poll ends `Ok`.
+#[tokio::test]
+async fn a_good_fetch_between_two_unanswered_ones_lets_the_poll_go_on() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=3).map(numbered).collect());
+    source.fail_with("r1", FetchError::Status(503));
+    source.fail_with("r3", FetchError::Status(504));
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+
+    let r = watcher.poll_once().await.expect("the poll failed");
+    assert_eq!((r.fetched, r.processed), (3, 1), "{r:?}");
+    assert_eq!(source.fetches(), vec!["r1".to_string(), "r2".to_string(), "r3".to_string()]);
+}
+
+/// Test 7: a re-read whose fetch is throttled notes no attempt; its first
+/// throttled fetch ends the poll before the listing, later ones (round 3) only
+/// pace it. One whose fetch is refused (400) is counted as before. The clock
+/// moves past the request's pacing before each poll, so every poll fetches it.
+#[tokio::test]
+async fn a_throttled_reread_notes_no_attempt_and_a_refused_one_is_counted() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", BODY), numbered(2)]);
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 2);
+
+    source.fail_with("m1", FetchError::RetryAfter(60));
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    for poll in 1..=MAX_PROCESS_ATTEMPTS + 1 {
+        let listings = source.listings.lock().unwrap().len();
+        let fetches = source.fetches().len();
+        let result = watcher.poll_once().await;
+        clock.advance(Duration::seconds(601));
+        assert_eq!(source.fetches().len(), fetches + 1, "poll {poll}: the request was not fetched");
+        if poll == 1 {
+            let e = result.expect_err("the first throttled re-read did not end the poll");
+            assert!(has_retry_after(&e), "{e:#}");
+            assert_eq!(source.listings.lock().unwrap().len(), listings, "listed after the mailbox asked to wait");
+        } else {
+            result.unwrap_or_else(|e| panic!("poll {poll}: a throttled request already known ended the poll: {e:#}"));
+            assert_eq!(source.listings.lock().unwrap().len(), listings + 1, "poll {poll}: not listed");
+        }
+        let pending = repo.pending_mail_reprocess().unwrap();
+        assert_eq!(pending, vec![("<m1@example.gr>".to_string(), "m1".to_string(), 0)], "poll {poll}");
+    }
+
+    source.mend("m1");
+    source.fail_with("r2", FetchError::Status(400));
+    repo.request_mail_reprocess("<r2@example.gr>", "it@station.test").unwrap();
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.reprocessed, 1, "{r:?}");
+    let pending = repo.pending_mail_reprocess().unwrap();
+    assert_eq!(pending, vec![("<r2@example.gr>".to_string(), "r2".to_string(), 1)]);
+}
+
+/// Round 2, test A: two mails the mailbox cannot serve, then a good one. The
+/// first poll may end at the second bad mail; the next poll reads the good one,
+/// because the bad ones are not due again yet. With the clock standing still,
+/// each bad mail is fetched once in five polls.
+#[tokio::test]
+async fn two_mails_the_mailbox_cannot_serve_do_not_block_the_mail_behind_them() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=3).map(numbered).collect());
+    source.fail_with("r1", FetchError::Status(503));
+    source.fail_with("r2", FetchError::Status(503));
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+
+    let _ = watcher.poll_once().await;
+    let second = watcher.poll_once().await.expect("the poll failed with nothing due but the good mail");
+    assert_eq!(second.processed, 1, "{second:?}");
+    assert!(repo.get_processed_mail("<r3@example.gr>").unwrap().is_some(), "the mail behind them was not processed");
+    for _ in 3..=5 {
+        watcher.poll_once().await.unwrap();
+    }
+    let count = |id: &str| source.fetches().iter().filter(|f| *f == id).count();
+    assert_eq!((count("r1"), count("r2"), count("r3")), (1, 1, 1), "{:?}", source.fetches());
+    assert_eq!(repo.get_mail_checkpoint(&source.checkpoint_key()).unwrap(), None, "the checkpoint passed a mail not yet read");
+}
+
+/// Round 2, test B: the wait after a temporary failure starts at 60 s, doubles,
+/// stops at 600 s, and is never shorter than the server's `Retry-After`.
+#[tokio::test]
+async fn the_wait_after_a_temporary_failure_grows_to_ten_minutes_and_honours_retry_after() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    source.fail_with("r1", FetchError::Status(503));
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+
+    assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 1, "the first try");
+    for wait in [60, 120, 240, 480, 600, 600] {
+        clock.advance(Duration::seconds(wait - 1));
+        assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 0, "fetched before its {wait} s wait");
+        clock.advance(Duration::seconds(1));
+        assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 1, "not fetched after its {wait} s wait");
+    }
+
+    let (_dir2, repo2) = self::repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    source.fail_with("r1", FetchError::RetryAfter(300));
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo2, source.clone()).with_clock(clock.reader());
+    assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 1);
+    clock.advance(Duration::seconds(299));
+    assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 0, "fetched before the server's 300 s");
+    clock.advance(Duration::seconds(1));
+    assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 1);
+}
+
+/// Round 2, test C: "in a row" is reset by any fetch the server answered: a
+/// mail that is gone, or a refused one (400), between two unanswered ones.
+#[tokio::test]
+async fn an_answered_fetch_between_two_unanswered_ones_lets_the_poll_go_on() {
+    for middle in ["gone", "refused"] {
+        let (_dir, repo) = repo();
+        let source = FakeSource::with((1..=3).map(numbered).collect());
+        source.fail_with("r1", FetchError::Status(503));
+        source.fail_with("r3", FetchError::Status(503));
+        match middle {
+            "gone" => {
+                source.vanished.lock().unwrap().insert("r2".into());
+            }
+            _ => source.fail_with("r2", FetchError::Status(400)),
+        }
+        let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+        let r = watcher.poll_once().await.unwrap_or_else(|e| panic!("{middle}: the poll ended: {e:#}"));
+        assert_eq!(r.fetched, 3, "{middle}: {r:?}");
+        assert_eq!(source.fetches(), vec!["r1".to_string(), "r2".to_string(), "r3".to_string()], "{middle}");
+    }
+}
+
+/// Round 2, test D: re-read requests the mailbox cannot serve (503) do not stop
+/// the listing; a `Retry-After` on one stops one poll, and the next goes on to
+/// the listing because that request is not due again yet.
+#[tokio::test]
+async fn rereads_the_mailbox_cannot_serve_do_not_stop_the_listing() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1), numbered(2)]);
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 2);
+
+    for id in ["r1", "r2"] {
+        source.fail_with(id, FetchError::Status(503));
+        repo.request_mail_reprocess(&format!("<{id}@example.gr>"), "it@station.test").unwrap();
+    }
+    source.arrive(numbered(3));
+    let r = watcher.poll_once().await.expect("failing re-reads stopped the poll");
+    assert_eq!(r.processed, 1, "{r:?}");
+    assert!(repo.get_processed_mail("<r3@example.gr>").unwrap().is_some(), "the new mail was not processed");
+    let attempts: Vec<i64> = repo.pending_mail_reprocess().unwrap().into_iter().map(|(_, _, a)| a).collect();
+    assert_eq!(attempts, vec![0, 0], "an attempt was noted for a temporary failure");
+
+    // The server asks to wait: one poll stops before the listing, the next goes on.
+    let (_dir2, repo2) = self::repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo2.clone(), source.clone()).with_clock(clock.reader());
+    watcher.poll_once().await.unwrap();
+    source.fail_with("r1", FetchError::RetryAfter(300));
+    repo2.request_mail_reprocess("<r1@example.gr>", "it@station.test").unwrap();
+    source.arrive(numbered(2));
+    let e = watcher.poll_once().await.expect_err("a Retry-After on a re-read did not end the poll");
+    assert!(has_retry_after(&e), "{e:#}");
+    assert!(repo2.get_processed_mail("<r2@example.gr>").unwrap().is_none(), "listed after the server asked to wait");
+    let r = watcher.poll_once().await.expect("the request not yet due stopped the poll");
+    assert_eq!(r.processed, 1, "{r:?}");
+    assert_eq!(repo2.pending_mail_reprocess().unwrap()[0].2, 0);
+
+    // Round 3: due again and still told to wait; it is fetched, and only paced:
+    // the poll goes on to the listing.
+    clock.advance(Duration::seconds(301));
+    source.arrive(numbered(3));
+    let fetches = source.fetches().iter().filter(|f| *f == "r1").count();
+    let r = watcher.poll_once().await.expect("a second Retry-After on the same request stopped the listing");
+    assert_eq!(source.fetches().iter().filter(|f| *f == "r1").count(), fetches + 1, "the request was not due");
+    assert_eq!(r.processed, 1, "{r:?}");
+    assert!(repo2.get_processed_mail("<r3@example.gr>").unwrap().is_some());
+    assert_eq!(repo2.pending_mail_reprocess().unwrap()[0].2, 0);
+}
+
+/// One poll as the daemon's loop runs it: the result goes to `backoff` as
+/// `poll_and_report` gives it, and the clock moves by the wait before the next.
+async fn poll_like_the_daemon(watcher: &EmailWatcher, backoff: &mut Backoff, clock: &Clock, every: std::time::Duration) -> Result<()> {
+    let result = watcher.poll_once().await;
+    match &result {
+        Err(e) => {
+            backoff.failed(e, std::time::Instant::now());
+        }
+        Ok(_) => backoff.succeeded(),
+    }
+    clock.advance(Duration::from_std(backoff.next_wait(every)).unwrap());
+    result.map(|_| ())
+}
+
+/// Round 3, test F: with a 60 s poll interval, every failed poll waits as long
+/// as the pacing of two bad mails, so both are due at every poll. Only their
+/// first failures can end a poll: the mail behind them is read at the second
+/// poll, no later poll fails, and neither bad mail is given up inside the limit.
+#[tokio::test]
+async fn with_a_slow_poll_the_mail_behind_two_bad_ones_is_still_read() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=3).map(numbered).collect());
+    source.fail_with("r1", FetchError::Status(503));
+    source.fail_with("r2", FetchError::Status(503));
+    let mut config = test_config();
+    config.mail.poll_interval_secs = 60;
+    let every = std::time::Duration::from_secs(60);
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock.reader());
+    let mut backoff = Backoff::default();
+
+    for poll in 1..=10 {
+        let result = poll_like_the_daemon(&watcher, &mut backoff, &clock, every).await;
+        if poll > 1 {
+            result.unwrap_or_else(|e| panic!("poll {poll} failed: {e:#}"));
+        }
+        if poll >= 2 {
+            assert!(repo.get_processed_mail("<r3@example.gr>").unwrap().is_some(), "poll {poll}: the mail behind them was not read");
+        }
+    }
+    assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_none(), "r1 given up on inside the limit");
+    assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_none(), "r2 given up on inside the limit");
+}
+
+/// Round 3, test G: a mail that always answers `Retry-After` ends only the
+/// first poll; the mail behind it is read at the second, and it is fetched
+/// only when due.
+#[tokio::test]
+async fn a_mail_that_always_asks_to_wait_does_not_hold_the_mail_behind_it() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=2).map(numbered).collect());
+    source.fail_with("r1", FetchError::RetryAfter(600));
+    let every = std::time::Duration::from_secs(20);
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let mut backoff = Backoff::default();
+
+    let e = poll_like_the_daemon(&watcher, &mut backoff, &clock, every).await.expect_err("the first Retry-After did not end the poll");
+    assert!(has_retry_after(&e), "{e:#}");
+    for poll in 2..=10 {
+        poll_like_the_daemon(&watcher, &mut backoff, &clock, every)
+            .await
+            .unwrap_or_else(|e| panic!("poll {poll} failed: {e:#}"));
+        assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_some(), "poll {poll}: the mail behind it was not read");
+    }
+    // At 0 s, then at 600 s (the second poll, after the backoff's 600 s); the
+    // next try is due at 1200 s, after these ten polls (the last at 760 s).
+    assert_eq!(source.fetches().iter().filter(|f| *f == "r1").count(), 2, "{:?}", source.fetches());
+    assert!(repo.get_processed_mail("<r1@example.gr>").unwrap().is_none());
+}
+
+/// Round 3, test H: the continuation of test 3. A real outage still stops
+/// after two fresh probes; at the next poll the two mails already known to fail
+/// are fetched and held, the third is a fresh failure, and with no second fresh
+/// one the poll goes on and ends `Ok`.
+#[tokio::test]
+async fn after_an_outage_the_known_mails_are_held_and_one_fresh_failure_does_not_end_the_poll() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with((1..=3).map(numbered).collect());
+    for id in ["r1", "r2", "r3"] {
+        source.fail_with(id, FetchError::Status(500));
+    }
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+
+    let e = watcher.poll_once().await.expect_err("the poll did not fail");
+    assert!(format!("{e:#}").contains("not answering"), "{e:#}");
+    assert_eq!(source.fetches(), vec!["r1".to_string(), "r2".to_string()]);
+
+    clock.advance(Duration::seconds(61));
+    let r = watcher.poll_once().await.expect("one fresh failure ended the poll");
+    assert_eq!((r.fetched, r.retrying, r.failed), (3, 3, 0), "{r:?}");
+    assert_eq!(source.fetches()[2..], ["r1".to_string(), "r2".to_string(), "r3".to_string()]);
+    assert_eq!(repo.get_mail_checkpoint(&source.checkpoint_key()).unwrap(), None);
+}
+
+/// Round 2, test E: a re-read request and the listing keep their own pacing. A
+/// recorded mail still in the listing window (seen again at every poll) whose
+/// re-read keeps failing with 503 is counted once past the limit: the listing
+/// seeing it does not start the request's limit again.
+#[tokio::test]
+async fn a_header_already_seen_does_not_reset_the_limit_of_its_reread() {
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![numbered(1)]);
+    let config = test_config();
+    let limit = config.retry.max_age_mins.clamp(30, 360);
+    let clock = Clock::new();
+    let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock.reader());
+    watcher.poll_once().await.unwrap();
+
+    source.fail_with("r1", FetchError::Status(503));
+    repo.request_mail_reprocess("<r1@example.gr>", "it@station.test").unwrap();
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.already_seen, 1, "the mail is not in the listing: {r:?}");
+    assert_eq!(repo.pending_mail_reprocess().unwrap()[0].2, 0);
+
+    clock.advance(Duration::minutes(limit + 1));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(repo.pending_mail_reprocess().unwrap()[0].2, 1, "past the limit the re-read was not counted");
 }

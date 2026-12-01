@@ -66,6 +66,54 @@ impl std::fmt::Display for MailGone {
 
 impl std::error::Error for MailGone {}
 
+/// A fetch error that says nothing about the mail itself (P17.8): the mailbox
+/// was busy, throttled or out of reach. The mail is tried again at the next
+/// poll without counting an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Temporary {
+    /// The server asked us to wait this long ([`crate::graph::RetryAfter`]).
+    RetryAfter(std::time::Duration),
+    /// A 5xx, 408 or 429 answer, a timeout, or a connection that failed.
+    Other,
+}
+
+/// Whether `e`, from [`MailSource::fetch_mail`], is [`Temporary`]. Anything
+/// else (a 4xx such as 400, 403 or 410, a message that cannot be read, a
+/// panic turned into an error, a plain error) is `None`: a failure of the mail
+/// that counts as one of its attempts. [`MailGone`] is not looked at here.
+pub fn temporary_fetch_error(e: &anyhow::Error) -> Option<Temporary> {
+    use std::io::ErrorKind;
+    if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<crate::graph::RetryAfter>()) {
+        return Some(Temporary::RetryAfter(r.0));
+    }
+    // The outermost error of a known kind decides: a reqwest decode error is not
+    // made temporary by an I/O error it may carry underneath.
+    let temporary = e.chain().find_map(|c| {
+        if let Some(g) = c.downcast_ref::<crate::graph::GraphError>() {
+            let s = g.status.as_u16();
+            return Some(g.status.is_server_error() || s == 408 || s == 429);
+        }
+        if let Some(r) = c.downcast_ref::<reqwest::Error>() {
+            return Some(r.is_timeout() || r.is_connect() || r.is_request() || r.is_body());
+        }
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            return Some(matches!(
+                io.kind(),
+                ErrorKind::TimedOut
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::NotConnected
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::Interrupted
+            ));
+        }
+        None
+    });
+    (temporary == Some(true)).then_some(Temporary::Other)
+}
+
 /// Mailbox reachability, for the admin Mail card.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailHealth {
@@ -107,4 +155,120 @@ pub trait MailSource: Send + Sync {
     async fn reply(&self, mail_id: &str, html: &str, text: &str) -> Result<()>;
 
     async fn health(&self) -> MailHealth;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{GraphError, RetryAfter};
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    fn graph(status: u16) -> anyhow::Error {
+        anyhow::Error::new(GraphError {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            message: "Example message".into(),
+        })
+    }
+
+    fn io(kind: ErrorKind) -> anyhow::Error {
+        anyhow::Error::new(std::io::Error::from(kind)).context("reading from the mail server")
+    }
+
+    /// A client that never uses a proxy: these requests stay on loopback.
+    fn client(timeout: Duration) -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().timeout(timeout).build().unwrap()
+    }
+
+    #[test]
+    fn a_retry_after_and_a_busy_or_throttled_answer_are_temporary() {
+        let wait = anyhow::Error::new(RetryAfter(Duration::from_secs(30))).context("fetching a message");
+        assert_eq!(temporary_fetch_error(&wait), Some(Temporary::RetryAfter(Duration::from_secs(30))));
+        for status in [500, 502, 503, 504, 408, 429] {
+            assert_eq!(temporary_fetch_error(&graph(status)), Some(Temporary::Other), "{status}");
+            let wrapped = graph(status).context("attachments unreadable");
+            assert_eq!(temporary_fetch_error(&wrapped), Some(Temporary::Other), "{status} under a context");
+        }
+    }
+
+    #[test]
+    fn a_refused_request_or_an_unreadable_mail_is_not_temporary() {
+        for status in [400, 401, 403, 404, 410, 413] {
+            assert_eq!(temporary_fetch_error(&graph(status)), None, "{status}");
+        }
+        assert_eq!(temporary_fetch_error(&anyhow::anyhow!("no subject line in the message")), None);
+        let panic = anyhow::anyhow!("internal error while reading this mail: byte index 7 is not a char boundary");
+        assert_eq!(temporary_fetch_error(&panic), None, "a panic is a failure of the mail");
+        let gone = anyhow::Error::new(MailGone("id1".into()));
+        assert_eq!(temporary_fetch_error(&gone), None);
+    }
+
+    #[test]
+    fn a_dropped_or_timed_out_connection_is_temporary_and_a_refused_file_is_not() {
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NotConnected,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::Interrupted,
+        ] {
+            assert_eq!(temporary_fetch_error(&io(kind)), Some(Temporary::Other), "{kind:?}");
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::Other] {
+            assert_eq!(temporary_fetch_error(&io(kind)), None, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_refused_by_the_server_is_temporary() {
+        // Port 1 on loopback: nothing listens there.
+        let e = client(Duration::from_secs(10)).get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert!(e.is_connect(), "{e:?}");
+        let e = anyhow::Error::new(e).context("cannot reach Graph");
+        assert_eq!(temporary_fetch_error(&e), Some(Temporary::Other));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out_as_temporary() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts the connection and says nothing until the client gives up.
+        let silent = tokio::spawn(async move {
+            let (_conn, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let e = client(Duration::from_millis(200)).get(format!("http://{addr}/")).send().await.unwrap_err();
+        silent.abort();
+        assert!(e.is_timeout(), "{e:?}");
+        let e = anyhow::Error::new(e).context("cannot reach Graph");
+        assert_eq!(temporary_fetch_error(&e), Some(Temporary::Other));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_json_is_not_temporary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf).await;
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+                .await
+                .unwrap();
+        });
+        let resp = client(Duration::from_secs(10)).get(format!("http://{addr}/")).send().await.unwrap();
+        let e = resp.json::<serde_json::Value>().await.unwrap_err();
+        server.await.unwrap();
+        assert!(e.is_decode(), "{e:?}");
+        let e = anyhow::Error::new(e).context("unreadable Graph response");
+        assert_eq!(temporary_fetch_error(&e), None);
+        // A request that could not even be built is not the mailbox's fault either.
+        let e = client(Duration::from_secs(10)).get("http://exa mple.invalid:99999/").send().await.unwrap_err();
+        assert!(e.is_builder(), "{e:?}");
+        assert_eq!(temporary_fetch_error(&anyhow::Error::new(e).context("cannot reach Graph")), None);
+    }
 }

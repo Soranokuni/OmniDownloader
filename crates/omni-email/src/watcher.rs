@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use omni_core::config::AppConfig;
 use omni_core::health::{Check, HealthState};
@@ -18,7 +18,7 @@ use crate::assist::{Assist, LiveAssist};
 use crate::graph::{GraphMailSource, RetryAfter};
 use crate::mail::InboundMail;
 use crate::parser::{ParsedEmail, Tier};
-use crate::source::{MailGone, MailHeader, MailOutcome, MailSource};
+use crate::source::{temporary_fetch_error, MailGone, MailHeader, MailOutcome, MailSource, Temporary};
 
 /// New messages processed per poll. The rest wait for the next poll, oldest
 /// change first; the checkpoint does not pass them.
@@ -167,6 +167,16 @@ pub struct EmailWatcher {
     faults: Option<TaskFaults>,
     /// Failed processing attempts per message id, since start-up.
     attempts: Arc<Mutex<HashMap<String, u32>>>,
+    /// The messages whose fetch failed with a [`Temporary`] error (P17.8), per
+    /// path and message id: when they may be fetched again, and since when they
+    /// fail; past `retry.max_age_mins` such an error counts as an attempt.
+    /// Forgotten at a restart: a daemon restarted more often than the limit
+    /// never counts such a mail. It holds the checkpoint, so the listing keeps
+    /// finding it; it is dropped as too old only by the record window
+    /// (`MAIL_KEEP_DAYS - MAIL_RECORD_MARGIN_DAYS`), never recorded FAILED.
+    temporary_fetches: Arc<Mutex<HashMap<(Lane, String), Paced>>>,
+    /// The time used for [`Self::temporary_fetches`] only; `Utc::now` but in tests.
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     /// Second opinion on journalist and keywords (plan P4.4).
     /// Shared with the admin panel, which may swap it (plan P4.22).
     assist: LiveAssist,
@@ -255,6 +265,8 @@ impl EmailWatcher {
             health: None,
             faults: None,
             attempts: Arc::new(Mutex::new(HashMap::new())),
+            temporary_fetches: Arc::new(Mutex::new(HashMap::new())),
+            clock: Arc::new(Utc::now),
             stop: Arc::new(AtomicBool::new(false)),
             stop_signal: None,
         }
@@ -333,6 +345,80 @@ impl EmailWatcher {
     /// caught panic must not make every later poll panic too (P17.3).
     fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
         self.attempts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Read the time for the limit on temporary fetch errors from `clock` (tests).
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The paced messages; a poisoned lock is still used, as for [`Self::attempts`].
+    fn temporary_fetches(&self) -> std::sync::MutexGuard<'_, HashMap<(Lane, String), Paced>> {
+        self.temporary_fetches.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The message `id` failed temporarily on `lane` and its next try is not
+    /// due yet: it is not fetched now.
+    fn not_yet_due(&self, lane: Lane, id: &str) -> bool {
+        let now = (self.clock)();
+        let due = self.temporary_fetches().get(&(lane, id.to_string())).map(|p| p.next_try);
+        due.is_some_and(|next| now < next)
+    }
+
+    /// The message `id` was fetched, is gone, or was given up on: no more pacing.
+    fn forget_temporary(&self, lane: Lane, id: &str) {
+        self.temporary_fetches().remove(&(lane, id.to_string()));
+    }
+
+    /// What the fetch error `e` of the message `id` on `lane` is. A temporary
+    /// one paces the message (its next try is put off) and, once the message
+    /// has failed temporarily for longer than the retry limit
+    /// (`retry.max_age_mins`), is counted like any other failure.
+    fn fetch_failure(&self, lane: Lane, id: &str, e: &anyhow::Error) -> FetchFailure {
+        let Some(t) = temporary_fetch_error(e) else {
+            return FetchFailure::Answered;
+        };
+        let now = (self.clock)();
+        let (first, tries) = {
+            let mut map = self.temporary_fetches();
+            let p = map.entry((lane, id.to_string())).or_insert(Paced { first: now, tries: 0, next_try: now });
+            p.tries += 1;
+            p.next_try = now + pacing_wait(p.tries, t);
+            (p.first, p.tries)
+        };
+        let limit = chrono::Duration::minutes(self.config.retry.max_age_mins.clamp(30, 360));
+        if now - first > limit {
+            warn!("EmailWatcher: message {id} has not been readable for over {} min; counted as a failed attempt", limit.num_minutes());
+            return FetchFailure::PastLimit;
+        }
+        FetchFailure::Temporary { t, fresh: tries == 1 }
+    }
+
+    /// A temporary fetch error within the limit: no attempt counted. A `fresh`
+    /// one (the message's first) ends the poll (`Err`) when the server asked
+    /// to wait, or when the fetch before it was a fresh temporary failure too
+    /// (`in_a_row`). One of a message already known to fail is only held: it
+    /// never ends the poll and neither reads nor sets `in_a_row`, so it cannot
+    /// block the mail behind it however the poll's backoff grows.
+    fn hold_back(&self, subject: &str, e: anyhow::Error, t: Temporary, fresh: bool, in_a_row: &mut bool) -> Result<()> {
+        warn!(
+            "EmailWatcher: '{subject}' not read this time ({}); tried again later, no attempt counted",
+            short_reason(&e)
+        );
+        if !fresh {
+            return Ok(());
+        }
+        match t {
+            Temporary::RetryAfter(_) => Err(e.context("the mailbox asked to wait; mail not yet read waits for the next poll")),
+            Temporary::Other if *in_a_row => {
+                Err(e.context("the mailbox is not answering; mail not yet read waits for the next poll"))
+            }
+            Temporary::Other => {
+                *in_a_row = true;
+                Ok(())
+            }
+        }
     }
 
     fn report_health(&self, check: Check) {
@@ -490,18 +576,40 @@ impl EmailWatcher {
                 info!("EmailWatcher: stopping; the other mails asked for again wait for the next start");
                 break;
             }
+            // Its fetch failed temporarily and the next try is not due (P17.8).
+            if self.not_yet_due(Lane::Reread, &source_id) {
+                debug!("EmailWatcher: reprocess of {key} waits for its next try");
+                continue;
+            }
             let give_up = |why: &str| {
+                self.forget_temporary(Lane::Reread, &source_id);
                 let _ = self.repo.finish_mail_reprocess(&key);
                 let _ = self.repo.log_audit("ERROR", "EMAIL", &format!("Could not reprocess {key}: {why}"));
             };
             // A panic while fetching or reading this mail fails this mail only (P17.3).
             let mail = match panic_as_error(caught(self.source.fetch_mail(&source_id)).await) {
-                Ok(m) => m,
+                Ok(m) => {
+                    self.forget_temporary(Lane::Reread, &source_id);
+                    m
+                }
                 Err(e) if e.chain().any(|c| c.is::<MailGone>()) => {
                     give_up("it is no longer in the mailbox");
                     continue;
                 }
                 Err(e) => {
+                    // The mailbox busy or out of reach (P17.8): no attempt noted, and
+                    // only the server's first request to wait for this mail stops the
+                    // poll (and the listing); a later one only paces the request.
+                    if let FetchFailure::Temporary { t, fresh } = self.fetch_failure(Lane::Reread, &source_id, &e) {
+                        warn!(
+                            "EmailWatcher: reprocess of {key} not fetched this time ({}); tried again later, no attempt noted",
+                            short_reason(&e)
+                        );
+                        if let (Temporary::RetryAfter(_), true) = (t, fresh) {
+                            return Err(e.context("the mailbox asked to wait; mail not yet read waits for the next poll"));
+                        }
+                        continue;
+                    }
                     warn!("EmailWatcher: reprocess of {key} failed to fetch: {e:#}");
                     self.repo.note_mail_reprocess_failure(&key)?;
                     if attempts + 1 >= MAX_PROCESS_ATTEMPTS as i64 {
@@ -589,6 +697,9 @@ impl EmailWatcher {
         // next poll skips them cheaply).
         let mut advance_to = checkpoint;
         let mut held = false;
+        // The last fetch failed temporarily (P17.8), and the poll's end if one ends it.
+        let mut in_a_row = false;
+        let mut ended = None;
         for h in &headers {
             // Between two mails, never inside one (P17.7): what was settled
             // still moves the checkpoint, the rest waits for the next start.
@@ -596,7 +707,14 @@ impl EmailWatcher {
                 info!("EmailWatcher: stopping; the mails not yet read wait for the next start");
                 break;
             }
-            let settled = self.handle(h, received_floor, undated_too_old, &mut report).await?;
+            let settled = match self.handle(h, received_floor, undated_too_old, &mut report, &mut in_a_row).await? {
+                Step::Settled => true,
+                Step::Held => false,
+                Step::EndPoll(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            };
             if !settled {
                 held = true;
             } else if !held && advance_to.map_or(true, |c| h.modified_at > c) {
@@ -608,6 +726,11 @@ impl EmailWatcher {
                 self.repo.set_mail_checkpoint(&key, t)?;
             }
         }
+        // The mailbox asked to wait or is not answering: the poll fails, so the
+        // loop's backoff applies (and a `RetryAfter` in the chain is honoured).
+        if let Some(e) = ended {
+            return Err(e);
+        }
         if report.fetched > 0 {
             info!(
                 "EmailWatcher: {} new message(s); {} processed, {} retrying, {} failed",
@@ -617,21 +740,23 @@ impl EmailWatcher {
         Ok(report)
     }
 
-    /// Deal with one listed message. `Ok(true)` when it is settled and the
-    /// checkpoint may pass it.
+    /// Deal with one listed message: settled (the checkpoint may pass it),
+    /// held, or the poll ends here (P17.8). `in_a_row`: the fetch before this
+    /// one failed temporarily.
     async fn handle(
         &self,
         h: &MailHeader,
         received_floor: DateTime<Utc>,
         undated_too_old: bool,
         report: &mut PollReport,
-    ) -> Result<bool> {
+        in_a_row: &mut bool,
+    ) -> Result<Step> {
         let key = key_for(&h.internet_message_id, &h.id);
         // E-07, and the heart of read-only ingest: seen before, nothing to
         // do, whatever the mailbox says about read state.
         if self.repo.get_processed_mail(&key)?.is_some() {
             report.already_seen += 1;
-            return Ok(true);
+            return Ok(Step::Settled);
         }
         if h.received_at.map_or(undated_too_old, |r| r < received_floor) {
             info!(
@@ -641,25 +766,54 @@ impl EmailWatcher {
                 h.received_at.map(|r| r.to_rfc3339()).unwrap_or_default()
             );
             report.too_old += 1;
-            return Ok(true);
+            return Ok(Step::Settled);
+        }
+        // Its fetch failed temporarily and the next try is not due (P17.8):
+        // held without a fetch, and no part of "in a row".
+        if self.not_yet_due(Lane::Listing, &h.id) {
+            debug!("EmailWatcher: '{}' waits for its next try", h.subject);
+            return Ok(Step::Held);
         }
         if report.fetched >= FETCH_LIMIT {
-            return Ok(false);
+            return Ok(Step::Held);
         }
 
         report.fetched += 1;
         // A panic while fetching or reading this mail fails this mail only (P17.3).
         let result = match panic_as_error(caught(self.source.fetch_mail(&h.id)).await) {
-            Ok(mail) => panic_as_error(caught(self.process_mail(&mail)).await).map(|handled| (mail, handled)),
+            Ok(mail) => {
+                *in_a_row = false;
+                self.forget_temporary(Lane::Listing, &h.id);
+                panic_as_error(caught(self.process_mail(&mail)).await).map(|handled| (mail, handled))
+            }
             Err(e) if e.chain().any(|c| c.is::<MailGone>()) => {
                 info!("EmailWatcher: '{}' left the inbox before it was read; skipped", h.subject);
+                *in_a_row = false;
                 self.attempts().remove(&h.id);
-                return Ok(true);
+                self.forget_temporary(Lane::Listing, &h.id);
+                return Ok(Step::Settled);
             }
-            Err(e) => Err(e),
+            Err(e) => match self.fetch_failure(Lane::Listing, &h.id, &e) {
+                // The mailbox busy or out of reach (P17.8): no attempt counted.
+                FetchFailure::Temporary { t, fresh } => {
+                    report.retrying += 1;
+                    return Ok(match self.hold_back(&h.subject, e, t, fresh, in_a_row) {
+                        Ok(()) => Step::Held,
+                        Err(end) => Step::EndPoll(end),
+                    });
+                }
+                // Still not answering, past the limit: counted, the poll goes on.
+                // A mail known to fail, so "in a row" is left as it is.
+                FetchFailure::PastLimit => Err(e),
+                // The server answered: a failure of the mail.
+                FetchFailure::Answered => {
+                    *in_a_row = false;
+                    Err(e)
+                }
+            },
         };
         match result {
-            Ok((_, Handled::GaveUpEarlier)) => Ok(true),
+            Ok((_, Handled::GaveUpEarlier)) => Ok(Step::Settled),
             Ok((mail, Handled::Done)) => {
                 self.attempts().remove(&h.id);
                 if let Err(e) = self.source.mark_processed(&mail.id, MailOutcome::Processed).await {
@@ -668,9 +822,9 @@ impl EmailWatcher {
                     warn!("EmailWatcher: could not mark message {} processed: {e:#}", mail.id);
                 }
                 report.processed += 1;
-                Ok(true)
+                Ok(Step::Settled)
             }
-            Err(e) => Ok(self.note_failure(h, &key, &e, report).await),
+            Err(e) => Ok(if self.note_failure(h, &key, &e, report).await { Step::Settled } else { Step::Held }),
         }
     }
 
@@ -714,6 +868,7 @@ impl EmailWatcher {
             return false;
         }
         self.attempts().remove(&h.id);
+        self.forget_temporary(Lane::Listing, &h.id);
         if let Err(e) = self.source.mark_processed(&h.id, MailOutcome::Failed).await {
             warn!("EmailWatcher: could not mark message {} failed: {e:#}", h.id);
         }
@@ -1029,6 +1184,67 @@ enum Reading {
 enum Handled {
     Done,
     GaveUpEarlier,
+}
+
+/// The path a message is fetched on (P17.8): its pacing on one path does not
+/// touch the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    /// The poll's listing ([`EmailWatcher::handle`]).
+    Listing,
+    /// A request to read a mail again ([`EmailWatcher::reprocess_requested`]).
+    Reread,
+}
+
+/// A message whose fetch failed temporarily (P17.8).
+#[derive(Debug, Clone, Copy)]
+struct Paced {
+    /// When it first failed temporarily: the retry limit counts from here.
+    first: DateTime<Utc>,
+    /// Temporary failures so far.
+    tries: u32,
+    /// Not fetched again before this.
+    next_try: DateTime<Utc>,
+}
+
+/// The first wait after a temporary fetch failure; it doubles with each one.
+const PACING_FIRST: Duration = Duration::from_secs(60);
+/// The longest wait between two tries of a message that fails temporarily.
+const PACING_MAX: Duration = Duration::from_secs(600);
+
+/// How long a message waits after its `tries`-th temporary failure `t`:
+/// 60 s doubling to at most 600 s, and never less than the server asked.
+fn pacing_wait(tries: u32, t: Temporary) -> chrono::Duration {
+    let doubled = PACING_FIRST.saturating_mul(1u32 << tries.saturating_sub(1).min(10)).min(PACING_MAX);
+    let asked = match t {
+        Temporary::RetryAfter(d) => d,
+        Temporary::Other => Duration::ZERO,
+    };
+    chrono::Duration::from_std(doubled.max(asked)).unwrap_or(chrono::Duration::seconds(600))
+}
+
+/// What a failed fetch of a message is (P17.8).
+enum FetchFailure {
+    /// The server answered (a 4xx, an unreadable message, a panic): a failure
+    /// of the message, counted.
+    Answered,
+    /// Busy, throttled or out of reach, within the retry limit: not counted.
+    /// `fresh`: the message's first such failure (it was not paced before);
+    /// only a fresh one can end a poll.
+    Temporary { t: Temporary, fresh: bool },
+    /// Still out of reach, past the retry limit: counted.
+    PastLimit,
+}
+
+/// What [`EmailWatcher::handle`] did with one listed message.
+enum Step {
+    /// Done, given up on, gone or too old: the checkpoint may pass it.
+    Settled,
+    /// To be tried again: it holds the checkpoint.
+    Held,
+    /// Held, and the poll ends with this error (P17.8): the mailbox asked to
+    /// wait or is not answering.
+    EndPoll(anyhow::Error),
 }
 
 /// What [`EmailWatcher::ingest`] did with a mail.
