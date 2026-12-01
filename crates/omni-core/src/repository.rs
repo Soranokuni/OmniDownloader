@@ -1476,7 +1476,8 @@ impl Repository {
             // A photo link (P15.5) is closed quietly: nothing went wrong.
             let photo = status == JobStatus::Cancelled && error_code == Some("IS_PHOTO");
             let level = if photo || matches!(status, JobStatus::Completed | JobStatus::AwaitingApproval) { "INFO" } else { "ERROR" };
-            self.record_event(
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(
                 job_id,
                 level,
                 None,
@@ -1484,7 +1485,9 @@ impl Repository {
                     Some(code) => format!("Finished as {} ({code})", status.as_str()),
                     None => format!("Finished as {}", status.as_str()),
                 },
-            )?;
+            ) {
+                warn!("Job #{job_id}: the finish event could not be recorded: {e:#}");
+            }
             if let Some(bus) = &self.events {
                 let done = delivered;
                 bus.job(job_id, status.as_str(), done.then_some("DONE"), done.then_some(100.0));
@@ -1564,7 +1567,8 @@ impl Repository {
             params![not_before, error_code, error_code, error_message, max_attempts, now, job_id, owner],
         )?;
         if changed == 1 {
-            self.record_event(
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(
                 job_id,
                 "WARN",
                 Some(JobStage::Queued),
@@ -1572,7 +1576,9 @@ impl Repository {
                     "{error_code}: retrying in {} s -- {error_message}",
                     backoff.num_seconds()
                 ),
-            )?;
+            ) {
+                warn!("Job #{job_id}: the requeue event could not be recorded: {e:#}");
+            }
         }
         Ok(changed == 1)
     }
@@ -1638,12 +1644,15 @@ impl Repository {
             params![not_before, error_message, now, job_id, owner],
         )?;
         if changed == 1 && before.as_deref() != Some(error_message) {
-            self.record_event(
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(
                 job_id,
                 "WARN",
                 Some(JobStage::Queued),
                 &format!("DELIVERY_FAILED: waiting for the watchfolder; trying again in {} s", backoff.num_seconds()),
-            )?;
+            ) {
+                warn!("Job #{job_id}: the requeue event could not be recorded: {e:#}");
+            }
         }
         Ok(changed == 1)
     }
@@ -1665,7 +1674,10 @@ impl Repository {
             params![error_message, now, job_id, owner],
         )?;
         if changed == 1 {
-            self.record_event(job_id, "WARN", Some(JobStage::Queued), "Requeued to run again from its link")?;
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(job_id, "WARN", Some(JobStage::Queued), "Requeued to run again from its link") {
+                warn!("Job #{job_id}: the requeue event could not be recorded: {e:#}");
+            }
         }
         Ok(changed == 1)
     }
@@ -8855,6 +8867,60 @@ mod tests {
         assert!(events.iter().any(|e| e.message.contains("has a file of 50 bytes there, not the 100")), "{events:?}");
         // Settled once: a second call writes nothing.
         assert_eq!(repo.settle_after_delivery_panic(id, "host:1:0")?, DeliverySettled::NotOurs);
+        Ok(())
+    }
+
+    /// P17.5: a finish or a requeue whose history line cannot be written did
+    /// happen all the same; an `Err` sent a delivered job to review.
+    #[test]
+    fn a_finish_or_requeue_whose_event_cannot_be_written_still_happened() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let finished = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/31", "31_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        let requeued = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/32", "32_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        let waiting = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/33", "33_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        let rerun = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/34", "34_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        for id in [finished, requeued, waiting, rerun] {
+            assert_eq!(repo.lease_job("host:1:0", 3600)?.map(|j| j.id), Some(id));
+        }
+        assert!(repo.park_for_delivery(waiting, "host:1:0", "C:/temp/jobs/33/out.mxf", 100, "ab", 12.0)?);
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER p175_no_events BEFORE INSERT ON job_events BEGIN SELECT RAISE(ABORT, 'no events'); END;",
+        )?;
+        assert!(repo.record_event(finished, "INFO", None, "probe").is_err(), "the trigger does not stop events");
+
+        assert!(repo.finish(finished, "host:1:0", JobStatus::Completed, None, None, None)?);
+        let job = repo.get_job(finished)?.unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!((job.lease_owner, job.lease_expires_at), (None, None));
+
+        assert!(repo.requeue_after(requeued, "host:1:0", Duration::seconds(30), "PIPELINE_FAILED", "database is locked")?);
+        let job = repo.get_job(requeued)?.unwrap();
+        assert_eq!(job.status, JobStatus::Pending);
+        assert_eq!(job.lease_owner, None);
+        assert_eq!(job.error_code.as_deref(), Some("PIPELINE_FAILED"));
+
+        // The video waits for the watchfolder: back in the queue, still waiting.
+        assert!(repo.requeue_waiting_delivery(waiting, "host:1:0", Duration::seconds(30), "Watchfolder not reachable")?);
+        let job = repo.get_job(waiting)?.unwrap();
+        assert_eq!((job.status, job.lease_owner), (JobStatus::Pending, None));
+        assert!(job.delivery_wait);
+        assert_eq!(job.error_code.as_deref(), Some("DELIVERY_FAILED"));
+
+        // The waiting video is gone: back in the queue to run again from its link.
+        assert!(repo.requeue_for_rerun(rerun, "host:1:0", "The parked video is missing")?);
+        let job = repo.get_job(rerun)?.unwrap();
+        assert_eq!((job.status, job.lease_owner), (JobStatus::Pending, None));
+        assert!(!job.delivery_wait);
+        assert_eq!(job.error_message.as_deref(), Some("The parked video is missing"));
         Ok(())
     }
 

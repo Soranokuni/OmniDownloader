@@ -241,7 +241,7 @@ where
 
     match joined {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => bookkeeping_failed(&ctx.repo, job_id, &owner, &e),
+        Ok(Err(e)) => bookkeeping_failed(ctx, job_id, &owner, &e).await,
         Err(join) if join.is_panic() => after_panic(ctx, job_id, &owner, join.into_panic()).await,
         // Cancelled, which only a runtime shutdown does: the row is left RUNNING with
         // its delivery marker for start-up recovery to judge, as a crash would.
@@ -252,18 +252,19 @@ where
 }
 
 /// run_job handles its own failures; reaching here means the bookkeeping
-/// itself failed, so release the lease rather than leaving the job RUNNING
-/// until the reaper notices.
-fn bookkeeping_failed(repo: &Repository, job_id: i64, owner: &str, e: &anyhow::Error) {
+/// itself failed (typically a database that timed out), so the job is
+/// settled by the rules a panic follows ([`settle_after_internal_error`]):
+/// one no longer ours is left as it is, one at DELIVER or later is completed
+/// or sent to review to check Dalet and never requeued, any other is tried
+/// once more after [`PANIC_RETRY_SECS`], then goes to review (P17.5). The
+/// card and the event show the error's readable line ([`readable_cause`]),
+/// as for any failed job. Not counted on the `workers` line, which
+/// stays about panics.
+async fn bookkeeping_failed(ctx: &JobRunCtx, job_id: i64, owner: &str, e: &anyhow::Error) {
     error!("Job #{job_id}: worker bookkeeping failed: {e:?}");
-    let _ = repo.finish(
-        job_id,
-        owner,
-        JobStatus::RequiresReview,
-        Some(ErrorCode::PipelineFailed.as_str()),
-        Some(&e.to_string()),
-        None,
-    );
+    // The card's own line: the root cause, one line, capped. The full chain is in the log above.
+    let line = readable_cause(e);
+    settle_after_internal_error(ctx, job_id, owner, &line, &line, &line).await;
 }
 
 /// The job's body panicked. One that is no longer ours (cancelled, reaped,
@@ -271,11 +272,39 @@ fn bookkeeping_failed(repo: &Repository, job_id: i64, owner: &str, e: &anyhow::E
 /// never requeued: the video may already be on air, so the rule start-up
 /// recovery applies decides (completed, or review to check Dalet). Any other
 /// is tried once more after [`PANIC_RETRY_SECS`], then goes to review. The
-/// job's event is written only after its row was.
+/// job's event is written only after its row was
+/// ([`settle_after_internal_error`]).
 async fn after_panic(ctx: &JobRunCtx, job_id: i64, owner: &str, payload: Box<dyn std::any::Any + Send>) {
     let text = panic_text(payload.as_ref());
     error!("Job #{job_id}: internal error while running the job: {text}");
     ctx.note_panic();
+    settle_after_internal_error(
+        ctx,
+        job_id,
+        owner,
+        &text,
+        "internal error (panic)",
+        &format!("internal error (panic): {text}"),
+    )
+    .await;
+}
+
+/// Settle a run that ended in an internal error, a panic or an `Err`, under
+/// the lease `owner` held: a row gone, or no longer RUNNING under `owner`,
+/// gets nothing; a row at DELIVER or later, or one that cannot be read, is
+/// settled by the delivery marker and the watchfolder (completed, or review
+/// to check Dalet), never requeued; any other is requeued after
+/// [`PANIC_RETRY_SECS`] with `requeue_message` on its first attempt, else
+/// sent to review with `review_message`. One ERROR event ending in `text`
+/// follows, only after the row was written.
+async fn settle_after_internal_error(
+    ctx: &JobRunCtx,
+    job_id: i64,
+    owner: &str,
+    text: &str,
+    requeue_message: &str,
+    review_message: &str,
+) {
     let repo = &ctx.repo;
     // A row that cannot be read is treated as delivering: never a requeue on a guess.
     let (delivering, attempts) = match repo.get_job(job_id) {
@@ -319,9 +348,9 @@ async fn after_panic(ctx: &JobRunCtx, job_id: i64, owner: &str, payload: Box<dyn
     } else {
         let code = ErrorCode::PipelineFailed.as_str();
         let written = if attempts.is_some_and(|a| a <= 1) {
-            repo.requeue_after(job_id, owner, chrono::Duration::seconds(PANIC_RETRY_SECS), code, "internal error (panic)")
+            repo.requeue_after(job_id, owner, chrono::Duration::seconds(PANIC_RETRY_SECS), code, requeue_message)
         } else {
-            repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code), Some(&format!("internal error (panic): {text}")), None)
+            repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code), Some(review_message), None)
         };
         match written {
             Ok(true) => Some(format!("Internal error while running the job: {text}")),
@@ -344,10 +373,18 @@ async fn after_panic(ctx: &JobRunCtx, job_id: i64, owner: &str, payload: Box<dyn
 
 /// A repaired video a trusted recipe delivered without approval (P10.16a): the
 /// pipeline has put it in the watchfolder; the worker holding the lease completes
-/// the job with that file, as it does for any delivery.
+/// the job with that file, as it does for any delivery (the row keeps the
+/// `file_path` the delivery recorded).
 fn finish_delivered(repo: &Repository, job_id: i64, owner: &str) -> Result<bool> {
-    let delivered = repo.get_job(job_id)?.and_then(|j| j.file_path).filter(|p| !p.is_empty());
-    repo.finish(job_id, owner, JobStatus::Completed, None, None, delivered.as_deref())
+    repo.finish(job_id, owner, JobStatus::Completed, None, None, None)
+}
+
+/// An informational line in the job's history. Best effort: a line that
+/// cannot be written is a warning, never the run's failure (P17.5).
+fn note_event(repo: &Repository, job_id: i64, level: &str, stage: Option<JobStage>, message: &str) {
+    if let Err(e) = repo.record_event(job_id, level, stage, message) {
+        warn!("Job #{job_id}: an event could not be recorded: {e:#}");
+    }
 }
 
 /// The waiting job's `error_message` when the engine has no line for it (P11.2a).
@@ -505,7 +542,7 @@ pub(crate) async fn run_waiting_delivery(
             // A full run next time: the requeue ends the wait.
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
                 if still_ours(repo, job_id, owner) {
-                    repo.record_event(job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url))?;
+                    note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url));
                 }
                 repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code.as_str()), Some(&message), None)?;
             }
@@ -565,7 +602,7 @@ pub(crate) async fn run_approved_delivery(
             // A retry keeps the approval: the next lease delivers the same file.
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
                 if still_ours(repo, job_id, owner) {
-                    repo.record_event(job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url))?;
+                    note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url));
                 }
                 repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code.as_str()), Some(&message), None)?;
             }
@@ -674,7 +711,7 @@ async fn run_job_steps(
     let locker = omni_core::locker::classify(&orig_url);
     if let Some(message) = locker_manual_message(&locker, engine.locker()) {
         warn!("Job #{job_id} is a file-locker link; routing to the MCR desk.");
-        repo.record_event(job_id, "WARN", Some(JobStage::Extract), &message)?;
+        note_event(repo, job_id, "WARN", Some(JobStage::Extract), &message);
         repo.finish(job_id, owner, JobStatus::ManualDownload, Some(ErrorCode::ManualDownload.as_str()), Some(&message), None)?;
         return Ok(());
     }
@@ -719,7 +756,7 @@ async fn run_job_steps(
             repair::NextResult::Lost => warn!("Job #{job_id}: no longer ours; nothing more to do"),
             repair::NextResult::Failed => {
                 if !cancel.is_cancelled() && still_ours(repo, job_id, owner) {
-                    repo.record_event(job_id, "ERROR", None, ErrorCode::VideoUnresolved.hint_el())?;
+                    note_event(repo, job_id, "ERROR", None, ErrorCode::VideoUnresolved.hint_el());
                 }
                 repo.finish(
                     job_id,
@@ -784,7 +821,7 @@ async fn run_job_steps(
                 let shown = |u: &str| if omni_core::locker::is_locker(u) { omni_core::urlnorm::site_for_log(u) } else { omni_core::cookies::host_and_path(u) };
                 info!("Job #{job_id}: {} -> {}", shown(&orig_url), shown(&fixed));
                 let fixed_said = if omni_core::locker::is_locker(&fixed) { omni_core::urlnorm::site_for_log(&fixed) } else { fixed.clone() };
-                repo.record_event(job_id, "WARN", Some(JobStage::Extract), &format!("Link corrected, {why}: {fixed_said}"))?;
+                note_event(repo, job_id, "WARN", Some(JobStage::Extract), &format!("Link corrected, {why}: {fixed_said}"));
                 if let Err(e) = repo.set_leased_job_url(job_id, owner, &fixed) {
                     warn!("Job #{job_id}: could not store the corrected link: {e:#}");
                 }
@@ -829,7 +866,7 @@ async fn run_job_steps(
                 _ => "file-locker",
             };
             info!("Job #{job_id}: a {vendor} share of one file; downloading it from the direct address");
-            repo.record_event(job_id, "INFO", Some(JobStage::Extract), &format!("{vendor} share: the file is downloaded directly"))?;
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), &format!("{vendor} share: the file is downloaded directly"));
             locker_direct = true;
             _size_guard = Some(engine.set_max_filesize(job_id, engine.locker_max_file_bytes()));
             // The engine's own lines say the site too (P11.15a3, P11.15a4).
@@ -857,12 +894,12 @@ async fn run_job_steps(
             let got = match omni_core::locker::captured_file(&dir) {
                 Some(file) => {
                     info!("Job #{job_id}: the {vendor} file the browser downloaded before is used again");
-                    repo.record_event(job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the file the browser downloaded before is used again"))?;
+                    note_event(repo, job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the file the browser downloaded before is used again"));
                     Ok(file)
                 }
                 None => {
                     info!("Job #{job_id}: a {vendor} page; the browser tries to download its file");
-                    repo.record_event(job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the browser tries to download the file"))?;
+                    note_event(repo, job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the browser tries to download the file"));
                     // Whatever an interrupted capture left.
                     let _ = std::fs::remove_dir_all(&dir);
                     let limits = omni_core::locker::CaptureLimits { budget: omni_core::locker::CAPTURE_BUDGET, max_bytes: engine.locker_max_file_bytes() };
@@ -876,7 +913,7 @@ async fn run_job_steps(
                         return Ok(());
                     };
                     if let Ok(_) = &got {
-                        repo.record_event(job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the browser downloaded the file"))?;
+                        note_event(repo, job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the browser downloaded the file"));
                     }
                     got
                 }
@@ -892,7 +929,7 @@ async fn run_job_steps(
                     let why = omni_core::locker::addresses_to_sites(&why);
                     let message = format!("File-locker link ({vendor}): the browser could not get the file ({why}); download it and use 'Upload file' on this job.");
                     warn!("Job #{job_id}: {message}");
-                    repo.record_event(job_id, "WARN", Some(JobStage::Download), &message)?;
+                    note_event(repo, job_id, "WARN", Some(JobStage::Download), &message);
                     repo.finish(job_id, owner, JobStatus::ManualDownload, Some(ErrorCode::ManualDownload.as_str()), Some(&message), None)?;
                     return Ok(());
                 }
@@ -944,7 +981,7 @@ async fn run_job_steps(
                     Err(why) => return egress::end_job_internal_address(repo, job_id, owner, &why),
                 };
                 info!("Job #{job_id}: the page's own API names {}", omni_core::cookies::host_and_path(&video));
-                repo.record_event(job_id, "INFO", Some(JobStage::Extract), &format!("Video named by the site's API: {video}"))?;
+                note_event(repo, job_id, "INFO", Some(JobStage::Extract), &format!("Video named by the site's API: {video}"));
                 job.url = video;
                 page_referer = Some(orig_url.clone());
             }
@@ -1000,12 +1037,13 @@ async fn run_job_steps(
     let sniff_first = route == omni_broadcast::downloader::FirstAttempt::SnifferFirst;
     let mut deferred_scan: Option<omni_broadcast::downloader::PageScan> = None;
     let mut process_result = if sniff_first {
-        repo.record_event(
+        note_event(
+            repo,
             job_id,
             "INFO",
             Some(JobStage::Extract),
             "yt-dlp reaches this page only through its generic scan; the browser chooses the video",
-        )?;
+        );
         // The page's one video on another site: its cookie jar joins the job's for the
         // sniffed download too, as in `ytdlp_attempt` (P3.5).
         if let [only] = scan.videos.as_slice() {
@@ -1079,12 +1117,13 @@ async fn run_job_steps(
             warn!("Job #{job_id}: no longer ours; not sniffing");
             return Ok(());
         }
-        repo.record_event(
+        note_event(
+            repo,
             job_id,
             "INFO",
             Some(JobStage::Extract),
             if sniff_first { "Sniffing the page for its video" } else { "Direct download failed; sniffing the page for a stream" },
-        )?;
+        );
 
         if cancel.is_cancelled() {
             return Ok(());
@@ -1099,12 +1138,13 @@ async fn run_job_steps(
         match sniffed.media {
             Ok(_) if early_end == Some(SniffEnd::LandedOnPlatform) => {
                 sniff_end = SniffEnd::LandedOnPlatform;
-                repo.record_event(
+                note_event(
+                    repo,
                     job_id,
                     "INFO",
                     Some(JobStage::Extract),
                     "The browser ended on a video platform's page; leaving the choice to yt-dlp",
-                )?;
+                );
             }
             Ok(bundle) => {
                 // An article's embedded posts are not all videos: the first
@@ -1132,7 +1172,9 @@ async fn run_job_steps(
                 // not sent to fetch the same address as its fallback.
                 let pool = match egress::screen_candidates(pool, egress_allow).await {
                     egress::Screened::Kept { urls, dropped, unreadable } => {
-                        egress::record_dropped_hosts(repo, job_id, &dropped, unreadable)?;
+                        if let Err(e) = egress::record_dropped_hosts(repo, job_id, &dropped, unreadable) {
+                            warn!("Job #{job_id}: the dropped streams could not be recorded: {e:#}");
+                        }
                         urls
                     }
                     egress::Screened::AllInternal { dropped } => return egress::end_job_internal_hosts(repo, job_id, owner, &dropped),
@@ -1208,12 +1250,12 @@ async fn run_job_steps(
                     };
                     for l in &live {
                         info!("Job #{job_id}: {} is live; not taken", omni_core::cookies::host_and_path(l));
-                        repo.record_event(job_id, "INFO", Some(JobStage::Extract), &format!("Live stream skipped: {l}"))?;
+                        note_event(repo, job_id, "INFO", Some(JobStage::Extract), &format!("Live stream skipped: {l}"));
                     }
                     for d in &dead {
                         info!("Job #{job_id}: {} is gone; not taken", omni_core::cookies::host_and_path(d));
                         // A warning on the desk, so a video wrongly read as gone is seen.
-                        repo.record_event(job_id, "WARN", Some(JobStage::Extract), &format!("Video that is gone skipped: {d}"))?;
+                        note_event(repo, job_id, "WARN", Some(JobStage::Extract), &format!("Video that is gone skipped: {d}"));
                     }
                     streams.retain(|u| !live.contains(u) && !dead.contains(u));
                     if cancel.is_cancelled() {
@@ -1236,7 +1278,7 @@ async fn run_job_steps(
                         // that video's own and gets the assessment and the ladder.
                         siblings_hold_the_rest = false;
                         info!("Job #{job_id}: sniffer found {}", omni_core::cookies::host_and_path(&primary));
-                        repo.record_event(job_id, "INFO", Some(JobStage::Extract), &format!("Sniffed stream: {primary}"))?;
+                        note_event(repo, job_id, "INFO", Some(JobStage::Extract), &format!("Sniffed stream: {primary}"));
                         let mut retry_job = job.clone();
                         if !still_ours(repo, job_id, owner) {
                             warn!("Job #{job_id}: no longer ours; not queuing the article's other videos");
@@ -1273,12 +1315,13 @@ async fn run_job_steps(
                         // ladder see it as before. yt-dlp's own pick is not tried.
                         let code = all_dead.unwrap_or(ErrorCode::NoStreamFound);
                         sniff_end = SniffEnd::AllDead;
-                        repo.record_event(
+                        note_event(
+                            repo,
                             job_id,
                             "ERROR",
                             Some(JobStage::Extract),
                             &format!("Every video the browser found is gone ({})", code.as_str()),
-                        )?;
+                        );
                         process_result = Err(anyhow::anyhow!("{}: every video the browser found is gone", code.as_str())
                             .context(code.as_str()));
                     }
@@ -1289,12 +1332,13 @@ async fn run_job_steps(
                     None if queued_emptied => {
                         sniff_end = SniffEnd::SiblingsHoldTheRest;
                         siblings_hold_the_rest = true;
-                        repo.record_event(
+                        note_event(
+                            repo,
                             job_id,
                             "ERROR",
                             Some(JobStage::Extract),
                             "The page's remaining videos are already queued as this job's siblings",
-                        )?;
+                        );
                         process_result = Err(anyhow::anyhow!(
                             "{}: the page's remaining videos are already queued as siblings",
                             ErrorCode::NoStreamFound.as_str()
@@ -1306,12 +1350,13 @@ async fn run_job_steps(
                         // this job. yt-dlp's own pick is asked next (it is refused if it is the same
                         // promo), and a failure after that is assessed and repaired as any other.
                         sniff_end = SniffEnd::SiteWide;
-                        repo.record_event(
+                        note_event(
+                            repo,
                             job_id,
                             "ERROR",
                             Some(JobStage::Extract),
                             "The only videos on this page are ones the site shows on its other articles",
-                        )?;
+                        );
                         process_result = Err(anyhow::anyhow!(
                             "{}: the only videos on the page are ones the site shows on its other articles",
                             ErrorCode::NoStreamFound.as_str()
@@ -1320,12 +1365,13 @@ async fn run_job_steps(
                     }
                     None => {
                         sniff_end = SniffEnd::PostsHaveNoVideo;
-                        repo.record_event(
+                        note_event(
+                            repo,
                             job_id,
                             "ERROR",
                             Some(JobStage::Extract),
                             "The page's embedded posts have no video (photos or text only)",
-                        )?;
+                        );
                         process_result = Err(anyhow::anyhow!(
                             "{}: the page's embedded posts have no video",
                             ErrorCode::NoStreamFound.as_str()
@@ -1337,12 +1383,13 @@ async fn run_job_steps(
             Err(sniff_err) => {
                 warn!("Job #{job_id}: sniffer found nothing: {sniff_err}");
                 sniff_end = SniffEnd::Error;
-                repo.record_event(
+                note_event(
+                    repo,
                     job_id,
                     "ERROR",
                     Some(JobStage::Extract),
                     &format!("Sniffer found no stream: {sniff_err}"),
-                )?;
+                );
                 if let Err(previous) = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered)) {
                     process_result = Err(after_failed_sniff(previous, sniff_err));
                 }
@@ -1363,7 +1410,7 @@ async fn run_job_steps(
     };
     // A link the browser opened as a photo (P15.5) has no video for yt-dlp either.
     if falls_back_to_ytdlp(sniff_first, end) && !is_photo_failure(&process_result) {
-        repo.record_event(job_id, "INFO", Some(JobStage::Extract), "The browser found no video; trying yt-dlp's own pick")?;
+        note_event(repo, job_id, "INFO", Some(JobStage::Extract), "The browser found no video; trying yt-dlp's own pick");
         if !repo.set_stage(job_id, owner, JobStage::Download)? {
             warn!("Job #{job_id}: no longer ours; not trying yt-dlp's own pick");
             return Ok(());
@@ -1397,18 +1444,8 @@ async fn run_job_steps(
             Ok(())
         }
         Ok(omni_broadcast::pipeline::RunOutcome::Delivered) => {
-            let delivered = repo
-                .get_job(job_id)?
-                .and_then(|j| j.file_path)
-                .filter(|p| !p.is_empty());
-            let done = repo.finish(
-                job_id,
-                owner,
-                JobStatus::Completed,
-                None,
-                None,
-                delivered.as_deref(),
-            )?;
+            // The row keeps the `file_path` the delivery recorded.
+            let done = repo.finish(job_id, owner, JobStatus::Completed, None, None, None)?;
             if done && !cancel.is_cancelled() {
                 // An article's sibling job holds a sniffed stream or post,
                 // not a page of the site: it says nothing about the site.
@@ -1551,7 +1588,7 @@ async fn run_job_steps(
                 // Nothing more is written for a job that is no longer ours.
                 if !cancel.is_cancelled() && still_ours(repo, job_id, owner) {
                     let hint_url = if locker_direct { sent_link.as_str() } else { login_site.as_deref().unwrap_or(&job.url) };
-                    repo.record_event(job_id, "ERROR", None, &review_hint(repo, job_id, code, hint_url))?;
+                    note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, hint_url));
                 }
                 // Only the job's owner writes evidence: a job MCR cancelled
                 // or the reaper gave away has no business leaving a file.
@@ -1787,7 +1824,9 @@ async fn ytdlp_attempt(
     // the same address. No guard around it: with nothing to screen it is `Continue` at once.
     let scan_dropped = match egress::screen_page_scan(std::mem::take(&mut scan.videos), &scan.fetch_urls, egress_allow).await {
         egress::PageScanVerdict::Continue { videos, dropped, unreadable } => {
-            egress::record_dropped_hosts(repo, job_id, &dropped, unreadable)?;
+            if let Err(e) = egress::record_dropped_hosts(repo, job_id, &dropped, unreadable) {
+                warn!("Job #{job_id}: the dropped streams could not be recorded: {e:#}");
+            }
             scan.videos = videos;
             !dropped.is_empty() || unreadable > 0
         }
@@ -1851,7 +1890,7 @@ async fn ytdlp_attempt(
         };
         for l in &live {
             info!("Job #{job_id}: {} is live; not taken", omni_core::cookies::host_and_path(l));
-            repo.record_event(job_id, "INFO", Some(JobStage::Extract), &format!("Live stream skipped: {l}"))?;
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), &format!("Live stream skipped: {l}"));
         }
         videos.retain(|u| !live.contains(u));
         match first {
@@ -1861,12 +1900,13 @@ async fn ytdlp_attempt(
             }
             Some(first) => {
                 info!("Job #{job_id}: the page holds {} videos; this job takes the first", videos.len());
-                repo.record_event(
+                note_event(
+                    repo,
                     job_id,
                     "INFO",
                     Some(JobStage::Extract),
                     &format!("The page holds {} videos; this job downloads the first: {}", videos.len(), first),
-                )?;
+                );
                 if !still_ours(repo, job_id, owner) {
                     warn!("Job #{job_id}: no longer ours; not queuing the article's other videos");
                     return Ok(None);
@@ -1898,12 +1938,13 @@ async fn ytdlp_attempt(
     omni_broadcast::article::offer_site_wide(repo, job, &furniture);
     let login_guard = login_site.as_deref().map(|v| engine.set_login_site(job_id, v));
     let result = if only_furniture && !all_live_scan && !held_by_siblings {
-        repo.record_event(
+        note_event(
+            repo,
             job_id,
             "ERROR",
             Some(JobStage::Extract),
             "The only videos on this page are ones the site shows on its other articles",
-        )?;
+        );
         Err(anyhow::anyhow!(
             "{}: the only videos on the page are ones the site shows on its other articles",
             ErrorCode::NoStreamFound.as_str()
@@ -1912,21 +1953,23 @@ async fn ytdlp_attempt(
     } else if all_live_scan {
         Err(every_video_is_live(repo, job_id)?)
     } else if held_by_siblings {
-        repo.record_event(
+        note_event(
+            repo,
             job_id,
             "ERROR",
             Some(JobStage::Extract),
             "The page's remaining videos are already queued as this job's siblings",
-        )?;
+        );
         Err(anyhow::anyhow!("{}: the page's remaining videos are already queued as siblings", ErrorCode::NoStreamFound.as_str())
             .context(ErrorCode::NoStreamFound.as_str()))
     } else if known_unsupported {
-        repo.record_event(
+        note_event(
+            repo,
             job_id,
             "INFO",
             Some(JobStage::Extract),
             "yt-dlp has no extractor for this page; going straight to the browser",
-        )?;
+        );
         Err(anyhow::anyhow!("{}: yt-dlp has no extractor for the page", ErrorCode::UnsupportedUrl.as_str())
             .context(ErrorCode::UnsupportedUrl.as_str()))
     } else {
@@ -2249,7 +2292,7 @@ fn lost_lease<T>(result: &anyhow::Result<T>) -> bool {
 /// is the review hint, when it goes to review; a stream checked again later
 /// gets the requeue's WARN instead.
 fn every_video_is_live(repo: &Repository, job_id: i64) -> Result<anyhow::Error> {
-    repo.record_event(job_id, "INFO", Some(JobStage::Extract), "Every video found on the page is a live stream")?;
+    note_event(repo, job_id, "INFO", Some(JobStage::Extract), "Every video found on the page is a live stream");
     Ok(anyhow::anyhow!("every video on the page is live").context(ErrorCode::LiveStream.as_str()))
 }
 
@@ -2652,16 +2695,16 @@ mod tests {
         assert!(r.internal_error_lines(id).is_empty());
         r.repo().finish(id, "w1", JobStatus::Completed, None, None, None).unwrap();
 
-        // Err: review, exactly as the old bookkeeping path.
+        // Err on the first attempt, before DELIVER: tried once more, as a panic is (P17.5).
         let id = r.queue_and_lease(2, "w1", LEASE_SECS);
         let (leased, _) = r.leased(id, "w1");
         run_leased_job(&r.ctx, leased, |_| async { Err(anyhow::anyhow!("the stage table could not be written")) }).await;
         let job = r.job(id);
-        assert_eq!(job.status, JobStatus::RequiresReview);
+        assert_eq!(job.status, JobStatus::Pending);
         assert_eq!(job.lease_owner, None);
         assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
         assert_eq!(job.error_message.as_deref(), Some("the stage table could not be written"));
-        assert!(r.internal_error_lines(id).is_empty());
+        assert_eq!(r.internal_error_lines(id).len(), 1);
         assert!(r.heartbeats_stopped().await);
         assert!(r.ctx.health.get(omni_core::health::checks::WORKERS).is_none(), "no panic, no amber");
     }
@@ -2879,6 +2922,273 @@ mod tests {
         assert!(job.not_before.is_some_and(|t| t > chrono::Utc::now()));
         assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
         assert_eq!(r.internal_error_lines(id).len(), 1);
+    }
+
+    /// What a run's bookkeeping returns when the database timed out (P17.5).
+    fn db_locked() -> anyhow::Error {
+        anyhow::anyhow!("database is locked")
+    }
+
+    /// A body that reaches DELIVER, records the marker, optionally puts a file of
+    /// that size at the marker's path and records the delivery, and returns `Err`.
+    async fn err_while_delivering(r: &LeasedRun, n: u32, file_there: bool) -> (i64, String) {
+        let id = r.queue_and_lease(n, "w1", LEASE_SECS);
+        let watch = r.db.0.join("watch");
+        std::fs::create_dir_all(&watch).unwrap();
+        let path = watch.join(format!("{n}_ELENI_P118.mxf")).to_string_lossy().into_owned();
+        let (leased, _) = r.leased(id, "w1");
+        let (repo, at) = (r.repo().clone(), path.clone());
+        run_leased_job(&r.ctx, leased, move |_| async move {
+            assert!(repo.set_stage(id, "w1", JobStage::Deliver).unwrap());
+            assert!(repo.mark_delivering(id, "w1", &at, 4096).unwrap());
+            if file_there {
+                std::fs::write(&at, vec![0u8; 4096]).unwrap();
+                assert!(repo.set_delivered_file(id, "w1", &at, 12.0).unwrap());
+            }
+            Err(db_locked())
+        })
+        .await;
+        (id, path)
+    }
+
+    /// P17.5: an `Err` after the rename (the finish timed out) sent a video
+    /// already in the watchfolder to review, and MCR's retry aired it twice (`_1`).
+    #[tokio::test]
+    async fn an_error_after_the_rename_finishes_the_job_and_never_requeues_it() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let (id, path) = err_while_delivering(&r, 1, true).await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::Completed, "a delivered video was not finished: {:?} {:?}", job.status, job.error_code);
+        assert_eq!(job.stage, JobStage::Done);
+        assert_eq!(job.file_path.as_deref(), Some(path.as_str()));
+        assert_eq!(job.error_code, None);
+        assert_eq!(job.attempts, 1);
+        assert_eq!(job.lease_owner, None);
+        assert_eq!(job.not_before, None);
+        let lines = r.internal_error_lines(id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].message.contains("after the video was delivered"), "{}", lines[0].message);
+        assert!(lines[0].message.contains("database is locked"), "{}", lines[0].message);
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "the job was leased again");
+        assert!(std::path::Path::new(&path).exists(), "the delivered file is never touched");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    }
+
+    #[tokio::test]
+    async fn an_error_at_deliver_with_no_file_goes_to_review_never_back_to_the_queue() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let (id, _) = err_while_delivering(&r, 1, false).await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::RequiresReview, "{:?}", job.status);
+        assert_eq!(job.error_code.as_deref(), Some(ErrorCode::DeliveryUnconfirmed.as_str()));
+        assert_eq!(
+            job.error_message.as_deref(),
+            Some("An internal error happened while delivering 1_ELENI_P118.mxf; check Dalet before retrying")
+        );
+        assert_eq!(job.lease_owner, None);
+        assert_eq!(job.not_before, None);
+        assert_eq!(job.attempts, 1);
+        let lines = r.internal_error_lines(id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].message.contains("during delivery"), "{}", lines[0].message);
+        assert!(lines[0].message.contains("database is locked"), "{}", lines[0].message);
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "the job was leased again");
+    }
+
+    #[tokio::test]
+    async fn an_error_at_archive_after_the_recorded_delivery_finishes_the_job() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let watch = r.db.0.join("watch");
+        std::fs::create_dir_all(&watch).unwrap();
+        let path = watch.join("1_ELENI_P118.mxf").to_string_lossy().into_owned();
+        let (leased, _) = r.leased(id, "w1");
+        let (repo, at) = (r.repo().clone(), path.clone());
+        run_leased_job(&r.ctx, leased, move |_| async move {
+            assert!(repo.set_stage(id, "w1", JobStage::Deliver).unwrap());
+            assert!(repo.mark_delivering(id, "w1", &at, 4096).unwrap());
+            std::fs::write(&at, vec![0u8; 4096]).unwrap();
+            assert!(repo.set_delivered_file(id, "w1", &at, 12.0).unwrap());
+            assert!(repo.set_stage(id, "w1", JobStage::Archive).unwrap());
+            // Dalet has already taken the file: the recorded delivery is the proof.
+            std::fs::remove_file(&at).unwrap();
+            Err(db_locked())
+        })
+        .await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::Completed, "{:?} {:?}", job.status, job.error_code);
+        assert_eq!(job.attempts, 1);
+        assert_eq!(job.file_path.as_deref(), Some(path.as_str()));
+        assert_eq!(r.internal_error_lines(id).len(), 1);
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none());
+    }
+
+    /// The card and the event after an `Err` say the job's readable line, as
+    /// every failed job's card does, not the whole chain (P17.5).
+    #[tokio::test]
+    async fn an_error_with_context_shows_the_readable_line() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (leased, _) = r.leased(id, "w1");
+        run_leased_job(&r.ctx, leased, |_| async { Err(anyhow::anyhow!("database is locked").context("Could not finish the job")) }).await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::Pending);
+        assert_eq!(job.error_message.as_deref(), Some("database is locked (Could not finish the job)"));
+        let lines = r.internal_error_lines(id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].message, "Internal error while running the job: database is locked (Could not finish the job)");
+    }
+
+    #[tokio::test]
+    async fn an_error_at_transcode_is_requeued_once_then_goes_to_review() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let body = |repo: Repository, owner: &'static str| {
+            move |_: CancellationToken| async move {
+                assert!(repo.set_stage(id, owner, JobStage::Transcode).unwrap());
+                Err::<(), _>(db_locked())
+            }
+        };
+        let (leased, _) = r.leased(id, "w1");
+        run_leased_job(&r.ctx, leased, body(r.repo().clone(), "w1")).await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::Pending, "{:?} {:?}", job.status, job.error_code);
+        assert!(job.not_before.is_some_and(|t| t > chrono::Utc::now()), "{:?}", job.not_before);
+        assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
+        assert_eq!(job.error_message.as_deref(), Some("database is locked"));
+        assert_eq!(r.internal_error_lines(id).len(), 1);
+
+        r.end_backoff(id);
+        assert_eq!(r.repo().lease_job("w2", LEASE_SECS).unwrap().map(|j| j.id), Some(id));
+        let (leased, _) = r.leased(id, "w2");
+        run_leased_job(&r.ctx, leased, body(r.repo().clone(), "w2")).await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::RequiresReview);
+        assert_eq!(job.attempts, 2);
+        assert_eq!(job.lease_owner, None);
+        assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
+        assert_eq!(job.error_message.as_deref(), Some("database is locked"));
+        assert_eq!(r.internal_error_lines(id).len(), 2);
+        assert!(r.repo().lease_job("w3", LEASE_SECS).unwrap().is_none(), "the job was leased again");
+    }
+
+    #[tokio::test]
+    async fn an_error_after_the_job_was_finished_writes_nothing() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (leased, _) = r.leased(id, "w1");
+        let repo = r.repo().clone();
+        run_leased_job(&r.ctx, leased, move |_| async move {
+            assert!(repo.finish(id, "w1", JobStatus::Completed, None, None, None).unwrap());
+            Err(db_locked())
+        })
+        .await;
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.error_code, None);
+        assert_eq!(job.error_message, None);
+        assert_eq!(job.not_before, None);
+        assert!(r.internal_error_lines(id).is_empty());
+    }
+
+    /// A database stall the worker settled by itself asks nothing of the
+    /// administrator: the `workers` line stays about panics.
+    #[tokio::test]
+    async fn the_workers_line_stays_green_after_an_error() {
+        use omni_core::health::{checks, Health};
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        r.ctx.refresh_health();
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (leased, _) = r.leased(id, "w1");
+        run_leased_job(&r.ctx, leased, |_| async { Err(db_locked()) }).await;
+        assert_eq!(r.job(id).status, JobStatus::Pending);
+        let line = r.ctx.health.get(checks::WORKERS).expect("a workers line");
+        assert_eq!((line.state, line.detail.as_deref()), (Health::Ok, Some("running")));
+    }
+
+    /// The finish of a delivered job keeps the file the delivery recorded.
+    #[tokio::test]
+    async fn finish_delivered_keeps_the_recorded_file() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let path = r.db.0.join("watch").join("1_ELENI_P118.mxf").to_string_lossy().into_owned();
+        assert!(r.repo().set_delivered_file(id, "w1", &path, 12.0).unwrap());
+        assert!(finish_delivered(r.repo(), id, "w1").unwrap());
+        let job = r.job(id);
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.file_path.as_deref(), Some(path.as_str()));
+    }
+
+    /// Every `{callee}(` call in `code` (comment lines dropped) that is
+    /// followed by `?` after its closing parenthesis, whitespace collapsed.
+    /// Strings are skipped, so a parenthesis inside one does not count.
+    /// Limits: only a `?` directly after the closing parenthesis is flagged (a
+    /// `.context(..)?` chain after it is not seen); it reads `src/worker.rs` and `src/egress.rs` only.
+    fn calls_ending_in_question_mark(code: &str, callee: &str) -> Vec<String> {
+        let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let needle = format!("{callee}(");
+        let mut found = Vec::new();
+        for (i, _) in code.match_indices(needle.as_str()) {
+            if code[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let (mut depth, mut in_str, mut esc, mut close) = (0_i32, false, false, None);
+            for (j, c) in code[i + needle.len()..].char_indices() {
+                if in_str {
+                    match (esc, c) {
+                        (true, _) => esc = false,
+                        (false, '\\') => esc = true,
+                        (false, '"') => in_str = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => in_str = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' if depth == 0 => {
+                        close = Some(i + needle.len() + j + 1);
+                        break;
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            let close = close.unwrap_or_else(|| panic!("an unclosed {callee}( call"));
+            if code[close..].trim_start().starts_with('?') {
+                found.push(code[i..close + 1].split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+        found
+    }
+
+    /// P17.5: an informational event the database could not take failed the
+    /// run; and an `Err` must be settled by the rules a panic follows.
+    #[test]
+    fn no_event_can_fail_a_run_and_an_error_is_settled_as_a_panic_is() {
+        let src = include_str!("worker.rs");
+        let end = src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module");
+        let src = &src[..end];
+        // The scan itself: one line and several lines, a `?` after the call, a string with a parenthesis.
+        assert_eq!(calls_ending_in_question_mark("a.record_event(1, \"x)\")?;\nb.record_event(\n  2,\n  f(3),\n)\n  ?;\nc.record_event(4);", "record_event").len(), 2);
+        let failing = calls_ending_in_question_mark(src, "record_event");
+        assert!(failing.is_empty(), "an event that fails the run: {failing:?}");
+        let failing = calls_ending_in_question_mark(src, "record_dropped_hosts");
+        assert!(failing.is_empty(), "dropped streams' events that fail the run: {failing:?}");
+        // `egress.rs` too, except `record_dropped_hosts`: its `?` is deliberate, it returns the
+        // error to its two callers here, which make it a warning.
+        let egress = include_str!("egress.rs");
+        let end = egress.find("#[cfg(test)]\nmod tests {").or_else(|| egress.find("#[cfg(test)]\r\nmod tests {")).expect("egress test module");
+        let egress = &egress[..end];
+        let start = egress.find("pub fn record_dropped_hosts(").expect("record_dropped_hosts");
+        let len = egress[start..].find("\n}\n").or_else(|| egress[start..].find("\n}\r\n")).expect("its end");
+        let outside = format!("{}{}", &egress[..start], &egress[start + len..]);
+        assert!(outside.contains("fn end_job_non_public("), "the scan cut away more than record_dropped_hosts");
+        let failing = calls_ending_in_question_mark(&outside, "record_event");
+        assert!(failing.is_empty(), "an event in egress.rs that fails the run: {failing:?}");
+        let start = src.find("pub(crate) async fn run_leased_job").expect("run_leased_job");
+        let body = &src[start..start + src[start..].find("\n}\n").or_else(|| src[start..].find("\n}\r\n")).expect("its end")];
+        assert!(body.contains("Ok(Err(e)) => bookkeeping_failed(ctx, job_id, &owner, &e).await,"), "{body}");
     }
 
     /// A daemon stop drops the run: its job body must stop with it, not run on

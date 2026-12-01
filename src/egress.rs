@@ -177,7 +177,10 @@ pub fn refusal_message(why: &EgressRefusal) -> String {
 /// made, the code NON_PUBLIC_ADDRESS, the same text as the job's event. The lease holder ends it.
 fn end_job_non_public(repo: &Repository, job_id: i64, owner: &str, message: &str) -> Result<()> {
     if crate::worker::still_ours(repo, job_id, owner) {
-        repo.record_event(job_id, "ERROR", Some(JobStage::Extract), message)?;
+        // Best effort: a line that cannot be written never stops the finish (P17.5).
+        if let Err(e) = repo.record_event(job_id, "ERROR", Some(JobStage::Extract), message) {
+            warn!("Job #{job_id}: an event could not be recorded: {e:#}");
+        }
     }
     repo.finish(job_id, owner, JobStatus::RequiresReview, Some(ErrorCode::NonPublicAddress.as_str()), Some(message), None)?;
     Ok(())
