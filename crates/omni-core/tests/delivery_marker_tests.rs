@@ -300,13 +300,27 @@ fn a_normal_finish_of_a_held_delivery_clears_the_marker() {
 }
 
 #[test]
-fn the_reaper_never_finishes_a_job_by_marker_and_a_new_lease_clears_it() {
+fn the_reaper_finishes_a_job_by_marker_and_a_new_lease_clears_a_stale_one() {
     let fx = Fixture::new();
     let id = fx.queue(12);
-    // A lease that has already run out, with the marker and a matching file.
+    // A lease that has already run out, with the marker and a matching file:
+    // delivered, so finished, never requeued into a second copy (P17.6).
     assert_eq!(fx.repo.lease_job(OWNER, -5).unwrap().expect("leased").id, id);
     let file = fx.delivered_file("12_ANNA_TEST.mxf", 64);
     assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&file), 64).unwrap());
+
+    assert_eq!(fx.repo.reap_expired_leases().unwrap(), (0, 0));
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Completed, "a delivered video was requeued by the reaper");
+    assert_eq!(job.file_path.as_deref(), Some(path_str(&file).as_str()));
+    assert_eq!(fx.files_in_watchfolder(), 1);
+
+    // The marker's file is not there and the folder answers: requeued as before,
+    // and the next lease clears the stale marker.
+    let id = fx.queue(14);
+    assert_eq!(fx.repo.lease_job(OWNER, -5).unwrap().expect("leased").id, id);
+    let gone = fx.watchfolder().join("14_ANNA_TEST.mxf");
+    assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&gone), 64).unwrap());
 
     assert_eq!(fx.repo.reap_expired_leases().unwrap(), (1, 0));
     assert_eq!(fx.repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);

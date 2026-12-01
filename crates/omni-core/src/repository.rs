@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::auth::{hash_password, verify_password};
 use crate::migrations;
@@ -637,10 +637,46 @@ pub enum MarkerCheck {
 /// What ended the run [`Repository::recover_if_delivered`] finishes; words its events.
 #[derive(Debug, Clone, Copy)]
 enum RecoveryCause {
-    /// The daemon restarted (or the reaper found the lease expired).
+    /// The daemon restarted (start-up recovery).
     Restart,
     /// The run holding the lease hit an internal error (a panic, P11.8).
     InternalError,
+    /// The lease reaper found the lease expired (P17.6).
+    LeaseExpired,
+}
+
+/// What start-up recovery did (P17.6): each row is recovered on its own, so one
+/// row that cannot be written leaves the others recovered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// This host's RUNNING rows found.
+    pub found: usize,
+    /// Rows put back in the queue (from scratch, or to wait for the watchfolder).
+    pub requeued: usize,
+    /// Rows finished as delivered.
+    pub finished: usize,
+    /// Rows that changed while the watchfolder was asked (cancelled by MCR, or
+    /// another marker written): nothing written, nothing to try again.
+    pub skipped: usize,
+    /// Rows that could not be recovered: job id and the reason; they stay RUNNING.
+    pub failed: Vec<(i64, String)>,
+}
+
+/// What start-up recovery did with one row.
+enum Recovered {
+    Requeued,
+    Finished,
+    /// The row changed while the watchfolder was asked: nothing written.
+    Skipped,
+}
+
+/// What the reaper did with one expired row.
+enum Reaped {
+    Requeued,
+    Review,
+    Finished,
+    /// The row changed while the watchfolder was asked: nothing written this tick.
+    Skipped,
 }
 
 /// What [`Repository::settle_after_delivery_panic`] did with the job.
@@ -654,8 +690,8 @@ pub enum DeliverySettled {
     NotOurs,
 }
 
-/// How long start-up recovery waits for the watchfolder to say what is at a job's
-/// `delivering_to` path.
+/// How long start-up recovery (and the lease reaper) waits for the watchfolder to
+/// say what is at a job's `delivering_to` path.
 const MARKER_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Run `f` on a thread and wait up to `timeout`; `None` when it has not finished
@@ -691,6 +727,15 @@ fn inspect_marker_file(path: String, expected: u64) -> MarkerCheck {
                 MarkerCheck::Unknown { path, reason: e.to_string() }
             }
         }
+    }
+}
+
+/// A marker from its columns (`delivering_to`, `delivering_bytes`,
+/// `delivering_recorded`): path, size, and whether that path's delivery was recorded.
+fn marker_from_columns(path: Option<String>, bytes: Option<i64>, recorded: Option<i64>) -> Option<(String, i64, bool)> {
+    match (path, bytes) {
+        (Some(p), Some(b)) if !p.is_empty() => Some((p, b, recorded == Some(1))),
+        _ => None,
     }
 }
 
@@ -2749,68 +2794,173 @@ impl Repository {
     /// the rest go to REQUIRES_REVIEW so a human sees them rather than the
     /// daemon retrying the same failure forever.
     ///
+    /// A row whose delivery marker the watchfolder cannot answer about is not
+    /// requeued from scratch but waits for the watchfolder, whatever its attempts,
+    /// and one whose marker proves the delivery is finished (P17.6): the rule
+    /// start-up recovery applies. Blocking: the watchfolder is asked for up to
+    /// 15 s per marker, outside any transaction. Each row is handled on its own:
+    /// one that cannot be written is logged and left for the next tick.
+    ///
     /// Returns `(requeued, sent_to_review)`.
     pub fn reap_expired_leases(&self) -> Result<(usize, usize)> {
+        self.reap_expired_leases_with(MARKER_CHECK_TIMEOUT, inspect_marker_file)
+    }
+
+    /// [`Self::reap_expired_leases`] with the marker look and its time limit passed in.
+    fn reap_expired_leases_with(
+        &self,
+        timeout: std::time::Duration,
+        inspect: fn(String, u64) -> MarkerCheck,
+    ) -> Result<(usize, usize)> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = timestamps::now_string();
 
-        let expired: Vec<(i64, i32, i32)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, attempts, max_attempts FROM queue
+        // Read without a write transaction: the share is asked per row before any is opened.
+        type MarkerColumns = (Option<String>, Option<i64>, Option<i64>);
+        let expired: Vec<(i64, MarkerColumns)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, delivering_to, delivering_bytes, delivering_recorded FROM queue
                  WHERE status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
             )?;
-            let rows = stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = stmt.query_map(params![now], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let (mut requeued, mut review) = (0usize, 0usize);
-        // Counted once the transaction has committed.
-        let mut finished: Vec<JobStatus> = Vec::new();
-        for (id, attempts, max_attempts) in expired {
-            // Already in the watchfolder: finishing it is the only safe
-            // recovery, a requeue would put a second copy on air.
-            if Self::recover_if_delivered(&tx, id, &now, None, RecoveryCause::Restart, false)? {
-                finished.push(JobStatus::Completed);
-                continue;
-            }
-            if attempts < max_attempts {
-                tx.execute(
-                    "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                     lease_expires_at=NULL, progress=0.0, updated_at=? WHERE id=?",
-                    params![now, id],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![
-                        id,
-                        now,
-                        format!("Lease expired; requeued (attempt {attempts}/{max_attempts})")
-                    ],
-                )?;
-                requeued += 1;
-            } else {
-                tx.execute(
-                    "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
-                     error_code='LEASE_EXPIRED', first_error_code = COALESCE(first_error_code, 'LEASE_EXPIRED'),
-                     error_message=?, updated_at=? WHERE id=?",
-                    params![
-                        format!("Lease expired after {attempts} attempts without completing"),
-                        now,
-                        id
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'ERROR', ?)",
-                    params![id, now, "Lease expired; attempts exhausted, sent to review"],
-                )?;
-                review += 1;
-                finished.push(JobStatus::RequiresReview);
+        for (id, (to, bytes, recorded)) in expired {
+            let marker = marker_from_columns(to, bytes, recorded);
+            match Self::reap_one_expired(&mut conn, id, marker, &now, timeout, inspect) {
+                Ok(Reaped::Requeued) => requeued += 1,
+                Ok(Reaped::Review) => review += 1,
+                Ok(Reaped::Finished | Reaped::Skipped) => {}
+                Err(e) => error!("Lease reaper: job #{id} could not be handled: {e:#}"),
             }
         }
-        tx.commit()?;
-        finished.into_iter().for_each(count_finished);
         Ok((requeued, review))
+    }
+
+    /// One expired row of the reaper: the marker is looked at first, outside any
+    /// transaction; then, in one IMMEDIATE transaction, the row is checked to be
+    /// still expired with that marker before anything is written.
+    fn reap_one_expired(
+        conn: &mut rusqlite::Connection,
+        id: i64,
+        marker: Option<(String, i64, bool)>,
+        now: &str,
+        timeout: std::time::Duration,
+        inspect: fn(String, u64) -> MarkerCheck,
+    ) -> Result<Reaped> {
+        // The watchfolder is asked before the transaction opens: a UNC path can block.
+        let check = Self::look_at_marker(marker.clone(), timeout, inspect);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // While the share was asked, the run may have renewed its lease, finished, been
+        // cancelled or written another marker: then the look is stale and nothing is written.
+        let row: Option<(i32, i32, bool, Option<String>, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempts, max_attempts, delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded
+                 FROM queue
+                 WHERE id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                params![id, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((attempts, max_attempts, waiting, to, bytes, recorded)) = row else {
+            return Ok(Reaped::Skipped);
+        };
+        if marker_from_columns(to, bytes, recorded) != marker {
+            return Ok(Reaped::Skipped);
+        }
+        // Already in the watchfolder: finishing it is the only safe
+        // recovery, a requeue would put a second copy on air.
+        let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
+        if Self::recover_if_delivered(&tx, id, now, check.as_ref(), RecoveryCause::LeaseExpired, unknown)? {
+            tx.commit()?;
+            count_finished(JobStatus::Completed);
+            return Ok(Reaped::Finished);
+        }
+        if !waiting {
+            if let Some(MarkerCheck::Unknown { path, reason }) = &check {
+                // The rename may have happened and the share cannot say: the row waits for
+                // the watchfolder (P11.2b), never requeued from scratch nor sent to review.
+                Self::wait_for_the_watchfolder(&tx, id, now, path, reason, "The lease expired", "the lease expired")?;
+                tx.commit()?;
+                return Ok(Reaped::Requeued);
+            }
+        }
+        if attempts < max_attempts {
+            tx.execute(
+                "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
+                 lease_expires_at=NULL, progress=0.0, updated_at=? WHERE id=?",
+                params![now, id],
+            )?;
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+                params![
+                    id,
+                    now,
+                    format!("Lease expired; requeued (attempt {attempts}/{max_attempts})")
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Reaped::Requeued)
+        } else {
+            tx.execute(
+                "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
+                 error_code='LEASE_EXPIRED', first_error_code = COALESCE(first_error_code, 'LEASE_EXPIRED'),
+                 error_message=?, updated_at=? WHERE id=?",
+                params![
+                    format!("Lease expired after {attempts} attempts without completing"),
+                    now,
+                    id
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'ERROR', ?)",
+                params![id, now, "Lease expired; attempts exhausted, sent to review"],
+            )?;
+            tx.commit()?;
+            count_finished(JobStatus::RequiresReview);
+            Ok(Reaped::Review)
+        }
+    }
+
+    /// A RUNNING row whose marker the share cannot answer about (P11.2b) waits for
+    /// the watchfolder: the rename may have happened, so a requeue could put a second
+    /// copy on air. Marker kept; the delivery after the wait asks the marker first.
+    /// The run's workspace is not trusted, so nothing is `ready_*`: a job that must
+    /// still deliver runs again from its link. Not leased again for 30 s; the attempt
+    /// the lost lease spent is not given back. `opening` starts the event's sentence
+    /// ("The daemon restarted"), `before` ends the log line ("the restart").
+    fn wait_for_the_watchfolder(
+        tx: &rusqlite::Connection,
+        id: i64,
+        now: &str,
+        path: &str,
+        reason: &str,
+        opening: &str,
+        before: &str,
+    ) -> Result<()> {
+        let name = marker_file_name(path);
+        let line = format!("{opening} while delivering {name}; waiting for the watchfolder to answer");
+        warn!("Job #{id}: cannot tell whether {name} was delivered before {before}: {reason}");
+        tx.execute(
+            "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL, lease_expires_at=NULL,
+             not_before=?, progress=0.0, speed='0 Mbps', eta='--:--', delivery_wait=1,
+             ready_path=NULL, ready_bytes=NULL, ready_sha256=NULL, ready_at=NULL,
+             error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
+             error_message=?, updated_at=?
+             WHERE id=?",
+            params![timestamps::format(Utc::now() + Duration::seconds(30)), line, now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+            params![id, now, line],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'DELIVERY', ?, ?)",
+            params![format!("Job {id}: {line}"), now],
+        )?;
+        Ok(())
     }
 
     /// Requeue jobs this host was running when it died (plan P1.1, defect D-02).
@@ -2822,127 +2972,159 @@ impl Repository {
     ///
     /// Only this host's jobs are touched, so two daemons sharing a database
     /// never steal each other's work.
+    ///
+    /// The count of rows put back in the queue; `Err` when any row could not be
+    /// recovered ([`Self::recover_on_startup_report`] says which).
     pub fn recover_on_startup(&self, hostname: &str) -> Result<usize> {
+        let report = self.recover_on_startup_report(hostname)?;
+        match report.failed.first() {
+            None => Ok(report.requeued),
+            Some((id, reason)) => Err(anyhow::anyhow!(
+                "{} job(s) could not be recovered after the restart; the first, #{id}: {reason}",
+                report.failed.len()
+            )),
+        }
+    }
+
+    /// [`Self::recover_on_startup`], row by row (P17.6): a row that cannot be
+    /// recovered is rolled back, named in [`Recovery::failed`] and stays RUNNING,
+    /// and the rows after it are still recovered. `Err` only when the rows
+    /// cannot be listed at all.
+    pub fn recover_on_startup_report(&self, hostname: &str) -> Result<Recovery> {
         self.recover_on_startup_with(hostname, MARKER_CHECK_TIMEOUT, inspect_marker_file)
     }
 
-    /// [`Self::recover_on_startup`] with the marker look and its time limit passed in.
+    /// [`Self::recover_on_startup_report`] with the marker look and its time limit passed in.
     fn recover_on_startup_with(
         &self,
         hostname: &str,
         timeout: std::time::Duration,
         inspect: fn(String, u64) -> MarkerCheck,
-    ) -> Result<usize> {
+    ) -> Result<Recovery> {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let prefix = format!("{hostname}:%");
 
-        let ids: Vec<(i64, bool)> = {
-            let mut stmt =
-                conn.prepare("SELECT id, delivery_wait FROM queue WHERE status = 'RUNNING' AND lease_owner LIKE ?")?;
-            let rows = stmt.query_map(params![prefix], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare("SELECT id FROM queue WHERE status = 'RUNNING' AND lease_owner LIKE ?")?;
+            let rows = stmt.query_map(params![prefix], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
-        let mut requeued = 0usize;
-        for (id, waiting) in &ids {
-            // The watchfolder is asked before the transaction opens: a UNC path can block.
-            let check = Self::check_delivery_marker_with(&conn, *id, timeout, inspect)?;
-            // Each job's change and its event land together or not at all.
-            let tx = conn.transaction()?;
-            // A marker the share cannot answer about makes the row wait below (P11.2b): it is
-            // recovered as a waiting row, so a trusted recipe's marker survives until the wait ends.
-            let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
-            if Self::recover_if_delivered(&tx, *id, &now, check.as_ref(), RecoveryCause::Restart, *waiting || unknown)? {
-                tx.commit()?;
-                count_finished(JobStatus::Completed);
-                continue;
+        let mut report = Recovery { found: ids.len(), ..Recovery::default() };
+        for &id in &ids {
+            // A row that fails is rolled back (its transaction is dropped) and stays RUNNING.
+            match Self::recover_one_on_startup(&mut conn, id, &prefix, &now, timeout, inspect) {
+                Ok(Recovered::Finished) => report.finished += 1,
+                Ok(Recovered::Requeued) => report.requeued += 1,
+                Ok(Recovered::Skipped) => report.skipped += 1,
+                Err(e) => {
+                    let reason = format!("{e:#}");
+                    warn!("Job #{id}: could not be recovered after the restart: {reason}");
+                    report.failed.push((id, reason));
+                }
             }
-            if *waiting {
-                // Its finished video waits for the watchfolder (P11.2a): the daemon stopped
-                // between parking it and the requeue, or while delivering it after the wait.
-                // It waits again, marker and file kept; the delivery after the wait asks the
-                // marker first, so neither an unreadable share nor a rename that landed sends
-                // it to review or delivers it twice. The attempt was given back when it parked.
-                requeued += 1;
-                tx.execute(
-                    "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                     lease_expires_at=NULL, not_before=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
-                     error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
-                     updated_at=?
-                     WHERE id=?",
-                    params![now, id],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![id, now, "Recovered after daemon restart; the finished video still waits for the watchfolder"],
-                )?;
-                tx.commit()?;
-                continue;
+        }
+        if !ids.is_empty() {
+            let line = format!("Recovered {} orphaned job(s) after restart ({} requeued)", ids.len(), report.requeued);
+            if let Err(e) = self.log_audit("WARN", "QUEUE", &line) {
+                warn!("Could not write the recovery audit line ({line}): {e:#}");
             }
-            if let Some(MarkerCheck::Unknown { path, reason }) = &check {
-                // The rename may have happened and the share cannot say (it did not answer, or
-                // not in time): a requeue could put a second copy on air. The job waits for the
-                // watchfolder instead, marker kept, and the delivery after the wait asks the
-                // marker first (P11.2b). The crashed run's workspace is not trusted, so nothing
-                // is `ready_*`: a job that must still deliver runs again from its link. Not
-                // leased again for 30 s; the attempt the crashed lease spent is not given back.
-                let name = marker_file_name(path);
-                let line = format!("The daemon restarted while delivering {name}; waiting for the watchfolder to answer");
-                warn!("Job #{id}: cannot tell whether {name} was delivered before the restart: {reason}");
-                requeued += 1;
-                tx.execute(
-                    "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL, lease_expires_at=NULL,
-                     not_before=?, progress=0.0, speed='0 Mbps', eta='--:--', delivery_wait=1,
-                     ready_path=NULL, ready_bytes=NULL, ready_sha256=NULL, ready_at=NULL,
-                     error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
-                     error_message=?, updated_at=?
-                     WHERE id=?",
-                    params![timestamps::format(Utc::now() + Duration::seconds(30)), line, now, id],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![id, now, line],
-                )?;
-                tx.execute(
-                    "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'DELIVERY', ?, ?)",
-                    params![format!("Job {id}: {line}"), now],
-                )?;
-                tx.commit()?;
-                continue;
-            }
-            requeued += 1;
+        }
+        Ok(report)
+    }
+
+    /// One of this host's RUNNING rows at start-up (`prefix` is the host's
+    /// `lease_owner` pattern): finished as delivered, put back in the queue, or
+    /// skipped when it changed while the watchfolder was asked.
+    fn recover_one_on_startup(
+        conn: &mut rusqlite::Connection,
+        id: i64,
+        prefix: &str,
+        now: &str,
+        timeout: std::time::Duration,
+        inspect: fn(String, u64) -> MarkerCheck,
+    ) -> Result<Recovered> {
+        // The watchfolder is asked before the transaction opens: a UNC path can block.
+        let marker = Self::read_delivery_marker(conn, id)?;
+        let check = Self::look_at_marker(marker.clone(), timeout, inspect);
+        // Each job's change and its event land together or not at all.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The panels are up during recovery: MCR may have cancelled the job, or the marker
+        // changed, while the share was asked. Then the look is stale and nothing is written.
+        let row: Option<(bool, Option<String>, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded FROM queue
+                 WHERE id = ? AND status = 'RUNNING' AND lease_owner LIKE ?",
+                params![id, prefix],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((waiting, to, bytes, recorded)) = row else {
+            return Ok(Recovered::Skipped);
+        };
+        if marker_from_columns(to, bytes, recorded) != marker {
+            return Ok(Recovered::Skipped);
+        }
+        // A marker the share cannot answer about makes the row wait below (P11.2b): it is
+        // recovered as a waiting row, so a trusted recipe's marker survives until the wait ends.
+        let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
+        if Self::recover_if_delivered(&tx, id, now, check.as_ref(), RecoveryCause::Restart, waiting || unknown)? {
+            tx.commit()?;
+            count_finished(JobStatus::Completed);
+            return Ok(Recovered::Finished);
+        }
+        if waiting {
+            // Its finished video waits for the watchfolder (P11.2a): the daemon stopped
+            // between parking it and the requeue, or while delivering it after the wait.
+            // It waits again, marker and file kept; the delivery after the wait asks the
+            // marker first, so neither an unreadable share nor a rename that landed sends
+            // it to review or delivers it twice. The attempt was given back when it parked.
             tx.execute(
                 "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                 lease_expires_at=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
-                 delivering_to=NULL, delivering_bytes=NULL, updated_at=?
+                 lease_expires_at=NULL, not_before=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
+                 error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
+                 updated_at=?
                  WHERE id=?",
                 params![now, id],
             )?;
             tx.execute(
                 "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                params![id, now, "Recovered after daemon restart; requeued"],
+                params![id, now, "Recovered after daemon restart; the finished video still waits for the watchfolder"],
             )?;
-            if let Some(MarkerCheck::WrongSize { path, found, expected }) = &check {
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![
-                        id,
-                        now,
-                        format!("{} is in the watchfolder with {found} bytes, not the {expected} this job was delivering; it is not treated as this job's video, so the job was requeued. Check Dalet for a duplicate", marker_file_name(path))
-                    ],
-                )?;
-            }
             tx.commit()?;
+            return Ok(Recovered::Requeued);
         }
-        if !ids.is_empty() {
-            self.log_audit(
-                "WARN",
-                "QUEUE",
-                &format!("Recovered {} orphaned job(s) after restart ({requeued} requeued)", ids.len()),
+        if let Some(MarkerCheck::Unknown { path, reason }) = &check {
+            // The rename may have happened and the share cannot say (it did not answer, or
+            // not in time): the job waits for the watchfolder instead of a requeue.
+            Self::wait_for_the_watchfolder(&tx, id, now, path, reason, "The daemon restarted", "the restart")?;
+            tx.commit()?;
+            return Ok(Recovered::Requeued);
+        }
+        tx.execute(
+            "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
+             lease_expires_at=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
+             delivering_to=NULL, delivering_bytes=NULL, updated_at=?
+             WHERE id=?",
+            params![now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+            params![id, now, "Recovered after daemon restart; requeued"],
+        )?;
+        if let Some(MarkerCheck::WrongSize { path, found, expected }) = &check {
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+                params![
+                    id,
+                    now,
+                    format!("{} is in the watchfolder with {found} bytes, not the {expected} this job was delivering; it is not treated as this job's video, so the job was requeued. Check Dalet for a duplicate", marker_file_name(path))
+                ],
             )?;
         }
-        Ok(requeued)
+        tx.commit()?;
+        Ok(Recovered::Requeued)
     }
 
     /// A RUNNING job whose video is provably in the watchfolder is finished as
@@ -2957,18 +3139,20 @@ impl Repository {
     /// as it is: the moment of delivery is not known. The update and its event
     /// are one transaction when `conn` is one.
     ///
-    /// The other proof is the `delivering_to` marker (P1.22): at start-up
-    /// (`check` is `Some`) a marker whose file is at that path with that size
-    /// means the rename happened, at any stage and for a held delivery too, so
-    /// the job is finished with that file recorded (and its held row delivered).
-    /// The reaper passes `None`: a live daemon's expired lease is not a crash.
+    /// The other proof is the `delivering_to` marker (P1.22): when the caller
+    /// looked at it (`check` is `Some`: start-up recovery, the lease reaper
+    /// (P17.6), a run's internal error) a marker whose file is at that path with
+    /// that size means the rename happened, at any stage and for a held delivery
+    /// too, so the job is finished with that file recorded (and its held row
+    /// delivered). A marker is written only by the run that holds the lease (a new
+    /// lease clears it unless the job waits), so it is this run's.
     ///
-    /// `cause` only words the events of the marker case: a restart, or a run's
-    /// internal error at a delivering stage (P11.8).
+    /// `cause` only words the events of the marker case: a restart, a run's
+    /// internal error at a delivering stage (P11.8), or an expired lease.
     ///
     /// `will_wait`: the caller makes the row wait for the watchfolder when it is
-    /// not finished here (start-up recovery of a marker the share cannot answer
-    /// about, P11.2b). Such a row is treated as one that already waits: its
+    /// not finished here (start-up recovery or the reaper, of a marker the share
+    /// cannot answer about, P11.2b). Such a row is treated as one that already waits: its
     /// automatic-delivery marker stays and no "check Dalet" warning is written,
     /// since nothing has been judged yet.
     fn recover_if_delivered(
@@ -3018,6 +3202,7 @@ impl Repository {
                 let (after, what) = match cause {
                     RecoveryCause::Restart => ("a restart", "restart"),
                     RecoveryCause::InternalError => ("an internal error", "internal error"),
+                    RecoveryCause::LeaseExpired => ("an expired lease", "lease expired"),
                 };
                 let (event, audit) = if recorded {
                     (
@@ -3239,7 +3424,7 @@ impl Repository {
     }
 
     /// What the watchfolder says about a job's `delivering_to` marker. Does file
-    /// I/O (a UNC path may block), so start-up only, never inside a transaction.
+    /// I/O (a UNC path may block), so never inside a transaction.
     fn check_delivery_marker_with(
         conn: &rusqlite::Connection,
         id: i64,
@@ -3259,10 +3444,7 @@ impl Repository {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        Ok(match marker {
-            Some((Some(p), Some(b), rec)) if !p.is_empty() => Some((p, b, rec == Some(1))),
-            _ => None,
-        })
+        Ok(marker.and_then(|(p, b, rec)| marker_from_columns(p, b, rec)))
     }
 
     /// What the watchfolder says about `marker` (file I/O, no database).
@@ -8830,6 +9012,311 @@ mod tests {
         assert!(nb >= before + chrono::Duration::seconds(29), "{nb} vs {before}");
         assert_eq!(repo.delivery_marker(id)?, Some(("X:/share/9_ANNA_TEST.mxf".to_string(), 100, false)));
         assert!(repo.parked_job_ids()?.contains(&id));
+        Ok(())
+    }
+
+    // ------------------------------------------------ P17.6: row by row, and the reaper asks the marker
+
+    const P176_OWNER: &str = "host:1:0";
+    const P176_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A job `n` leased by `P176_OWNER` at DELIVER, with a marker at `marker` of 100 bytes
+    /// when given; its lease expired when `expired`, with `attempts` of `max` spent.
+    fn p176_job(repo: &Repository, n: u32, marker: Option<&str>, expired: bool, attempts: i32, max: i32) -> Result<i64> {
+        let id = repo
+            .enqueue(&NewJob::new(&format!("https://example.invalid/v/{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        assert_eq!(repo.lease_job(P176_OWNER, 3600)?.map(|j| j.id), Some(id));
+        assert!(repo.set_stage(id, P176_OWNER, JobStage::Deliver)?);
+        if let Some(path) = marker {
+            assert!(repo.mark_delivering(id, P176_OWNER, path, 100)?);
+        }
+        if expired {
+            repo.pool.get()?.execute(
+                "UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z', attempts = ?, max_attempts = ? WHERE id = ?",
+                params![attempts, max, id],
+            )?;
+        }
+        Ok(id)
+    }
+
+    fn p176_events(repo: &Repository, id: i64) -> Vec<String> {
+        repo.get_job_events(id, 100).unwrap().into_iter().map(|e| e.message).collect()
+    }
+
+    /// P17.6 test 1: one row whose write fails ended start-up recovery and left
+    /// every later row RUNNING; each row is recovered on its own now.
+    #[test]
+    fn one_row_that_cannot_be_recovered_does_not_stop_the_others() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let path = |n: u32| dir.path().join(format!("{n}_ANNA_TEST.mxf")).to_string_lossy().into_owned();
+        let first = p176_job(&repo, 41, Some(&path(41)), false, 1, 3)?;
+        let second = p176_job(&repo, 42, Some(&path(42)), false, 1, 3)?;
+        for n in [41, 42] {
+            std::fs::write(path(n), vec![0u8; 100])?;
+        }
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER p176_stuck BEFORE UPDATE ON queue WHEN OLD.url = 'https://example.invalid/v/41'
+             BEGIN SELECT RAISE(ABORT, 'row 41 is stuck'); END;",
+        )?;
+
+        let report = repo.recover_on_startup_with("host", P176_LOOK, inspect_marker_file)?;
+        assert_eq!((report.found, report.finished, report.requeued), (2, 1, 0), "{report:?}");
+        assert_eq!(report.failed.iter().map(|f| f.0).collect::<Vec<_>>(), [first], "{report:?}");
+        assert!(report.failed[0].1.contains("row 41 is stuck"), "{report:?}");
+        assert_eq!(repo.get_job(second)?.unwrap().status, JobStatus::Completed, "a later row was left RUNNING");
+        let job = repo.get_job(first)?.unwrap();
+        assert_eq!((job.status, job.lease_owner.as_deref()), (JobStatus::Running, Some(P176_OWNER)), "the failed row was half written");
+        // The old signature says so.
+        let err = repo.recover_on_startup("host").expect_err("a row that could not be recovered reads as success");
+        assert!(format!("{err:#}").contains("1 job(s) could not be recovered"), "{err:#}");
+
+        // Tried again once the row can be written: recovered, nothing failed.
+        repo.pool.get()?.execute_batch("DROP TRIGGER p176_stuck;")?;
+        let report = repo.recover_on_startup_with("host", P176_LOOK, inspect_marker_file)?;
+        assert_eq!((report.found, report.finished, report.requeued, report.failed.len()), (1, 1, 0, 0), "{report:?}");
+        let job = repo.get_job(first)?.unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.file_path.as_deref(), Some(path(41).as_str()));
+        Ok(())
+    }
+
+    /// P17.6 test 2: the reaper requeued an expired job at DELIVER without looking
+    /// at the watchfolder, so a video already delivered ran again and went on air twice.
+    #[test]
+    fn the_reaper_finishes_a_video_its_marker_proves_delivered() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let delivered = p176_job(&repo, 51, Some("X:/share/51_ANNA_TEST.mxf"), true, 1, 3)?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (0, 0));
+        let job = repo.get_job(delivered)?.unwrap();
+        assert_eq!((job.status, job.stage), (JobStatus::Completed, JobStage::Done), "a delivered video was requeued");
+        assert_eq!(job.file_path.as_deref(), Some("X:/share/51_ANNA_TEST.mxf"));
+        assert_eq!((job.lease_owner, job.lease_expires_at), (None, None));
+        assert!(
+            p176_events(&repo, delivered)
+                .iter()
+                .any(|m| m.starts_with("Recovered after an expired lease: already delivered to the watchfolder as 51_ANNA_TEST.mxf")),
+            "{:?}",
+            p176_events(&repo, delivered)
+        );
+        assert!(repo.lease_job("host:1:1", 60)?.is_none(), "the finished job can be leased again");
+
+        // A recorded delivery: finished without a look at the folder (a look would say Missing).
+        let recorded = p176_job(&repo, 52, Some("X:/share/52_ANNA_TEST.mxf"), false, 1, 3)?;
+        assert!(repo.set_delivered_file(recorded, P176_OWNER, "X:/share/52_ANNA_TEST.mxf", 3.0)?);
+        repo.pool.get()?.execute(
+            "UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+            params![recorded],
+        )?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (0, 0));
+        let job = repo.get_job(recorded)?.unwrap();
+        assert_eq!(job.status, JobStatus::Completed, "a recorded delivery was requeued");
+        assert_eq!(job.file_path.as_deref(), Some("X:/share/52_ANNA_TEST.mxf"));
+        assert!(
+            p176_events(&repo, recorded).iter().any(|m| m.starts_with("Recovered after an expired lease: already delivered as 52_ANNA_TEST.mxf")),
+            "{:?}",
+            p176_events(&repo, recorded)
+        );
+        assert!(repo.lease_job("host:1:1", 60)?.is_none());
+        Ok(())
+    }
+
+    /// P17.6 test 3: a share that cannot answer makes an expired row wait for the
+    /// watchfolder, whatever its attempts: never a run from scratch, never review.
+    #[test]
+    fn the_reaper_makes_a_row_wait_when_the_share_cannot_answer() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let unknown: fn(String, u64) -> MarkerCheck =
+            |path, _| MarkerCheck::Unknown { path, reason: "the test share is down".to_string() };
+        for (n, attempts) in [(61u32, 1), (62, 3)] {
+            let path = format!("X:/share/{n}_ANNA_TEST.mxf");
+            let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
+            let before = Utc::now();
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, unknown)?, (1, 0), "job {n}");
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.stage), (JobStatus::Pending, JobStage::Queued), "job {n}");
+            assert!(job.delivery_wait, "job {n}: requeued from scratch, the video could go on air twice");
+            assert_eq!(job.lease_owner, None);
+            assert_eq!(job.error_code.as_deref(), Some("DELIVERY_FAILED"));
+            let nb = job.not_before.expect("not before");
+            assert!(nb >= before + chrono::Duration::seconds(29) && nb <= Utc::now() + chrono::Duration::seconds(31), "{nb}");
+            assert_eq!(repo.delivery_marker(id)?, Some((path.clone(), 100, false)), "job {n}: the marker was cleared");
+            let line = format!("The lease expired while delivering {n}_ANNA_TEST.mxf; waiting for the watchfolder to answer");
+            assert!(p176_events(&repo, id).contains(&line), "{:?}", p176_events(&repo, id));
+            assert_eq!(job.error_message.as_deref(), Some(line.as_str()));
+        }
+        Ok(())
+    }
+
+    /// P17.6 test 4: a marker the folder answers about without the file keeps the
+    /// reaper's old outcome; a row without a marker is never looked at.
+    #[test]
+    fn the_reaper_keeps_its_old_outcome_for_a_missing_or_foreign_file_and_no_marker() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let missing: fn(String, u64) -> MarkerCheck = |_, _| MarkerCheck::Missing;
+        let foreign: fn(String, u64) -> MarkerCheck = |path, _| MarkerCheck::WrongSize { path, found: 7, expected: 100 };
+        // A requeued row is set aside, so the next `p176_job` leases its own job.
+        let aside = |id: i64| repo.pool.get().unwrap().execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![id]).unwrap();
+        for (n, inspect) in [(71u32, missing), (72, foreign)] {
+            let id = p176_job(&repo, n, Some(&format!("X:/share/{n}_ANNA_TEST.mxf")), true, 1, 3)?;
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, inspect)?, (1, 0), "job {n}");
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false), "job {n}");
+            assert!(p176_events(&repo, id).iter().any(|m| m == "Lease expired; requeued (attempt 1/3)"), "{:?}", p176_events(&repo, id));
+            aside(id);
+
+            let id = p176_job(&repo, n + 10, Some(&format!("X:/share/{}_ANNA_TEST.mxf", n + 10)), true, 3, 3)?;
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, inspect)?, (0, 1), "job {}", n + 10);
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")));
+        }
+
+        // No marker: not looked at (a look would say delivered and finish it).
+        let id = p176_job(&repo, 79, None, true, 1, 3)?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
+        Ok(())
+    }
+
+    /// What the test's marker look does while the reaper waits on it (P17.6 test 5).
+    static P176_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+    fn p176_look_with_hook(path: String, _: u64) -> MarkerCheck {
+        if let Some(hook) = P176_HOOK.lock().unwrap().as_ref() {
+            hook();
+        }
+        if path.ends_with("_DELIVERED.mxf") {
+            MarkerCheck::Delivered { path }
+        } else {
+            MarkerCheck::Missing
+        }
+    }
+
+    /// P17.6 test 5: the reaper no longer holds one transaction from its SELECT to
+    /// its UPDATEs; a run that renewed its lease, finished or wrote another marker
+    /// while the share was asked is left exactly as that run left it.
+    #[test]
+    fn a_row_that_changed_while_the_share_was_asked_is_not_reaped() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let reaper_wrote = |id: i64| {
+            p176_events(&repo, id).iter().any(|m| m.contains("Lease expired") || m.contains("expired lease"))
+        };
+
+        // The run's heartbeat renews the lease.
+        let renewed = p176_job(&repo, 81, Some("X:/share/81_ANNA_TEST.mxf"), true, 1, 3)?;
+        let r = repo.clone();
+        *P176_HOOK.lock().unwrap() = Some(Box::new(move || assert!(r.heartbeat(renewed, P176_OWNER, 3600).unwrap())));
+        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        *P176_HOOK.lock().unwrap() = None;
+        assert_eq!(reaped?, (0, 0));
+        let job = repo.get_job(renewed)?.unwrap();
+        assert_eq!((job.status, job.lease_owner.as_deref()), (JobStatus::Running, Some(P176_OWNER)), "a renewed lease was reaped");
+        assert!(job.lease_expires_at.is_some_and(|t| t > Utc::now()));
+        assert!(!reaper_wrote(renewed));
+        repo.pool.get()?.execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![renewed])?;
+
+        // The run finishes on its own.
+        let finished = p176_job(&repo, 82, Some("X:/share/82_DELIVERED.mxf"), true, 1, 3)?;
+        let r = repo.clone();
+        *P176_HOOK.lock().unwrap() = Some(Box::new(move || {
+            assert!(r.finish(finished, P176_OWNER, JobStatus::Completed, None, None, Some("X:/share/82_DELIVERED.mxf")).unwrap())
+        }));
+        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        *P176_HOOK.lock().unwrap() = None;
+        assert_eq!(reaped?, (0, 0));
+        let job = repo.get_job(finished)?.unwrap();
+        assert_eq!((job.status, job.lease_owner), (JobStatus::Completed, None), "the run's own finish was overwritten");
+        assert!(!reaper_wrote(finished), "{:?}", p176_events(&repo, finished));
+
+        // The run writes another marker (its lease still expired).
+        let remarked = p176_job(&repo, 83, Some("X:/share/83_ANNA_TEST.mxf"), true, 1, 3)?;
+        let r = repo.clone();
+        *P176_HOOK.lock().unwrap() =
+            Some(Box::new(move || assert!(r.mark_delivering(remarked, P176_OWNER, "X:/share/83_ANNA_TEST_1.mxf", 100).unwrap())));
+        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        *P176_HOOK.lock().unwrap() = None;
+        assert_eq!(reaped?, (0, 0));
+        let job = repo.get_job(remarked)?.unwrap();
+        assert_eq!(job.status, JobStatus::Running, "a row judged on a stale marker");
+        assert_eq!(repo.delivery_marker(remarked)?, Some(("X:/share/83_ANNA_TEST_1.mxf".to_string(), 100, false)));
+        assert!(!reaper_wrote(remarked));
+        Ok(())
+    }
+
+    /// What the test's marker look does while start-up recovery waits on it (its own
+    /// hook, so this test and the reaper's never share one when run in parallel).
+    static P176_RECOVERY_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+    fn p176_recovery_look(_: String, _: u64) -> MarkerCheck {
+        if let Some(hook) = P176_RECOVERY_HOOK.lock().unwrap().as_ref() {
+            hook();
+        }
+        MarkerCheck::Missing
+    }
+
+    /// P17.6 round 2: the panels are up during start-up recovery, and a marker look
+    /// can take 15 s. A job MCR cancelled meanwhile was turned back into PENDING by
+    /// recovery's plain UPDATE; a row whose marker changed was judged on the old one.
+    #[test]
+    fn a_row_that_changed_while_recovery_asked_the_share_is_left_alone() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+
+        // (a) MCR cancels the job (it is before DELIVER) while the share is asked.
+        let cancelled = p176_job(&repo, 101, Some("X:/share/101_ANNA_TEST.mxf"), false, 1, 3)?;
+        assert!(repo.set_stage(cancelled, P176_OWNER, JobStage::Transcode)?);
+        let r = repo.clone();
+        *P176_RECOVERY_HOOK.lock().unwrap() =
+            Some(Box::new(move || assert_eq!(r.cancel_job(cancelled).unwrap(), CancelOutcome::Cancelled)));
+        let report = repo.recover_on_startup_with("host", P176_LOOK, p176_recovery_look);
+        *P176_RECOVERY_HOOK.lock().unwrap() = None;
+        let report = report?;
+        assert_eq!((report.found, report.skipped, report.requeued, report.finished), (1, 1, 0, 0), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(repo.get_job(cancelled)?.unwrap().status, JobStatus::Cancelled, "recovery undid MCR's cancel");
+        assert!(
+            p176_events(&repo, cancelled).iter().all(|m| !m.starts_with("Recovered after")),
+            "{:?}",
+            p176_events(&repo, cancelled)
+        );
+
+        // (b) The run's marker changes while the share is asked.
+        let remarked = p176_job(&repo, 102, Some("X:/share/102_ANNA_TEST.mxf"), false, 1, 3)?;
+        let r = repo.clone();
+        *P176_RECOVERY_HOOK.lock().unwrap() =
+            Some(Box::new(move || assert!(r.mark_delivering(remarked, P176_OWNER, "X:/share/102_ANNA_TEST_1.mxf", 100).unwrap())));
+        let report = repo.recover_on_startup_with("host", P176_LOOK, p176_recovery_look);
+        *P176_RECOVERY_HOOK.lock().unwrap() = None;
+        let report = report?;
+        assert_eq!((report.found, report.skipped, report.requeued, report.failed.len()), (1, 1, 0, 0), "{report:?}");
+        assert_eq!(repo.get_job(remarked)?.unwrap().status, JobStatus::Running, "judged on a stale marker");
+        assert_eq!(repo.delivery_marker(remarked)?, Some(("X:/share/102_ANNA_TEST_1.mxf".to_string(), 100, false)));
+        Ok(())
+    }
+
+    /// P17.6 test 6: one expired row that cannot be written ended the whole reaper
+    /// tick; the others are still reaped.
+    #[test]
+    fn one_row_that_cannot_be_reaped_does_not_stop_the_others() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let first = p176_job(&repo, 91, None, true, 1, 3)?;
+        let second = p176_job(&repo, 92, None, true, 1, 3)?;
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER p176_stuck BEFORE UPDATE ON queue WHEN OLD.url = 'https://example.invalid/v/91'
+             BEGIN SELECT RAISE(ABORT, 'row 91 is stuck'); END;",
+        )?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (1, 0));
+        assert_eq!(repo.get_job(second)?.unwrap().status, JobStatus::Pending, "a later row was not reaped");
+        assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Running);
+        assert!(p176_events(&repo, first).iter().all(|m| !m.contains("Lease expired")), "the failed row was half written");
         Ok(())
     }
 

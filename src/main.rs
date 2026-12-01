@@ -1982,15 +1982,46 @@ async fn run_daemon(
     // no worker owns it and no lease anybody is watching will expire.
     let hostname = hostname_for_lease();
     // On a blocking thread: recovery looks at the watchfolder, which may be a slow share.
-    let recovery = {
-        let (repo, hostname) = (repo.clone(), hostname.clone());
-        tokio::task::spawn_blocking(move || repo.recover_on_startup(&hostname)).await
-    };
+    // A row that cannot be recovered is tried again before the workers start (P17.6).
+    let recovery = recover_with_retries(
+        || {
+            let (repo, hostname) = (repo.clone(), hostname.clone());
+            async move {
+                tokio::task::spawn_blocking(move || repo.recover_on_startup_report(&hostname))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("orphan recovery did not finish: {e}"))?
+            }
+        },
+        RECOVERY_TRIES,
+        RECOVERY_PAUSE,
+        RECOVERY_BUDGET,
+    )
+    .await;
     match recovery {
-        Ok(Ok(0)) => info!("No orphaned jobs to recover."),
-        Ok(Ok(n)) => warn!("Recovered {n} orphaned job(s) from a previous run; requeued."),
-        Ok(Err(e)) => error!("Orphan recovery failed: {e:?}"),
-        Err(e) => error!("Orphan recovery did not finish: {e:?}"),
+        Ok(r) => {
+            if r.requeued + r.finished + r.skipped == 0 && r.failed.is_empty() {
+                info!("No orphaned jobs to recover.");
+            }
+            if r.skipped > 0 {
+                info!("{} orphaned job(s) changed while they were being recovered (cancelled, or taken up again); left as they are.", r.skipped);
+            }
+            if r.requeued + r.finished > 0 {
+                warn!(
+                    "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered.",
+                    r.requeued + r.finished,
+                    r.requeued,
+                    r.finished
+                );
+            }
+            if !r.failed.is_empty() {
+                let rows = r.failed.iter().map(|(id, reason)| format!("#{id}: {reason}")).collect::<Vec<_>>().join("; ");
+                error!(
+                    "{} job(s) could not be recovered after the restart ({rows}); they stay RUNNING until the lease reaper takes them",
+                    r.failed.len()
+                );
+            }
+        }
+        Err(e) => error!("Orphan recovery failed: {e:?}"),
     }
 
     // 5. Sweep scratch directories left behind by jobs that are no longer
@@ -2028,30 +2059,19 @@ async fn run_daemon(
                     _ = reaper_rx.recv() => break,
                     _ = interval.tick() => {
                         guarded(&reaper_faults, &queue_health, "queue reaper", async {
-                            match repo_reaper.reap_expired_leases() {
-                                Ok((0, 0)) => {}
-                                Ok((requeued, review)) => warn!(
+                            // On a blocking thread: the reaper looks at the watchfolder for up to
+                            // 15 s per delivery marker (P17.6). Awaited here, so ticks never overlap;
+                            // a panic there is raised again here, for the guard to note.
+                            let reap_repo = repo_reaper.clone();
+                            match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases()).await) {
+                                Ok(Ok((0, 0))) => {}
+                                Ok(Ok((requeued, review))) => warn!(
                                     "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
                                 ),
-                                Err(e) => error!("Lease reaper failed: {e:?}"),
+                                Ok(Err(e)) => error!("Lease reaper failed: {e:?}"),
+                                Err(e) => error!("Lease reaper did not finish: {e:?}"),
                             }
-                            // Videos held for approval (P10.5): their clocks run only while an MCR
-                            // desk has been connected (P11.10); then expire, supersede, tidy.
-                            let (sweep_repo, sweep_temp, sweep_desks) = (repo_reaper.clone(), reaper_temp.clone(), reaper_desks.clone());
-                            match tokio::task::spawn_blocking(move || {
-                                // A failed accounting expires nothing this tick (P11.10b).
-                                omni_core::held::reaper_tick(&sweep_repo, &sweep_temp, &sweep_desks, chrono::Utc::now(), held_clock_max_gap())
-                            })
-                            .await
-                            {
-                                Ok(Ok(r)) if r.is_empty() => {}
-                                Ok(Ok(r)) => info!(
-                                    "Held-video sweep: {} expired, {} superseded, {} forgotten, {} stray folder(s) removed",
-                                    r.expired.len(), r.superseded.len(), r.forgotten.len(), r.dirs_removed
-                                ),
-                                Ok(Err(e)) => warn!("Held-video sweep failed: {e:?}"),
-                                Err(e) => warn!("Held-video sweep did not finish: {e:?}"),
-                            }
+                            // Before the held sweep, whose panic ends the tick (P17.6).
                             match repo_reaper.queue_watch(chrono::Utc::now()) {
                                 Ok(w) => {
                                     let was_degraded = queue_health
@@ -2063,6 +2083,23 @@ async fn run_daemon(
                                     );
                                 }
                                 Err(e) => warn!("Queue check could not read the queue: {e:?}"),
+                            }
+                            // Videos held for approval (P10.5): their clocks run only while an MCR
+                            // desk has been connected (P11.10); then expire, supersede, tidy.
+                            let (sweep_repo, sweep_temp, sweep_desks) = (repo_reaper.clone(), reaper_temp.clone(), reaper_desks.clone());
+                            match joined(tokio::task::spawn_blocking(move || {
+                                // A failed accounting expires nothing this tick (P11.10b).
+                                omni_core::held::reaper_tick(&sweep_repo, &sweep_temp, &sweep_desks, chrono::Utc::now(), held_clock_max_gap())
+                            })
+                            .await)
+                            {
+                                Ok(Ok(r)) if r.is_empty() => {}
+                                Ok(Ok(r)) => info!(
+                                    "Held-video sweep: {} expired, {} superseded, {} forgotten, {} stray folder(s) removed",
+                                    r.expired.len(), r.superseded.len(), r.forgotten.len(), r.dirs_removed
+                                ),
+                                Ok(Err(e)) => warn!("Held-video sweep failed: {e:?}"),
+                                Err(e) => warn!("Held-video sweep did not finish: {e:?}"),
                             }
                         })
                         .await;
@@ -2459,6 +2496,68 @@ fn worker_loop_stop_reason(joined: Result<(), tokio::task::JoinError>) -> String
         Ok(()) => "it returned without a stop being asked for".to_string(),
         Err(e) if e.is_panic() => format!("internal error (panic): {}", omni_core::task_faults::panic_text(e.into_panic().as_ref())),
         Err(_) => "it was cancelled".to_string(),
+    }
+}
+
+/// How many times start-up recovery is tried while a row cannot be recovered (P17.6).
+const RECOVERY_TRIES: u32 = 6;
+/// The pause between two tries of start-up recovery.
+const RECOVERY_PAUSE: Duration = Duration::from_secs(10);
+/// No try of start-up recovery starts after this: the workers and the reaper do not run and a stop is not heard while it lasts.
+const RECOVERY_BUDGET: Duration = Duration::from_secs(60);
+
+/// A blocking task's join result with its panic raised again on this task, so
+/// the `guarded(…)` around it notes it (P17.6); a cancelled join stays an `Err`.
+fn joined<T>(r: Result<T, tokio::task::JoinError>) -> Result<T, tokio::task::JoinError> {
+    match r {
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        other => other,
+    }
+}
+
+/// Start-up recovery, tried again while it fails or leaves a row unrecovered
+/// (P17.6), at most `tries` times with `pause` between, and no try starts once
+/// `budget` has passed since the first one started (a pause that would end after
+/// it is not taken). A later try sees only the rows still RUNNING, so trying
+/// again is safe. `requeued`, `finished` and `skipped` are summed over the tries,
+/// `found` is the first report's, `failed` the last try's; after the last try its
+/// result is returned as it is.
+async fn recover_with_retries<F, Fut>(
+    mut attempt: F,
+    tries: u32,
+    pause: Duration,
+    budget: Duration,
+) -> Result<omni_core::repository::Recovery>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<omni_core::repository::Recovery>>,
+{
+    let tries = tries.max(1);
+    let started = tokio::time::Instant::now();
+    let (mut requeued, mut finished, mut skipped, mut found) = (0usize, 0usize, 0usize, None);
+    let mut tried = 0u32;
+    loop {
+        tried += 1;
+        let result = attempt().await.map(|r| {
+            requeued += r.requeued;
+            finished += r.finished;
+            skipped += r.skipped;
+            let found = *found.get_or_insert(r.found);
+            omni_core::repository::Recovery { found, requeued, finished, skipped, failed: r.failed }
+        });
+        match &result {
+            Ok(r) if r.failed.is_empty() => return result,
+            Ok(r) => warn!(
+                "Orphan recovery, try {tried} of {tries}: {} job(s) could not be recovered: {}",
+                r.failed.len(),
+                r.failed.iter().map(|(id, reason)| format!("#{id}: {reason}")).collect::<Vec<_>>().join("; ")
+            ),
+            Err(e) => warn!("Orphan recovery, try {tried} of {tries}, failed: {e:#}"),
+        }
+        if tried >= tries || started.elapsed() + pause > budget {
+            return result;
+        }
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -3910,6 +4009,138 @@ mod tests {
         assert_eq!(tie, super::DaemonStop::Requested, "a normal stop was taken for a failure");
     }
 
+    /// P17.6: start-up recovery that leaves a row unrecovered (or fails) is tried
+    /// again before the workers start, up to its limit, and stops once clean.
+    #[tokio::test]
+    async fn start_up_recovery_is_tried_again_while_a_row_fails() {
+        use omni_core::repository::Recovery;
+        let pause = Duration::from_millis(1);
+        let budget = Duration::from_secs(60);
+        let report = |requeued: usize, finished: usize, failed: &[i64]| Recovery {
+            found: requeued + finished + failed.len(),
+            requeued,
+            finished,
+            skipped: 0,
+            failed: failed.iter().map(|id| (*id, "database is locked".to_string())).collect(),
+        };
+
+        // One row fails twice, then the third try recovers it.
+        let mut calls = 0u32;
+        let got = super::recover_with_retries(
+            || {
+                calls += 1;
+                let r = match calls {
+                    1 => Recovery { skipped: 1, ..report(2, 1, &[7]) },
+                    2 => report(0, 0, &[7]),
+                    _ => Recovery { skipped: 2, ..report(1, 0, &[]) },
+                };
+                async move { Ok(r) }
+            },
+            6,
+            pause,
+            budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 3, "not tried again until the row was recovered");
+        assert_eq!((got.found, got.requeued, got.finished, got.skipped, got.failed.len()), (4, 3, 1, 3, 0), "{got:?}");
+
+        // Always failing: exactly `tries` calls, the last report returned.
+        let mut calls = 0u32;
+        let got = super::recover_with_retries(
+            || {
+                calls += 1;
+                let r = report(0, 0, &[i64::from(calls)]);
+                async move { Ok(r) }
+            },
+            4,
+            pause,
+            budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(got.failed.iter().map(|f| f.0).collect::<Vec<_>>(), [4], "{got:?}");
+
+        // Always failing, with a time limit: far fewer tries than allowed, the last report returned.
+        let mut calls = 0u32;
+        let got = super::recover_with_retries(
+            || {
+                calls += 1;
+                let r = report(0, 0, &[i64::from(calls)]);
+                async move { Ok(r) }
+            },
+            50,
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap();
+        assert!((1..=5).contains(&calls), "{calls} tries within a 30 ms budget");
+        assert_eq!(got.failed.iter().map(|f| f.0).collect::<Vec<_>>(), [i64::from(calls)], "{got:?}");
+
+        // Clean at once: one call.
+        let mut calls = 0u32;
+        let got = super::recover_with_retries(
+            || {
+                calls += 1;
+                async move { Ok(report(0, 0, &[])) }
+            },
+            6,
+            pause,
+            budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!((calls, got.failed.len()), (1, 0));
+
+        // An error (the rows could not even be listed) is tried again too.
+        let mut calls = 0u32;
+        let got = super::recover_with_retries(
+            || {
+                calls += 1;
+                let first = calls == 1;
+                async move {
+                    if first {
+                        Err(anyhow::anyhow!("database is locked"))
+                    } else {
+                        Ok(report(1, 0, &[]))
+                    }
+                }
+            },
+            6,
+            pause,
+            budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!((calls, got.requeued), (2, 1));
+    }
+
+    /// P17.6: a panic in a blocking task the reaper tick awaits reaches the tick's
+    /// `guarded(…)` and shows on the `tasks` line, as it did when the reap ran inline.
+    #[tokio::test]
+    async fn a_panic_on_a_blocking_thread_of_the_reaper_reaches_its_guard() {
+        use omni_core::health::checks;
+        let (faults, health) = (TaskFaults::new(), HealthState::new());
+        let r = guarded(&faults, &health, "queue reaper", async {
+            super::joined(tokio::task::spawn_blocking(|| -> u32 { panic!("boom in the reap") }).await)
+        })
+        .await;
+        assert!(r.is_none(), "the panic was swallowed as a join error: {r:?}");
+        let recent = faults.recent(chrono::Utc::now());
+        assert_eq!(recent.len(), 1, "no fault noted");
+        assert_eq!(recent[0].0, "queue reaper");
+        assert!(recent[0].2.contains("boom in the reap"), "{}", recent[0].2);
+        assert_eq!(health.get(checks::TASKS).expect("a tasks line").state, Health::Degraded);
+
+        // A value and a cancelled join pass through unchanged.
+        assert_eq!(super::joined(tokio::task::spawn_blocking(|| 7_u32).await).unwrap(), 7);
+        let pending = tokio::spawn(std::future::pending::<()>());
+        pending.abort();
+        assert!(super::joined(pending.await).unwrap_err().is_cancelled());
+    }
+
     /// The source without its test module and without whole-line `//` comments.
     fn scan_code(src: &str) -> String {
         let end = src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).unwrap_or(src.len());
@@ -4011,6 +4242,30 @@ mod tests {
         // P17.4: the panels' server is retried, never started once and forgotten.
         assert!(daemon.contains("WebServer::run_until_stopped("), "run_daemon does not run the web server under its retry loop");
         assert!(!daemon.contains("WebServer::run("), "run_daemon starts the web server once, with no retry");
+        // P17.6: start-up recovery is tried again, row by row, and the reaper (which now
+        // looks at the watchfolder) runs on a blocking thread, never on the async one.
+        assert!(daemon.contains("recover_with_retries("), "run_daemon does not retry start-up recovery");
+        assert!(daemon.contains("recover_on_startup_report("), "run_daemon does not use the row-by-row recovery report");
+        let reaper = call_args(daemon, "guarded", 4)
+            .into_iter()
+            .find(|a| a.get(2).map(String::as_str) == Some("\"queue reaper\""))
+            .and_then(|a| a.get(3).cloned())
+            .expect("the queue reaper's guarded block");
+        assert_eq!(reaper.matches("reap_expired_leases(").count(), 1, "{reaper}");
+        // Both blocking joins of the tick re-raise a panic for the guard.
+        assert_eq!(reaper.matches("spawn_blocking(").count(), 2, "{reaper}");
+        assert_eq!(reaper.matches("joined(tokio::task::spawn_blocking(").count(), 2, "a join of the reaper tick swallows a panic: {reaper}");
+        // The `queue` line is refreshed after the reap and before the held sweep, whose
+        // re-raised panic ends the tick.
+        let at = |needle: &str| reaper.find(needle).unwrap_or_else(|| panic!("`{needle}` not in the reaper tick: {reaper}"));
+        assert!(
+            at("reap_expired_leases(") < at("queue_watch(") && at("queue_watch(") < at("held::reaper_tick("),
+            "the queue check is not between the reap and the held sweep: {reaper}"
+        );
+        assert!(
+            call_args(&reaper, "spawn_blocking", 1).iter().any(|a| a.first().is_some_and(|f| f.contains("reap_expired_leases()"))),
+            "the lease reaper runs on the async thread: {reaper}"
+        );
 
         let entry = fn_text(&main, "", "main").split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
