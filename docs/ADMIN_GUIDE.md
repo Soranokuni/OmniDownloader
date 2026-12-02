@@ -484,11 +484,15 @@ jobs and tries again later if they are still busy. It is recorded as a run of
 build is kept, the jobs waiting in review for it get their second chance
 (§5.3, `retry.second_chance_window_mins`).
 
-yt-dlp is always started with `--ignore-config`, `--no-plugin-dirs` and
-`--ffmpeg-location` pointing at the pinned ffmpeg in `bin\` (downloads, probes,
-the cookie test, the self-check, the canaries, the benchmark and the repair
-route alike). A `yt-dlp.conf` in the service account's profile or a yt-dlp
-plugin folder is therefore ignored, and a merge always uses the pinned ffmpeg.
+yt-dlp is always started with `--ignore-config`, `--no-plugin-dirs`,
+`--encoding utf-8` and `--ffmpeg-location` pointing at the pinned ffmpeg in
+`bin\` (downloads, probes, the cookie test, the self-check, the canaries, the
+benchmark and the repair route alike). A `yt-dlp.conf` in the service account's
+profile or a yt-dlp plugin folder is therefore ignored, and a merge always uses
+the pinned ffmpeg. `--encoding utf-8` makes yt-dlp write Greek titles and error
+messages in a form the service reads, whatever the language settings of
+Windows; a tool's error is shown in full even when its output holds characters
+it cannot decode.
 
 The service reads the CPU of the machine it runs on. On an ARM64 Windows
 host it installs the native BtbN ARM64 ffmpeg and ffprobe, because the x64

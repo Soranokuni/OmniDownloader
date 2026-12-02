@@ -527,6 +527,8 @@ fn js_runtime_args(deno: Option<&Path>) -> Vec<String> {
 /// with (P11.4e): no `yt-dlp.conf` and no plugin folder of the account's
 /// profile changes what it does, and the merge uses the pinned ffmpeg, not
 /// whichever one yt-dlp finds.
+/// `--encoding utf-8`: on a pipe yt-dlp otherwise writes in the ANSI code
+/// page (cp1253 on a Greek Windows), and the runner reads UTF-8 (P17.13).
 ///
 /// `--ffmpeg-location` is decided from the path's text alone (no disk access).
 /// yt-dlp looks for `ffmpeg` inside a folder it is given, and checks that a
@@ -539,7 +541,12 @@ fn js_runtime_args(deno: Option<&Path>) -> Vec<String> {
 ///
 /// `None` leaves the location to yt-dlp.
 pub fn hardening_args(ffmpeg: Option<&Path>) -> Vec<String> {
-    let mut args = vec!["--ignore-config".to_string(), "--no-plugin-dirs".to_string()];
+    let mut args = vec![
+        "--ignore-config".to_string(),
+        "--no-plugin-dirs".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
+    ];
     if let Some(p) = ffmpeg {
         let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
         let named_ffmpeg = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -2078,13 +2085,13 @@ mod tests {
                 ("cookie test", crate::cookie_file::test_args(ffmpeg, jar, url), "--cookies"),
             ];
             for (name, args, first) in table {
-                assert_eq!(&args[..2], ["--ignore-config", "--no-plugin-dirs"], "{name}: {args:?}");
+                assert_eq!(&args[..4], ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"], "{name}: {args:?}");
                 let rest = match ffmpeg {
                     Some(_) => {
-                        assert_eq!(&args[2..4], ["--ffmpeg-location", r"C:\omni\bin"], "{name}: {args:?}");
-                        4
+                        assert_eq!(&args[4..6], ["--ffmpeg-location", r"C:\omni\bin"], "{name}: {args:?}");
+                        6
                     }
-                    None => 2,
+                    None => 4,
                 };
                 assert_eq!(args.iter().filter(|a| *a == "--ffmpeg-location").count(), usize::from(ffmpeg.is_some()), "{name}: {args:?}");
                 assert_eq!(args[rest], first, "{name}: the rest of the list follows the hardening flags: {args:?}");
@@ -2097,23 +2104,26 @@ mod tests {
     fn the_ffmpeg_location_is_one_yt_dlp_finds_the_same_ffmpeg_at() {
         let exe = |p: &str| hardening_args(Some(Path::new(p)));
         // Named ffmpeg: its folder (yt-dlp looks for `ffmpeg` inside).
-        assert_eq!(exe(r"C:\omni\bin\ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs", "--ffmpeg-location", r"C:\omni\bin"]);
-        assert_eq!(exe(r"\\server\tools\ffmpeg\FFMPEG.EXE")[3], r"\\server\tools\ffmpeg");
-        assert_eq!(exe(r"C:\omni\bin\ffmpeg")[3], r"C:\omni\bin");
+        assert_eq!(
+            exe(r"C:\omni\bin\ffmpeg.exe"),
+            ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--ffmpeg-location", r"C:\omni\bin"]
+        );
+        assert_eq!(exe(r"\\server\tools\ffmpeg\FFMPEG.EXE")[5], r"\\server\tools\ffmpeg");
+        assert_eq!(exe(r"C:\omni\bin\ffmpeg")[5], r"C:\omni\bin");
         // A renamed binary (a config override): the binary itself, since its
         // folder holds no `ffmpeg.exe`.
-        assert_eq!(exe(r"D:\tools\ffmpeg-arm64.exe")[3], r"D:\tools\ffmpeg-arm64.exe");
+        assert_eq!(exe(r"D:\tools\ffmpeg-arm64.exe")[5], r"D:\tools\ffmpeg-arm64.exe");
         // A folder is passed as it is.
-        assert_eq!(exe(r"C:\omni\bin")[3], r"C:\omni\bin");
-        assert_eq!(exe(r"C:\tools\ffmpeg-7.1")[3], r"C:\tools\ffmpeg-7.1");
+        assert_eq!(exe(r"C:\omni\bin")[5], r"C:\omni\bin");
+        assert_eq!(exe(r"C:\tools\ffmpeg-7.1")[5], r"C:\tools\ffmpeg-7.1");
         // A bare name (found on PATH) names no location: none is given, and
         // yt-dlp finds it as before.
-        assert_eq!(exe("ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs"]);
-        assert_eq!(exe("ffmpeg"), ["--ignore-config", "--no-plugin-dirs"]);
-        assert_eq!(hardening_args(None), ["--ignore-config", "--no-plugin-dirs"]);
+        assert_eq!(exe("ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
+        assert_eq!(exe("ffmpeg"), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
+        assert_eq!(hardening_args(None), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
     }
 
-    /// The pinned yt-dlp knows the three flags by these names: a `--simulate`
+    /// The pinned yt-dlp knows the four flags by these names: a `--simulate`
     /// of an address that is not a URL (refused at once, no network) ends the
     /// same with them as without. An unknown flag ends otherwise, checked too:
     /// `--version` would not do, it exits 0 even with an unknown flag.

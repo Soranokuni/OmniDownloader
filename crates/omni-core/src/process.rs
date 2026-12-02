@@ -22,21 +22,27 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 /// Maximum bytes of stderr retained for error classification and the MCR drawer.
 pub const DEFAULT_STDERR_TAIL_BYTES: usize = 8192;
 
+/// The longest line handed to a [`StdoutMode::Lines`] callback, in bytes. The
+/// rest of a longer line is read and dropped up to its `\n`, so a tool that
+/// never writes a newline cannot grow memory without bound (P17.13).
+pub const LINE_CAP: usize = 64 * 1024;
+
 /// What to do with the child's stdout.
 pub enum StdoutMode {
     /// Discard it (ffprobe callers that only need the exit code).
     Ignore,
     /// Accumulate the whole stream — for tools whose stdout is the result
-    /// (ffprobe JSON, `yt-dlp --dump-json`).
+    /// (ffprobe JSON, `yt-dlp --dump-json`). Lossily decoded; no limit.
     Capture,
-    /// Deliver line by line, for progress parsing. The callback must not block.
+    /// Deliver line by line, for progress parsing, lossily decoded, at most
+    /// [`LINE_CAP`] bytes each. The callback must not block.
     Lines(Box<dyn FnMut(&str) + Send>),
 }
 
@@ -107,7 +113,8 @@ pub struct RunOutcome {
     pub elapsed: Duration,
     /// Everything captured when [`StdoutMode::Capture`] was used, else empty.
     pub stdout: String,
-    /// Last `stderr_tail_bytes` of stderr, lossily decoded.
+    /// Last `stderr_tail_bytes` bytes of stderr, read as bytes and lossily
+    /// decoded at the end.
     pub stderr_tail: String,
     pub timed_out: bool,
     pub cancelled: bool,
@@ -217,48 +224,76 @@ where
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
+    // Both drains read bytes, never `read_line` into a `String`: tokio's
+    // `read_line` fails with `InvalidData` on a line that is not UTF-8 (a
+    // cp1253 tag from ffmpeg, a Greek title from yt-dlp), the drain then
+    // stopped, the pipe closed and every later line was lost (P17.13). Do not
+    // bring it back. Decoding is lossy and happens only at the end.
+
     // Drain stderr into a bounded tail. Draining matters on its own: a tool
     // whose pipe buffer fills blocks forever, which looks exactly like a hang.
+    // The tail is raw chunks, not lines, so a `\r`-only stream cannot grow
+    // past 2 × the tail + 8 KiB; compaction is amortised so a large tail
+    // (imagehash's 4 MiB) is not moved on every read.
     let stderr_task = tokio::spawn(async move {
         let mut tail: Vec<u8> = Vec::with_capacity(stderr_tail_bytes.min(16384));
-        if let Some(err) = child_stderr {
-            let mut reader = BufReader::new(err);
-            let mut line = String::new();
+        if let Some(mut err) = child_stderr {
+            let mut buf = [0u8; 8192];
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
+                match err.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        tail.extend_from_slice(line.as_bytes());
-                        if tail.len() > stderr_tail_bytes {
-                            let cut = tail.len() - stderr_tail_bytes;
-                            tail.drain(..cut);
+                    Ok(n) => {
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > 2 * stderr_tail_bytes + 8192 {
+                            tail.drain(..tail.len() - stderr_tail_bytes);
                         }
                     }
                 }
             }
         }
+        if tail.len() > stderr_tail_bytes {
+            tail.drain(..tail.len() - stderr_tail_bytes);
+        }
         String::from_utf8_lossy(&tail).into_owned()
     });
 
     let stdout_task = tokio::spawn(async move {
-        let mut captured = String::new();
-        if let Some(out) = child_stdout {
-            let mut reader = BufReader::new(out);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => match &mut stdout {
-                        StdoutMode::Ignore => {}
-                        StdoutMode::Capture => captured.push_str(&line),
-                        StdoutMode::Lines(cb) => cb(line.trim_end_matches(['\r', '\n'])),
-                    },
+        let Some(mut out) = child_stdout else {
+            return String::new();
+        };
+        match &mut stdout {
+            StdoutMode::Ignore => {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = out.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
                 }
+                String::new()
+            }
+            StdoutMode::Capture => {
+                // No line or total cap: `yt-dlp --dump-json` is one line far
+                // over `LINE_CAP`.
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = out.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            StdoutMode::Lines(cb) => {
+                let mut reader = BufReader::new(out);
+                let mut line = Vec::with_capacity(1024);
+                while let Ok(true) = next_line(&mut reader, &mut line, LINE_CAP).await {
+                    let text = String::from_utf8_lossy(&line);
+                    cb(text.trim_end_matches(['\r', '\n']));
+                }
+                String::new()
             }
         }
-        captured
     });
 
     let mut timed_out = false;
@@ -269,21 +304,18 @@ where
         tokio::pin!(wait);
         let sleep = tokio::time::sleep(timeout);
         tokio::pin!(sleep);
-
-        loop {
-            let cancelled_fut = async {
-                match &cancel {
-                    Some(token) => token.cancelled().await,
-                    // Never resolves, so `select!` ignores this branch.
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            tokio::select! {
-                res = &mut wait => break res.ok(),
-                _ = &mut sleep => { timed_out = true; break None; }
-                _ = cancelled_fut => { cancelled = true; break None; }
+        let cancelled_fut = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                // Never resolves, so `select!` ignores this branch.
+                None => std::future::pending::<()>().await,
             }
+        };
+
+        tokio::select! {
+            res = &mut wait => res.ok(),
+            _ = &mut sleep => { timed_out = true; None }
+            _ = cancelled_fut => { cancelled = true; None }
         }
     };
 
@@ -297,8 +329,8 @@ where
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
 
-    // The child's pipes are inherited by anything it spawned, so `read_line`
-    // only sees EOF once the *whole tree* is gone. If the job object could not
+    // The child's pipes are inherited by anything it spawned, so the drains
+    // only see EOF once the *whole tree* is gone. If the job object could not
     // be created (or `kill_tree` was off), an orphaned grandchild would keep
     // these tasks — and therefore this stage, and its worker permit — blocked
     // for as long as it lives, which is precisely the hang the timeout exists
@@ -409,6 +441,36 @@ fn spawn_detached_os(program: &Path, line: &str) -> Result<u32> {
 #[cfg(not(windows))]
 fn spawn_detached_os(_program: &Path, _line: &str) -> Result<u32> {
     anyhow::bail!("a detached helper is started only on Windows")
+}
+
+/// Reads the next `\n`-ended line into `line` (cleared first), keeping at most
+/// `cap` bytes of it; the rest of an over-long line is consumed and dropped.
+/// Bytes are kept as they are (no UTF-8 check). Returns Ok(false) at EOF when
+/// nothing was read. The `\n` is kept when it fits.
+///
+/// Built on `fill_buf`/`consume`, not `read_until`, which has no cap.
+async fn next_line<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    line: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    let mut got_any = false;
+    loop {
+        let buf = r.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(got_any);
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let take = newline.map(|i| i + 1).unwrap_or(buf.len());
+        let keep = take.min(cap.saturating_sub(line.len()));
+        line.extend_from_slice(&buf[..keep]);
+        r.consume(take);
+        got_any = true;
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
 }
 
 /// Await a pipe-drain task, abandoning it if an orphan is holding the pipe open.
@@ -665,6 +727,102 @@ mod tests {
         assert!(out.success);
         let lines = seen.lock().unwrap().clone();
         assert_eq!(lines, vec!["one", "two", "three"], "got {lines:?}");
+    }
+
+    /// Writes `bytes` to `bytes.bin` in a fresh folder and returns the folder
+    /// and the shell arguments that print it to stderr (`to_stderr`) or
+    /// stdout, then exit with `code`. No quotes: Rust's quoting is not cmd's.
+    fn type_bytes_args(bytes: &[u8], to_stderr: bool, code: i32) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bytes.bin"), bytes).unwrap();
+        let args: Vec<String> = if cfg!(windows) {
+            let redirect = if to_stderr { " 1>&2" } else { "" };
+            vec!["/c".into(), format!("type bytes.bin{redirect} & exit /b {code}")]
+        } else {
+            let redirect = if to_stderr { " >&2" } else { "" };
+            vec!["-c".into(), format!("cat bytes.bin{redirect}; exit {code}")]
+        };
+        (dir, args)
+    }
+
+    /// P17.13: a stderr line that is not UTF-8 (a cp1253 tag from ffmpeg)
+    /// ended the drain, closed the pipe and lost every later line.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_stderr_tail() {
+        let (dir, args) = type_bytes_args(b"\xC1\xE8\nboom\n", true, 3);
+        let out = run(shell(), args, RunOpts::new(Duration::from_secs(30)).with_current_dir(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(3));
+        assert!(out.stderr_tail.contains("boom"), "tail was {:?}", out.stderr_tail);
+        assert!(out.stderr_tail.contains('\u{FFFD}'), "tail was {:?}", out.stderr_tail);
+        let err = out.ok_or_err("t").unwrap_err().to_string();
+        assert!(err.contains("boom"), "error was {err}");
+    }
+
+    /// P17.13: the same on stdout, for both the `Lines` and `Capture` modes.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_stdout_lines() {
+        use std::sync::{Arc, Mutex};
+        let (dir, args) = type_bytes_args(b"\xC1\xE8\nboom\n", false, 0);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let out = run(
+            shell(),
+            args.clone(),
+            RunOpts::new(Duration::from_secs(30))
+                .with_current_dir(dir.path())
+                .on_stdout_line(move |l| sink.lock().unwrap().push(l.to_string())),
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "stderr: {}", out.stderr_tail);
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 2, "got {lines:?}");
+        assert!(lines[0].contains('\u{FFFD}'), "got {lines:?}");
+        assert_eq!(lines[1], "boom", "got {lines:?}");
+
+        let out = run(
+            shell(),
+            args,
+            RunOpts::new(Duration::from_secs(30)).with_current_dir(dir.path()).capture_stdout(),
+        )
+        .await
+        .unwrap();
+        assert!(out.stdout.contains("boom"), "stdout was {:?}", out.stdout);
+    }
+
+    /// P17.13: a line longer than `LINE_CAP` is cut at the cap, its rest is
+    /// dropped, and the next line still arrives whole.
+    #[tokio::test]
+    async fn an_over_long_line_is_cut_at_the_cap_and_the_next_line_arrives() {
+        let mut data = vec![b'a'; 1 << 20];
+        data.extend_from_slice(b"\nnext\n");
+        data.extend_from_slice(b"last");
+        let mut reader = BufReader::with_capacity(8192, &data[..]);
+        let mut line = Vec::new();
+        assert!(next_line(&mut reader, &mut line, LINE_CAP).await.unwrap());
+        assert_eq!(line.len(), LINE_CAP);
+        assert!(line.capacity() <= 2 * LINE_CAP, "capacity {}", line.capacity());
+        assert!(next_line(&mut reader, &mut line, LINE_CAP).await.unwrap());
+        assert_eq!(line, b"next\n");
+        assert!(next_line(&mut reader, &mut line, LINE_CAP).await.unwrap());
+        assert_eq!(line, b"last");
+        assert!(!next_line(&mut reader, &mut line, LINE_CAP).await.unwrap());
+    }
+
+    /// P17.13: a stderr with no newline at all (ffmpeg's `\r` stats) keeps
+    /// only the last `stderr_tail_bytes` bytes.
+    #[tokio::test]
+    async fn a_stderr_with_no_newline_keeps_only_the_tail() {
+        let mut bytes = vec![b'x'; 1 << 20];
+        bytes.extend_from_slice(b"boom");
+        let (dir, args) = type_bytes_args(&bytes, true, 3);
+        let out = run(shell(), args, RunOpts::new(Duration::from_secs(30)).with_current_dir(dir.path()))
+            .await
+            .unwrap();
+        assert!(out.stderr_tail.len() <= DEFAULT_STDERR_TAIL_BYTES, "{} bytes", out.stderr_tail.len());
+        assert!(out.stderr_tail.ends_with("boom"), "tail ends {:?}", &out.stderr_tail[out.stderr_tail.len().saturating_sub(20)..]);
     }
 
     #[tokio::test]
