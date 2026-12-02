@@ -1,8 +1,14 @@
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::Path;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
+
+/// How long Windows waits for the service at a restart or shutdown (P17.10,
+/// the registration's pre-shutdown timeout). It covers the daemon's whole
+/// stop: 0.8 s, the delivery wait (`SHUTDOWN_DELIVERY_BUDGET`, 25 s) and the
+/// runtime's shutdown (20 s). Windows' own default is 10 s.
+pub const PRESHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub mod account;
 pub mod eventlog;
@@ -60,22 +66,46 @@ mod windows_impl {
     /// `try_send` never blocks; a second Stop while the first is queued is
     /// the same request and is dropped.
     ///
-    /// A Stop or Shutdown also sets `stop_requested` (P17.2), before the
-    /// daemon can see the request: a daemon error after it is then never
-    /// answered by Windows' automatic restart.
+    /// A Stop, Shutdown or Preshutdown (Windows restarting or shutting down,
+    /// P17.10) also sets `stop_requested` (P17.2), before the daemon can see
+    /// the request: a daemon error after it is then never answered by
+    /// Windows' automatic restart.
     pub(crate) fn on_control(
         control: ServiceControl,
         shutdown_tx: &tokio::sync::mpsc::Sender<()>,
         stop_requested: &std::sync::atomic::AtomicBool,
     ) -> ServiceControlHandlerResult {
         match control {
-            ServiceControl::Stop | ServiceControl::Shutdown => {
+            c if is_stop(c) => {
                 stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = shutdown_tx.try_send(());
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    }
+
+    /// The controls that stop the service (P17.10): an administrator's Stop,
+    /// and Windows restarting or shutting down. The handler reports
+    /// STOP_PENDING for exactly these, and `on_control` passes exactly these on.
+    pub(crate) fn is_stop(control: ServiceControl) -> bool {
+        matches!(control, ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown)
+    }
+
+    /// The status while the daemon runs. PRESHUTDOWN rather than SHUTDOWN
+    /// (P17.10): Windows then waits up to `PRESHUTDOWN_TIMEOUT` at a restart
+    /// instead of a few seconds. The two are mutually exclusive, and
+    /// windows-service frees the handler after the first stop control.
+    pub(crate) fn running_status() -> ServiceStatus {
+        ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Running,
+            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
         }
     }
 
@@ -171,7 +201,7 @@ mod windows_impl {
             Default::default();
         let handler_cell = handle_cell.clone();
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
-            if matches!(control_event, ServiceControl::Stop | ServiceControl::Shutdown) {
+            if is_stop(control_event) {
                 let cell = handler_cell.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(h) = cell.as_ref() {
                     let _ = h.set_service_status(stop_pending());
@@ -184,15 +214,7 @@ mod windows_impl {
             .context("Failed registering service control handler")?;
         *handle_cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(status_handle);
 
-        status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Running,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })?;
+        status_handle.set_service_status(running_status())?;
 
         let runner = {
             let mut lock = DAEMON_RUNNER.lock().unwrap();
@@ -290,6 +312,25 @@ mod windows_impl {
         if let Err(e) = service.set_failure_actions_on_non_crash_failures(true) {
             info!("Restart after a non-crash failure not set ({})", winapi_detail(&e));
         }
+        // How long Windows waits for the stop at a restart or shutdown (P17.10).
+        if let Err(e) = service.set_preshutdown_timeout(PRESHUTDOWN_TIMEOUT) {
+            warn!(
+                "Shutdown wait not set ({}); at a Windows restart the service gets Windows' default time to stop",
+                winapi_detail(&e)
+            );
+        }
+    }
+
+    /// Re-apply what `install` sets after creation, on an upgrade that keeps
+    /// the account (P17.10). The account and the command line are untouched.
+    pub fn refresh_registration() -> Result<()> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .context("Failed opening Service Manager")?;
+        let service = manager
+            .open_service(SERVICE_NAME, INSTALL_ACCESS)
+            .context("Failed opening the service to refresh its settings")?;
+        configure_registered(&service);
+        Ok(())
     }
 
     pub fn install(exe_path: &Path, account: Option<&ServiceAccount>) -> Result<()> {
@@ -765,6 +806,16 @@ pub fn reconfigure_service(exe_path: &Path, account: Option<&ServiceAccount>) ->
     }
 }
 
+/// Re-apply what `install_service` sets after creation (description, delayed
+/// start, restart actions, non-crash flag, shutdown wait) without touching the
+/// account or the command line (P17.10: an upgrade that keeps the account).
+pub fn refresh_service_registration() -> Result<()> {
+    #[cfg(windows)]
+    return windows_impl::refresh_registration();
+    #[cfg(not(windows))]
+    anyhow::bail!("Windows services are only available on Windows")
+}
+
 pub fn uninstall_service() -> Result<()> {
     #[cfg(windows)]
     return windows_impl::uninstall();
@@ -1174,7 +1225,7 @@ mod tests {
         use windows_service::service_control_handler::ServiceControlHandlerResult;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        for c in [ServiceControl::Stop, ServiceControl::Shutdown, ServiceControl::Stop] {
+        for c in [ServiceControl::Stop, ServiceControl::Shutdown, ServiceControl::Preshutdown, ServiceControl::Stop] {
             // The channel holds one: the second and third find it full and
             // must return at once rather than wait for the daemon.
             assert!(matches!(windows_impl::on_control(c, &tx, &stop), ServiceControlHandlerResult::NoError));
@@ -1199,10 +1250,12 @@ mod tests {
         use windows_service::service::ServiceControl;
         use windows_service::service_control_handler::ServiceControlHandlerResult;
 
-        for c in [ServiceControl::Stop, ServiceControl::Shutdown] {
+        // Preshutdown: Windows restarting or shutting down (P17.10).
+        for c in [ServiceControl::Stop, ServiceControl::Shutdown, ServiceControl::Preshutdown] {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
             let stop = AtomicBool::new(false);
-            windows_impl::on_control(c, &tx, &stop);
+            let r = windows_impl::on_control(c, &tx, &stop);
+            assert!(matches!(r, ServiceControlHandlerResult::NoError), "{c:?} is answered NoError");
             assert!(rx.try_recv().is_ok(), "{c:?} reaches the daemon");
             assert!(stop.load(Ordering::SeqCst), "{c:?} is marked as asked for by the time the daemon receives it");
         }
@@ -1228,6 +1281,38 @@ mod tests {
         assert!(windows_impl::INSTALL_ACCESS.contains(ServiceAccess::CHANGE_CONFIG));
         assert!(windows_impl::INSTALL_ACCESS.contains(ServiceAccess::START));
         assert!(windows_impl::STOP_WAIT_HINT.as_secs() >= 50, "covers the 25 s delivery wait plus the 20 s runtime shutdown");
+        // P17.10: a Windows restart waits at least as long as a Stop, and the
+        // value fits the u32 milliseconds windows-service panics beyond.
+        assert!(PRESHUTDOWN_TIMEOUT >= windows_impl::STOP_WAIT_HINT, "a restart waits as long as a Stop");
+        assert!(PRESHUTDOWN_TIMEOUT.as_millis() <= u32::MAX as u128);
+    }
+
+    /// P17.10: Windows restarting (Preshutdown) is a stop like an
+    /// administrator's, so the handler reports STOP_PENDING for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_restart_is_a_stop_the_service_reports_as_pending() {
+        use windows_service::service::ServiceControl;
+        for c in [ServiceControl::Stop, ServiceControl::Shutdown, ServiceControl::Preshutdown] {
+            assert!(windows_impl::is_stop(c), "{c:?} is a stop");
+        }
+        for c in [ServiceControl::Interrogate, ServiceControl::Pause, ServiceControl::Continue, ServiceControl::ParamChange] {
+            assert!(!windows_impl::is_stop(c), "{c:?} is not a stop");
+        }
+    }
+
+    /// P17.10: the running service takes PRESHUTDOWN, so Windows waits for its
+    /// stop at a restart; never SHUTDOWN as well (mutually exclusive, and
+    /// windows-service frees the handler after the first stop control).
+    #[cfg(windows)]
+    #[test]
+    fn the_running_service_accepts_stop_and_preshutdown_not_shutdown() {
+        use windows_service::service::{ServiceControlAccept, ServiceExitCode, ServiceState};
+        let s = windows_impl::running_status();
+        assert_eq!(s.current_state, ServiceState::Running);
+        assert_eq!(s.controls_accepted, ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN);
+        assert!(!s.controls_accepted.contains(ServiceControlAccept::SHUTDOWN));
+        assert_eq!(s.exit_code, ServiceExitCode::Win32(0));
     }
 
     /// P17.2: a daemon that fails on its own reports a non-zero exit code, the

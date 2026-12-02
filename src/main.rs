@@ -923,7 +923,7 @@ async fn main() -> Result<()> {
                 // Dropping the runtime waits without limit for blocking tasks
                 // (a stuck mail fetch); SCM must hear SERVICE_STOPPED within
                 // the wait hint the stop reported (P2.15).
-                rt.shutdown_timeout(Duration::from_secs(20));
+                rt.shutdown_timeout(RUNTIME_SHUTDOWN_BUDGET);
                 // A failure reaches the service so Windows starts it again (P17.2).
                 daemon.map_err(|e| anyhow::anyhow!(service_failure_text(&e, failure_redactions.as_ref())))
             })?;
@@ -2561,6 +2561,9 @@ const RECOVERY_TRIES: u32 = 6;
 const RECOVERY_PAUSE: Duration = Duration::from_secs(10);
 /// No try of start-up recovery starts after this: the workers and the reaper do not run and a stop is not heard while it lasts.
 const RECOVERY_BUDGET: Duration = Duration::from_secs(60);
+/// How long the service's runtime waits for its tasks after the daemon has
+/// returned (P2.15); part of the stop `omni_service::PRESHUTDOWN_TIMEOUT` covers.
+pub(crate) const RUNTIME_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 
 /// A blocking task's join result with its panic raised again on this task, so
 /// the `guarded(…)` around it notes it (P17.6); a cancelled join stays an `Err`.

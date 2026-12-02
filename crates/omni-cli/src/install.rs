@@ -41,7 +41,7 @@ use omni_core::paths::{AppPaths, DriveLookup};
 use omni_service::{
     can_install_services, check_service_logon, default_or_given, grant_service_logon_right, install_service,
     installed_service_account, installed_service_exe, needs_network_identity_with, network_share_warning_applies,
-    reconfigure_service, start_service_and_settle, stop_service_and_wait, uninstall_service, AccountChoice, ServiceAccount,
+    reconfigure_service, refresh_service_registration, start_service_and_settle, stop_service_and_wait, uninstall_service, AccountChoice, ServiceAccount,
     DEFAULT_SERVICE_ACCOUNT,
 };
 
@@ -1154,6 +1154,9 @@ pub(crate) trait Machine {
     fn install_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()>;
     /// Change the existing registration in place (`None` = LocalSystem).
     fn reconfigure_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()>;
+    /// Re-apply the registration's settings (shutdown wait, restart actions)
+    /// on an upgrade that keeps the account (P17.10).
+    fn refresh_registration(&mut self) -> Result<()>;
     /// Let the kept service account start and stop its own service (P13.2), on
     /// an upgrade that does not register again (registering grants it itself).
     fn grant_restart(&mut self, account: Option<&str>);
@@ -1310,6 +1313,9 @@ impl Machine for SystemMachine {
     }
     fn reconfigure_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()> {
         reconfigure_service(exe, account)
+    }
+    fn refresh_registration(&mut self) -> Result<()> {
+        refresh_service_registration()
     }
     fn grant_restart(&mut self, account: Option<&str>) {
         if let Err(e) = omni_service::self_control::grant_self_control(omni_service::SERVICE_NAME, account) {
@@ -1566,6 +1572,15 @@ async fn forward_steps<M: Machine>(
         }
         m.apply_acls(plan, account, plan.previous_account.as_deref(), &plan.grants, progress).await;
     } else if let AccountDecision::Keep { current } = &plan.account {
+        // The registration's settings again (P17.10): the shutdown wait, and
+        // the restart actions an installation from before P9.1 never got. A
+        // refusal is a line, never a failed upgrade.
+        if let Err(e) = m.refresh_registration() {
+            progress.line(
+                Step::Register,
+                &format!("  The service's shutdown and restart settings were not refreshed ({e:#}); it runs as before."),
+            );
+        }
         // An installation from before P13.2 gets the panel's restart too
         // (LocalSystem already may).
         if omni_service::self_control::needs_self_control(current.as_deref()) {
@@ -4514,6 +4529,10 @@ mod tests {
             self.log.push(format!("#reconfigure_service {} as {} password={}", exe.display(), account_label(account), pw(account)));
             self.step("reconfigure_service")
         }
+        fn refresh_registration(&mut self) -> Result<()> {
+            self.log.push("#refresh_registration");
+            self.step("refresh_registration")
+        }
         fn grant_restart(&mut self, account: Option<&str>) {
             self.log.push(format!("#grant_restart {}", account.unwrap_or("LocalSystem")));
         }
@@ -4624,6 +4643,7 @@ mod tests {
             r"#copy_release D:\Release",
             "#ensure_dirs",
             r"#create_watchfolder C:\Dalet\ingest",
+            "#refresh_registration",
             r"#open_firewall C:\OmniTest\omni-ingest.exe 8090",
             "  Starting the service and waiting for it to answer (first start can take a few minutes)…",
             "#release_service",
@@ -4662,6 +4682,30 @@ mod tests {
         assert_eq!(lines[at("#grant_restart")], format!("#grant_restart {}", omni_service::DEFAULT_SERVICE_ACCOUNT));
         assert!(at("#create_watchfolder") < at("#grant_restart") && at("#grant_restart") < at("#start_service"));
         assert_eq!(lines.iter().filter(|l| l.starts_with("#grant_restart")).count(), 1);
+        // P17.10: the registration's settings are refreshed once, before the grant.
+        assert_eq!(lines.iter().filter(|l| *l == "#refresh_registration").count(), 1);
+        assert!(at("#refresh_registration") < at("#grant_restart"));
+    }
+
+    /// P17.10: an upgrade whose registration settings Windows refuses to
+    /// refresh still finishes and starts the service; it only says so.
+    #[test]
+    fn an_upgrade_whose_settings_cannot_be_refreshed_still_finishes() {
+        let plan = plan_install(&opts(), &installed("LocalSystem")).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.had_previous = true;
+        machine.fail = vec![("refresh_registration", 1)];
+        let report = run(&plan, &Answers::default(), &log, machine).unwrap();
+        assert!(!report.rolled_back);
+        let lines = log.lines();
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("were not refreshed") && l.contains("refresh_registration failed (test)"))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        let at = |s: &str| lines.iter().position(|l| l == s).unwrap_or_else(|| panic!("{s} missing: {lines:?}"));
+        assert!(at("#refresh_registration") < at("#start_service"));
     }
 
     #[test]
@@ -4972,6 +5016,8 @@ mod tests {
         let s = steps(&log);
         assert!(s.contains(&r"#reconfigure_service C:\OmniTest\omni-ingest.exe as NEWSROOM\svc_test password=given".to_string()), "{s:#?}");
         assert!(!s.iter().any(|l| l.starts_with("#install_service") || l.starts_with("#uninstall_service")), "{s:#?}");
+        // P17.10: registering again applies the settings itself; no separate refresh.
+        assert!(!s.iter().any(|l| l == "#refresh_registration"), "{s:#?}");
         assert!(s.contains(&format!(r"#apply_acls {} grants for NEWSROOM\svc_test strip NT SERVICE\OmniIngestService", plan.grants.len())));
         let lines = log.lines();
         assert!(lines.contains(&r"  Service account changed: runs as NEWSROOM\svc_test.".to_string()), "{lines:#?}");

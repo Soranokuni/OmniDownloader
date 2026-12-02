@@ -1164,6 +1164,8 @@ Setup can be run while the service is in that restart cycle: while Setup works
 the service does not start (an Information event says so), Windows keeps
 trying, and Setup starts the service when it is done.
 
+**Windows restarts and shutdowns** (Windows Update included) stop the service the same graceful way as a Stop: Windows waits up to 60 seconds for it, so videos already being copied into the watchfolder finish first. While a copy is under way, a restart can take up to a minute longer.
+
 **The panels do not open but the service is running.** If the panels' port is taken by another program, or the HTTPS certificate cannot be read, the service keeps receiving mail and delivering videos and tries to start the panels again by itself (after 5 seconds at first, then at most every 5 minutes). After one minute without the panels it writes an Error from **OmniIngestService** to the Event Log that names the cause; when the panels are back it writes an Information entry. Videos that wait for approval keep waiting until the panels open.
 
 **Rollback:** the installer keeps the previous release, and the

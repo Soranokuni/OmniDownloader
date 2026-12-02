@@ -26,7 +26,8 @@ use crate::{canary, egress, repair, site_memory};
 
 /// How long a stop waits for jobs that have reached the watchfolder step.
 /// With the runtime's 20 s shutdown it stays inside the service's stop wait
-/// hint (`omni_service` STOP_WAIT_HINT, 60 s).
+/// hint (`omni_service` STOP_WAIT_HINT, 60 s) and inside the time Windows
+/// waits at a restart or shutdown (`omni_service::PRESHUTDOWN_TIMEOUT`, P17.10).
 pub(crate) const SHUTDOWN_DELIVERY_BUDGET: Duration = Duration::from_secs(25);
 
 /// A running job at DELIVER or later: stopping it now costs a stale staging
@@ -2413,6 +2414,15 @@ pub(crate) fn classify_pipeline_error(e: &anyhow::Error) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P17.10: at a Windows restart the whole stop (the 0.8 s pause, the
+    /// delivery wait, the runtime's shutdown, the Event Log and final status)
+    /// fits the time Windows waits for the service.
+    #[test]
+    fn a_windows_restart_waits_long_enough_for_the_whole_stop() {
+        let stop = Duration::from_millis(800) + SHUTDOWN_DELIVERY_BUDGET + crate::RUNTIME_SHUTDOWN_BUDGET + Duration::from_secs(5);
+        assert!(stop <= omni_service::PRESHUTDOWN_TIMEOUT, "{stop:?} > {:?}", omni_service::PRESHUTDOWN_TIMEOUT);
+    }
 
     /// P2.15: a stop lets a job that reached the watchfolder step finish, so it
     /// leaves neither a stale `.tmp` holding its slug nor a requeue that
