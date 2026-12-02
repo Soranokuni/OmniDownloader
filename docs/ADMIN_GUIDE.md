@@ -1117,8 +1117,8 @@ the second route.
 | `SOURCE_TOO_LONG` | no | over the duration limit |
 | `MANUAL_DOWNLOAD` | no | file-transfer link a person must fetch (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder): download by hand, mark done. One-file shares on Dropbox, Google Drive, OneDrive and SharePoint are downloaded directly, no account needed |
 | `PROBE_FAILED` | no | the downloaded file is unreadable, or is not an accepted video container. Accepted: MP4/MOV/3GP, MKV/WebM, MPEG-TS, MPEG-PS, AVI, WMV, FLV, MXF, DV, GXF, Ogg, raw H.264/HEVC/MPEG video and still images. Playlists (HLS, DASH, concat) and scripts (AviSynth, VapourSynth) are always refused |
-| `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | encoding failed; report if it repeats |
-| `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | MXF wrapping failed; report if it repeats |
+| `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | encoding failed, or took longer than six times the clip's length (at least 10 minutes, at most 3 hours; for a file whose length cannot be read, the length is estimated from its size at 1 MB per second); report if it repeats |
+| `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | MXF wrapping failed, or took longer than its file size allows (2 minutes plus 1 second per 20 MB, at least 10 minutes); report if it repeats |
 | `COMPLIANCE_FAILED` | no | the result is not to broadcast spec: **not delivered** |
 | `LEASE_EXPIRED` | no | interrupted repeatedly (crash or restart) |
 | `REJECTED_BY_MCR` | no | MCR rejected a repaired video |
