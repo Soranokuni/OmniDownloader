@@ -1104,7 +1104,7 @@ the second route.
 | `HTTP_403` | yes | the source refused; try later or another link |
 | `EXTRACT_TIMEOUT`, `DOWNLOAD_TIMEOUT` | yes | download timed out: no data arrived for 10 minutes, or the download was still running after 4 hours |
 | `DELIVERY_FAILED`, `DELIVER_TIMEOUT` | yes | could not write to the watchfolder: check the share and the service account's rights |
-| `LOW_DISK` | yes | free disk space |
+| `LOW_DISK` | yes | the disk ran out of room while downloading, encoding or wrapping (or there is not enough for the clip): free disk space |
 | `LIVE_STREAM` | yes | still live, or a premiere not yet started: checked again 10, 30, 60 and 120 minutes after the first try found it live (the checks stop at the age limit, `retry.max_age_mins`, counted from when it was queued), then review. While it waits it is in the late strip as «Ζωντανή μετάδοση· επόμενος έλεγχος HH:MM» |
 | `LOGIN_REQUIRED` | no | the site wants a login: add cookies (§6.1) |
 | `GEO_BLOCKED` | no | not available from Greece |

@@ -538,9 +538,18 @@ pub fn login_wall_site(url: &str, has_jar: impl Fn(&str) -> bool) -> Option<(Str
 ///
 /// Order matters: the specific messages are matched before the generic ones,
 /// because yt-dlp's text for a private video also mentions "unavailable" and
-/// several messages mention "error".
+/// several messages mention "error". A full disk is tested first: it ends the
+/// run whatever else the tail says.
 pub fn classify_download_error(stderr: &str) -> ErrorCode {
     let s = stderr.to_lowercase();
+
+    // A full disk (P17.15): yt-dlp's "[Errno 28] No space left on device", or
+    // ffmpeg's under it. First, because the job's own cleanup has just freed its
+    // partial file, so LOW_DISK's waits can help; the tail may also hold earlier
+    // lines (a 403 retry, a timeout) that are not why the run ended.
+    if disk_full_text(stderr) {
+        return ErrorCode::LowDisk;
+    }
 
     // Most specific first.
     // yt-dlp words this several ways depending on the extractor:
@@ -1515,5 +1524,26 @@ mod tests {
         assert!(!disk_full_text("ERROR: Failed to open file 'C:\\temp\\7_transcode.mxf'\nERROR: BMX exception caught"));
         assert!(!disk_full_text("[mpeg2video @ 000001] VBV buffer too small for bitrate\nConversion failed!"));
         assert!(!disk_full_text("The system cannot find the file specified. (os error 1123)"));
+    }
+
+    /// P17.15: yt-dlp (or the ffmpeg under it) that ran out of room is LOW_DISK,
+    /// even when an earlier line in the tail names another failure.
+    #[test]
+    fn a_full_disk_during_download_is_low_disk() {
+        for line in [
+            "ERROR: unable to write data: [Errno 28] No space left on device",
+            "ERROR: unable to download video data: [WinError 112] There is not enough space on the disk",
+            "[download] 41.0% of 1.20GiB\nERROR: Failed writing the file (os error 112)",
+            "[hls @ 000001] av_interleaved_write_frame(): No space left on device\nERROR: ffmpeg exited with code 1",
+            "WARNING: [generic] HTTP Error 403: Forbidden; retrying\nERROR: unable to write data: [Errno 28] No space left on device",
+        ] {
+            assert_eq!(classify_download_error(line), ErrorCode::LowDisk, "{line}");
+        }
+        assert_eq!(classify_download_error("ERROR: unable to download video data: HTTP Error 403: Forbidden"), ErrorCode::Http403);
+        assert_eq!(
+            classify_download_error("ERROR: Unsupported URL: https://news.example/no-space-left-on-device-story"),
+            ErrorCode::UnsupportedUrl
+        );
+        assert_eq!(classify_download_error("ERROR: something failed (os error 1123)"), ErrorCode::PipelineFailed);
     }
 }
