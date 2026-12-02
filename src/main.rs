@@ -1780,8 +1780,12 @@ async fn run_daemon(
     let repair_live_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
     // The MCR desks connected to the live stream, whose presence runs the approval clocks (P11.10).
     let desks = omni_core::held::DeskPresence::new();
+    // The free space of temp, the watchfolder and the archive as the disk sampler
+    // (6c) last read it (P17.12): the worker loop, the status route and `/metrics` read it.
+    let disk_watch = omni_core::disk_watch::DiskWatch::new();
     let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
         .with_repair_mode(repair_live_mode.clone())
+        .with_disk_watch(disk_watch.clone())
         .with_desks(desks.clone())
         .with_url_tester(url_tester.clone())
         .with_cookie_tester(Arc::new(CookieJarTester {
@@ -1825,9 +1829,6 @@ async fn run_daemon(
         web_state = web_state.with_metrics(
             handle,
             omni_web::state::MetricsSources {
-                temp: temp_path.clone(),
-                watchfolder: watchfolder_path.clone(),
-                archive: archive_settings.purges().then(|| archive_settings.root.clone()),
                 workers_max: config.max_concurrent_downloads.clamp(1, 10) + config.max_concurrent_transcodes.clamp(1, 8),
             },
         );
@@ -2223,6 +2224,47 @@ async fn run_daemon(
         });
     }
 
+    // 6c. Disk sampler (P17.12): the free space of temp, the watchfolder and the
+    // archive is read every 15 s on the blocking pool, under a 15 s limit ("Blocking
+    // work … goes through `spawn_blocking`; never `block_on` inside an async
+    // context"), and every frequent reader takes its last figures, so a share that
+    // hangs holds up no runtime thread. A volume that has not answered for a minute
+    // is unknown, and unknown never stops a lease. It only reads: nothing is
+    // written into the watchfolder. The paths in use at each tick: a watchfolder or
+    // archive changed from the panel (P13.2) is sampled from the next one.
+    {
+        let (paths, temp, archive_at_start) = (delivery_paths.clone(), temp_path.clone(), archive_settings.clone());
+        let volumes = move || {
+            use omni_core::disk_watch::Volume;
+            let now = paths.current();
+            let mut v = vec![(Volume::Temp, temp.clone()), (Volume::Watchfolder, now.watchfolder)];
+            let archive = now.archive.unwrap_or_else(|| archive_at_start.clone());
+            // An archive in conflict with the watchfolder is never purged, so its volume is not read.
+            if archive.purges() {
+                v.push((Volume::Archive, archive.root));
+            }
+            v
+        };
+        let mut sampler = omni_core::disk_watch::DiskSampler::new(disk_watch.clone());
+        // Once before the worker loop, so its first pass has figures; longer only on a share that hangs.
+        sampler.sample(&volumes()).await;
+        let mut disk_rx = shutdown_tx.subscribe();
+        let (disk_faults, disk_health) = (faults.clone(), health.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(omni_core::disk_watch::SAMPLE_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await; // just sampled
+            loop {
+                tokio::select! {
+                    _ = disk_rx.recv() => break,
+                    _ = tick.tick() => {
+                        guarded(&disk_faults, &disk_health, "disk watch", sampler.sample(&volumes())).await;
+                    }
+                }
+            }
+        });
+    }
+
     // 7. Worker pool.
     //
     // Capacity is acquired *before* leasing (plan P1.1, defect D-01). The old
@@ -2253,6 +2295,7 @@ async fn run_daemon(
     let worker_watchfolder_state = watchfolder_state.clone();
     let worker_temp = temp_path.clone();
     let worker_archive_at_start = archive_settings.clone();
+    let worker_disks = disk_watch.clone();
     // The LLM rung of the repair ladder (P10.12): both the switch and a model name,
     // never the mail model. Endpoint, key and auth are the `llm` section's.
     let repair_llm_cfg = repair::LlmCfg {
@@ -2345,12 +2388,15 @@ async fn run_daemon(
             // are the same, the oldest archived days go first (P1.7): a kept
             // source must never be the reason a newsroom job waits. Runs with
             // the archive switched off too, so old archives still give way.
-            let delivery_now = worker_delivery.current();
-            let worker_watchfolder = delivery_now.watchfolder;
-            let worker_archive = delivery_now.archive.unwrap_or_else(|| worker_archive_at_start.clone());
-            if worker_archive.purges() {
+            // The figures are the disk sampler's (6c, P17.12): this pass asks no
+            // volume. The relief starts only when they say it is low (unknown:
+            // not low), and then reads the space live as it frees it.
+            use omni_core::disk_watch::Volume;
+            let worker_archive = worker_delivery.current().archive.unwrap_or_else(|| worker_archive_at_start.clone());
+            let low = (omni_core::selftest::LOW_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64;
+            let is_low = |v: Volume| worker_disks.free(v).is_some_and(|free| free < low);
+            if worker_archive.purges() && (is_low(Volume::Archive) || (archive_shares_temp && is_low(Volume::Temp))) {
                 let (a, temp) = (worker_archive.clone(), worker_temp.clone());
-                let low = (omni_core::selftest::LOW_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64;
                 let shares = archive_shares_temp;
                 let _ = tokio::task::spawn_blocking(move || {
                     let temp_free = || omni_core::selftest::disk_space(&temp).map(|(free, _)| free);
@@ -2367,11 +2413,15 @@ async fn run_daemon(
                 &worker_health,
                 &worker_archive,
                 archive_separate,
-                omni_core::selftest::disk_space(&worker_archive.root).map(|(free, _)| free),
+                worker_disks.free(Volume::Archive),
             );
             // A video that waits for the watchfolder (P11.2a) still goes then: it
             // needs no temp space, and delivering it is what frees some.
-            let disk_ok = omni_core::selftest::check_disks(&worker_health, &worker_watchfolder, &worker_temp);
+            let disk_ok = omni_core::selftest::record_disks(
+                &worker_health,
+                worker_disks.free(Volume::Temp),
+                worker_disks.free(Volume::Watchfolder),
+            );
 
             // A tool swap is pending: hold off rather than lease a job whose
             // downloader is about to be replaced underneath it. The pass is
@@ -4291,10 +4341,19 @@ mod tests {
             ("alerts", 1),
             ("queue reaper", 1),
             ("share watch", 1),
+            ("disk watch", 1),
         ] {
             let found = guarded.iter().filter(|a| **a == format!("\"{task}\"")).count();
             assert_eq!(found, times, "`{task}` is not run under guarded(…) in run_daemon {times} time(s); guarded tasks: {guarded:?}");
         }
+        // P17.12: the worker loop records the disk sampler's figures and asks no volume itself.
+        assert!(daemon.contains("record_disks("), "the worker loop does not record the sampler's disk figures");
+        assert!(!daemon.contains("check_disks("), "run_daemon reads the disks inline again");
+        assert_eq!(
+            daemon.matches("disk_space(").count(),
+            3,
+            "run_daemon reads a volume inline outside start-up's check_archive and the two relieve_low_disk closures"
+        );
         let daemon_flat = daemon.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(daemon_flat.contains("let mut worker_loop = tokio::spawn("), "the worker loop's handle is not kept");
         assert!(daemon_flat.contains("wait_for_stop(stop_requested, &mut worker_loop)"), "run_daemon does not wait on the worker loop");

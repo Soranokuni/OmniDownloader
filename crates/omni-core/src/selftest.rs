@@ -388,15 +388,27 @@ pub fn check_default_admin(repo: &crate::repository::Repository, health: &Health
 /// the logs down with it.
 pub const STOP_DISK_GB: f64 = 5.0;
 
-/// Free space on the temp and watchfolder volumes, recorded as the `disk`
-/// check: amber under [`LOW_DISK_GB`], red under [`STOP_DISK_GB`]. Returns
-/// whether there is room to start a job. Called at start-up and before
-/// every lease; `set_if_changed`, so a steady state does not churn.
+/// Free space on the temp and watchfolder volumes, read now, recorded as the
+/// `disk` check by [`record_disks`]. Start-up only: the running daemon records
+/// the [`crate::disk_watch::DiskWatch`] figures (P17.12).
 pub fn check_disks(health: &HealthState, watchfolder: &Path, temp_dir: &Path) -> bool {
+    record_disks(
+        health,
+        disk_space(temp_dir).map(|(free, _)| free),
+        disk_space(watchfolder).map(|(free, _)| free),
+    )
+}
+
+/// Record the free bytes of the temp and watchfolder volumes (`None`:
+/// unknown) as the `disk` check: amber under [`LOW_DISK_GB`], red under
+/// [`STOP_DISK_GB`]. Returns whether there is room to start a job; unknown
+/// never stops one. Called before every lease; `set_if_changed`, so a steady
+/// state does not churn. Reads no disk.
+pub fn record_disks(health: &HealthState, temp_free: Option<u64>, watchfolder_free: Option<u64>) -> bool {
     let mut detail = Vec::new();
     let mut state = Health::Ok;
-    for (label, path) in [("temp", temp_dir), ("watchfolder", watchfolder)] {
-        if let Some((free, _total)) = disk_space(path) {
+    for (label, free) in [("temp", temp_free), ("watchfolder", watchfolder_free)] {
+        if let Some(free) = free {
             let free_gb = free as f64 / BYTES_PER_GB;
             // Whole GB, so the detail (and the check) changes when it matters.
             detail.push(format!("{label}: {free_gb:.0} GB free"));
@@ -501,6 +513,28 @@ mod tests {
         assert!(check_disks(&health, d.path(), d.path()));
         let c = health.get(checks::DISK).expect("recorded");
         assert!(c.detail.unwrap_or_default().contains("temp:"));
+    }
+
+    /// P17.12: the worker loop records the sampler's figures; nothing here asks a volume.
+    #[test]
+    fn record_disks_reads_figures_not_the_disk() {
+        use crate::health::Health;
+        let gb = |n: f64| (n * BYTES_PER_GB) as u64;
+        let health = HealthState::new();
+        assert!(!record_disks(&health, Some(gb(3.0)), Some(gb(100.0))), "under 5 GB no job starts");
+        let c = health.get(checks::DISK).unwrap();
+        assert_eq!(c.state, Health::Down);
+        assert_eq!(c.detail.as_deref(), Some("almost full — temp: 3 GB free, watchfolder: 100 GB free; no new job starts below 5 GB"));
+        assert!(record_disks(&health, Some(gb(10.0)), Some(gb(100.0))));
+        assert_eq!(health.get(checks::DISK).unwrap().state, Health::Degraded);
+        assert!(record_disks(&health, Some(gb(100.0)), Some(gb(10.0))));
+        assert_eq!(health.get(checks::DISK).unwrap().state, Health::Degraded, "the watchfolder counts too");
+        // A share that hangs is unknown, and unknown never stops a job.
+        assert!(record_disks(&health, None, None));
+        let c = health.get(checks::DISK).unwrap();
+        assert_eq!((c.state, c.detail.as_deref()), (Health::Ok, Some("free space unknown")));
+        assert!(record_disks(&health, Some(gb(50.0)), None));
+        assert_eq!(health.get(checks::DISK).unwrap().detail.as_deref(), Some("temp: 50 GB free"));
     }
 
     #[test]

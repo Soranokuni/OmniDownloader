@@ -82,14 +82,10 @@ pub trait BenchmarkStarter: Send + Sync {
     fn start(&self, request: BenchRequest) -> Result<i64, BenchStartError>;
 }
 
-/// Where `/metrics` reads its scrape-time numbers from (P6.5). The daemon
-/// anchors the paths to the install dir; none of them is ever printed.
+/// What `/metrics` reads at scrape time besides the state (P6.5). The disk
+/// figures come from [`AppState::disks`] (P17.12).
 #[derive(Debug, Clone)]
 pub struct MetricsSources {
-    pub temp: PathBuf,
-    pub watchfolder: PathBuf,
-    /// `None` when the archive is off: the series is left out.
-    pub archive: Option<PathBuf>,
     /// The configured number of workers.
     pub workers_max: usize,
 }
@@ -179,7 +175,7 @@ pub struct AppState {
     /// The Prometheus recorder's handle behind `GET /metrics` (P6.5); `None` when
     /// `metrics.enabled` is off, and the route is then a 404.
     pub metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
-    /// The paths and worker count the scrape reads; `None` in tests that have none.
+    /// The worker count the scrape reads; `None` in tests that have none.
     pub metrics_sources: Option<Arc<MetricsSources>>,
     /// True while the first-run `admin` / `Admin` account still logs in with that
     /// password (P2.14). A session of that account is then limited to changing
@@ -202,6 +198,10 @@ pub struct AppState {
     /// The MCR desks connected to `/api/events?desk=1` (P11.10): a held video's approval
     /// clock runs only while one has been connected. Shared with the reaper.
     pub desks: omni_core::held::DeskPresence,
+    /// The free space of temp, the watchfolder and the archive as the daemon's
+    /// sampler last read it (P17.12): the status route and `/metrics` never ask
+    /// a volume themselves. Empty in tests that record none.
+    pub disks: omni_core::disk_watch::DiskWatch,
 }
 
 /// Concurrent Argon2 hash/verify jobs the panel allows.
@@ -264,7 +264,14 @@ impl AppState {
             password_checks: Arc::new(AtomicUsize::new(0)),
             repair_mode,
             desks: omni_core::held::DeskPresence::new(),
+            disks: omni_core::disk_watch::DiskWatch::new(),
         }
+    }
+
+    /// Share the daemon's disk sampler figures (P17.12).
+    pub fn with_disk_watch(mut self, disks: omni_core::disk_watch::DiskWatch) -> Self {
+        self.disks = disks;
+        self
     }
 
     /// Share the reaper's count of connected desks (P11.10).

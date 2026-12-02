@@ -5,6 +5,7 @@ pub mod busy;
 pub mod config;
 pub mod config_v2;
 pub mod diagnostics;
+pub mod disk_watch;
 pub mod events;
 pub mod extraction_trouble;
 pub mod fsutil;

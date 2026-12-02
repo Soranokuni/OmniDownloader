@@ -31,6 +31,8 @@ struct App {
     user_token: String,
     admin_token: String,
     busy: omni_core::busy::BusyJobs,
+    /// The router's disk figures (P17.12): clones share them.
+    disks: omni_core::disk_watch::DiskWatch,
     _dir: TempDir,
 }
 
@@ -82,6 +84,7 @@ impl App {
         let state = AppState::new(repo.clone(), config, dir.path().join("config.json"))
             .with_temp_dir(dir.path().join("temp"));
         let busy = state.busy_jobs.clone();
+        let disks = state.disks.clone();
         let router = WebServer::build_router(state);
 
         Ok(Self {
@@ -91,6 +94,7 @@ impl App {
             user_token,
             admin_token,
             busy,
+            disks,
             _dir: dir,
         })
     }
@@ -140,6 +144,38 @@ async fn system_status_reports_disk_space() -> Result<()> {
 
     assert_eq!(status, StatusCode::OK);
     assert!(json.get("free_disk_gb").is_some());
+    Ok(())
+}
+
+/// P17.12: the status every desk polls reads the sampler's figures and never
+/// asks a volume (a share that hangs would hold a runtime thread).
+#[tokio::test]
+async fn the_status_reads_disk_figures_from_the_watch() -> Result<()> {
+    use omni_core::disk_watch::Volume;
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    // Configured paths that exist (an inline read of them would answer), but nothing
+    // sampled yet: unknown, never the real disk's numbers.
+    let here = std::env::temp_dir().to_string_lossy().into_owned();
+    let app = App::with_config(|c| {
+        c.watchfolder_path = here.clone();
+        c.temp_path = here.clone();
+    })?;
+    let (status, json) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json["disk"]["watchfolder"].is_null(), "{}", json["disk"]);
+    assert!(json["disk"]["temp"].is_null(), "{}", json["disk"]);
+    assert_eq!(json["free_disk_gb"].as_f64(), Some(0.0));
+
+    let now = std::time::Instant::now();
+    app.disks.record(Volume::Watchfolder, Some((50 * GB, 100 * GB)), now);
+    app.disks.record(Volume::Temp, Some((7 * GB + GB / 4, 200 * GB)), now);
+    let (_, json) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    assert_eq!(json["disk"]["watchfolder"]["free_gb"].as_f64(), Some(50.0));
+    assert_eq!(json["disk"]["watchfolder"]["total_gb"].as_f64(), Some(100.0));
+    assert_eq!(json["disk"]["temp"]["free_gb"].as_f64(), Some(7.3), "rounded to 0.1 GB as before");
+    assert_eq!(json["disk"]["temp"]["total_gb"].as_f64(), Some(200.0));
+    assert_eq!(json["free_disk_gb"].as_f64(), Some(50.0));
     Ok(())
 }
 

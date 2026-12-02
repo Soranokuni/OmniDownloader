@@ -2387,20 +2387,24 @@ pub async fn api_system_status(
     RequireMcr(_): RequireMcr,
     State(state): State<AppState>,
 ) -> Json<serde_json::Value> {
-    use omni_core::selftest::{disk_space, BYTES_PER_GB};
+    use omni_core::disk_watch::Volume;
+    use omni_core::selftest::BYTES_PER_GB;
 
-    let (watchfolder, temp_path, bin_dir, llm_model) = {
+    let (watchfolder, bin_dir, llm_model) = {
         let cfg = state.config.read().await;
         (
             cfg.watchfolder_path.clone(),
-            cfg.temp_path.clone(),
             cfg.bin_dir.clone(),
             cfg.llm.model.clone(),
         )
     };
 
-    let disk_of = |p: &str| {
-        disk_space(std::path::Path::new(p))
+    // The sampler's last figures (P17.12): every desk polls this every 5 s,
+    // and a share that hangs must not hold a runtime thread. `null` when unknown.
+    let disk_of = |v: Volume| {
+        state
+            .disks
+            .latest(v)
             .map(|(free, total)| {
                 serde_json::json!({
                     "free_gb": (free as f64 / BYTES_PER_GB * 10.0).round() / 10.0,
@@ -2447,8 +2451,8 @@ pub async fn api_system_status(
         "sites": sites,
         "selfheal": selfheal,
         "disk": {
-            "watchfolder": disk_of(&watchfolder),
-            "temp": disk_of(&temp_path),
+            "watchfolder": disk_of(Volume::Watchfolder),
+            "temp": disk_of(Volume::Temp),
         },
         "service": {
             "version": env!("CARGO_PKG_VERSION"),
@@ -2464,8 +2468,10 @@ pub async fn api_system_status(
 
         // Kept so an older cached panel does not break on upgrade. Derived
         // from the real checks now, not hardcoded.
-        "free_disk_gb": disk_space(std::path::Path::new(&watchfolder))
-            .map(|(free, _)| free as f64 / BYTES_PER_GB)
+        "free_disk_gb": state
+            .disks
+            .free(Volume::Watchfolder)
+            .map(|free| free as f64 / BYTES_PER_GB)
             .unwrap_or(0.0),
         "mail_status": legacy_label(&state, omni_core::health::checks::MAIL),
         "llm_status": legacy_label(&state, omni_core::health::checks::LLM),

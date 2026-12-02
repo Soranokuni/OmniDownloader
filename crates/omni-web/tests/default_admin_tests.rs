@@ -72,12 +72,7 @@ fn app_with(configure: impl FnOnce(&mut AppConfig), metrics: bool, default_inact
     if metrics {
         state = state.with_metrics(
             PrometheusBuilder::new().build_recorder().handle(),
-            MetricsSources {
-                temp: dir.path().to_path_buf(),
-                watchfolder: dir.path().to_path_buf(),
-                archive: None,
-                workers_max: 1,
-            },
+            MetricsSources { workers_max: 1 },
         );
     }
     Ok(App { router: WebServer::build_router(state.clone()), repo, state, dir })

@@ -794,7 +794,7 @@ scrape_configs:
 | `omni_jobs_finished_total` | counter | `status` | jobs that reached a final status since the service started |
 | `omni_stage_duration_seconds` | histogram | `stage` | time a job spent in a stage (buckets 1 s to 30 min), since the service started |
 | `omni_mail_last_poll_age_seconds` | gauge | none | seconds since the last successful mail poll; absent until one has succeeded |
-| `omni_disk_free_bytes` | gauge | `volume` = `temp`, `watchfolder`, `archive` | free space on each volume |
+| `omni_disk_free_bytes` | gauge | `volume` = `temp`, `watchfolder`, `archive` | free space on each volume, as last read (every 15 s); a volume that has not answered for a minute is left out |
 | `omni_workers_busy`, `omni_workers_max` | gauge | none | job runs in progress, and how many may run (downloads + encodes) |
 | `omni_health` | gauge | `check` | 0 ok, 1 degraded, 2 down, for each check on the Admin page |
 
@@ -995,7 +995,7 @@ Green = ok, amber = degraded, red = down.
 | `encoder` | the encoder self-test failed |
 | `watchfolder` | the watchfolder is not writable (red) |
 | `browser` | Edge/Chrome failed its test page (amber); **red "sandboxed launch failed"**: the browser does not start at all. It always runs with Chromium's sandbox, which is never turned off: check the service account and the browser install |
-| `disk` | low space (amber); almost full, no new job starts (red) |
+| `disk` | low space (amber); almost full, no new job starts (red). The figures are read every 15 seconds; a volume that has not answered for a minute (a share that hangs) is shown as unknown and does not stop jobs. |
 | `queue` | jobs are waiting or running unusually long |
 | `selfcheck` | a daily check link failed |
 | `deno` | Deno missing |
