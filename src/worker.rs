@@ -1386,18 +1386,30 @@ async fn run_job_steps(
                 }
             }
             Err(sniff_err) => {
-                warn!("Job #{job_id}: sniffer found nothing: {sniff_err}");
-                sniff_end = SniffEnd::Error;
-                note_event(
-                    repo,
-                    job_id,
-                    "ERROR",
-                    Some(JobStage::Extract),
-                    &format!("Sniffer found no stream: {sniff_err}"),
-                );
-                if let Err(previous) = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered)) {
-                    process_result = Err(after_failed_sniff(previous, sniff_err));
+                let busy = browsers_busy(&sniff_err);
+                if busy {
+                    warn!("Job #{job_id}: no browser was free for the sniff: {sniff_err}");
+                    note_event(
+                        repo,
+                        job_id,
+                        "WARN",
+                        Some(JobStage::Extract),
+                        &format!("Every browser was busy; the page is read again later: {sniff_err}"),
+                    );
+                } else {
+                    warn!("Job #{job_id}: sniffer found nothing: {sniff_err}");
+                    note_event(
+                        repo,
+                        job_id,
+                        "ERROR",
+                        Some(JobStage::Extract),
+                        &format!("Sniffer found no stream: {sniff_err}"),
+                    );
                 }
+                let previous = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered));
+                let (end, result) = after_sniff_error(previous, sniff_err);
+                sniff_end = end;
+                process_result = result;
             }
         }
     }
@@ -1763,6 +1775,32 @@ enum SniffEnd {
     /// The browser ended on a video platform's page (a meta refresh or script redirect): yt-dlp
     /// follows it and takes the post itself, as before.
     LandedOnPlatform,
+    /// No browser was free in time (P17.18): the page was never read. Neither yt-dlp's pick
+    /// nor the page's second look; the job is retried as NETWORK.
+    Busy,
+}
+
+/// Whether a sniff failed because every browser was busy (P17.18).
+fn browsers_busy(sniff_err: &anyhow::Error) -> bool {
+    sniff_err.chain().any(|c| c.downcast_ref::<omni_browser::browser::BrowsersBusy>().is_some())
+}
+
+/// How a sniff that returned an error ends, and the job's result after it. A
+/// sniff that never got a browser (every one busy, P17.18) has read nothing:
+/// it is not "no video" and not yt-dlp's failure either, so the job ends this
+/// run as NETWORK, the transient code that is retried within minutes, never
+/// sent to the page's second look or the repair ladder, and never counted
+/// against the site. The earlier failure's text is left out on purpose: its
+/// code would otherwise win the classification.
+fn after_sniff_error(
+    previous: Result<omni_broadcast::pipeline::RunOutcome>,
+    sniff_err: anyhow::Error,
+) -> (SniffEnd, Result<omni_broadcast::pipeline::RunOutcome>) {
+    if browsers_busy(&sniff_err) {
+        let code = ErrorCode::Network.as_str();
+        return (SniffEnd::Busy, Err(anyhow::anyhow!("{code}: {sniff_err}; the page is read again later").context(code)));
+    }
+    (SniffEnd::Error, previous.map_err(|p| after_failed_sniff(p, sniff_err)))
 }
 
 /// How a sniff ends before its streams are looked at: it failed, or (for a page the browser was
@@ -3746,6 +3784,41 @@ mod sniff_fallback_tests {
         assert!(!falls_back_to_ytdlp(false, SniffEnd::Error));
         assert!(!falls_back_to_ytdlp(false, SniffEnd::PostsHaveNoVideo));
     }
+
+    /// P17.18: a sniff that never got a browser (every one busy) read nothing.
+    /// It is neither "no video" (yt-dlp's own pick, the promo risk) nor the
+    /// direct download's failure (review, the page's second look, the repair
+    /// ladder): the job is retried as NETWORK, which no site counts.
+    #[test]
+    fn a_sniff_that_found_every_browser_busy_is_retried_not_judged() {
+        use super::{after_sniff_error, classify_pipeline_error, ErrorCode};
+        use omni_broadcast::pipeline::RunOutcome;
+        let busy = || anyhow::Error::new(omni_browser::browser::BrowsersBusy { waited_secs: 180, limit: 4 });
+
+        // Asked first (no earlier failure): no yt-dlp pick, a retryable code.
+        let (end, result) = after_sniff_error(Ok(RunOutcome::Delivered), busy());
+        assert_eq!(end, SniffEnd::Busy);
+        assert!(!falls_back_to_ytdlp(true, end), "no yt-dlp pick after a sniff that never ran");
+        let code = classify_pipeline_error(&result.expect_err("the run is not a success"));
+        assert_eq!(code, ErrorCode::Network);
+        assert!(code.is_retryable());
+        assert!(!omni_core::site_health::counts_against_site(code.as_str()));
+
+        // After a failed direct download: its code does not win, the job is retried.
+        let previous = Err(anyhow::anyhow!("UNSUPPORTED_URL: no extractor").context("UNSUPPORTED_URL"));
+        let (end, result) = after_sniff_error(previous, busy().context("while reading the page"));
+        assert_eq!(end, SniffEnd::Busy);
+        assert_eq!(classify_pipeline_error(&result.unwrap_err()), ErrorCode::Network);
+
+        // Control: a browser that ran and found nothing keeps the earlier path.
+        let previous = Err(anyhow::anyhow!("UNSUPPORTED_URL: no extractor").context("UNSUPPORTED_URL"));
+        let (end, result) = after_sniff_error(previous, anyhow::anyhow!("the page did not load"));
+        assert_eq!(end, SniffEnd::Error);
+        assert_eq!(classify_pipeline_error(&result.unwrap_err()), ErrorCode::UnsupportedUrl);
+        let (end, result) = after_sniff_error(Ok(RunOutcome::Delivered), anyhow::anyhow!("the page did not load"));
+        assert_eq!(end, SniffEnd::Error);
+        assert!(result.is_ok() && falls_back_to_ytdlp(true, end));
+    }
 }
 
 /// Whether a failed job's end is written to its site's health (P10.3): only a finished,
@@ -3798,6 +3871,7 @@ fn furniture_only_end(pick_refused: bool, sniff: SniffEnd, fallback_refused: Opt
         | SniffEnd::AllLive
         | SniffEnd::AllDead
         | SniffEnd::SiblingsHoldTheRest
+        | SniffEnd::Busy
         | SniffEnd::Cancelled
         | SniffEnd::LeaseLost => false,
     }

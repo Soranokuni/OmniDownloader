@@ -669,7 +669,7 @@ again on its own.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_concurrent_downloads` | 2 | jobs downloading at once |
+| `max_concurrent_downloads` | 3 | jobs downloading at once; it also sets how many headless browsers run at once: this number, at least 3 and at most 4, read when the service starts |
 | `max_concurrent_transcodes` | 2 | encodes at once (about CPU cores / 6) |
 | `retention_days` | 7 | how long working files of finished jobs are kept |
 | `mail_text_retention_days` | 30 | how long mail text is kept for the desk (in effect at most 90: the handled-mail records themselves are removed after 90 days) |
@@ -998,7 +998,7 @@ Green = ok, amber = degraded, red = down.
 | `pinned_tools` | a tool is missing or not the pinned build: **Admin → Maintenance → Toolchain → Install / Repair**, then restart the service if it was missing |
 | `encoder` | the encoder self-test failed |
 | `watchfolder` | the watchfolder is not writable (red) |
-| `browser` | Edge/Chrome failed its test page (amber); **red "sandboxed launch failed"**: the browser does not start at all. It always runs with Chromium's sandbox, which is never turned off: check the service account and the browser install |
+| `browser` | Edge/Chrome failed its test page (amber); **red "sandboxed launch failed"**: the browser does not start at all. It always runs with Chromium's sandbox, which is never turned off: check the service account and the browser install; amber "no browser was free": every browser was busy for 3 minutes, the test runs again later |
 | `disk` | low space (amber); almost full, no new job starts (red). The figures are read every 15 seconds; a volume that has not answered for a minute (a share that hangs) is shown as unknown and does not stop jobs. |
 | `queue` | jobs are waiting or running unusually long |
 | `selfcheck` | a daily check link failed |

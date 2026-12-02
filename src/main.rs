@@ -1348,6 +1348,9 @@ async fn run_daemon(
         info!("Graph settings taken from the environment: {}", from_env.join(", "));
     }
     let config = config;
+    // At most this many headless browsers at once, whoever asks (P17.18).
+    let browsers = omni_browser::browser::browser_limit_for(config.max_concurrent_downloads);
+    info!("At most {:?} browsers run at once", omni_browser::browser::set_browser_limit(browsers));
 
     // Every one of these is absolute: relative entries resolve against the
     // install root, absolute and UNC entries (a playout share) pass through.
@@ -4419,6 +4422,11 @@ mod tests {
         let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
         assert!(at("contain_children(") < at("load_or_last_good("), "run_daemon joins its job only after the config load");
         assert_eq!(main.matches("contain_children(").count(), 1, "contain_children is called outside run_daemon");
+        // P17.18b: the browser limit is set once, from the final config,
+        // before the first browser (the start-up browser check).
+        assert_eq!(daemon.matches("set_browser_limit(").count(), 1, "run_daemon does not set the browser limit exactly once");
+        assert!(at("let config = config;") < at("set_browser_limit("), "the browser limit is set before the config is final");
+        assert!(at("set_browser_limit(") < at("check_browser("), "the browser limit is set only after the first browser check");
     }
 
     /// P17.9a: a config.json that cannot be read starts the daemon on its last

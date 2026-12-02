@@ -3,10 +3,52 @@ use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 pub struct HeadlessBrowserManager;
+
+/// Fewest and most browsers one daemon runs at once (P17.18): the default
+/// number of downloads (`config.rs` default_concurrent_downloads) so the
+/// self-check, a repair and Test URL still get one, and four, past which
+/// a PC that also encodes slows every page down.
+pub const BROWSER_LIMIT_MIN: usize = 3;
+pub const BROWSER_LIMIT_MAX: usize = 4;
+/// How long a launch with no budget of its own waits for a free browser.
+pub const SLOT_WAIT: Duration = Duration::from_secs(180);
+
+/// The daemon's limit for `max_concurrent_downloads` (pure, tested).
+pub fn browser_limit_for(max_concurrent_downloads: usize) -> usize {
+    max_concurrent_downloads.clamp(BROWSER_LIMIT_MIN, BROWSER_LIMIT_MAX)
+}
+
+/// No browser became free in time.
+#[derive(Debug, thiserror::Error)]
+#[error("no browser was free within {waited_secs} s (at most {limit} run at once)")]
+pub struct BrowsersBusy {
+    pub waited_secs: u64,
+    pub limit: usize,
+}
+
+/// The browser slots of this process and the limit set, if any.
+static SLOTS: OnceLock<(Arc<Semaphore>, Option<usize>)> = OnceLock::new();
+
+/// The slots; without a limit set (tests, the CLI commands) there is none (D2).
+fn slots() -> &'static (Arc<Semaphore>, Option<usize>) {
+    SLOTS.get_or_init(|| (Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), None))
+}
+
+/// Allow at most `n` (at least 1) browsers at once in this process, from now
+/// on. Set once, at the daemon's start; returns the limit in force (the
+/// earlier one when one was already set, `None` when slots were already used
+/// without a limit).
+pub fn set_browser_limit(n: usize) -> Option<usize> {
+    let n = n.max(1);
+    SLOTS.get_or_init(|| (Arc::new(Semaphore::new(n)), Some(n))).1
+}
 
 /// A running browser with a profile directory of its own.
 ///
@@ -16,21 +58,35 @@ pub struct HeadlessBrowserManager;
 /// job failed "Failed launching Chromium via CDP" (trial run 2026-09-25, two
 /// workers sniffing X posts at once).
 ///
+/// A session holds one of the process's browser slots until it is dropped
+/// (P17.18).
+///
 /// Call [`BrowserSession::shutdown`] when done; it closes Chrome and removes
-/// the profile. `Drop` is the fallback for an early return: Chrome is killed
-/// by chromiumoxide, and a profile it could not remove yet is swept by the
-/// next launch.
+/// the profile. `Drop` is the fallback for an early return or a cancel: it
+/// kills Chrome first, then removes the profile from a short-lived thread
+/// (Chrome's helpers let go of it a moment later); a profile still held
+/// after that is swept by a later launch.
 pub struct BrowserSession {
     pub browser: Browser,
     handler: tokio::task::JoinHandle<()>,
     profile: PathBuf,
     /// A persistent profile (the sign-in profile) is never removed.
     keep_profile: bool,
+    /// Released when the session is dropped.
+    _slot: OwnedSemaphorePermit,
+    slot_wait: Duration,
+    /// `shutdown` ran: `Drop` has nothing left to do.
+    closed: bool,
 }
 
 impl BrowserSession {
     pub fn profile_dir(&self) -> &Path {
         &self.profile
+    }
+
+    /// How long the launch waited for a free browser.
+    pub fn slot_wait(&self) -> Duration {
+        self.slot_wait
     }
 
     pub async fn shutdown(&mut self) {
@@ -40,6 +96,7 @@ impl BrowserSession {
         }
         let _ = tokio::time::timeout(Duration::from_secs(10), self.browser.wait()).await;
         self.handler.abort();
+        self.closed = true;
         if self.keep_profile {
             return;
         }
@@ -57,10 +114,27 @@ impl BrowserSession {
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        self.handler.abort();
-        if !self.keep_profile {
-            let _ = std::fs::remove_dir_all(&self.profile);
+        if self.closed {
+            return;
+        }        // Kill first: a profile Chrome still holds cannot be removed (P17.18).
+        if let Some(child) = self.browser.get_mut_child() {
+            let _ = child.as_mut_inner().start_kill();
         }
+        self.handler.abort();
+        if self.keep_profile || !self.profile.exists() {
+            return;
+        }
+        let profile = self.profile.clone();
+        // A failed spawn leaves the folder to a later launch's sweep.
+        let _ = std::thread::Builder::new().name("browser-profile-cleanup".to_string()).spawn(move || {
+            for _ in 0..50 {
+                if !profile.exists() || std::fs::remove_dir_all(&profile).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            warn!("Browser profile {:?} still in use; the next launch removes it", profile);
+        });
     }
 }
 
@@ -184,36 +258,65 @@ impl HeadlessBrowserManager {
         None
     }
 
+    /// Launch on a fresh profile, waiting up to [`SLOT_WAIT`] for a free browser.
     pub async fn launch() -> Result<BrowserSession> {
+        Self::launch_by(Instant::now() + SLOT_WAIT).await
+    }
+
+    /// Launch on a fresh profile, waiting for a free browser until `slot_by`
+    /// at the latest (then [`BrowsersBusy`]).
+    pub async fn launch_by(slot_by: Instant) -> Result<BrowserSession> {
         let root = profiles_root();
         sweep_stale_profiles(&root, Duration::from_secs(3600));
+        // Created only once a slot is held: no empty profile while waiting.
         let profile = unique_profile_dir(&root);
-        std::fs::create_dir_all(&profile)
-            .with_context(|| format!("Failed creating browser profile {profile:?}"))?;
-        Self::launch_in(Self::find_system_browser(), profile, false).await
+        Self::launch_in(Self::find_system_browser(), profile, false, slot_by).await
     }
 
     /// Launch headless on a persistent profile (the sign-in profile) with the
     /// debugging port, to read its cookies. The profile is kept on shutdown.
     pub async fn launch_persistent(exe: &Path, profile: &Path) -> Result<BrowserSession> {
-        std::fs::create_dir_all(profile)
-            .with_context(|| format!("Failed creating browser profile {profile:?}"))?;
-        Self::launch_in(Some(exe.to_path_buf()), profile.to_path_buf(), true).await
+        Self::launch_in(Some(exe.to_path_buf()), profile.to_path_buf(), true, Instant::now() + SLOT_WAIT).await
     }
 
     /// Launch headless on `profile` (removed on shutdown) with `extra_args`
     /// after the usual flags: the locker capture's own launch (P11.15b), whose
-    /// profile lives in the job's workspace.
-    pub async fn launch_with(profile: PathBuf, extra_args: Vec<String>) -> Result<BrowserSession> {
+    /// profile lives in the job's workspace. Waits for a free browser until
+    /// `slot_by`.
+    pub async fn launch_with(profile: PathBuf, extra_args: Vec<String>, slot_by: Instant) -> Result<BrowserSession> {
+        Self::launch_in_with(Self::find_system_browser(), profile, false, extra_args, slot_by).await
+    }
+
+    async fn launch_in(exe: Option<PathBuf>, profile: PathBuf, keep_profile: bool, slot_by: Instant) -> Result<BrowserSession> {
+        Self::launch_in_with(exe, profile, keep_profile, Vec::new(), slot_by).await
+    }
+
+    async fn launch_in_with(
+        exe: Option<PathBuf>,
+        profile: PathBuf,
+        keep_profile: bool,
+        extra_args: Vec<String>,
+        slot_by: Instant,
+    ) -> Result<BrowserSession> {
+        // A free browser slot first, before anything else is made (P17.18).
+        let started = Instant::now();
+        let (semaphore, limit) = slots();
+        let slot = match tokio::time::timeout_at(slot_by, semaphore.clone().acquire_owned()).await {
+            Ok(Ok(slot)) => slot,
+            // Timed out (or, never, closed).
+            _ => {
+                if !keep_profile {
+                    let _ = std::fs::remove_dir_all(&profile);
+                }
+                return Err(anyhow::Error::new(BrowsersBusy {
+                    waited_secs: started.elapsed().as_secs(),
+                    limit: limit.unwrap_or(Semaphore::MAX_PERMITS),
+                }));
+            }
+        };
+        let slot_wait = started.elapsed();
         std::fs::create_dir_all(&profile).with_context(|| format!("Failed creating browser profile {profile:?}"))?;
-        Self::launch_in_with(Self::find_system_browser(), profile, false, extra_args).await
-    }
 
-    async fn launch_in(exe: Option<PathBuf>, profile: PathBuf, keep_profile: bool) -> Result<BrowserSession> {
-        Self::launch_in_with(exe, profile, keep_profile, Vec::new()).await
-    }
-
-    async fn launch_in_with(exe: Option<PathBuf>, profile: PathBuf, keep_profile: bool, extra_args: Vec<String>) -> Result<BrowserSession> {
         let mut builder = BrowserConfig::builder().user_data_dir(&profile);
 
         if let Some(edge_or_chrome) = &exe {
@@ -250,7 +353,7 @@ impl HeadlessBrowserManager {
             }
         });
 
-        Ok(BrowserSession { browser, handler, profile, keep_profile })
+        Ok(BrowserSession { browser, handler, profile, keep_profile, _slot: slot, slot_wait, closed: false })
     }
 }
 
@@ -321,6 +424,45 @@ mod tests {
         assert_eq!(within_launch(LAUNCH, slow).await.unwrap(), 7);
         let failed = within_launch(LAUNCH, async { Err::<(), _>(anyhow::anyhow!("no sandbox")) }).await;
         assert_eq!(failed.unwrap_err().to_string(), "no sandbox");
+    }
+
+    /// P17.18 (D3): as many browsers as downloads, at least 3 and at most 4.
+    #[test]
+    fn the_browser_limit_follows_the_downloads_within_three_and_four() {
+        assert_eq!(browser_limit_for(1), 3);
+        assert_eq!(browser_limit_for(3), 3);
+        assert_eq!(browser_limit_for(4), 4);
+        assert_eq!(browser_limit_for(10), 4);
+    }
+
+    /// The text of this file before its tests.
+    fn production() -> String {
+        let src = include_str!("browser.rs").replace("\r\n", "\n");
+        src[..src.find("#[cfg(test)]").unwrap()].to_string()
+    }
+
+    /// P17.18: no browser starts without a slot, and a dropped session kills
+    /// its browser before it removes the profile.
+    #[test]
+    fn every_launch_takes_a_slot_first() {
+        let prod = production();
+        assert_eq!(prod.matches("acquire_owned(").count(), 1, "one place takes a slot");
+        assert_eq!(prod.matches("Browser::launch(").count(), 1, "one place starts a browser");
+        let start = prod.find("async fn launch_in_with(").unwrap();
+        let body = &prod[start..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let slot = body.find("acquire_owned(").expect("the slot is taken in launch_in_with");
+        let launch = body.find("Browser::launch(").expect("the browser starts in launch_in_with");
+        assert!(slot < launch, "the slot comes before the browser");
+        let profile = body.find("create_dir_all(").expect("the profile is made in launch_in_with");
+        assert!(slot < profile, "no profile is made while waiting for a slot");
+
+        let start = prod.find("impl Drop for BrowserSession").unwrap();
+        let drop = &prod[start..];
+        let drop = &drop[..drop.find("\n}\n").unwrap()];
+        let kill = drop.find("start_kill()").expect("the drop kills the browser");
+        let remove = drop.find("remove_dir_all").expect("the drop removes the profile");
+        assert!(kill < remove, "the browser is killed before its profile is removed");
     }
 
     #[test]

@@ -168,6 +168,12 @@ const DIAG_SECOND_CONSENT_AFTER: Duration = Duration::from_secs(6);
 const CONSENT_ROUND_MIN: Duration = Duration::from_secs(1);
 
 const LIVE_RUN_CAP_SECS: u64 = 40;
+
+/// What is left of `budget_secs` for the sniff after `waited` for a free
+/// browser (P17.18); at least one second, since a slot was got in time.
+fn sniff_secs_after_wait(budget_secs: u64, waited: Duration) -> u64 {
+    Duration::from_secs(budget_secs).saturating_sub(waited).as_secs().max(1)
+}
 /// A recipe has at most this many live steps, and a wait at most this long
 /// (the recipe validator's limits, held again here).
 const LIVE_MAX_ACTIONS: usize = 2;
@@ -425,6 +431,24 @@ impl StreamSniffer {
         result
     }
 
+    /// The same extraction within `budget_secs` that also covers the wait for
+    /// a free browser (P17.18): a caller that stops waiting at its budget (the
+    /// repair ladder, the Test URL dry run) gets no run that waits minutes for
+    /// a slot and then reads the page for nobody. As with `diagnose`, the
+    /// launch itself is not counted.
+    pub async fn extract_within(target_url: &str, budget_secs: u64) -> Sniffed {
+        info!("StreamSniffer: Starting browser extraction for {}", log_addr(target_url));
+        let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+        let mut session = match HeadlessBrowserManager::launch_by(slot_by).await {
+            Ok(s) => s,
+            Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
+        };
+        let secs = sniff_secs_after_wait(budget_secs, session.slot_wait());
+        let result = Self::sniff(&session.browser, target_url, secs).await;
+        session.shutdown().await;
+        result
+    }
+
     /// A second, instrumented look at a page the normal sniff got nothing
     /// from (plan P10.2): the page is opened with recorders for Media Source
     /// and DRM requests in place before its own scripts run, every player is
@@ -437,7 +461,9 @@ impl StreamSniffer {
     /// Bounded by `budget_secs`; on a timeout or a launch failure it returns
     /// what it has (possibly nothing) rather than an error.
     pub async fn diagnose(target_url: &str, budget_secs: u64) -> (PageSnapshot, Diagnostic) {
-        Self::diagnose_with(HeadlessBrowserManager::launch().await, target_url, budget_secs, &[]).await
+        // A wait for a free browser counts against the budget (P17.18).
+        let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+        Self::diagnose_with(HeadlessBrowserManager::launch_by(slot_by).await, target_url, budget_secs, &[]).await
     }
 
     /// `diagnose` that also performs a recipe's live actions (click, wait,
@@ -446,7 +472,8 @@ impl StreamSniffer {
     /// every click and scroll found its element and the page stayed the page
     /// asked for. Cut at `min(budget_secs, 40)` seconds.
     pub async fn diagnose_live(target_url: &str, budget_secs: u64, actions: &[LiveAction]) -> (PageSnapshot, Diagnostic) {
-        Self::diagnose_with(HeadlessBrowserManager::launch().await, target_url, budget_secs, actions).await
+        let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs.min(LIVE_RUN_CAP_SECS));
+        Self::diagnose_with(HeadlessBrowserManager::launch_by(slot_by).await, target_url, budget_secs, actions).await
     }
 
     /// `diagnose` on an already attempted launch (a failed one is a run that
@@ -469,7 +496,9 @@ impl StreamSniffer {
         let state = Arc::new(DiagState::default());
         let budget_secs = if actions.is_empty() { budget_secs } else { budget_secs.min(LIVE_RUN_CAP_SECS) };
         let run = Self::diagnose_page(&session.browser, target_url, &state, actions);
-        if tokio::time::timeout(Duration::from_secs(budget_secs), run).await.is_err() {
+        // The wait for a free browser was part of the budget; the launch is not.
+        let limit = Duration::from_secs(budget_secs).saturating_sub(session.slot_wait());
+        if tokio::time::timeout(limit, run).await.is_err() {
             warn!("StreamSniffer: diagnostic run for {host} hit its {budget_secs} s budget");
         }
         session.shutdown().await;
@@ -1932,6 +1961,14 @@ mod tests {
             doc("https://ads.example/banner", Some("image/gif"), "F2", "Document"),
         ];
         assert!(!is_photo(&net));
+    }
+
+    /// P17.18: a budgeted sniff's wait for a browser comes out of its budget.
+    #[test]
+    fn a_budgeted_sniff_runs_for_what_the_slot_wait_left() {
+        assert_eq!(sniff_secs_after_wait(25, Duration::ZERO), 25, "a free slot: the run is as before");
+        assert_eq!(sniff_secs_after_wait(25, Duration::from_millis(10_400)), 14);
+        assert_eq!(sniff_secs_after_wait(25, Duration::from_secs(30)), 1);
     }
 
     /// A real launch failure cannot be forced here (the browser paths are fixed), so this keeps the

@@ -492,7 +492,9 @@ impl Env for RealEnv {
     }
     async fn sniff(&self, url: &str, secs: u64) -> SniffSeen {
         let url = url.to_string();
-        let Some(s) = detached(async move { StreamSniffer::extract_with_evidence(&url, secs).await }).await else {
+        // The wait for a free browser is within `secs` (P17.18): the run never
+        // outlasts the caller that stopped waiting by more than one budget.
+        let Some(s) = detached(async move { StreamSniffer::extract_within(&url, secs).await }).await else {
             return SniffSeen { error: Some("the browser run ended abnormally".into()), ..Default::default() };
         };
         match s.media {

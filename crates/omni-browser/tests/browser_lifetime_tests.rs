@@ -2,7 +2,8 @@
 //! process (this test binary run again) joins the daemon's job with
 //! `contain_children`, passes the sandboxed self-test under it, launches a
 //! browser and is then killed; every process whose command line names that
-//! browser's profile must be gone soon after.
+//! browser's profile must be gone soon after. A session dropped without
+//! `shutdown` kills its browser before it removes its profile (P17.18b).
 //!
 //! The test ends only the processes that name its own helper's profile
 //! (`{helper pid}-{n}`, unique), by PID, never anything by image name.
@@ -160,4 +161,38 @@ fn a_browser_ends_with_the_process_that_holds_it() {
     }
     assert!(left.is_empty(), "browser processes {left:?} outlived their contained parent by 20 s: {all}");
     eprintln!("the browser's processes were gone {} ms after the helper", ended.elapsed().as_millis());
+}
+
+/// P17.18b: a session dropped without `shutdown` (an early return, a cancel)
+/// kills its browser first, so its profile can be and is removed soon after.
+#[tokio::test]
+async fn a_dropped_session_kills_its_browser_and_then_its_profile_goes() {
+    if !browser_installed() {
+        eprintln!("WARNING: browser_lifetime_tests skipped: no Chrome/Edge installed");
+        return;
+    }
+    let run = async {
+        let session = HeadlessBrowserManager::launch().await.expect("a browser");
+        let profile = session.profile_dir().to_path_buf();
+        assert!(profile.exists(), "the profile exists while the browser runs");
+        let dropped = Instant::now();
+        drop(session);
+        while profile.exists() && dropped.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (profile, dropped.elapsed())
+    };
+    let (profile, took) = tokio::time::timeout(Duration::from_secs(60), run).await.expect("the test's 60 s guard");
+    let gone = !profile.exists();
+    if !gone {
+        // Leave nothing behind, also when the assert below fails.
+        for _ in 0..50 {
+            if !profile.exists() || std::fs::remove_dir_all(&profile).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    assert!(gone, "the dropped session's profile {profile:?} was still there after 10 s");
+    eprintln!("the dropped session's profile was gone {} ms after the drop", took.as_millis());
 }
