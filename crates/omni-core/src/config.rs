@@ -1420,7 +1420,7 @@ impl Default for AppConfig {
 /// is deliberate — the old switch was open to the whole LAN — but it must not
 /// be silent.
 fn warn_on_removed_auth_mode(raw: &str, path: &Path) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(crate::config_v2::without_bom(raw)) else {
         return;
     };
     let Some(mode) = value.get("auth_mode").and_then(|v| v.as_str()) else {
@@ -1477,6 +1477,10 @@ impl AppConfig {
             let content = std::fs::read_to_string(p)
                 .with_context(|| format!("Failed reading config file at {:?}", p))?;
             Self::from_text(&content, p)
+        } else if let Some((config, copy)) = usable_last_good(p) {
+            // P17.9c: the settings in force; nothing is written.
+            tracing::warn!("{} is missing; its last good copy {} was read instead (nothing was written)", p.display(), copy.display());
+            Ok(config)
         } else {
             // The defaults never replace a good copy (P17.9a).
             let config = AppConfig::default();
@@ -1710,17 +1714,81 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), new, "the copy holds the save once it is done");
     }
 
-    /// P17.9a: the defaults written for a missing config.json (a CLI command,
-    /// a first start) never replace a good copy.
+    /// P17.9c: a missing config.json is read from its usable copy (a CLI
+    /// command, `init_logging`) and nothing is written; with no copy, or a
+    /// fatal one, the defaults are written as before and never reach the copy.
     #[test]
-    fn the_defaults_for_a_missing_config_json_do_not_replace_the_copy() {
+    fn a_missing_config_json_is_read_from_the_copy_and_nothing_is_written() {
         let (_dir, path) = installed_with_copy(8085);
         let copy = last_good_path(&path).unwrap();
         let before = std::fs::read(&copy).unwrap();
         std::fs::remove_file(&path).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, 8085, "the settings in force");
+        assert!(!path.exists(), "config.json is not written from the copy");
+        assert_eq!(std::fs::read(&copy).unwrap(), before, "the copy is left as it was");
+
+        // No copy: the defaults are written, and no copy appears.
+        std::fs::remove_file(&copy).unwrap();
         assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, AppConfig::default().web_port);
         assert!(path.exists(), "the defaults are written");
+        assert!(!copy.exists(), "the defaults never become the copy");
+
+        // A fatal copy is not used: the defaults are written, the copy is kept.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&copy, r#"{"web_port":0}"#).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, AppConfig::default().web_port);
+        assert!(path.exists(), "the defaults are written");
+        assert_eq!(std::fs::read(&copy).unwrap(), br#"{"web_port":0}"#, "the copy is left as it was");
+    }
+
+    /// P17.9c: the real start order. `init_logging` reads config.json first;
+    /// a missing file must not be written with the defaults there, or the
+    /// start-up read runs on them and the copy is overwritten.
+    #[test]
+    fn a_start_after_a_missing_config_json_runs_on_the_copy() {
+        let (_dir, path) = installed_with_copy(8086);
+        let copy = last_good_path(&path).unwrap();
+        let before = std::fs::read(&copy).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        AppConfig::load_from_file(&path).unwrap(); // init_logging
+        let loaded = load_or_last_good(&path).unwrap();
+        assert_eq!(loaded.config.web_port, 8086);
+        let used = loaded.last_good.expect("said to run on the copy");
+        assert!(used.missing);
+        assert!(!path.exists(), "config.json is not written");
         assert_eq!(std::fs::read(&copy).unwrap(), before, "the copy is left as it was");
+    }
+
+    /// P17.9c: a brand-new database with config.json missing recreates it from
+    /// the copy with setup pending; the defaults reach neither file.
+    #[test]
+    fn settle_new_installation_with_a_missing_config_json_restores_it_from_the_copy() {
+        let (_dir, path) = installed_with_copy(8087);
+        // An installation that finished setup (the default is pending).
+        AppConfig { web_port: 8087, setup_completed: true, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        let copy = last_good_path(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut config = load_or_last_good(&path).unwrap().config;
+        assert!(config.setup_completed, "the copy says setup was completed");
+        assert!(config.settle_new_installation(&path, true).unwrap());
+        let on_disk = AppConfig::load_from_file(&path).unwrap();
+        assert_eq!((on_disk.web_port, on_disk.setup_completed), (8087, false));
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&path).unwrap(), "the copy holds the same save");
+        let in_copy = crate::config_v2::parse(&std::fs::read_to_string(&copy).unwrap(), &copy).unwrap();
+        assert_eq!(in_copy.web_port, 8087);
+    }
+
+    /// P17.9c: a config.json saved with a UTF-8 BOM (PowerShell 5.1, Notepad)
+    /// is read as it is, not replaced by the copy; only one BOM is stripped.
+    #[test]
+    fn a_config_json_with_a_bom_is_used_and_not_replaced_by_the_copy() {
+        let (_dir, path) = installed_with_copy(8088);
+        std::fs::write(&path, format!("\u{FEFF}{}", json_of(8089))).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, 8089);
+        let loaded = load_or_last_good(&path).unwrap();
+        assert_eq!(loaded.config.web_port, 8089);
+        assert!(loaded.last_good.is_none(), "{:?}", loaded.last_good);
+        assert!(crate::config_v2::parse("\u{FEFF}\u{FEFF}{}", &path).is_err(), "only one BOM is stripped");
     }
 
     /// P17.9a: a missing config.json runs on the copy when there is one, and

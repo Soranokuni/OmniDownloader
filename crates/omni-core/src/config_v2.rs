@@ -211,7 +211,7 @@ pub fn upgrade_file_with(config: &Path, fallback: &Path, write: WriteCopy, save:
         return Ok(None);
     }
     let text = std::fs::read_to_string(config).with_context(|| format!("Cannot read {}", config.display()))?;
-    let Ok(mut doc) = serde_json::from_str::<Value>(&text) else {
+    let Ok(mut doc) = serde_json::from_str::<Value>(without_bom(&text)) else {
         return Ok(None); // `parse` names what is wrong
     };
     let original = doc.clone();
@@ -341,7 +341,7 @@ fn why(inner: &str) -> String {
 /// Read config.json's text: not JSON, or a value of the wrong kind, is an
 /// error that names where, what and the fix. v1 keys are read as v2.
 pub fn parse(text: &str, file: &Path) -> Result<AppConfig> {
-    let mut doc: Value = serde_json::from_str(text).map_err(|e| {
+    let mut doc: Value = serde_json::from_str(without_bom(text)).map_err(|e| {
         anyhow::anyhow!(
             "{} is not valid JSON: {e}. Fix: correct line {} (a missing comma or quote is the usual cause), or restore {} from a copy: config.json.prev or config.json.v1.bak beside it, or config.json.v1.bak in data\\backups\\config\\.",
             file.display(),
@@ -485,9 +485,16 @@ pub fn unknown_keys(doc: &Value) -> Vec<UnknownKey> {
 pub fn unknown_keys_in_file(path: &Path) -> Vec<UnknownKey> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| serde_json::from_str::<Value>(without_bom(&t)).ok())
         .map(|d| unknown_keys(&d))
         .unwrap_or_default()
+}
+
+/// config.json's text without a leading UTF-8 byte-order mark (P17.9c):
+/// Windows PowerShell 5.1 `Set-Content -Encoding UTF8` and Notepad's
+/// "UTF-8 with BOM" write one, and serde_json refuses it.
+pub fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -723,6 +730,24 @@ mod tests {
         assert!(copy.exists(), "the only good copy is kept");
         assert!(err.contains(&copy.display().to_string()), "{err}");
         assert!(std::fs::read_to_string(&copy).unwrap().contains("8092"));
+    }
+
+    /// P17.9c: a leading BOM neither hides an unknown key nor stops the v1
+    /// upgrade.
+    #[test]
+    fn a_bom_does_not_hide_unknown_keys_or_stop_the_v1_upgrade() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "\u{FEFF}{\"watchfoldr_path\":\"x\"}").unwrap();
+        let keys: Vec<String> = unknown_keys_in_file(&path).into_iter().map(|k| k.key).collect();
+        assert_eq!(keys, ["watchfoldr_path"]);
+
+        std::fs::write(&path, "\u{FEFF}{ \"ollama_model\": \"model-test\", \"web_port\": 8093 }").unwrap();
+        let write = |p: &Path, s: &str| std::fs::write(p, s);
+        let up = upgrade_file_with(&path, &fallback(&path), &write, &|c, p| c.save_to_file(p)).unwrap();
+        assert!(up.is_some(), "a v1 file with a BOM is upgraded");
+        let c = parse(&std::fs::read_to_string(&path).unwrap(), &path).unwrap();
+        assert_eq!((c.llm.model.as_str(), c.web_port), ("model-test", 8093));
     }
 
     /// P13.7d: a copy cut short beside config.json is removed before the
