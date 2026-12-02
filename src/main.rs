@@ -839,8 +839,20 @@ async fn mail_ingest(paths: &AppPaths, files: &[std::path::PathBuf]) -> Result<(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Every subcommand runs on this runtime, whose exit waits for blocking tasks
+/// for at most [`RUNTIME_SHUTDOWN_BUDGET`] (P17.20); the service builds its own.
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Failed to build the Tokio runtime")?;
+    let result = rt.block_on(cli_main());
+    // A blocking task still waiting on a share that hangs must not hold the exit (P17.20).
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_BUDGET);
+    result
+}
+
+async fn cli_main() -> Result<()> {
     let cli = Cli::parse();
 
     // The installer runs from a release folder, which is not an install:
@@ -1216,10 +1228,16 @@ async fn prepare_folders(temp: &std::path::Path, watchfolder: &std::path::Path, 
         .with_context(|| format!("Failed creating the temp folder {temp:?}"))?;
     // A scratch cookie jar left by a crash (P3.5): nothing is using one yet.
     omni_broadcast::cookie_file::sweep_scratch(temp);
-    if let Err(e) = tokio::fs::create_dir_all(watchfolder).await {
-        warn!(
+    // On the blocking pool for at most 15 s: a share that hangs must not hold start-up (P17.20).
+    let wf = watchfolder.to_path_buf();
+    match omni_core::selftest::on_blocking_thread(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, move || std::fs::create_dir_all(&wf)).await {
+        Some(Ok(())) => {}
+        Some(Err(e)) => warn!(
             "The watchfolder {watchfolder:?} could not be created at start-up ({e}); the queue starts anyway and the watchfolder health line says when it is back"
-        );
+        ),
+        None => warn!(
+            "The watchfolder {watchfolder:?} could not be created at start-up (it did not answer within 15 s); the queue starts anyway and the watchfolder health line says when it is back"
+        ),
     }
     tokio::fs::create_dir_all(bin)
         .await
@@ -1257,6 +1275,8 @@ async fn run_daemon(
     mut service_shutdown_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     log_redactions: Option<Redactions>,
 ) -> Result<()> {
+    // The receiver itself is taken by the run's one stop (`stop_asked`, P17.20).
+    let service_mode = service_shutdown_rx.is_some();
     // Every process this daemon starts, the browser's own children included,
     // ends with it, also after a crash or a forced stop (P17.18).
     match omni_core::process::contain_children() {
@@ -1305,7 +1325,7 @@ async fn run_daemon(
         let message = alerts::mask_addresses(&one_safe_line(&note, log_redactions.as_ref()));
         alerts::write(
             &alerts::Alert { level: omni_service::eventlog::EventLevel::Warning, message },
-            service_shutdown_rx.is_some(),
+            service_mode,
         );
         config_notes.push(note);
     }
@@ -1436,10 +1456,15 @@ async fn run_daemon(
     // Shared with the admin panel's installs and the «pinned tools» health line.
     let tool_installer = omni_core::dependencies::ToolInstaller::new();
 
+    // The run's one stop (P17.20): the service's Stop or Ctrl+C, heard by the
+    // start-up tool install, by the whole start-up phase and by the final wait.
+    let stop = stop_asked(service_shutdown_rx.as_mut());
+    tokio::pin!(stop);
+
     // A pinned tool missing from bin/ is installed at its pinned SHA-256 now, or the queue is
     // held (the encoder self-test fails on the absent file): never whatever is on PATH (P9.6).
     // One 180 s budget for all (the upgrade installer's /api/health wait is 4 minutes), smallest
-    // download first; each result is logged and audited as it arrives. A service Stop during
+    // download first; each result is logged and audited as it arrives. A Stop during
     // this wait ends start-up at once.
     {
         let overrides: std::collections::HashMap<String, PathBuf> = [
@@ -1475,1084 +1500,1104 @@ async fn run_daemon(
                 }
             }
         };
-        let stop = async {
-            match service_shutdown_rx.as_mut() {
-                Some(rx) => {
-                    rx.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::select! {
             _ = install => {}
-            _ = stop => {
+            _ = &mut stop => {
                 info!("Windows Service Control Manager shutdown requested during the start-up tool install.");
                 return Ok(());
             }
         }
     }
-    // A yt-dlp update the last run swapped in but stopped before judging (P11.7b).
-    report_unverified(&repo, "yt-dlp", dep_mgr.recover_unverified_ytdl());
-    report_unverified(&repo, "Deno", dep_mgr.recover_unverified_deno());
-    let ffmpeg_path = resolve_ffmpeg(&config, &dep_mgr);
-    let ffprobe_path = config
-        .ffprobe_path
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| dep_mgr.find_binary("ffprobe"))
-        .unwrap_or_else(|| dep_mgr.unresolved_path("ffprobe"));
-    let bmxtranswrap_path = config
-        .bmxtranswrap_path
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| dep_mgr.find_binary("bmxtranswrap"))
-        .unwrap_or_else(|| dep_mgr.unresolved_path("bmxtranswrap"));
-    let ytdl_path = config
-        .ytdl_path
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| dep_mgr.find_binary("yt-dlp"))
-        .unwrap_or_else(|| PathBuf::from("yt-dlp.exe"));
-    // Tools that were not in bin/ now: the paths above are fixed for this run, so
-    // an install from the admin panel is only used after a restart (P9.3).
-    let tools_missing_at_start: Vec<String> = [
-        ("ffmpeg", config.ffmpeg_path.is_none() && !bin_dir.join("ffmpeg.exe").is_file()),
-        ("ffprobe", config.ffprobe_path.is_none() && !bin_dir.join("ffprobe.exe").is_file()),
-        ("bmxtranswrap", config.bmxtranswrap_path.is_none() && !bin_dir.join("bmxtranswrap.exe").is_file()),
-        ("yt-dlp", config.ytdl_path.is_none() && !dep_mgr.ytdl_live().is_file()),
-    ]
-    .into_iter()
-    .filter(|(_, missing)| *missing)
-    .map(|(name, _)| name.to_string())
-    .collect();
-
-    // The paths config.json sets: what the daemon runs, whatever bin/ holds.
-    let tool_overrides: Vec<(String, PathBuf)> = [
-        ("ffmpeg", &config.ffmpeg_path),
-        ("ffprobe", &config.ffprobe_path),
-        ("bmxtranswrap", &config.bmxtranswrap_path),
-        ("yt-dlp", &config.ytdl_path),
-    ]
-    .into_iter()
-    .filter_map(|(name, p)| p.as_ref().map(|p| (name.to_string(), PathBuf::from(p))))
-    .collect();
-
-    info!("Broadcast Toolchain:");
-    {
-        let arch = omni_core::toolpins::host_arch();
-        info!("  host:         {} (tools pinned for {})", arch.label().to_lowercase(), arch.label().to_lowercase());
-    }
-    info!("  ffmpeg:       {:?}", ffmpeg_path);
-    info!("  ffprobe:      {:?}", ffprobe_path);
-    info!("  bmxtranswrap: {:?}", bmxtranswrap_path);
-    info!("  yt-dlp:       {:?}", ytdl_path);
-    match deno_banner_line(&dep_mgr).await {
-        (true, line) => info!("{line}"),
-        (false, line) => warn!("{line}"),
-    }
-
-    // The benchmark (P6.4) runs the same tools beside the workers, never through them.
-    let bench_tools = benchmark::Tools {
-        ytdl: ytdl_path.clone(),
-        ffmpeg: ffmpeg_path.clone(),
-        ffprobe: ffprobe_path.clone(),
-        bmxtranswrap: bmxtranswrap_path.clone(),
-    };
-    benchmark::startup_sweep(&repo, paths);
-    if let Err(e) = repo.seed_benchmark_targets() {
-        warn!("Benchmark corpus not stored: {e:#}");
-    }
-    // Delivered sources kept for a while (P1.7); `None` when switched off.
-    let archive_settings = omni_core::archive::ArchiveSettings::from_config(&config.archive, paths, &watchfolder_path);
-    if archive_settings.conflict {
-        error!(
-            "Archive: {:?} and the watchfolder {:?} contain one another; the archive is OFF and nothing in it is purged",
-            archive_settings.root, watchfolder_path
-        );
-    }
-    // Whether the archive has a volume of its own (neither temp's nor the
-    // watchfolder's), and whether it shares temp's.
-    let archive_separate = !omni_core::archive::same_volume(&archive_settings.root, &temp_path)
-        && !omni_core::archive::same_volume(&archive_settings.root, &watchfolder_path);
-    let archive_shares_temp = omni_core::archive::same_volume(&archive_settings.root, &temp_path);
-    let repair_ffprobe = ffprobe_path.clone();
-    let repair_ffmpeg = ffmpeg_path.clone();
-    // Handed to the yt-dlp runs outside the engine: canaries, self-check, cookie tests (P11.4e).
-    let ytdl_ffmpeg = ffmpeg_path.clone();
-    let (st_ffmpeg, st_ffprobe, st_bmx) = (ffmpeg_path.clone(), ffprobe_path.clone(), bmxtranswrap_path.clone());
-    // Whether the watchfolder answers (P11.2a): the start-up probe sets it, the
-    // share watch and every delivery keep it current, the worker loop reads it.
-    let watchfolder_state = omni_core::selftest::WatchfolderState::default();
-    // The watchfolder and the archive, which the admin panel swaps between jobs (P13.2).
-    let delivery_paths = omni_broadcast::pipeline::DeliveryPaths::new(watchfolder_path.clone(), Some(archive_settings.clone()));
-    let broadcast_engine = Arc::new(BroadcastEngine::new(
-        repo.clone(),
-        ytdl_path.clone(),
-        ffmpeg_path,
-        ffprobe_path,
-        bmxtranswrap_path,
-        temp_path.clone(),
-        watchfolder_path.clone(),
-    )
-    .with_encoder_slots(config.max_concurrent_transcodes.clamp(1, 8))
-    .with_delivery_paths(delivery_paths.clone())
-    // A file-locker share's download is bounded (P11.15a2).
-    .with_locker_max_file_bytes(config.locker.max_file_bytes())
-    // `locker.direct_shares`, and the headless browser for locker pages when
-    // `locker.browser_capture` is on (P11.15b), under the job path's egress rule.
-    .with_locker(omni_core::locker::LockerSettings {
-        direct_shares: config.locker.direct_shares,
-        capture: config.locker.browser_capture.then(|| {
-            Arc::new(omni_browser::capture::BrowserCapture { allow: config.security.egress_allow_networks() })
-                as Arc<dyn omni_core::locker::LockerCapture>
-        }),
-    })
-    .with_watchfolder_state(watchfolder_state.clone())
-    .with_retry_max_age(config.retry.max_age_mins)
-    // One pacer for every yt-dlp run of the daemon (P11.4): jobs, the repair ladder,
-    // the canaries, the self-check and the benchmark take turns at a platform.
-    .with_pacing(config.pacing.per_host_concurrency, config.pacing.min_gap_secs)
-    // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
-    .with_second_route(true));
 
     let (shutdown_tx, _) = broadcast::channel::<()>(16);
-
     // Live subsystem health, shared with the web panels (plan P6.2, W-09).
     let health = HealthState::new();
-    health.set(
-        omni_core::health::checks::CONFIG,
-        if config_notes.is_empty() {
-            omni_core::health::Check::ok("every key in config.json is read as written")
-        } else {
-            omni_core::health::Check::degraded(config_notes.join(" "))
-        },
-    );
-    // A secret store that cannot be opened is red until it is reset and a
-    // secret saved again (P17.9b); the web handlers refresh it on each save.
-    health.set(omni_core::health::checks::SECRETS, secret_store.check());
-    // The background tasks' internal errors (P17.3): each loop's iteration runs
-    // under `guarded`, which catches a panic, logs it and keeps the loop going.
-    let faults = TaskFaults::new();
-    health.set(omni_core::health::checks::TASKS, faults.check(chrono::Utc::now()));
+    // Jobs a worker is still busy with: a retry from MCR waits for them.
+    let busy_jobs = omni_core::busy::BusyJobs::new();
 
-    // Everything the self-test finds used to surface as a *job* failure,
-    // attributed to whatever link happened to be at the front of the queue —
-    // a missing bmxtranswrap.exe reported as a problem with someone's YouTube
-    // URL, once per job. It never blocks start-up: refusing to come up is the
-    // one outcome an operator cannot diagnose from the MCR desk.
-    omni_core::selftest::run(&health, &bin_dir, &watchfolder_path, &temp_path).await;
-    watchfolder_state.set(
-        health
-            .get(omni_core::health::checks::WATCHFOLDER)
-            .is_some_and(|c| c.state == omni_core::health::Health::Ok),
-    );
-    omni_core::selftest::check_default_admin(&repo, &health);
-    omni_core::selftest::check_archive(
-        &health,
-        &archive_settings,
-        archive_separate,
-        omni_core::selftest::disk_space(&archive_settings.root).map(|(free, _)| free),
-    );
+    // The start-up phase (P17.20), raced against the stop: a Stop or Ctrl+C
+    // while a step waits (the self-tests, a share that hangs, start-up recovery)
+    // ends the daemon at once. Nothing leases before recovery has run; a stop
+    // before it leaves the rest to the next start. Boxed, so the service
+    // thread's stack does not carry it.
+    let started = unless_stopped(&mut stop, Box::pin(async {
+        // A yt-dlp update the last run swapped in but stopped before judging (P11.7b).
+        report_unverified(&repo, "yt-dlp", dep_mgr.recover_unverified_ytdl());
+        report_unverified(&repo, "Deno", dep_mgr.recover_unverified_deno());
+        let ffmpeg_path = resolve_ffmpeg(&config, &dep_mgr);
+        let ffprobe_path = config
+            .ffprobe_path
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| dep_mgr.find_binary("ffprobe"))
+            .unwrap_or_else(|| dep_mgr.unresolved_path("ffprobe"));
+        let bmxtranswrap_path = config
+            .bmxtranswrap_path
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| dep_mgr.find_binary("bmxtranswrap"))
+            .unwrap_or_else(|| dep_mgr.unresolved_path("bmxtranswrap"));
+        let ytdl_path = config
+            .ytdl_path
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| dep_mgr.find_binary("yt-dlp"))
+            .unwrap_or_else(|| PathBuf::from("yt-dlp.exe"));
+        // Tools that were not in bin/ now: the paths above are fixed for this run, so
+        // an install from the admin panel is only used after a restart (P9.3).
+        let tools_missing_at_start: Vec<String> = [
+            ("ffmpeg", config.ffmpeg_path.is_none() && !bin_dir.join("ffmpeg.exe").is_file()),
+            ("ffprobe", config.ffprobe_path.is_none() && !bin_dir.join("ffprobe.exe").is_file()),
+            ("bmxtranswrap", config.bmxtranswrap_path.is_none() && !bin_dir.join("bmxtranswrap.exe").is_file()),
+            ("yt-dlp", config.ytdl_path.is_none() && !dep_mgr.ytdl_live().is_file()),
+        ]
+        .into_iter()
+        .filter(|(_, missing)| *missing)
+        .map(|(name, _)| name.to_string())
+        .collect();
 
-    // Tools that start are not tools that make the file: an FFmpeg 9 build
-    // answered `-version` and then rejected an output option, so every job
-    // failed at transcode under a green "tools" check. One real 2 s job —
-    // transcode, RDD9 rewrap, compliance gate — proves the chain.
-    let encoder_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    match omni_broadcast::selftest::encoder_self_test(&st_ffmpeg, &st_ffprobe, &st_bmx, &temp_path).await {
-        Ok(report) => {
-            encoder_ok.store(true, std::sync::atomic::Ordering::SeqCst);
-            // Which H.264 encoder MCR's preview of a held video will use (P10.6).
-            let preview_encoder = broadcast_engine.preview_encoder().await;
-            health.set(
-                omni_core::health::checks::ENCODER,
-                omni_core::health::Check::ok(format!(
-                    "test clip transcoded, rewrapped and verified in {:.1} s; preview: {}",
-                    report.elapsed.as_secs_f64(),
-                    preview_encoder.label()
-                )),
+        // The paths config.json sets: what the daemon runs, whatever bin/ holds.
+        let tool_overrides: Vec<(String, PathBuf)> = [
+            ("ffmpeg", &config.ffmpeg_path),
+            ("ffprobe", &config.ffprobe_path),
+            ("bmxtranswrap", &config.bmxtranswrap_path),
+            ("yt-dlp", &config.ytdl_path),
+        ]
+        .into_iter()
+        .filter_map(|(name, p)| p.as_ref().map(|p| (name.to_string(), PathBuf::from(p))))
+        .collect();
+
+        info!("Broadcast Toolchain:");
+        {
+            let arch = omni_core::toolpins::host_arch();
+            info!("  host:         {} (tools pinned for {})", arch.label().to_lowercase(), arch.label().to_lowercase());
+        }
+        info!("  ffmpeg:       {:?}", ffmpeg_path);
+        info!("  ffprobe:      {:?}", ffprobe_path);
+        info!("  bmxtranswrap: {:?}", bmxtranswrap_path);
+        info!("  yt-dlp:       {:?}", ytdl_path);
+        match deno_banner_line(&dep_mgr).await {
+            (true, line) => info!("{line}"),
+            (false, line) => warn!("{line}"),
+        }
+
+        // The benchmark (P6.4) runs the same tools beside the workers, never through them.
+        let bench_tools = benchmark::Tools {
+            ytdl: ytdl_path.clone(),
+            ffmpeg: ffmpeg_path.clone(),
+            ffprobe: ffprobe_path.clone(),
+            bmxtranswrap: bmxtranswrap_path.clone(),
+        };
+        benchmark::startup_sweep(&repo, paths);
+        if let Err(e) = repo.seed_benchmark_targets() {
+            warn!("Benchmark corpus not stored: {e:#}");
+        }
+        // Delivered sources kept for a while (P1.7); `None` when switched off.
+        // On the blocking pool with no limit (P17.20): it looks at the watchfolder,
+        // and only the true answer is safe for an overlap guard. A panic surfaces.
+        let archive_settings = {
+            let (cfg, paths, wf) = (config.archive.clone(), paths.clone(), watchfolder_path.clone());
+            joined(tokio::task::spawn_blocking(move || omni_core::archive::ArchiveSettings::from_config(&cfg, &paths, &wf)).await)
+                .context("the archive check was cancelled")?
+        };
+        if archive_settings.conflict {
+            error!(
+                "Archive: {:?} and the watchfolder {:?} contain one another; the archive is OFF and nothing in it is purged",
+                archive_settings.root, watchfolder_path
             );
         }
-        Err(e) => {
-            error!("Encoder self-test failed: {e:#}. Jobs are held in the queue until this is fixed and the daemon restarted.");
-            let _ = repo.log_audit("ERROR", "SELFTEST", &format!("Encoder self-test failed: {e}"));
-            health.set(
-                omni_core::health::checks::ENCODER,
-                omni_core::health::Check::down(format!("{e} — jobs are held; fix the tool and restart")),
+        // Whether the archive has a volume of its own (neither temp's nor the
+        // watchfolder's), and whether it shares temp's. On the blocking pool with no
+        // limit, for the same reason as the overlap check (P17.20).
+        let (archive_separate, archive_shares_temp) = {
+            let (a, t, wf) = (archive_settings.root.clone(), temp_path.clone(), watchfolder_path.clone());
+            joined(
+                tokio::task::spawn_blocking(move || {
+                    let shares_temp = omni_core::archive::same_volume(&a, &t);
+                    (!shares_temp && !omni_core::archive::same_volume(&a, &wf), shares_temp)
+                })
+                .await,
+            )
+            .context("the archive volume check was cancelled")?
+        };
+        let repair_ffprobe = ffprobe_path.clone();
+        let repair_ffmpeg = ffmpeg_path.clone();
+        // Handed to the yt-dlp runs outside the engine: canaries, self-check, cookie tests (P11.4e).
+        let ytdl_ffmpeg = ffmpeg_path.clone();
+        let (st_ffmpeg, st_ffprobe, st_bmx) = (ffmpeg_path.clone(), ffprobe_path.clone(), bmxtranswrap_path.clone());
+        // Whether the watchfolder answers (P11.2a): the start-up probe sets it, the
+        // share watch and every delivery keep it current, the worker loop reads it.
+        let watchfolder_state = omni_core::selftest::WatchfolderState::default();
+        // The watchfolder and the archive, which the admin panel swaps between jobs (P13.2).
+        let delivery_paths = omni_broadcast::pipeline::DeliveryPaths::new(watchfolder_path.clone(), Some(archive_settings.clone()));
+        let broadcast_engine = Arc::new(BroadcastEngine::new(
+            repo.clone(),
+            ytdl_path.clone(),
+            ffmpeg_path,
+            ffprobe_path,
+            bmxtranswrap_path,
+            temp_path.clone(),
+            watchfolder_path.clone(),
+        )
+        .with_encoder_slots(config.max_concurrent_transcodes.clamp(1, 8))
+        .with_delivery_paths(delivery_paths.clone())
+        // A file-locker share's download is bounded (P11.15a2).
+        .with_locker_max_file_bytes(config.locker.max_file_bytes())
+        // `locker.direct_shares`, and the headless browser for locker pages when
+        // `locker.browser_capture` is on (P11.15b), under the job path's egress rule.
+        .with_locker(omni_core::locker::LockerSettings {
+            direct_shares: config.locker.direct_shares,
+            capture: config.locker.browser_capture.then(|| {
+                Arc::new(omni_browser::capture::BrowserCapture { allow: config.security.egress_allow_networks() })
+                    as Arc<dyn omni_core::locker::LockerCapture>
+            }),
+        })
+        .with_watchfolder_state(watchfolder_state.clone())
+        .with_retry_max_age(config.retry.max_age_mins)
+        // One pacer for every yt-dlp run of the daemon (P11.4): jobs, the repair ladder,
+        // the canaries, the self-check and the benchmark take turns at a platform.
+        .with_pacing(config.pacing.per_host_concurrency, config.pacing.min_gap_secs)
+        // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
+        .with_second_route(true));
+
+        health.set(
+            omni_core::health::checks::CONFIG,
+            if config_notes.is_empty() {
+                omni_core::health::Check::ok("every key in config.json is read as written")
+            } else {
+                omni_core::health::Check::degraded(config_notes.join(" "))
+            },
+        );
+        // A secret store that cannot be opened is red until it is reset and a
+        // secret saved again (P17.9b); the web handlers refresh it on each save.
+        health.set(omni_core::health::checks::SECRETS, secret_store.check());
+        // The background tasks' internal errors (P17.3): each loop's iteration runs
+        // under `guarded`, which catches a panic, logs it and keeps the loop going.
+        let faults = TaskFaults::new();
+        health.set(omni_core::health::checks::TASKS, faults.check(chrono::Utc::now()));
+
+        // Everything the self-test finds used to surface as a *job* failure,
+        // attributed to whatever link happened to be at the front of the queue —
+        // a missing bmxtranswrap.exe reported as a problem with someone's YouTube
+        // URL, once per job. It never blocks start-up: refusing to come up is the
+        // one outcome an operator cannot diagnose from the MCR desk.
+        omni_core::selftest::run(&health, &bin_dir, &watchfolder_path, &temp_path).await;
+        watchfolder_state.set(
+            health
+                .get(omni_core::health::checks::WATCHFOLDER)
+                .is_some_and(|c| c.state == omni_core::health::Health::Ok),
+        );
+        omni_core::selftest::check_default_admin(&repo, &health);
+        // The archive volume's free space, bounded like the watchfolder probe (P17.20): `None` is unknown.
+        let archive_free = {
+            let root = archive_settings.root.clone();
+            omni_core::selftest::on_blocking_thread(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, move || {
+                omni_core::selftest::disk_space(&root).map(|(free, _)| free)
+            })
+            .await
+            .flatten()
+        };
+        omni_core::selftest::check_archive(&health, &archive_settings, archive_separate, archive_free);
+
+        // Tools that start are not tools that make the file: an FFmpeg 9 build
+        // answered `-version` and then rejected an output option, so every job
+        // failed at transcode under a green "tools" check. One real 2 s job —
+        // transcode, RDD9 rewrap, compliance gate — proves the chain.
+        let encoder_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match omni_broadcast::selftest::encoder_self_test(&st_ffmpeg, &st_ffprobe, &st_bmx, &temp_path).await {
+            Ok(report) => {
+                encoder_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Which H.264 encoder MCR's preview of a held video will use (P10.6).
+                let preview_encoder = broadcast_engine.preview_encoder().await;
+                health.set(
+                    omni_core::health::checks::ENCODER,
+                    omni_core::health::Check::ok(format!(
+                        "test clip transcoded, rewrapped and verified in {:.1} s; preview: {}",
+                        report.elapsed.as_secs_f64(),
+                        preview_encoder.label()
+                    )),
+                );
+            }
+            Err(e) => {
+                error!("Encoder self-test failed: {e:#}. Jobs are held in the queue until this is fixed and the daemon restarted.");
+                let _ = repo.log_audit("ERROR", "SELFTEST", &format!("Encoder self-test failed: {e}"));
+                health.set(
+                    omni_core::health::checks::ENCODER,
+                    omni_core::health::Check::down(format!("{e} — jobs are held; fix the tool and restart")),
+                );
+            }
+        }
+
+        // Deno for YouTube (plan P6.8): reported now, and fetched in the
+        // background when it is missing, so a fresh install or a deleted
+        // bin/deno.exe repairs itself instead of failing YouTube jobs.
+        {
+            let (health, faults) = (health.clone(), faults.clone());
+            let bin_dir = bin_dir.clone();
+            let auto = config.ytdl_auto_update_nightly;
+            tokio::spawn(async move {
+                let done = guarded(&faults, &health, "Deno install", ensure_deno(&DependencyManager::new(&bin_dir), &health, auto)).await;
+                if done.is_none() {
+                    health.set(omni_core::health::checks::DENO, one_shot_failed());
+                }
+            });
+        }
+
+        // The yt-dlp folder build, in the background so the panel does not wait on
+        // the download. This run keeps the yt-dlp path resolved above; the folder
+        // build takes effect at the next start (P17.20).
+        if config.ytdl_path.is_none() {
+            let (health, faults) = (health.clone(), faults.clone());
+            let bin_dir = bin_dir.clone();
+            let channel = config.ytdl_channel.clone();
+            let auto = config.ytdl_auto_update_nightly;
+            let gate = update_gate.clone();
+            tokio::spawn(async move {
+                guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&DependencyManager::new(&bin_dir), &channel, auto, &gate)).await;
+            });
+        }
+
+        // The self-check's last results, and a browser launch in the background:
+        // a broken browser is reported now, not when the first article fails.
+        selfcheck::refresh_health(&repo, &health, &bin_dir);
+        omni_core::site_health::refresh_health(&repo, &health);
+        {
+            let (health, faults) = (health.clone(), faults.clone());
+            tokio::spawn(async move {
+                if guarded(&faults, &health, "browser check", selfcheck::check_browser(&health)).await.is_none() {
+                    health.set(omni_core::health::checks::BROWSER, one_shot_failed());
+                }
+            });
+        }
+
+        match health.overall() {
+            omni_core::health::Health::Ok => info!("Start-up self-test passed"),
+            verdict => {
+                for (name, check) in health.all() {
+                    if check.state != omni_core::health::Health::Ok {
+                        warn!(
+                            "Self-test [{name}]: {} — {}",
+                            check.state.as_str(),
+                            check.detail.as_deref().unwrap_or("no detail")
+                        );
+                    }
+                }
+                warn!(
+                    "Start-up self-test reports {}; the daemon is running and the panel shows detail",
+                    verdict.as_str()
+                );
+            }
+        }
+
+        // 1. Start Embedded Web Server
+        // One LLM assist for the watcher, the admin panel and the health check;
+        // the panel swaps it when the settings are saved (plan P4.22).
+        let live_llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
+        // The mailbox the watcher reads, which the admin panel swaps when the mail settings
+        // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
+        let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));
+        // Site canaries (plan P10.4): shared by the nightly check, the workers'
+        // daytime trigger and the admin's «Run now», so only one runs at a time.
+        let canary_env = Arc::new(
+            canary::CanaryEnv::new(repo.clone(), health.clone(), bin_dir.clone(), config.ytdl_channel.clone())
+                .with_scratch(temp_path.clone())
+                .with_pacer(broadcast_engine.pacer())
+                .with_ffmpeg(ytdl_ffmpeg.clone()),
+        );
+        // The workers ask the scheduler for an early yt-dlp update when a platform starts failing (P11.4d).
+        let (early_ytdl, early_ytdl_rx) = early_update::EarlyYtdlUpdate::new(config.ytdl_auto_update_nightly);
+        canary_env.set_early_ytdl(early_ytdl.clone());
+        // The admin's Test URL: a dry run of the ladder; its world is set once the workers' exists.
+        let url_tester = Arc::new(repair::AdminTester::new());
+        omni_core::cookies::refresh_health(&repo, &health);
+        // Only the Windows service locks its folders; a console run would lock the developer out.
+        lock_down_install(service_mode, &[paths.data.clone(), temp_path.clone()], &health).await;
+        // The «pinned tools» health line; the panel's installs refresh it and share the hash cache.
+        {
+            let override_map: std::collections::HashMap<String, PathBuf> = tool_overrides.iter().cloned().collect();
+            let (mgr, st) = (DependencyManager::new(&bin_dir), tool_installer.clone());
+            if let Ok(check) = tokio::task::spawn_blocking(move || mgr.pinned_tools_check(&st, &override_map)).await {
+                health.set(omni_core::health::checks::PINNED_TOOLS, check);
+            }
+        }
+        // The Prometheus recorder (P6.5): installed once, and only when switched on.
+        // Off, nothing is recorded and `/metrics` is a 404.
+        let metrics_handle = if config.metrics.enabled { install_metrics_recorder() } else { None };
+        if let Some(handle) = metrics_handle.clone() {
+            // Histograms need their housekeeping now and then, or they grow without bound.
+            let mut upkeep_rx = shutdown_tx.subscribe();
+            let (upkeep_faults, upkeep_health) = (faults.clone(), health.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    tokio::select! {
+                        _ = upkeep_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&upkeep_faults, &upkeep_health, "metrics upkeep", async { handle.run_upkeep() }).await;
+                        }
+                    }
+                }
+            });
+        }
+        // The repair mode the workers read per job and the panel's switch sets (P11.9).
+        let repair_live_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
+        // The MCR desks connected to the live stream, whose presence runs the approval clocks (P11.10).
+        let desks = omni_core::held::DeskPresence::new();
+        // The free space of temp, the watchfolder and the archive as the disk sampler
+        // (6c) last read it (P17.12): the worker loop, the status route and `/metrics` read it.
+        let disk_watch = omni_core::disk_watch::DiskWatch::new();
+        let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
+            .with_repair_mode(repair_live_mode.clone())
+            .with_disk_watch(disk_watch.clone())
+            .with_desks(desks.clone())
+            .with_url_tester(url_tester.clone())
+            .with_cookie_tester(Arc::new(CookieJarTester {
+                repo: repo.clone(),
+                bin_dir: bin_dir.clone(),
+                temp_path: temp_path.clone(),
+                pacer: broadcast_engine.pacer(),
+                ffmpeg: Some(ytdl_ffmpeg),
+            }))
+            .with_site_runner(Arc::new(canary::AdminRunner::new(canary_env.clone())))
+            .with_benchmark_starter(Arc::new(benchmark::Starter::new(Arc::new(benchmark::Benchmark::new(
+                repo.clone(),
+                paths.clone(),
+                Arc::new(benchmark::RealStages::new(repo.clone(), bench_tools, paths.benchmark_temp()).with_pacer(broadcast_engine.pacer())),
+                "daemon",
+            ).with_gate(update_gate.clone())))))
+            .with_secret_store(secret_store.clone())
+            .with_health(health.clone())
+            .with_llm(live_llm.clone())
+            .with_mail(live_mail.clone())
+            .with_delivery(omni_web::admin_delivery::LiveDelivery::new(delivery_paths.clone(), paths.clone()))
+            .with_busy_jobs(busy_jobs.clone())
+            .with_update_gate(update_gate.clone())
+            .with_tool_dirs(bin_dir.clone(), tools_missing_at_start)
+            .with_tool_overrides(tool_overrides)
+            .with_tool_installer(tool_installer)
+            .with_canary_lock(canary_env.run_lock_handle())
+            .with_temp_dir(temp_path.clone())
+            .with_events(events.clone());
+        if let Some(r) = &log_redactions {
+            web_state = web_state.with_redactions(r.clone());
+        }
+        // «Επανεκκίνηση υπηρεσίας» (P13.2) only when this is the Windows service.
+        if service_mode {
+            match std::env::current_exe() {
+                Ok(exe) => web_state = web_state.with_restarter(Arc::new(ServiceRestart { exe })),
+                Err(e) => warn!("The admin panel's restart is off: this program's path is unknown ({e})"),
+            }
+        }
+        if let Some(handle) = metrics_handle {
+            web_state = web_state.with_metrics(
+                handle,
+                omni_web::state::MetricsSources {
+                    workers_max: config.max_concurrent_downloads.clamp(1, 10) + config.max_concurrent_transcodes.clamp(1, 8),
+                },
             );
         }
-    }
+        web_state.end_default_admin_sessions();
+        let web_host = config.web_host.clone();
+        let web_port = config.web_port;
+        let web_rx = shutdown_tx.subscribe();
+        // A server that cannot start (port taken, address not up yet, certificate
+        // unreadable) is tried again; an outage of a minute goes to the Event Log (P17.4).
+        let mut web_alerts = alerts::WebAlerts::default();
+        let web_redactions = log_redactions.clone();
+        let web_event_log = service_mode;
 
-    // Deno for YouTube (plan P6.8): reported now, and fetched in the
-    // background when it is missing, so a fresh install or a deleted
-    // bin/deno.exe repairs itself instead of failing YouTube jobs.
-    {
-        let (health, faults) = (health.clone(), faults.clone());
-        let bin_dir = bin_dir.clone();
-        let auto = config.ytdl_auto_update_nightly;
         tokio::spawn(async move {
-            let done = guarded(&faults, &health, "Deno install", ensure_deno(&DependencyManager::new(&bin_dir), &health, auto)).await;
-            if done.is_none() {
-                health.set(omni_core::health::checks::DENO, one_shot_failed());
+            WebServer::run_until_stopped(web_state, &web_host, web_port, web_rx, omni_web::server::Retry::daemon(), |event| {
+                if let Some(alert) = web_alerts.on(&event, web_redactions.as_ref()) {
+                    alerts::write(&alert, web_event_log);
+                }
+            })
+            .await;
+        });
+
+        // 2. Start Email Monitoring Watchdog
+        // The Office 365 mailbox through Microsoft Graph; see EmailWatcher::new. Started
+        // even with no mailbox configured: saving the mail settings in the admin panel
+        // swaps its source (P11.11c), and until then it reports "not configured".
+        {
+            if !config.graph.is_configured() {
+                info!("Email monitoring waits for the mailbox settings (tenant id, client id, mailbox and client secret).");
+                health.set(
+                    omni_core::health::checks::MAIL,
+                    omni_core::health::Check::disabled("Mailbox"),
+                );
             }
-        });
-    }
+            let email_watcher = Arc::new(
+                EmailWatcher::new(config.clone(), repo.clone())
+                    .with_live_mail(live_mail.clone())
+                    .with_attachments_dir(temp_path.join("attachments"))
+                    .with_health(health.clone())
+                    .with_task_faults(faults.clone())
+                    .with_live_assist(live_llm.clone()),
+            );
+            let email_rx = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                email_watcher.start_polling_loop(email_rx).await;
+            });
+        }
 
-    // The yt-dlp folder build, in the background so the panel does not wait on
-    // the download. This run keeps the yt-dlp path resolved above; the folder
-    // build takes effect at the next start (P17.20).
-    if config.ytdl_path.is_none() {
-        let (health, faults) = (health.clone(), faults.clone());
-        let bin_dir = bin_dir.clone();
-        let channel = config.ytdl_channel.clone();
-        let auto = config.ytdl_auto_update_nightly;
-        let gate = update_gate.clone();
-        tokio::spawn(async move {
-            guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&DependencyManager::new(&bin_dir), &channel, auto, &gate)).await;
-        });
-    }
+        // 2b. LLM reachability.
+        //
+        // Polled rather than probed on demand, so the panel can say when it last
+        // worked. Degraded, never down: the parser is deterministic-first and the
+        // newsroom keeps running with the model offline — which is the whole point
+        // of that constraint, and the status must not imply otherwise.
+        {
+            let llm_health = health.clone();
+            let llm_faults = faults.clone();
+            let live = live_llm.clone();
+            let mut llm_rx = shutdown_tx.subscribe();
 
-    // The self-check's last results, and a browser launch in the background:
-    // a broken browser is reported now, not when the first article fails.
-    selfcheck::refresh_health(&repo, &health, &bin_dir);
-    omni_core::site_health::refresh_health(&repo, &health);
-    {
-        let (health, faults) = (health.clone(), faults.clone());
-        tokio::spawn(async move {
-            if guarded(&faults, &health, "browser check", selfcheck::check_browser(&health)).await.is_none() {
-                health.set(omni_core::health::checks::BROWSER, one_shot_failed());
-            }
-        });
-    }
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    tokio::select! {
+                        _ = llm_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&llm_faults, &llm_health, "model check", async {
+                                // The current settings each time: the panel may
+                                // have changed them since the last tick.
+                                let assist = live.current();
+                                let check = if assist.mode() == omni_core::config::LlmMode::Off {
+                                    omni_core::health::Check::disabled("LLM assist")
+                                } else if assist.client().ping().await {
+                                    omni_core::health::Check::ok(assist.describe())
+                                } else {
+                                    omni_core::health::Check::degraded(format!(
+                                        "{} unreachable or key refused; parsing continues without it",
+                                        assist.describe()
+                                    ))
+                                };
+                                llm_health.set_if_changed(omni_core::health::checks::LLM, check);
+                            })
+                            .await;
+                        }
+                    }
+                }
+            });
+        }
 
-    match health.overall() {
-        omni_core::health::Health::Ok => info!("Start-up self-test passed"),
-        verdict => {
-            for (name, check) in health.all() {
-                if check.state != omni_core::health::Health::Ok {
+
+        // 3. Maintenance scheduler (plan P6.6).
+        //
+        // Replaces `if now.format("%H") == "03"` inside an hourly tick, which could
+        // not express a time off the hour, could not notice a run missed while the
+        // machine was off, and recorded nothing about whether last night worked.
+        {
+            let specs = omni_core::scheduler::default_tasks();
+            repo.ensure_scheduled_tasks(&specs)
+                .context("Failed registering the maintenance tasks")?;
+            // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
+            omni_core::maintenance::refresh_health(&repo, &health);
+
+            let repo_sched = repo.clone();
+            let mut sched_rx = shutdown_tx.subscribe();
+            let ctx = MaintenanceContext {
+                bin_dir: bin_dir.clone(),
+                temp_path: temp_path.clone(),
+                paths: paths.clone(),
+                db_path: db_path.clone(),
+                ytdl_channel: config.ytdl_channel.clone(),
+                ytdl_enabled: config.ytdl_auto_update_nightly,
+                adblock_enabled: config.adblock_auto_update_nightly,
+                gate: update_gate.clone(),
+                retention_days: config.retention_days.max(1),
+                archive: delivery_paths.clone(),
+                mail_text_retention_days: config.mail_text_retention_days.max(1),
+                health: health.clone(),
+                canary: canary_env.clone(),
+                evidence_days: config.repair.evidence_days.max(1),
+                evidence_max_bytes: config.repair.evidence_max_mb.saturating_mul(1024 * 1024),
+                early_ytdl: early_ytdl.clone(),
+                mail: live_mail.clone(),
+            };
+            let mut early_ytdl_rx = early_ytdl_rx;
+            let sched_faults = faults.clone();
+
+            tokio::spawn(async move {
+                // A minute is fine: these tasks are nightly, and the cost of a tick
+                // is one indexed query against four rows.
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                let mut jars_seen = None;
+                loop {
+                    tokio::select! {
+                        _ = sched_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&sched_faults, &ctx.health, "scheduler", async {
+                                omni_core::cookies::refresh_health_if_changed(&repo_sched, &ctx.health, &mut jars_seen);
+                                run_due_tasks(&repo_sched, &specs, &ctx).await;
+                            })
+                            .await;
+                        }
+                        // In this loop, so never beside a nightly task; a request that waited
+                        // for one is dropped by the 6-hour rule (P11.4d).
+                        Some(platform) = early_ytdl_rx.recv() => {
+                            guarded(
+                                &sched_faults,
+                                &ctx.health,
+                                "scheduler",
+                                ctx.early_ytdl
+                                    .run_requested(&repo_sched, platform, chrono::Utc::now(), |drain| early_ytdl_update(&repo_sched, &ctx, drain)),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 3b. Alerts beyond the open tab (P11.14): a red health line, jobs waiting for a
+        // person, a silent mailbox, written to the Event Log once per transition. A console
+        // run writes them to the file log only.
+        {
+            let (repo_alerts, health_alerts) = (repo.clone(), health.clone());
+            let mut alerts_rx = shutdown_tx.subscribe();
+            let event_log = service_mode;
+            let mut alerter = alerts::Alerter::new(config.alerts.waiting_for_person_mins).with_redactions(log_redactions.clone());
+            let alerts_faults = faults.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    tokio::select! {
+                        _ = alerts_rx.recv() => break,
+                        _ = tick.tick() => {
+                            // Outside the guarded body, so faults age out even while it fails.
+                            health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
+                            guarded(&alerts_faults, &health_alerts, "alerts", async {
+                                let waiting = match repo_alerts.jobs_waiting_for_person() {
+                                    Ok(w) => Some(w),
+                                    Err(e) => {
+                                        warn!("Alerts: could not read the jobs waiting for a person: {e:#}");
+                                        None
+                                    }
+                                };
+                                let checks = health_alerts.all();
+                                let snapshot = alerts::Snapshot {
+                                    now: chrono::Utc::now(),
+                                    checks: &checks,
+                                    last_mail_poll: health_alerts.last_mail_poll(),
+                                    started_at: health_alerts.started_at(),
+                                    waiting: waiting.as_deref(),
+                                };
+                                for alert in alerter.tick(&snapshot) {
+                                    alerts::write(&alert, event_log);
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. Recover jobs this host was running when it last stopped.
+        //
+        // Must happen before any worker starts leasing (plan P1.1, defect D-02).
+        // Without it a crash during a transcode strands the job in RUNNING forever:
+        // no worker owns it and no lease anybody is watching will expire.
+        // A Stop meanwhile ends start-up; the next start recovers the rest (P17.20).
+        let hostname = hostname_for_lease();
+        // On a blocking thread: recovery looks at the watchfolder, which may be a slow share.
+        // A row that cannot be recovered is tried again before the workers start (P17.6).
+        let recovery = recover_with_retries(
+            || {
+                let (repo, hostname) = (repo.clone(), hostname.clone());
+                async move {
+                    tokio::task::spawn_blocking(move || repo.recover_on_startup_report(&hostname))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("orphan recovery did not finish: {e}"))?
+                }
+            },
+            RECOVERY_TRIES,
+            RECOVERY_PAUSE,
+            RECOVERY_BUDGET,
+        )
+        .await;
+        match recovery {
+            Ok(r) => {
+                if r.requeued + r.finished + r.skipped == 0 && r.failed.is_empty() {
+                    info!("No orphaned jobs to recover.");
+                }
+                if r.skipped > 0 {
+                    info!("{} orphaned job(s) changed while they were being recovered (cancelled, or taken up again); left as they are.", r.skipped);
+                }
+                if r.requeued + r.finished > 0 {
                     warn!(
-                        "Self-test [{name}]: {} — {}",
-                        check.state.as_str(),
-                        check.detail.as_deref().unwrap_or("no detail")
+                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered.",
+                        r.requeued + r.finished,
+                        r.requeued,
+                        r.finished
+                    );
+                }
+                if !r.failed.is_empty() {
+                    let rows = r.failed.iter().map(|(id, reason)| format!("#{id}: {reason}")).collect::<Vec<_>>().join("; ");
+                    error!(
+                        "{} job(s) could not be recovered after the restart ({rows}); they stay RUNNING until the lease reaper takes them",
+                        r.failed.len()
                     );
                 }
             }
-            warn!(
-                "Start-up self-test reports {}; the daemon is running and the panel shows detail",
-                verdict.as_str()
-            );
+            Err(e) => error!("Orphan recovery failed: {e:?}"),
         }
-    }
 
-    // 1. Start Embedded Web Server
-    // One LLM assist for the watcher, the admin panel and the health check;
-    // the panel swaps it when the settings are saved (plan P4.22).
-    let live_llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
-    // The mailbox the watcher reads, which the admin panel swaps when the mail settings
-    // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
-    let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));
-    // Jobs a worker is still busy with: a retry from MCR waits for them.
-    let busy_jobs = omni_core::busy::BusyJobs::new();
-    // Site canaries (plan P10.4): shared by the nightly check, the workers'
-    // daytime trigger and the admin's «Run now», so only one runs at a time.
-    let canary_env = Arc::new(
-        canary::CanaryEnv::new(repo.clone(), health.clone(), bin_dir.clone(), config.ytdl_channel.clone())
-            .with_scratch(temp_path.clone())
-            .with_pacer(broadcast_engine.pacer())
-            .with_ffmpeg(ytdl_ffmpeg.clone()),
-    );
-    // The workers ask the scheduler for an early yt-dlp update when a platform starts failing (P11.4d).
-    let (early_ytdl, early_ytdl_rx) = early_update::EarlyYtdlUpdate::new(config.ytdl_auto_update_nightly);
-    canary_env.set_early_ytdl(early_ytdl.clone());
-    // The admin's Test URL: a dry run of the ladder; its world is set once the workers' exists.
-    let url_tester = Arc::new(repair::AdminTester::new());
-    omni_core::cookies::refresh_health(&repo, &health);
-    // Only the Windows service locks its folders; a console run would lock the developer out.
-    lock_down_install(service_shutdown_rx.is_some(), &[paths.data.clone(), temp_path.clone()], &health).await;
-    // The «pinned tools» health line; the panel's installs refresh it and share the hash cache.
-    {
-        let override_map: std::collections::HashMap<String, PathBuf> = tool_overrides.iter().cloned().collect();
-        let (mgr, st) = (DependencyManager::new(&bin_dir), tool_installer.clone());
-        if let Ok(check) = tokio::task::spawn_blocking(move || mgr.pinned_tools_check(&st, &override_map)).await {
-            health.set(omni_core::health::checks::PINNED_TOOLS, check);
-        }
-    }
-    // The Prometheus recorder (P6.5): installed once, and only when switched on.
-    // Off, nothing is recorded and `/metrics` is a 404.
-    let metrics_handle = if config.metrics.enabled { install_metrics_recorder() } else { None };
-    if let Some(handle) = metrics_handle.clone() {
-        // Histograms need their housekeeping now and then, or they grow without bound.
-        let mut upkeep_rx = shutdown_tx.subscribe();
-        let (upkeep_faults, upkeep_health) = (faults.clone(), health.clone());
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tokio::select! {
-                    _ = upkeep_rx.recv() => break,
-                    _ = tick.tick() => {
-                        guarded(&upkeep_faults, &upkeep_health, "metrics upkeep", async { handle.run_upkeep() }).await;
-                    }
-                }
-            }
-        });
-    }
-    // The repair mode the workers read per job and the panel's switch sets (P11.9).
-    let repair_live_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
-    // The MCR desks connected to the live stream, whose presence runs the approval clocks (P11.10).
-    let desks = omni_core::held::DeskPresence::new();
-    // The free space of temp, the watchfolder and the archive as the disk sampler
-    // (6c) last read it (P17.12): the worker loop, the status route and `/metrics` read it.
-    let disk_watch = omni_core::disk_watch::DiskWatch::new();
-    let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
-        .with_repair_mode(repair_live_mode.clone())
-        .with_disk_watch(disk_watch.clone())
-        .with_desks(desks.clone())
-        .with_url_tester(url_tester.clone())
-        .with_cookie_tester(Arc::new(CookieJarTester {
-            repo: repo.clone(),
-            bin_dir: bin_dir.clone(),
-            temp_path: temp_path.clone(),
-            pacer: broadcast_engine.pacer(),
-            ffmpeg: Some(ytdl_ffmpeg),
-        }))
-        .with_site_runner(Arc::new(canary::AdminRunner::new(canary_env.clone())))
-        .with_benchmark_starter(Arc::new(benchmark::Starter::new(Arc::new(benchmark::Benchmark::new(
-            repo.clone(),
-            paths.clone(),
-            Arc::new(benchmark::RealStages::new(repo.clone(), bench_tools, paths.benchmark_temp()).with_pacer(broadcast_engine.pacer())),
-            "daemon",
-        ).with_gate(update_gate.clone())))))
-        .with_secret_store(secret_store.clone())
-        .with_health(health.clone())
-        .with_llm(live_llm.clone())
-        .with_mail(live_mail.clone())
-        .with_delivery(omni_web::admin_delivery::LiveDelivery::new(delivery_paths.clone(), paths.clone()))
-        .with_busy_jobs(busy_jobs.clone())
-        .with_update_gate(update_gate.clone())
-        .with_tool_dirs(bin_dir.clone(), tools_missing_at_start)
-        .with_tool_overrides(tool_overrides)
-        .with_tool_installer(tool_installer)
-        .with_canary_lock(canary_env.run_lock_handle())
-        .with_temp_dir(temp_path.clone())
-        .with_events(events.clone());
-    if let Some(r) = &log_redactions {
-        web_state = web_state.with_redactions(r.clone());
-    }
-    // «Επανεκκίνηση υπηρεσίας» (P13.2) only when this is the Windows service.
-    if service_shutdown_rx.is_some() {
-        match std::env::current_exe() {
-            Ok(exe) => web_state = web_state.with_restarter(Arc::new(ServiceRestart { exe })),
-            Err(e) => warn!("The admin panel's restart is off: this program's path is unknown ({e})"),
-        }
-    }
-    if let Some(handle) = metrics_handle {
-        web_state = web_state.with_metrics(
-            handle,
-            omni_web::state::MetricsSources {
-                workers_max: config.max_concurrent_downloads.clamp(1, 10) + config.max_concurrent_transcodes.clamp(1, 8),
-            },
-        );
-    }
-    web_state.end_default_admin_sessions();
-    let web_host = config.web_host.clone();
-    let web_port = config.web_port;
-    let web_rx = shutdown_tx.subscribe();
-    // A server that cannot start (port taken, address not up yet, certificate
-    // unreadable) is tried again; an outage of a minute goes to the Event Log (P17.4).
-    let mut web_alerts = alerts::WebAlerts::default();
-    let web_redactions = log_redactions.clone();
-    let web_event_log = service_shutdown_rx.is_some();
-
-    tokio::spawn(async move {
-        WebServer::run_until_stopped(web_state, &web_host, web_port, web_rx, omni_web::server::Retry::daemon(), |event| {
-            if let Some(alert) = web_alerts.on(&event, web_redactions.as_ref()) {
-                alerts::write(&alert, web_event_log);
-            }
-        })
-        .await;
-    });
-
-    // 2. Start Email Monitoring Watchdog
-    // The Office 365 mailbox through Microsoft Graph; see EmailWatcher::new. Started
-    // even with no mailbox configured: saving the mail settings in the admin panel
-    // swaps its source (P11.11c), and until then it reports "not configured".
-    {
-        if !config.graph.is_configured() {
-            info!("Email monitoring waits for the mailbox settings (tenant id, client id, mailbox and client secret).");
-            health.set(
-                omni_core::health::checks::MAIL,
-                omni_core::health::Check::disabled("Mailbox"),
-            );
-        }
-        let email_watcher = Arc::new(
-            EmailWatcher::new(config.clone(), repo.clone())
-                .with_live_mail(live_mail.clone())
-                .with_attachments_dir(temp_path.join("attachments"))
-                .with_health(health.clone())
-                .with_task_faults(faults.clone())
-                .with_live_assist(live_llm.clone()),
-        );
-        let email_rx = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            email_watcher.start_polling_loop(email_rx).await;
-        });
-    }
-
-    // 2b. LLM reachability.
-    //
-    // Polled rather than probed on demand, so the panel can say when it last
-    // worked. Degraded, never down: the parser is deterministic-first and the
-    // newsroom keeps running with the model offline — which is the whole point
-    // of that constraint, and the status must not imply otherwise.
-    {
-        let llm_health = health.clone();
-        let llm_faults = faults.clone();
-        let live = live_llm.clone();
-        let mut llm_rx = shutdown_tx.subscribe();
-
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tokio::select! {
-                    _ = llm_rx.recv() => break,
-                    _ = tick.tick() => {
-                        guarded(&llm_faults, &llm_health, "model check", async {
-                            // The current settings each time: the panel may
-                            // have changed them since the last tick.
-                            let assist = live.current();
-                            let check = if assist.mode() == omni_core::config::LlmMode::Off {
-                                omni_core::health::Check::disabled("LLM assist")
-                            } else if assist.client().ping().await {
-                                omni_core::health::Check::ok(assist.describe())
-                            } else {
-                                omni_core::health::Check::degraded(format!(
-                                    "{} unreachable or key refused; parsing continues without it",
-                                    assist.describe()
-                                ))
-                            };
-                            llm_health.set_if_changed(omni_core::health::checks::LLM, check);
-                        })
-                        .await;
-                    }
-                }
-            }
-        });
-    }
-
-
-    // 3. Maintenance scheduler (plan P6.6).
-    //
-    // Replaces `if now.format("%H") == "03"` inside an hourly tick, which could
-    // not express a time off the hour, could not notice a run missed while the
-    // machine was off, and recorded nothing about whether last night worked.
-    {
-        let specs = omni_core::scheduler::default_tasks();
-        repo.ensure_scheduled_tasks(&specs)
-            .context("Failed registering the maintenance tasks")?;
-        // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
-        omni_core::maintenance::refresh_health(&repo, &health);
-
-        let repo_sched = repo.clone();
-        let mut sched_rx = shutdown_tx.subscribe();
-        let ctx = MaintenanceContext {
-            bin_dir: bin_dir.clone(),
-            temp_path: temp_path.clone(),
-            paths: paths.clone(),
-            db_path: db_path.clone(),
-            ytdl_channel: config.ytdl_channel.clone(),
-            ytdl_enabled: config.ytdl_auto_update_nightly,
-            adblock_enabled: config.adblock_auto_update_nightly,
-            gate: update_gate.clone(),
-            retention_days: config.retention_days.max(1),
-            archive: delivery_paths.clone(),
-            mail_text_retention_days: config.mail_text_retention_days.max(1),
-            health: health.clone(),
-            canary: canary_env.clone(),
-            evidence_days: config.repair.evidence_days.max(1),
-            evidence_max_bytes: config.repair.evidence_max_mb.saturating_mul(1024 * 1024),
-            early_ytdl: early_ytdl.clone(),
-            mail: live_mail.clone(),
-        };
-        let mut early_ytdl_rx = early_ytdl_rx;
-        let sched_faults = faults.clone();
-
-        tokio::spawn(async move {
-            // A minute is fine: these tasks are nightly, and the cost of a tick
-            // is one indexed query against four rows.
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            let mut jars_seen = None;
-            loop {
-                tokio::select! {
-                    _ = sched_rx.recv() => break,
-                    _ = tick.tick() => {
-                        guarded(&sched_faults, &ctx.health, "scheduler", async {
-                            omni_core::cookies::refresh_health_if_changed(&repo_sched, &ctx.health, &mut jars_seen);
-                            run_due_tasks(&repo_sched, &specs, &ctx).await;
-                        })
-                        .await;
-                    }
-                    // In this loop, so never beside a nightly task; a request that waited
-                    // for one is dropped by the 6-hour rule (P11.4d).
-                    Some(platform) = early_ytdl_rx.recv() => {
-                        guarded(
-                            &sched_faults,
-                            &ctx.health,
-                            "scheduler",
-                            ctx.early_ytdl
-                                .run_requested(&repo_sched, platform, chrono::Utc::now(), |drain| early_ytdl_update(&repo_sched, &ctx, drain)),
-                        )
-                        .await;
-                    }
-                }
-            }
-        });
-    }
-
-    // 3b. Alerts beyond the open tab (P11.14): a red health line, jobs waiting for a
-    // person, a silent mailbox, written to the Event Log once per transition. A console
-    // run writes them to the file log only.
-    {
-        let (repo_alerts, health_alerts) = (repo.clone(), health.clone());
-        let mut alerts_rx = shutdown_tx.subscribe();
-        let event_log = service_shutdown_rx.is_some();
-        let mut alerter = alerts::Alerter::new(config.alerts.waiting_for_person_mins).with_redactions(log_redactions.clone());
-        let alerts_faults = faults.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tokio::select! {
-                    _ = alerts_rx.recv() => break,
-                    _ = tick.tick() => {
-                        // Outside the guarded body, so faults age out even while it fails.
-                        health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
-                        guarded(&alerts_faults, &health_alerts, "alerts", async {
-                            let waiting = match repo_alerts.jobs_waiting_for_person() {
-                                Ok(w) => Some(w),
-                                Err(e) => {
-                                    warn!("Alerts: could not read the jobs waiting for a person: {e:#}");
-                                    None
-                                }
-                            };
-                            let checks = health_alerts.all();
-                            let snapshot = alerts::Snapshot {
-                                now: chrono::Utc::now(),
-                                checks: &checks,
-                                last_mail_poll: health_alerts.last_mail_poll(),
-                                started_at: health_alerts.started_at(),
-                                waiting: waiting.as_deref(),
-                            };
-                            for alert in alerter.tick(&snapshot) {
-                                alerts::write(&alert, event_log);
-                            }
-                        })
-                        .await;
-                    }
-                }
-            }
-        });
-    }
-
-    // 4. Recover jobs this host was running when it last stopped.
-    //
-    // Must happen before any worker starts leasing (plan P1.1, defect D-02).
-    // Without it a crash during a transcode strands the job in RUNNING forever:
-    // no worker owns it and no lease anybody is watching will expire.
-    let hostname = hostname_for_lease();
-    // On a blocking thread: recovery looks at the watchfolder, which may be a slow share.
-    // A row that cannot be recovered is tried again before the workers start (P17.6).
-    let recovery = recover_with_retries(
-        || {
-            let (repo, hostname) = (repo.clone(), hostname.clone());
-            async move {
-                tokio::task::spawn_blocking(move || repo.recover_on_startup_report(&hostname))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("orphan recovery did not finish: {e}"))?
-            }
-        },
-        RECOVERY_TRIES,
-        RECOVERY_PAUSE,
-        RECOVERY_BUDGET,
-    )
-    .await;
-    match recovery {
-        Ok(r) => {
-            if r.requeued + r.finished + r.skipped == 0 && r.failed.is_empty() {
-                info!("No orphaned jobs to recover.");
-            }
-            if r.skipped > 0 {
-                info!("{} orphaned job(s) changed while they were being recovered (cancelled, or taken up again); left as they are.", r.skipped);
-            }
-            if r.requeued + r.finished > 0 {
-                warn!(
-                    "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered.",
-                    r.requeued + r.finished,
-                    r.requeued,
-                    r.finished
-                );
-            }
-            if !r.failed.is_empty() {
-                let rows = r.failed.iter().map(|(id, reason)| format!("#{id}: {reason}")).collect::<Vec<_>>().join("; ");
-                error!(
-                    "{} job(s) could not be recovered after the restart ({rows}); they stay RUNNING until the lease reaper takes them",
-                    r.failed.len()
-                );
-            }
-        }
-        Err(e) => error!("Orphan recovery failed: {e:?}"),
-    }
-
-    // 5. Sweep scratch directories left behind by jobs that are no longer
-    // running. On a newsroom machine these are gigabytes of source media.
-    // A finished video that waits for the watchfolder (P11.2a) is kept.
-    match startup_sweep(&repo, &temp_path.join("jobs")).await {
-        Ok(0) => {}
-        Ok(removed) => info!("Swept {removed} orphaned job workspace(s) from temp/jobs."),
-        Err(e) => warn!("Could not list running jobs for the temp sweep: {e:?}"),
-    }
-
-    // 5b. Leftover staging files of copies a crash interrupted, in the watchfolder
-    // itself (top level, only our own `.name.mxf.tmp` and probe names, 10 minutes old).
-    {
-        let wf = watchfolder_path.clone();
-        match tokio::task::spawn_blocking(move || omni_broadcast::delivery::sweep_stale_staging(&wf)).await {
+        // 5. Sweep scratch directories left behind by jobs that are no longer
+        // running. On a newsroom machine these are gigabytes of source media.
+        // A finished video that waits for the watchfolder (P11.2a) is kept.
+        match startup_sweep(&repo, &temp_path.join("jobs")).await {
             Ok(0) => {}
-            Ok(n) => info!("Removed {n} stale staging file(s) from the watchfolder."),
-            Err(e) => warn!("The watchfolder staging sweep did not finish: {e:?}"),
+            Ok(removed) => info!("Swept {removed} orphaned job workspace(s) from temp/jobs."),
+            Err(e) => warn!("Could not list running jobs for the temp sweep: {e:?}"),
         }
-    }
 
-    // 6. Lease reaper: requeue jobs whose owner died without releasing them.
-    {
-        let repo_reaper = repo.clone();
-        let queue_health = health.clone();
-        let reaper_temp = temp_path.clone();
-        let reaper_desks = desks.clone();
-        let mut reaper_rx = shutdown_tx.subscribe();
-        let reaper_faults = faults.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(LEASE_REAP_INTERVAL);
-            loop {
-                tokio::select! {
-                    _ = reaper_rx.recv() => break,
-                    _ = interval.tick() => {
-                        guarded(&reaper_faults, &queue_health, "queue reaper", async {
-                            // On a blocking thread: the reaper looks at the watchfolder for up to
-                            // 15 s per delivery marker (P17.6). Awaited here, so ticks never overlap;
-                            // a panic there is raised again here, for the guard to note.
-                            let reap_repo = repo_reaper.clone();
-                            match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases()).await) {
-                                Ok(Ok((0, 0))) => {}
-                                Ok(Ok((requeued, review))) => warn!(
-                                    "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
-                                ),
-                                Ok(Err(e)) => error!("Lease reaper failed: {e:?}"),
-                                Err(e) => error!("Lease reaper did not finish: {e:?}"),
-                            }
-                            // Before the held sweep, whose panic ends the tick (P17.6).
-                            match repo_reaper.queue_watch(chrono::Utc::now()) {
-                                Ok(w) => {
-                                    let was_degraded = queue_health
-                                        .get(omni_core::health::checks::QUEUE)
-                                        .is_some_and(|c| c.state == omni_core::health::Health::Degraded);
-                                    queue_health.set_if_changed(
-                                        omni_core::health::checks::QUEUE,
-                                        queue_check(&w, was_degraded),
-                                    );
-                                }
-                                Err(e) => warn!("Queue check could not read the queue: {e:?}"),
-                            }
-                            // Videos held for approval (P10.5): their clocks run only while an MCR
-                            // desk has been connected (P11.10); then expire, supersede, tidy.
-                            let (sweep_repo, sweep_temp, sweep_desks) = (repo_reaper.clone(), reaper_temp.clone(), reaper_desks.clone());
-                            match joined(tokio::task::spawn_blocking(move || {
-                                // A failed accounting expires nothing this tick (P11.10b).
-                                omni_core::held::reaper_tick(&sweep_repo, &sweep_temp, &sweep_desks, chrono::Utc::now(), held_clock_max_gap())
-                            })
-                            .await)
-                            {
-                                Ok(Ok(r)) if r.is_empty() => {}
-                                Ok(Ok(r)) => info!(
-                                    "Held-video sweep: {} expired, {} superseded, {} forgotten, {} stray folder(s) removed",
-                                    r.expired.len(), r.superseded.len(), r.forgotten.len(), r.dirs_removed
-                                ),
-                                Ok(Err(e)) => warn!("Held-video sweep failed: {e:?}"),
-                                Err(e) => warn!("Held-video sweep did not finish: {e:?}"),
-                            }
-                        })
-                        .await;
-                    }
-                }
+        // 5b. Leftover staging files of copies a crash interrupted, in the watchfolder
+        // itself (top level, only our own `.name.mxf.tmp` and probe names, 10 minutes old).
+        // Waited for at most 15 s (P17.20); one that runs longer finishes on the blocking pool.
+        {
+            let wf = watchfolder_path.clone();
+            match omni_core::selftest::on_blocking_thread(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, move || {
+                omni_broadcast::delivery::sweep_stale_staging(&wf)
+            })
+            .await
+            {
+                Some(0) => {}
+                Some(n) => info!("Removed {n} stale staging file(s) from the watchfolder."),
+                None => warn!("The watchfolder staging sweep did not finish within 15 s; it goes on in the background"),
             }
-        });
-    }
+        }
 
-    // 6b. Share watch (P11.2a): the watchfolder is looked at every 30 s, so a
-    // video that waits for it is delivered soon after it answers again, and the
-    // `watchfolder` line says while it does not. While it answers the look is
-    // read-only (nothing is written into the watchfolder); once it does not (a
-    // failed look, a failed start-up probe, a delivery that found it
-    // unreachable) the write probe runs, and only a passing one reopens it. A
-    // look that does not answer in 15 s counts as not reachable; one still
-    // hanging is not started twice.
-    {
-        // The folder in use at each look: a watchfolder changed from the panel (P13.2) is
-        // the one watched from the next tick, and the old one is never looked at again.
-        let (state, wf_health, wf_paths) = (watchfolder_state.clone(), health.clone(), delivery_paths.clone());
-        let mut watch_rx = shutdown_tx.subscribe();
-        let watch_faults = faults.clone();
-        tokio::spawn(async move {
-            use omni_core::selftest::ShareCheck;
-            let mut tick = tokio::time::interval(omni_core::selftest::WATCHFOLDER_PROBE_EVERY);
-            tick.tick().await; // the start-up self-test has just probed
-            let mut probe: Option<(ShareCheck, tokio::task::JoinHandle<Result<(), String>>)> = None;
-            loop {
-                tokio::select! {
-                    _ = watch_rx.recv() => break,
-                    _ = tick.tick() => {
-                        guarded(&watch_faults, &wf_health, "share watch", async {
-                            let wf = wf_paths.watchfolder();
-                            let (check, mut running) = match probe.take() {
-                                Some((check, p)) if !p.is_finished() => (check, p),
-                                _ => {
-                                    let (path, check) = (wf.clone(), ShareCheck::for_state(state.reachable()));
-                                    (check, tokio::task::spawn_blocking(move || check.run(&path)))
-                                }
-                            };
-                            let answered = tokio::time::timeout(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, &mut running).await;
-                            let result = match answered {
-                                Ok(Ok(r)) => Some(r),
-                                Ok(Err(e)) => Some(Err(format!("the check did not finish: {e}"))),
-                                Err(_) => {
-                                    probe = Some((check, running));
-                                    None
-                                }
-                            };
-                            let was = state.reachable();
-                            let now = omni_core::selftest::record_watchfolder(&wf_health, &state, &wf, check, result.as_ref());
-                            if was != now {
-                                if now {
-                                    info!("The watchfolder answers again; videos waiting for it are delivered");
-                                } else {
-                                    warn!("The watchfolder does not answer; finished videos wait for it");
-                                }
-                            }
-                        })
-                        .await;
-                    }
-                }
-            }
-        });
-    }
-
-    // 6c. Disk sampler (P17.12): the free space of temp, the watchfolder and the
-    // archive is read every 15 s on the blocking pool, under a 15 s limit ("Blocking
-    // work … goes through `spawn_blocking`; never `block_on` inside an async
-    // context"), and every frequent reader takes its last figures, so a share that
-    // hangs holds up no runtime thread. A volume that has not answered for a minute
-    // is unknown, and unknown never stops a lease. It only reads: nothing is
-    // written into the watchfolder. The paths in use at each tick: a watchfolder or
-    // archive changed from the panel (P13.2) is sampled from the next one.
-    {
-        let (paths, temp, archive_at_start) = (delivery_paths.clone(), temp_path.clone(), archive_settings.clone());
-        let volumes = move || {
-            use omni_core::disk_watch::Volume;
-            let now = paths.current();
-            let mut v = vec![(Volume::Temp, temp.clone()), (Volume::Watchfolder, now.watchfolder)];
-            let archive = now.archive.unwrap_or_else(|| archive_at_start.clone());
-            // An archive in conflict with the watchfolder is never purged, so its volume is not read.
-            if archive.purges() {
-                v.push((Volume::Archive, archive.root));
-            }
-            v
-        };
-        let mut sampler = omni_core::disk_watch::DiskSampler::new(disk_watch.clone());
-        // Once before the worker loop, so its first pass has figures; longer only on a share that hangs.
-        sampler.sample(&volumes()).await;
-        let mut disk_rx = shutdown_tx.subscribe();
-        let (disk_faults, disk_health) = (faults.clone(), health.clone());
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(omni_core::disk_watch::SAMPLE_EVERY);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            tick.tick().await; // just sampled
-            loop {
-                tokio::select! {
-                    _ = disk_rx.recv() => break,
-                    _ = tick.tick() => {
-                        guarded(&disk_faults, &disk_health, "disk watch", sampler.sample(&volumes())).await;
-                    }
-                }
-            }
-        });
-    }
-
-    // 7. Worker pool.
-    //
-    // Capacity is acquired *before* leasing (plan P1.1, defect D-01). The old
-    // loop leased first and then waited on the semaphore, so with two workers
-    // and twenty pending jobs, eighteen sat in DOWNLOADING with nobody working
-    // on them -- and the MCR panel showed eighteen phantom downloads while the
-    // operator waited for files that were not being made.
-    //
-    // Two limits (plan P1.13): `max_concurrent_downloads` jobs fetching
-    // their source, and the engine's encoder slots. A job hands its download
-    // slot back once its source is on disk, so the next download starts
-    // while it waits for an encoder. Jobs in flight are capped at downloads
-    // + encoders, so downloads run ahead of the encoders by a bounded amount.
-    let max_concurrency = config.max_concurrent_downloads.clamp(1, 10);
-    let max_encoders = config.max_concurrent_transcodes.clamp(1, 8);
-    let semaphore = Arc::new(Semaphore::new(max_concurrency));
-    let in_flight = Arc::new(Semaphore::new(max_concurrency + max_encoders));
-    let mut worker_rx = shutdown_tx.subscribe();
-    let repo_worker = repo.clone();
-    let busy_worker = busy_jobs.clone();
-    let engine_worker = broadcast_engine.clone();
-    let worker_hostname = hostname.clone();
-    let worker_gate = update_gate.clone();
-    let worker_encoder_ok = encoder_ok.clone();
-    let worker_health = health.clone();
-    // Read again for every lease: the panel may have changed them (P13.2).
-    let worker_delivery = delivery_paths.clone();
-    let worker_watchfolder_state = watchfolder_state.clone();
-    let worker_temp = temp_path.clone();
-    let worker_archive_at_start = archive_settings.clone();
-    let worker_disks = disk_watch.clone();
-    // The LLM rung of the repair ladder (P10.12): both the switch and a model name,
-    // never the mail model. Endpoint, key and auth are the `llm` section's.
-    let repair_llm_cfg = repair::LlmCfg {
-        enabled: config.repair.llm_enabled,
-        model: config.repair.llm_model.clone().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
-        timeout: Duration::from_secs(config.repair.llm_timeout_secs.clamp(5, 600)),
-        max_calls_per_day: config.repair.llm_max_calls_per_day,
-    };
-    if config.repair.llm_enabled && repair_llm_cfg.model.is_none() {
-        warn!("repair.llm_enabled is on but repair.llm_model is not set: the repair model rung stays off");
-    }
-    // The ladder's candidates do not take the second route (P11.6): the ladder has its own
-    // budget and its own next candidate. A clone shares every slot, the pacer and the stop flag.
-    let ladder_engine = Arc::new((*broadcast_engine).clone().with_second_route(false));
-    let mut repair_env = repair::RealEnv::new(ladder_engine, repair_ffprobe.clone(), ytdl_path.clone(), repair_ffmpeg.clone());
-    if let (true, Some(model)) = (repair_llm_cfg.active(), repair_llm_cfg.model.as_deref()) {
-        let client_cfg = omni_core::config::LlmConfig { timeout_secs: repair_llm_cfg.timeout.as_secs(), ..config.llm.clone() };
-        let client = omni_email::llm::LlmClient::from_settings(&config.llm.endpoint, model, &client_cfg)
-            .with_reasoning_effort(config.repair.llm_reasoning_effort.clone());
-        info!("Repair model rung on: model {model}, at most {} call(s) a day", repair_llm_cfg.max_calls_per_day);
-        repair_env = repair_env.with_model(repair::LlmModel::new(client, config.repair.llm_max_tokens));
-    }
-    let worker_repair = Arc::new(repair::RepairCtx {
-        repo: repo.clone(),
-        cfg: repair::RepairCfg {
-            mode: config.repair.mode,
-            // Shared with the panel, whose switch to `hold` takes effect at the next job (P11.9).
-            live: Some(repair_live_mode.clone()),
-            budget: Duration::from_secs(config.repair.budget_secs),
-            hold_hours: config.repair.hold_hours,
-            held_max_bytes: config.repair.held_max_gb.saturating_mul(1024 * 1024 * 1024),
-            auto_deliver_after_approvals: config.repair.auto_deliver_after_approvals.max(0),
-            llm: repair_llm_cfg,
-            egress_allow: config.security.egress_allow_networks(),
-        },
-        env: Arc::new(repair_env),
-    });
-    // The overnight self-heal (P10.14) probes with the same ladder world as the workers.
-    canary_env.set_heal(worker_repair.clone());
-    url_tester.set_ctx(worker_repair.clone());
-    let worker_canary = canary_env.clone();
-    // The job runs (P11.8): lease heartbeat, release on every exit, and the
-    // `workers` line for runs that hit an internal error.
-    let worker_ctx = worker::JobRunCtx::new(repo_worker.clone(), engine_worker.clone(), worker_health.clone());
-    worker_health.set(omni_core::health::checks::WORKERS, omni_core::health::Check::ok("running"));
-
-    // Not under `guarded` (it holds permits across awaits): its handle is kept,
-    // and a loop that ends without a stop request ends the daemon (P17.3).
-    let mut worker_loop = tokio::spawn(async move {
-        info!("Queue worker pool active ({max_concurrency} downloads, {max_encoders} encoders)");
-        let mut worker_seq: u64 = 0;
-
-        loop {
-            // Capacity first. This await is where an idle daemon sits.
-            let mut permit = tokio::select! {
-                _ = worker_rx.recv() => {
-                    info!("Worker pool shutting down.");
-                    break;
-                }
-                p = async {
-                    let job_slot = in_flight.clone().acquire_owned().await?;
-                    // A download slot only if one is free right now: an
-                    // approved held video is delivered without downloading
-                    // and must not queue behind other people's downloads.
-                    let download_slot = semaphore.clone().try_acquire_owned().ok();
-                    Ok::<_, tokio::sync::AcquireError>((job_slot, download_slot))
-                } => match p {
-                    Ok(p) => p,
-                    Err(_) => break,
-                },
-            };
-
-            worker_seq += 1;
-
-            // The start-up test could not make a compliant file with these
-            // tools. Leasing now would only turn every waiting job into a
-            // transcode failure for MCR to retry one by one; they wait instead.
-            if !worker_encoder_ok.load(std::sync::atomic::Ordering::SeqCst) {
-                drop(permit);
-                tokio::select! {
-                    _ = worker_rx.recv() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
-                }
-            }
-
-            // Under STOP_DISK_GB free, no new job starts (plan P1.4): the
-            // `disk` check goes red and the queue waits until there is room
-            // again, rather than every job failing in turn mid-encode.
-            // Short of room on the archive's own volume, or on temp's when they
-            // are the same, the oldest archived days go first (P1.7): a kept
-            // source must never be the reason a newsroom job waits. Runs with
-            // the archive switched off too, so old archives still give way.
-            // The figures are the disk sampler's (6c, P17.12): this pass asks no
-            // volume. The relief starts only when they say it is low (unknown:
-            // not low), and then reads the space live as it frees it.
-            use omni_core::disk_watch::Volume;
-            let worker_archive = worker_delivery.current().archive.unwrap_or_else(|| worker_archive_at_start.clone());
-            let low = (omni_core::selftest::LOW_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64;
-            let is_low = |v: Volume| worker_disks.free(v).is_some_and(|free| free < low);
-            if worker_archive.purges() && (is_low(Volume::Archive) || (archive_shares_temp && is_low(Volume::Temp))) {
-                let (a, temp) = (worker_archive.clone(), worker_temp.clone());
-                let shares = archive_shares_temp;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let temp_free = || omni_core::selftest::disk_space(&temp).map(|(free, _)| free);
-                    omni_core::archive::relieve_low_disk(
-                        &a.root,
-                        low,
-                        || omni_core::selftest::disk_space(&a.root).map(|(free, _)| free),
-                        shares.then_some(&temp_free as &dyn Fn() -> Option<u64>),
-                    )
-                })
-                .await;
-            }
-            omni_core::selftest::check_archive(
-                &worker_health,
-                &worker_archive,
-                archive_separate,
-                worker_disks.free(Volume::Archive),
-            );
-            // A video that waits for the watchfolder (P11.2a) still goes then: it
-            // needs no temp space, and delivering it is what frees some.
-            let disk_ok = omni_core::selftest::record_disks(
-                &worker_health,
-                worker_disks.free(Volume::Temp),
-                worker_disks.free(Volume::Watchfolder),
-            );
-
-            // A tool swap is pending: hold off rather than lease a job whose
-            // downloader is about to be replaced underneath it. The pass is
-            // taken *before* leasing, so there is no window where a job is
-            // owned but uncounted.
-            let Some(gate_pass) = worker_gate.try_enter() else {
-                drop(permit);
-                tokio::select! {
-                    _ = worker_rx.recv() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                }
-            };
-
-            let owner = format!("{worker_hostname}:{}:{worker_seq}", std::process::id());
-            // A video that waits for the watchfolder is leased only while it answers (P11.2a).
-            let deliver_ok = worker_watchfolder_state.reachable();
-
-            let leased = match lease_now(&repo_worker, &owner, disk_ok, permit.1.is_some(), deliver_ok) {
-                // Every download slot is busy and nothing deliver-only is ready:
-                // anything else waits briefly for a slot.
-                Ok(None) if disk_ok && permit.1.is_none() => {
-                    match tokio::time::timeout(Duration::from_secs(1), semaphore.clone().acquire_owned()).await {
-                        Ok(Ok(slot)) => {
-                            permit.1 = Some(slot);
-                            repo_worker.lease_job_when(&owner, LEASE_SECS, worker_watchfolder_state.reachable())
-                        }
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            drop(permit);
-                            continue;
-                        }
-                    }
-                }
-                other => other,
-            };
-            let job = match leased {
-                Ok(Some(job)) => job,
-                Ok(None) if !disk_ok => {
-                    // Under STOP_DISK_GB and no waiting delivery: wait for room, as before.
-                    drop(permit);
-                    tokio::select! {
-                        _ = worker_rx.recv() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
-                    }
-                }
-                Ok(None) => {
-                    // Nothing ready. Release the permit and idle with jitter so
-                    // several workers do not wake in lockstep and hammer SQLite.
-                    drop(permit);
-                    // An internal error ages out of the `workers` line on a quiet day too.
-                    worker_ctx.refresh_health();
-                    let jitter = Duration::from_millis(1000 + (worker_seq % 5) * 100);
-                    tokio::select! {
-                        _ = worker_rx.recv() => break,
-                        _ = tokio::time::sleep(jitter) => continue,
-                    }
-                }
-                Err(e) => {
-                    error!("Failed leasing a job: {e:?}");
-                    drop(permit);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-
-            worker_ctx.refresh_health();
-            let ctx = worker_ctx.clone();
-            let eng = engine_worker.clone();
-            let rep = repo_worker.clone();
-            let evidence_dir = worker_temp.join("evidence");
-            let job_health = worker_health.clone();
-            let job_canary = worker_canary.clone();
-            let job_repair = worker_repair.clone();
-            let (job_slot, download_slot) = permit;
-            let leased = worker::LeasedJob {
-                job_id: job.id,
-                owner: owner.clone(),
-                busy: busy_worker.guard(job.id, &owner),
-                gate_pass,
-                job_slot,
-                download_slot,
-            };
-
+        // 6. Lease reaper: requeue jobs whose owner died without releasing them.
+        {
+            let repo_reaper = repo.clone();
+            let queue_health = health.clone();
+            let reaper_temp = temp_path.clone();
+            let reaper_desks = desks.clone();
+            let mut reaper_rx = shutdown_tx.subscribe();
+            let reaper_faults = faults.clone();
             tokio::spawn(async move {
-                worker::run_leased_job(&ctx, leased, move |cancel| async move {
-                    run_job(&rep, &eng, &owner, job, cancel, &evidence_dir, &job_repair, &job_health, &job_canary).await
-                })
-                .await;
+                let mut interval = tokio::time::interval(LEASE_REAP_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = reaper_rx.recv() => break,
+                        _ = interval.tick() => {
+                            guarded(&reaper_faults, &queue_health, "queue reaper", async {
+                                // On a blocking thread: the reaper looks at the watchfolder for up to
+                                // 15 s per delivery marker (P17.6). Awaited here, so ticks never overlap;
+                                // a panic there is raised again here, for the guard to note.
+                                let reap_repo = repo_reaper.clone();
+                                match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases()).await) {
+                                    Ok(Ok((0, 0))) => {}
+                                    Ok(Ok((requeued, review))) => warn!(
+                                        "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
+                                    ),
+                                    Ok(Err(e)) => error!("Lease reaper failed: {e:?}"),
+                                    Err(e) => error!("Lease reaper did not finish: {e:?}"),
+                                }
+                                // Before the held sweep, whose panic ends the tick (P17.6).
+                                match repo_reaper.queue_watch(chrono::Utc::now()) {
+                                    Ok(w) => {
+                                        let was_degraded = queue_health
+                                            .get(omni_core::health::checks::QUEUE)
+                                            .is_some_and(|c| c.state == omni_core::health::Health::Degraded);
+                                        queue_health.set_if_changed(
+                                            omni_core::health::checks::QUEUE,
+                                            queue_check(&w, was_degraded),
+                                        );
+                                    }
+                                    Err(e) => warn!("Queue check could not read the queue: {e:?}"),
+                                }
+                                // Videos held for approval (P10.5): their clocks run only while an MCR
+                                // desk has been connected (P11.10); then expire, supersede, tidy.
+                                let (sweep_repo, sweep_temp, sweep_desks) = (repo_reaper.clone(), reaper_temp.clone(), reaper_desks.clone());
+                                match joined(tokio::task::spawn_blocking(move || {
+                                    // A failed accounting expires nothing this tick (P11.10b).
+                                    omni_core::held::reaper_tick(&sweep_repo, &sweep_temp, &sweep_desks, chrono::Utc::now(), held_clock_max_gap())
+                                })
+                                .await)
+                                {
+                                    Ok(Ok(r)) if r.is_empty() => {}
+                                    Ok(Ok(r)) => info!(
+                                        "Held-video sweep: {} expired, {} superseded, {} forgotten, {} stray folder(s) removed",
+                                        r.expired.len(), r.superseded.len(), r.forgotten.len(), r.dirs_removed
+                                    ),
+                                    Ok(Err(e)) => warn!("Held-video sweep failed: {e:?}"),
+                                    Err(e) => warn!("Held-video sweep did not finish: {e:?}"),
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                }
             });
         }
-    });
+
+        // 6b. Share watch (P11.2a): the watchfolder is looked at every 30 s, so a
+        // video that waits for it is delivered soon after it answers again, and the
+        // `watchfolder` line says while it does not. While it answers the look is
+        // read-only (nothing is written into the watchfolder); once it does not (a
+        // failed look, a failed start-up probe, a delivery that found it
+        // unreachable) the write probe runs, and only a passing one reopens it. A
+        // look that does not answer in 15 s counts as not reachable; one still
+        // hanging is not started twice.
+        {
+            // The folder in use at each look: a watchfolder changed from the panel (P13.2) is
+            // the one watched from the next tick, and the old one is never looked at again.
+            let (state, wf_health, wf_paths) = (watchfolder_state.clone(), health.clone(), delivery_paths.clone());
+            let mut watch_rx = shutdown_tx.subscribe();
+            let watch_faults = faults.clone();
+            tokio::spawn(async move {
+                use omni_core::selftest::ShareCheck;
+                let mut tick = tokio::time::interval(omni_core::selftest::WATCHFOLDER_PROBE_EVERY);
+                tick.tick().await; // the start-up self-test has just probed
+                let mut probe: Option<(ShareCheck, tokio::task::JoinHandle<Result<(), String>>)> = None;
+                loop {
+                    tokio::select! {
+                        _ = watch_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&watch_faults, &wf_health, "share watch", async {
+                                let wf = wf_paths.watchfolder();
+                                let (check, mut running) = match probe.take() {
+                                    Some((check, p)) if !p.is_finished() => (check, p),
+                                    _ => {
+                                        let (path, check) = (wf.clone(), ShareCheck::for_state(state.reachable()));
+                                        (check, tokio::task::spawn_blocking(move || check.run(&path)))
+                                    }
+                                };
+                                let answered = tokio::time::timeout(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, &mut running).await;
+                                let result = match answered {
+                                    Ok(Ok(r)) => Some(r),
+                                    Ok(Err(e)) => Some(Err(format!("the check did not finish: {e}"))),
+                                    Err(_) => {
+                                        probe = Some((check, running));
+                                        None
+                                    }
+                                };
+                                let was = state.reachable();
+                                let now = omni_core::selftest::record_watchfolder(&wf_health, &state, &wf, check, result.as_ref());
+                                if was != now {
+                                    if now {
+                                        info!("The watchfolder answers again; videos waiting for it are delivered");
+                                    } else {
+                                        warn!("The watchfolder does not answer; finished videos wait for it");
+                                    }
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 6c. Disk sampler (P17.12): the free space of temp, the watchfolder and the
+        // archive is read every 15 s on the blocking pool, under a 15 s limit ("Blocking
+        // work … goes through `spawn_blocking`; never `block_on` inside an async
+        // context"), and every frequent reader takes its last figures, so a share that
+        // hangs holds up no runtime thread. A volume that has not answered for a minute
+        // is unknown, and unknown never stops a lease. It only reads: nothing is
+        // written into the watchfolder. The paths in use at each tick: a watchfolder or
+        // archive changed from the panel (P13.2) is sampled from the next one.
+        {
+            let (paths, temp, archive_at_start) = (delivery_paths.clone(), temp_path.clone(), archive_settings.clone());
+            let volumes = move || {
+                use omni_core::disk_watch::Volume;
+                let now = paths.current();
+                let mut v = vec![(Volume::Temp, temp.clone()), (Volume::Watchfolder, now.watchfolder)];
+                let archive = now.archive.unwrap_or_else(|| archive_at_start.clone());
+                // An archive in conflict with the watchfolder is never purged, so its volume is not read.
+                if archive.purges() {
+                    v.push((Volume::Archive, archive.root));
+                }
+                v
+            };
+            let mut sampler = omni_core::disk_watch::DiskSampler::new(disk_watch.clone());
+            // Once before the worker loop, so its first pass has figures; longer only on a share that hangs.
+            sampler.sample(&volumes()).await;
+            let mut disk_rx = shutdown_tx.subscribe();
+            let (disk_faults, disk_health) = (faults.clone(), health.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(omni_core::disk_watch::SAMPLE_EVERY);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await; // just sampled
+                loop {
+                    tokio::select! {
+                        _ = disk_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&disk_faults, &disk_health, "disk watch", sampler.sample(&volumes())).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 7. Worker pool.
+        //
+        // Capacity is acquired *before* leasing (plan P1.1, defect D-01). The old
+        // loop leased first and then waited on the semaphore, so with two workers
+        // and twenty pending jobs, eighteen sat in DOWNLOADING with nobody working
+        // on them -- and the MCR panel showed eighteen phantom downloads while the
+        // operator waited for files that were not being made.
+        //
+        // Two limits (plan P1.13): `max_concurrent_downloads` jobs fetching
+        // their source, and the engine's encoder slots. A job hands its download
+        // slot back once its source is on disk, so the next download starts
+        // while it waits for an encoder. Jobs in flight are capped at downloads
+        // + encoders, so downloads run ahead of the encoders by a bounded amount.
+        let max_concurrency = config.max_concurrent_downloads.clamp(1, 10);
+        let max_encoders = config.max_concurrent_transcodes.clamp(1, 8);
+        let semaphore = Arc::new(Semaphore::new(max_concurrency));
+        let in_flight = Arc::new(Semaphore::new(max_concurrency + max_encoders));
+        let mut worker_rx = shutdown_tx.subscribe();
+        let repo_worker = repo.clone();
+        let busy_worker = busy_jobs.clone();
+        let engine_worker = broadcast_engine.clone();
+        let worker_hostname = hostname.clone();
+        let worker_gate = update_gate.clone();
+        let worker_encoder_ok = encoder_ok.clone();
+        let worker_health = health.clone();
+        // Read again for every lease: the panel may have changed them (P13.2).
+        let worker_delivery = delivery_paths.clone();
+        let worker_watchfolder_state = watchfolder_state.clone();
+        let worker_temp = temp_path.clone();
+        let worker_archive_at_start = archive_settings.clone();
+        let worker_disks = disk_watch.clone();
+        // The LLM rung of the repair ladder (P10.12): both the switch and a model name,
+        // never the mail model. Endpoint, key and auth are the `llm` section's.
+        let repair_llm_cfg = repair::LlmCfg {
+            enabled: config.repair.llm_enabled,
+            model: config.repair.llm_model.clone().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+            timeout: Duration::from_secs(config.repair.llm_timeout_secs.clamp(5, 600)),
+            max_calls_per_day: config.repair.llm_max_calls_per_day,
+        };
+        if config.repair.llm_enabled && repair_llm_cfg.model.is_none() {
+            warn!("repair.llm_enabled is on but repair.llm_model is not set: the repair model rung stays off");
+        }
+        // The ladder's candidates do not take the second route (P11.6): the ladder has its own
+        // budget and its own next candidate. A clone shares every slot, the pacer and the stop flag.
+        let ladder_engine = Arc::new((*broadcast_engine).clone().with_second_route(false));
+        let mut repair_env = repair::RealEnv::new(ladder_engine, repair_ffprobe.clone(), ytdl_path.clone(), repair_ffmpeg.clone());
+        if let (true, Some(model)) = (repair_llm_cfg.active(), repair_llm_cfg.model.as_deref()) {
+            let client_cfg = omni_core::config::LlmConfig { timeout_secs: repair_llm_cfg.timeout.as_secs(), ..config.llm.clone() };
+            let client = omni_email::llm::LlmClient::from_settings(&config.llm.endpoint, model, &client_cfg)
+                .with_reasoning_effort(config.repair.llm_reasoning_effort.clone());
+            info!("Repair model rung on: model {model}, at most {} call(s) a day", repair_llm_cfg.max_calls_per_day);
+            repair_env = repair_env.with_model(repair::LlmModel::new(client, config.repair.llm_max_tokens));
+        }
+        let worker_repair = Arc::new(repair::RepairCtx {
+            repo: repo.clone(),
+            cfg: repair::RepairCfg {
+                mode: config.repair.mode,
+                // Shared with the panel, whose switch to `hold` takes effect at the next job (P11.9).
+                live: Some(repair_live_mode.clone()),
+                budget: Duration::from_secs(config.repair.budget_secs),
+                hold_hours: config.repair.hold_hours,
+                held_max_bytes: config.repair.held_max_gb.saturating_mul(1024 * 1024 * 1024),
+                auto_deliver_after_approvals: config.repair.auto_deliver_after_approvals.max(0),
+                llm: repair_llm_cfg,
+                egress_allow: config.security.egress_allow_networks(),
+            },
+            env: Arc::new(repair_env),
+        });
+        // The overnight self-heal (P10.14) probes with the same ladder world as the workers.
+        canary_env.set_heal(worker_repair.clone());
+        url_tester.set_ctx(worker_repair.clone());
+        let worker_canary = canary_env.clone();
+        // The job runs (P11.8): lease heartbeat, release on every exit, and the
+        // `workers` line for runs that hit an internal error.
+        let worker_ctx = worker::JobRunCtx::new(repo_worker.clone(), engine_worker.clone(), worker_health.clone());
+        worker_health.set(omni_core::health::checks::WORKERS, omni_core::health::Check::ok("running"));
+
+        // Not under `guarded` (it holds permits across awaits): its handle is kept,
+        // and a loop that ends without a stop request ends the daemon (P17.3).
+        let worker_loop = tokio::spawn(async move {
+            info!("Queue worker pool active ({max_concurrency} downloads, {max_encoders} encoders)");
+            let mut worker_seq: u64 = 0;
+
+            loop {
+                // Capacity first. This await is where an idle daemon sits.
+                let mut permit = tokio::select! {
+                    _ = worker_rx.recv() => {
+                        info!("Worker pool shutting down.");
+                        break;
+                    }
+                    p = async {
+                        let job_slot = in_flight.clone().acquire_owned().await?;
+                        // A download slot only if one is free right now: an
+                        // approved held video is delivered without downloading
+                        // and must not queue behind other people's downloads.
+                        let download_slot = semaphore.clone().try_acquire_owned().ok();
+                        Ok::<_, tokio::sync::AcquireError>((job_slot, download_slot))
+                    } => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+
+                worker_seq += 1;
+
+                // The start-up test could not make a compliant file with these
+                // tools. Leasing now would only turn every waiting job into a
+                // transcode failure for MCR to retry one by one; they wait instead.
+                if !worker_encoder_ok.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(permit);
+                    tokio::select! {
+                        _ = worker_rx.recv() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                    }
+                }
+
+                // Under STOP_DISK_GB free, no new job starts (plan P1.4): the
+                // `disk` check goes red and the queue waits until there is room
+                // again, rather than every job failing in turn mid-encode.
+                // Short of room on the archive's own volume, or on temp's when they
+                // are the same, the oldest archived days go first (P1.7): a kept
+                // source must never be the reason a newsroom job waits. Runs with
+                // the archive switched off too, so old archives still give way.
+                // The figures are the disk sampler's (6c, P17.12): this pass asks no
+                // volume. The relief starts only when they say it is low (unknown:
+                // not low), and then reads the space live as it frees it.
+                use omni_core::disk_watch::Volume;
+                let worker_archive = worker_delivery.current().archive.unwrap_or_else(|| worker_archive_at_start.clone());
+                let low = (omni_core::selftest::LOW_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64;
+                let is_low = |v: Volume| worker_disks.free(v).is_some_and(|free| free < low);
+                if worker_archive.purges() && (is_low(Volume::Archive) || (archive_shares_temp && is_low(Volume::Temp))) {
+                    let (a, temp) = (worker_archive.clone(), worker_temp.clone());
+                    let shares = archive_shares_temp;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let temp_free = || omni_core::selftest::disk_space(&temp).map(|(free, _)| free);
+                        omni_core::archive::relieve_low_disk(
+                            &a.root,
+                            low,
+                            || omni_core::selftest::disk_space(&a.root).map(|(free, _)| free),
+                            shares.then_some(&temp_free as &dyn Fn() -> Option<u64>),
+                        )
+                    })
+                    .await;
+                }
+                omni_core::selftest::check_archive(
+                    &worker_health,
+                    &worker_archive,
+                    archive_separate,
+                    worker_disks.free(Volume::Archive),
+                );
+                // A video that waits for the watchfolder (P11.2a) still goes then: it
+                // needs no temp space, and delivering it is what frees some.
+                let disk_ok = omni_core::selftest::record_disks(
+                    &worker_health,
+                    worker_disks.free(Volume::Temp),
+                    worker_disks.free(Volume::Watchfolder),
+                );
+
+                // A tool swap is pending: hold off rather than lease a job whose
+                // downloader is about to be replaced underneath it. The pass is
+                // taken *before* leasing, so there is no window where a job is
+                // owned but uncounted.
+                let Some(gate_pass) = worker_gate.try_enter() else {
+                    drop(permit);
+                    tokio::select! {
+                        _ = worker_rx.recv() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                };
+
+                let owner = format!("{worker_hostname}:{}:{worker_seq}", std::process::id());
+                // A video that waits for the watchfolder is leased only while it answers (P11.2a).
+                let deliver_ok = worker_watchfolder_state.reachable();
+
+                let leased = match lease_now(&repo_worker, &owner, disk_ok, permit.1.is_some(), deliver_ok) {
+                    // Every download slot is busy and nothing deliver-only is ready:
+                    // anything else waits briefly for a slot.
+                    Ok(None) if disk_ok && permit.1.is_none() => {
+                        match tokio::time::timeout(Duration::from_secs(1), semaphore.clone().acquire_owned()).await {
+                            Ok(Ok(slot)) => {
+                                permit.1 = Some(slot);
+                                repo_worker.lease_job_when(&owner, LEASE_SECS, worker_watchfolder_state.reachable())
+                            }
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                drop(permit);
+                                continue;
+                            }
+                        }
+                    }
+                    other => other,
+                };
+                let job = match leased {
+                    Ok(Some(job)) => job,
+                    Ok(None) if !disk_ok => {
+                        // Under STOP_DISK_GB and no waiting delivery: wait for room, as before.
+                        drop(permit);
+                        tokio::select! {
+                            _ = worker_rx.recv() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                        }
+                    }
+                    Ok(None) => {
+                        // Nothing ready. Release the permit and idle with jitter so
+                        // several workers do not wake in lockstep and hammer SQLite.
+                        drop(permit);
+                        // An internal error ages out of the `workers` line on a quiet day too.
+                        worker_ctx.refresh_health();
+                        let jitter = Duration::from_millis(1000 + (worker_seq % 5) * 100);
+                        tokio::select! {
+                            _ = worker_rx.recv() => break,
+                            _ = tokio::time::sleep(jitter) => continue,
+                        }
+                    }
+                    Err(e) => {
+                        error!("Failed leasing a job: {e:?}");
+                        drop(permit);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
+
+                worker_ctx.refresh_health();
+                let ctx = worker_ctx.clone();
+                let eng = engine_worker.clone();
+                let rep = repo_worker.clone();
+                let evidence_dir = worker_temp.join("evidence");
+                let job_health = worker_health.clone();
+                let job_canary = worker_canary.clone();
+                let job_repair = worker_repair.clone();
+                let (job_slot, download_slot) = permit;
+                let leased = worker::LeasedJob {
+                    job_id: job.id,
+                    owner: owner.clone(),
+                    busy: busy_worker.guard(job.id, &owner),
+                    gate_pass,
+                    job_slot,
+                    download_slot,
+                };
+
+                tokio::spawn(async move {
+                    worker::run_leased_job(&ctx, leased, move |cancel| async move {
+                        run_job(&rep, &eng, &owner, job, cancel, &evidence_dir, &job_repair, &job_health, &job_canary).await
+                    })
+                    .await;
+                });
+            }
+        });
+        Ok::<_, anyhow::Error>((worker_loop, broadcast_engine))
+    }))
+    .await;
+    let (mut worker_loop, broadcast_engine) = match started {
+        Some(started) => started?,
+        None => {
+            info!("Stop asked during start-up: the daemon stops before any job is leased; start-up recovery runs at the next start if it did not finish");
+            let _ = shutdown_tx.send(());
+            return Ok(());
+        }
+    };
 
     info!("OmniDownloader daemon running. Press Ctrl+C to terminate.");
 
     // Wait for shutdown signal, or for the queue worker loop to stop by itself (P17.3).
-    let stop_requested = async {
-        if let Some(mut rx) = service_shutdown_rx {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("Ctrl+C received. Initiating graceful shutdown...");
-                }
-                _ = rx.recv() => {
-                    info!("Windows Service Control Manager shutdown requested.");
-                }
-            }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("Ctrl+C received. Initiating graceful shutdown...");
-        }
-    };
-    let worker_loop_failure = match wait_for_stop(stop_requested, &mut worker_loop).await {
+    let worker_loop_failure = match wait_for_stop(&mut stop, &mut worker_loop).await {
         DaemonStop::Requested => None,
         DaemonStop::WorkerLoop(reason) => {
             // Without it no job is leased again: stop, so Windows starts the
@@ -2616,6 +2661,39 @@ async fn wait_for_stop(stop: impl std::future::Future<Output = ()>, workers: &mu
     }
 }
 
+/// The run's one stop (P17.20): Ctrl+C, or under the service its Stop. A
+/// closed channel counts as a stop, as before. `recv` and `ctrl_c` are
+/// cancel-safe, so one pinned future serves every wait of the run in turn.
+async fn stop_asked(service: Option<&mut tokio::sync::mpsc::Receiver<()>>) {
+    match service {
+        Some(rx) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Ctrl+C received. Initiating graceful shutdown...");
+                }
+                _ = rx.recv() => {
+                    info!("Windows Service Control Manager shutdown requested.");
+                }
+            }
+        }
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Ctrl+C received. Initiating graceful shutdown...");
+        }
+    }
+}
+
+/// `Some` of the phase's result, or `None` once `stop` is ready first (P17.20);
+/// a stop that is ready wins (`biased`). The phase is dropped where it waits; a
+/// blocking task it started runs on to its end.
+async fn unless_stopped<T>(stop: impl std::future::Future<Output = ()>, phase: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = stop => None,
+        done = phase => Some(done),
+    }
+}
+
 /// What ended the queue worker loop, for the log, the `workers` line and the error.
 fn worker_loop_stop_reason(joined: Result<(), tokio::task::JoinError>) -> String {
     match joined {
@@ -2629,7 +2707,7 @@ fn worker_loop_stop_reason(joined: Result<(), tokio::task::JoinError>) -> String
 const RECOVERY_TRIES: u32 = 6;
 /// The pause between two tries of start-up recovery.
 const RECOVERY_PAUSE: Duration = Duration::from_secs(10);
-/// No try of start-up recovery starts after this: the workers and the reaper do not run and a stop is not heard while it lasts.
+/// No try of start-up recovery starts after this: the workers and the reaper do not run while it lasts; a stop is heard (P17.20).
 const RECOVERY_BUDGET: Duration = Duration::from_secs(60);
 /// How long the service's runtime waits for its tasks after the daemon has
 /// returned (P2.15); part of the stop `omni_service::PRESHUTDOWN_TIMEOUT` covers.
@@ -4229,6 +4307,109 @@ mod tests {
         assert_eq!(tie, super::DaemonStop::Requested, "a normal stop was taken for a failure");
     }
 
+    /// P17.20: a stop during start-up ends the phase where it waits (a blocking
+    /// call included), and the run's one pinned stop serves the phase and then
+    /// the final wait.
+    #[tokio::test]
+    async fn a_stop_during_start_up_is_heard_while_a_step_waits() {
+        let started = std::time::Instant::now();
+        let got = super::unless_stopped(tokio::time::sleep(Duration::from_millis(100)), async {
+            let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5))).await;
+            7
+        })
+        .await;
+        assert_eq!(got, None, "the phase finished before the stop was heard");
+        assert!(started.elapsed() < Duration::from_secs(1), "the stop waited {:?} for the start-up step", started.elapsed());
+
+        assert_eq!(super::unless_stopped(std::future::pending::<()>(), async { 7 }).await, Some(7));
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            let _ = rx.await;
+        };
+        tokio::pin!(stop);
+        assert_eq!(super::unless_stopped(&mut stop, async { 1 }).await, Some(1));
+        tx.send(()).unwrap();
+        let mut pending_handle = tokio::spawn(std::future::pending::<()>());
+        let seen = tokio::time::timeout(Duration::from_secs(1), super::wait_for_stop(&mut stop, &mut pending_handle))
+            .await
+            .expect("the stop was not heard by the final wait after the phase");
+        assert_eq!(seen, super::DaemonStop::Requested);
+        pending_handle.abort();
+    }
+
+    /// P17.20: start-up hears a Stop from the tool install to the worker loop,
+    /// recovery still runs before any lease, and the start-up share calls run
+    /// on the blocking pool (bounded where a timeout has a safe answer).
+    #[test]
+    fn start_up_hears_a_stop_and_asks_no_share_on_the_async_thread() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
+        let flat = daemon.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        // (i) One stop, made before the start-up tool install.
+        assert_eq!(daemon.matches("stop_asked(").count(), 1, "run_daemon makes more than one stop");
+        assert!(at("stop_asked(") < at("install_pinned("), "the stop is made after the start-up tool install");
+        // (ii) The phase and the final wait share it.
+        assert_eq!(daemon.matches("unless_stopped(&mut stop,").count(), 1, "the start-up phase is not raced against the stop");
+        assert_eq!(flat.matches("wait_for_stop(&mut stop, &mut worker_loop)").count(), 1, "the final wait has a stop of its own");
+        // (iii) Nobody else listens for Ctrl+C or reads the service's receiver.
+        assert!(!daemon.contains("tokio::signal::ctrl_c("), "run_daemon listens for Ctrl+C outside stop_asked");
+        let mode = "let service_mode = service_shutdown_rx.is_some();";
+        let after = &daemon[at(mode) + mode.len()..];
+        assert_eq!(after.matches("service_shutdown_rx").count(), 1, "the service receiver is used outside the stop");
+        assert!(after.contains("stop_asked(service_shutdown_rx.as_mut())"));
+        // (iv) Every start-up step that can wait is inside the raced phase.
+        let phase = &daemon[at("unless_stopped(&mut stop,")..at("Ok::<_, anyhow::Error>((worker_loop, broadcast_engine))")];
+        for step in [
+            "selftest::run(",
+            "encoder_self_test(",
+            "WebServer::run_until_stopped(",
+            "recover_with_retries(",
+            "sweep_stale_staging(",
+            "sampler.sample(",
+            "ArchiveSettings::from_config(",
+            "same_volume(",
+        ] {
+            assert!(phase.contains(step), "`{step}` runs outside the start-up phase the stop interrupts");
+        }
+        // (v) Nothing leases before recovery has run.
+        assert!(at("recover_with_retries(") < at("let worker_loop = tokio::spawn("), "the worker loop starts before recovery");
+        // (vi) The archive overlap and volume checks run on the blocking pool, unbounded.
+        let blocking: Vec<String> = call_args(daemon, "spawn_blocking", 1).into_iter().filter_map(|a| a.first().cloned()).collect();
+        assert_eq!(daemon.matches("ArchiveSettings::from_config(").count(), 1);
+        assert!(blocking.iter().any(|a| a.contains("ArchiveSettings::from_config(")), "the archive check runs on the async thread");
+        assert_eq!(daemon.matches("same_volume(").count(), 2);
+        assert_eq!(
+            blocking.iter().map(|a| a.matches("same_volume(").count()).sum::<usize>(),
+            2,
+            "a volume comparison runs on the async thread"
+        );
+        // (vii) The staging sweep is waited for at most its limit.
+        assert_eq!(daemon.matches("sweep_stale_staging(").count(), 1);
+        assert!(
+            call_args(daemon, "on_blocking_thread", 2).iter().any(|a| a.get(1).is_some_and(|f| f.contains("sweep_stale_staging("))),
+            "the staging sweep is waited for without a limit"
+        );
+        // (viii) The watchfolder create at start-up is bounded too.
+        let prepare = fn_text(&main, "", "prepare_folders");
+        assert!(prepare.contains("on_blocking_thread("), "the watchfolder is created without a limit");
+        assert!(!prepare.contains("tokio::fs::create_dir_all(watchfolder)"), "the watchfolder is created on the async thread");
+    }
+
+    /// P17.20: dropping a runtime waits for blocking tasks without limit; the
+    /// console's exit (every subcommand) waits for them only for a while.
+    #[test]
+    fn the_console_exit_waits_for_blocking_tasks_only_for_a_while() {
+        let main = scan_code(include_str!("main.rs"));
+        assert!(!main.contains("#[tokio::main]"), "main's runtime is dropped without a limit");
+        let entry = fn_text(&main, "", "main");
+        let run = entry.find("block_on(cli_main())").expect("main runs cli_main on its own runtime");
+        let bounded = entry.find("rt.shutdown_timeout(RUNTIME_SHUTDOWN_BUDGET)").expect("main's runtime exit is not bounded");
+        assert!(run < bounded, "{entry}");
+    }
+
     /// P17.6: start-up recovery that leaves a row unrecovered (or fails) is tried
     /// again before the workers start, up to its limit, and stops once clean.
     #[tokio::test]
@@ -4480,8 +4661,8 @@ mod tests {
             "run_daemon reads a volume inline outside start-up's check_archive and the two relieve_low_disk closures"
         );
         let daemon_flat = daemon.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(daemon_flat.contains("let mut worker_loop = tokio::spawn("), "the worker loop's handle is not kept");
-        assert!(daemon_flat.contains("wait_for_stop(stop_requested, &mut worker_loop)"), "run_daemon does not wait on the worker loop");
+        assert!(daemon_flat.contains("let worker_loop = tokio::spawn("), "the worker loop's handle is not kept");
+        assert!(daemon_flat.contains("wait_for_stop(&mut stop, &mut worker_loop)"), "run_daemon does not wait on the worker loop");
         // P17.4: the panels' server is retried, never started once and forgotten.
         assert!(daemon.contains("WebServer::run_until_stopped("), "run_daemon does not run the web server under its retry loop");
         assert!(!daemon.contains("WebServer::run("), "run_daemon starts the web server once, with no retry");
@@ -4510,10 +4691,11 @@ mod tests {
             "the lease reaper runs on the async thread: {reaper}"
         );
 
-        let entry = fn_text(&main, "", "main").split_whitespace().collect::<Vec<_>>().join(" ");
+        // `main` builds the runtime; the commands run in `cli_main` (P17.20).
+        let entry = fn_text(&main, "", "cli_main").split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             entry.contains("if matches!(cli.command, None | Some(Commands::Run) | Some(Commands::RunService)) { panics::install("),
-            "main() does not install the panic hook for the daemon modes"
+            "cli_main() does not install the panic hook for the daemon modes"
         );
 
         let watcher = scan_code(include_str!("../crates/omni-email/src/watcher.rs"));
@@ -4610,7 +4792,7 @@ mod tests {
         assert!(matches!(cli.command, Some(super::Commands::Secrets { action: super::SecretAction::Reset })));
 
         let main = scan_code(include_str!("main.rs"));
-        let entry = fn_text(&main, "", "main").split_whitespace().collect::<Vec<_>>().join(" ");
+        let entry = fn_text(&main, "", "cli_main").split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             entry.contains("SecretAction::Reset => omni_cli::SecretSubcommand::Reset,"),
             "`secrets reset` is not handed to the CLI's reset"

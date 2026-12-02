@@ -371,15 +371,57 @@ pub async fn run(
     }
 
     // ---- watchfolder ----
-    match probe_watchfolder(watchfolder) {
-        Ok(()) => health.set(checks::WATCHFOLDER, Check::ok("writable")),
-        Err(detail) => health.set(checks::WATCHFOLDER, Check::down(detail)),
-    }
+    // On the blocking pool, for at most 15 s: the watchfolder is usually a share (P17.20).
+    let answered = record_start_up_watchfolder(health, watchfolder, WATCHFOLDER_PROBE_TIMEOUT, probe_watchfolder).await;
 
     // ---- disk ----
-    check_disks(health, watchfolder, temp_dir);
+    // One call each, bounded the same way; a share that did not answer the probe
+    // is not asked again. `None` is unknown.
+    let temp = temp_dir.to_path_buf();
+    let temp_free = on_blocking_thread(WATCHFOLDER_PROBE_TIMEOUT, move || disk_space(&temp).map(|(free, _)| free))
+        .await
+        .flatten();
+    let watchfolder_free = if answered {
+        let wf = watchfolder.to_path_buf();
+        on_blocking_thread(WATCHFOLDER_PROBE_TIMEOUT, move || disk_space(&wf).map(|(free, _)| free))
+            .await
+            .flatten()
+    } else {
+        None
+    };
+    record_disks(health, temp_free, watchfolder_free);
 
     health.overall()
+}
+
+/// The start-up `watchfolder` line (P17.20): `probe` runs on the blocking pool
+/// for at most `limit`; one that did not answer in time is Down and keeps
+/// running to its end there. Returns whether the probe answered, whatever its
+/// verdict.
+pub async fn record_start_up_watchfolder(
+    health: &HealthState,
+    watchfolder: &Path,
+    limit: Duration,
+    probe: fn(&Path) -> Result<(), String>,
+) -> bool {
+    let wf = watchfolder.to_path_buf();
+    match on_blocking_thread(limit, move || probe(&wf)).await {
+        Some(Ok(())) => {
+            health.set(checks::WATCHFOLDER, Check::ok("writable"));
+            true
+        }
+        Some(Err(detail)) => {
+            health.set(checks::WATCHFOLDER, Check::down(detail));
+            true
+        }
+        None => {
+            health.set(
+                checks::WATCHFOLDER,
+                Check::down(format!("{} did not answer within {} s", watchfolder.display(), limit.as_secs())),
+            );
+            false
+        }
+    }
 }
 
 /// The `accounts` check: amber while the first-run Admin / Admin still logs
@@ -410,8 +452,9 @@ pub fn check_default_admin(repo: &crate::repository::Repository, health: &Health
 pub const STOP_DISK_GB: f64 = 5.0;
 
 /// Free space on the temp and watchfolder volumes, read now, recorded as the
-/// `disk` check by [`record_disks`]. Start-up only: the running daemon records
-/// the [`crate::disk_watch::DiskWatch`] figures (P17.12).
+/// `disk` check by [`record_disks`]. Not used by the daemon: start-up reads
+/// each figure on the blocking pool under a limit ([`run`], P17.20), and the
+/// running daemon records the [`crate::disk_watch::DiskWatch`] figures (P17.12).
 pub fn check_disks(health: &HealthState, watchfolder: &Path, temp_dir: &Path) -> bool {
     record_disks(
         health,
@@ -785,5 +828,39 @@ mod tests {
         assert!(flag.load(Ordering::SeqCst), "the async thread was blocked while the call ran");
 
         assert_eq!(on_blocking_thread(Duration::from_secs(1), || 7).await, Some(7));
+    }
+
+    /// P17.20: the start-up watchfolder probe is cut at its limit, and a share
+    /// that hangs is Down with the reason instead of holding start-up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_up_probe_that_hangs_is_cut_at_its_limit() {
+        use crate::health::Health;
+        let wf = Path::new(r"\\fileserver\dalet\watch");
+        let health = HealthState::new();
+
+        fn hangs(_: &Path) -> Result<(), String> {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        }
+        let started = std::time::Instant::now();
+        assert!(!record_start_up_watchfolder(&health, wf, Duration::from_millis(200), hangs).await, "a probe that hung answered");
+        assert!(started.elapsed() < Duration::from_millis(1500), "waited {:?}", started.elapsed());
+        let c = health.get(checks::WATCHFOLDER).unwrap();
+        assert_eq!(c.state, Health::Down);
+        assert!(c.detail.unwrap_or_default().contains("did not answer within"));
+
+        fn refused(_: &Path) -> Result<(), String> {
+            Err("x".into())
+        }
+        assert!(record_start_up_watchfolder(&health, wf, Duration::from_secs(1), refused).await, "an error is an answer");
+        let c = health.get(checks::WATCHFOLDER).unwrap();
+        assert_eq!((c.state, c.detail.as_deref()), (Health::Down, Some("x")));
+
+        fn writable(_: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        assert!(record_start_up_watchfolder(&health, wf, Duration::from_secs(1), writable).await);
+        let c = health.get(checks::WATCHFOLDER).unwrap();
+        assert_eq!((c.state, c.detail.as_deref()), (Health::Ok, Some("writable")));
     }
 }

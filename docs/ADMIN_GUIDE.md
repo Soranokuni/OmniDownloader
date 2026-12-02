@@ -1000,7 +1000,7 @@ Green = ok, amber = degraded, red = down.
 | `tools` | a tool is missing (red) |
 | `pinned_tools` | a tool is missing or not the pinned build: **Admin → Maintenance → Toolchain → Install / Repair**, then restart the service if it was missing |
 | `encoder` | the encoder self-test failed |
-| `watchfolder` | the watchfolder is not writable (red) |
+| `watchfolder` | the watchfolder is not writable (red); or it did not answer within 15 seconds |
 | `browser` | Edge/Chrome failed its test page (amber); **red "sandboxed launch failed"**: the browser does not start at all. It always runs with Chromium's sandbox, which is never turned off: check the service account and the browser install; amber "no browser was free": every browser was busy for 3 minutes, the test runs again later |
 | `disk` | low space (amber); almost full, no new job starts (red). The figures are read every 15 seconds; a volume that has not answered for a minute (a share that hangs) is shown as unknown and does not stop jobs. |
 | `queue` | jobs are waiting or running unusually long |
@@ -1172,6 +1172,8 @@ the service does not start (an Information event says so), Windows keeps
 trying, and Setup starts the service when it is done.
 
 **Windows restarts and shutdowns** (Windows Update included) stop the service the same graceful way as a Stop: Windows waits up to 60 seconds for it, so videos already being copied into the watchfolder finish first. While a copy is under way, a restart can take up to a minute longer.
+
+A Stop that arrives while the service is still starting (the start-up checks can take a minute or two when the watchfolder share does not answer) is honoured at once; jobs that were running when the service last stopped are recovered at the next start.
 
 **Programs the service starts end with it.** The headless Edge/Chrome, yt-dlp and ffmpeg are ended by Windows when the service process ends, also after a crash or a forced stop, so no browser stays open in the background. The one exception is the helper of the panel's restart, which starts the service again.
 
