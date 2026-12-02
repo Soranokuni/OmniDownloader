@@ -2207,6 +2207,10 @@ pub async fn api_secrets_status(
     RequireAdmin(_): RequireAdmin,
     State(state): State<AppState>,
 ) -> JsonResult {
+    // The `secrets` line follows the store when the card is opened (P17.9b): a
+    // store held for a moment at start, or reset or set from the command line,
+    // turns green here without a save or a restart.
+    state.health.set_if_changed(omni_core::health::checks::SECRETS, state.secrets.check());
     Ok(Json(serde_json::json!({ "secrets": state.secrets.status() })))
 }
 
@@ -2214,6 +2218,29 @@ pub async fn api_secrets_status(
 pub struct SetSecretPayload {
     key: String,
     value: String,
+}
+
+/// Write a secret (an empty value clears it) and refresh the `secrets` health
+/// line, so a store that was reset and filled again goes green without a
+/// restart (P17.9b). A store that cannot be opened is not written, and the
+/// admin is told why in the store's own words, which name no secret; any
+/// other failure answers `failed`. Every handler that writes a secret uses it.
+pub(crate) fn save_secret(state: &AppState, key: &str, value: &str, failed: &'static str) -> Result<(), ApiError> {
+    match state.secrets.set(key, value) {
+        Ok(()) => {
+            state.health.set_if_changed(omni_core::health::checks::SECRETS, state.secrets.check());
+            Ok(())
+        }
+        Err(e) => match omni_core::secrets::unreadable_store_message(&e) {
+            Some(why) => {
+                tracing::error!(error = ?e, "{}", failed);
+                // Its own code: a Greek page shows its Greek text, not the
+                // generic one it gives every INTERNAL error (app.js `api()`).
+                Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SECRET_STORE_UNREADABLE", why))
+            }
+            None => Err(internal_error(failed)(e)),
+        },
+    }
 }
 
 pub async fn api_secrets_set(
@@ -2230,10 +2257,7 @@ pub async fn api_secrets_set(
         )));
     }
 
-    state
-        .secrets
-        .set(&payload.key, payload.value.trim())
-        .map_err(internal_error("Could not store the secret."))?;
+    save_secret(&state, &payload.key, payload.value.trim(), "Could not store the secret.")?;
 
     // The key is logged; the value is not, and never will be.
     let _ = state.repo.log_audit(
@@ -3133,12 +3157,12 @@ pub async fn api_admin_save_llm(
     // The key first: if it cannot be stored, nothing changes.
     let key_key = omni_core::secrets::keys::LLM_API_KEY;
     if !payload.api_key.trim().is_empty() {
-        state.secrets.set(key_key, payload.api_key.trim()).map_err(internal_error("Could not store the API key."))?;
+        save_secret(&state, key_key, payload.api_key.trim(), "Could not store the API key.")?;
     } else if payload.clear_key {
-        state.secrets.remove(key_key).map_err(internal_error("Could not clear the API key."))?;
+        save_secret(&state, key_key, "", "Could not clear the API key.")?;
     } else if !same_base(&base, &cfg.llm.endpoint) && !cfg.llm.api_key.is_empty() {
         // A new provider does not inherit the old one's key.
-        state.secrets.remove(key_key).map_err(internal_error("Could not clear the API key."))?;
+        save_secret(&state, key_key, "", "Could not clear the API key.")?;
     }
     cfg.llm = llm;
     cfg.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;

@@ -164,6 +164,8 @@ pub mod checks {
     pub const DATABASE: &str = "database";
     /// A background task (mail, scheduler, reaper, alerts...) hit an internal error (a panic) in the last 24 h (P17.3).
     pub const TASKS: &str = "tasks";
+    /// `data\secrets.bin` cannot be opened, so no secret is written over it (P17.9b).
+    pub const SECRETS: &str = "secrets";
 }
 
 impl Default for HealthState {

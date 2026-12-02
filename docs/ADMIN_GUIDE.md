@@ -753,6 +753,14 @@ Secrets live only in `data\secrets.bin` (DPAPI). Manage them in
 They are never written to `config.json` or the logs. Keys only work on the
 PC they were saved on.
 
+A store that cannot be opened (copied from another PC, or damaged) is never
+written over: a save is refused with a
+message that says why, so the other secrets in it are not lost. The health
+line `secrets` («Αποθήκη κωδικών») is red while it cannot be opened. Stop the
+service and run `omni-ingest secrets reset`: the unreadable file is set aside
+beside it as `secrets.bin.unreadable-<date-time>` (it is not deleted), then
+start the service and enter the secrets again.
+
 ### 5.7 Metrics for a monitoring system (`metrics`)
 
 Optional, **off by default**. Off, `GET /metrics` is a 404 like any unknown
@@ -1001,6 +1009,7 @@ Green = ok, amber = degraded, red = down.
 | `database` | shown once the weekly integrity check has run, with the last backup; amber when the check could not run, red when it finds the database damaged: restore the newest backup (§7) |
 | `workers` | a job run hit an internal error in the last 24 hours (amber). Before delivery the job goes back to the queue once (after 30 s), then to review; during delivery it is never queued again: it is finished as delivered when its file is in the watchfolder, otherwise it goes to review with `DELIVERY_UNCONFIRMED`. If it repeats, send `logs\` to support. Red: the queue worker loop itself stopped; the service stops with an error, Windows starts it again, and start-up recovery judges the jobs that were running |
 | `tasks` | a background task (mail polling, the scheduler, the lease reaper, the share watch, the alerts, the model check, the metrics upkeep, or the Deno and browser checks at start-up) hit an internal error in the last 24 hours (amber; the line names it and the time, and the task keeps running), or one task did so 3 times in 10 minutes (red). The log has the details; if it repeats, restart the service and send `logs\` to support |
+| `secrets` | `data\secrets.bin` cannot be opened (red): copied from another PC, or damaged. No secret is written over it. Stop the service, run `omni-ingest secrets reset` (the file is set aside, not deleted), start the service and enter the secrets again (§5.6); the line turns green at the next save in the panel, when the secrets page is opened, or at a restart |
 
 ---
 
@@ -1019,6 +1028,7 @@ Run from the install folder (elevated on an installed service).
 | `omni-ingest admin activate\|deactivate <email>` | enable / disable an account |
 | `omni-ingest admin create-admin <username> [--force]` | create an administrator when none can sign in (password prompted twice, never shown or logged); refused while an active administrator exists unless `--force` |
 | `omni-ingest secrets list\|set <key>\|clear <key>` | the secret store (values prompted, never shown) |
+| `omni-ingest secrets reset` | set aside a secret store that cannot be opened (renamed, never deleted), so the secrets can be entered again; a store that opens is left alone (§5.6) |
 | `omni-ingest cookies sign-in [<domain>] [--browser edge\|chrome]` | sign in once and store the site's cookies; without a domain, a list of sites to choose from (what the Start-menu entry runs) |
 | `omni-ingest cookies list` | the cookie jars (no contents) |
 | `omni-ingest mail-preview [--last 10] [--hours 72] [--eml <file>] [--llm]` | what the parser would do; changes nothing |

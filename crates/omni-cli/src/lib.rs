@@ -132,6 +132,22 @@ pub enum SecretSubcommand {
     Clear { key: String },
     /// List which secrets are set. Values are never printed.
     List,
+    /// Set an unreadable store aside (renamed, never deleted) so the secrets
+    /// can be entered again (P17.9b).
+    Reset,
+}
+
+/// `omni-ingest secrets reset` (P17.9b): what happened, in one line.
+pub fn reset_secret_store(store: &SecretStore) -> Result<String> {
+    Ok(match store.set_aside_unreadable()? {
+        Some(aside) => format!(
+            "The secret store could not be opened and was set aside as {}. Start the service and enter the \
+             secrets again in the admin panel (or with \"omni-ingest secrets set <key>\").",
+            aside.display()
+        ),
+        None => "The secret store opens; nothing was reset. To clear one secret: omni-ingest secrets clear <key>."
+            .to_string(),
+    })
 }
 
 /// Account recovery from the machine itself (`omni-ingest admin …`).
@@ -315,6 +331,9 @@ pub fn handle_secrets_command(store: &SecretStore, cmd: SecretSubcommand) -> Res
             ensure_known_key(&key)?;
             store.remove(&key)?;
             println!("✓ {key} cleared.");
+        }
+        SecretSubcommand::Reset => {
+            println!("{}", reset_secret_store(store)?);
         }
     }
     Ok(())
@@ -502,6 +521,39 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains(omni_core::answer_file::TLS_NOTE)), "{lines:?}");
         let prev = AppConfig::load_from_file(paths.config.with_extension("json.prev")).unwrap();
         assert_eq!(prev.web_port, AppConfig::default().web_port);
+    }
+
+    /// P17.9b: `secrets reset` sets an unreadable store aside and says where;
+    /// a store that opens is left alone, and the line says how to clear one.
+    #[test]
+    fn secrets_reset_sets_aside_only_a_store_that_cannot_be_opened() {
+        let (_dir, paths) = install();
+        let store = store(&paths);
+        store.set(secret_keys::GRAPH_CLIENT_SECRET, "invented-cli-secret").unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        assert_eq!(
+            reset_secret_store(&store).unwrap(),
+            "The secret store opens; nothing was reset. To clear one secret: omni-ingest secrets clear <key>."
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), before, "a store that opens was changed");
+
+        std::fs::write(store.path(), b"not a store").unwrap();
+        let line = reset_secret_store(&store).unwrap();
+        let aside = std::fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("secrets.bin.unreadable-"))
+            .expect("the unreadable store was set aside");
+        assert_eq!(
+            line,
+            format!(
+                "The secret store could not be opened and was set aside as {}. Start the service and enter the secrets \
+                 again in the admin panel (or with \"omni-ingest secrets set <key>\").",
+                aside.display()
+            )
+        );
+        assert_eq!(std::fs::read(&aside).unwrap(), b"not a store");
+        assert!(!store.path().exists());
     }
 
     const PASS: &str = "invented-passphrase-42";

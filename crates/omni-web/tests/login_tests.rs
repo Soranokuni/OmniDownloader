@@ -465,6 +465,119 @@ async fn the_secrets_api_never_returns_a_value() -> Result<()> {
     Ok(())
 }
 
+/// P17.9b: a save into a store that cannot be opened writes nothing, says why,
+/// and leaves the `secrets` line as it is; once the store is set aside a save
+/// works and the line goes green without a restart.
+#[tokio::test]
+async fn a_secret_save_into_a_store_that_cannot_be_opened_says_why_and_writes_nothing() -> Result<()> {
+    use omni_core::health::{checks, Health};
+
+    let dir = TempDir::new()?;
+    let repo = Repository::new(dir.path().join("omni.db"))?;
+    let admin = repo.create_user("it@example.gr", PASSWORD, UserRole::Admin, "Admin", None)?;
+    let token = omni_core::auth::generate_session_token();
+    repo.create_session(admin, &token, 1)?;
+
+    let path = dir.path().join("secrets.bin");
+    let garbage = b"a store from another machine".to_vec();
+    std::fs::write(&path, &garbage)?;
+    let store = omni_core::secrets::SecretStore::new(&path);
+    let state = AppState::new(repo, AppConfig::default(), dir.path().join("config.json"))
+        .with_secret_store(store.clone());
+    // As run_daemon does at start.
+    state.health.set(checks::SECRETS, store.check());
+    let line_before = state.health.get(checks::SECRETS).expect("a secrets line");
+    assert_eq!(line_before.state, Health::Down);
+    let router = WebServer::build_router(state.clone());
+
+    let post = |value: &'static str| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let res = router
+                .layer(MockConnectInfo("127.0.0.1:1".parse::<SocketAddr>().unwrap()))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/secrets")
+                        .header("x-omni-request", "1")
+                        .header("cookie", format!("omni_session={token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"key": "llm.api_key", "value": value}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+
+    let (status, body) = post("invented-llm-key-1").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("The secret store cannot be opened, so nothing was written"), "{body}");
+    // Its own code, so a Greek page can say it in Greek (not the generic INTERNAL text).
+    assert!(body.contains("\"code\":\"SECRET_STORE_UNREADABLE\""), "{body}");
+    assert!(body.contains("omni-ingest secrets reset") && !body.contains("invented-llm-key-1"), "{body}");
+    assert_eq!(std::fs::read(&path)?, garbage, "the unreadable store was rewritten");
+    let line = state.health.get(checks::SECRETS).expect("a secrets line");
+    assert_eq!((line.state, line.detail), (line_before.state, line_before.detail.clone()), "a failed save changed the line");
+
+    // `omni-ingest secrets reset`, then the admin enters the key again.
+    assert!(store.set_aside_unreadable()?.is_some());
+    let (status, body) = post("invented-llm-key-2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(store.get("llm.api_key")?.as_deref(), Some("invented-llm-key-2"));
+    let line = state.health.get(checks::SECRETS).expect("a secrets line");
+    assert_eq!((line.state, line.detail.as_deref()), (Health::Ok, Some("the secret store opens")), "the line did not turn green");
+    Ok(())
+}
+
+/// P17.9b: opening the secrets card refreshes the `secrets` line, so a store
+/// that was unreadable at start and is good now (reset and set from the
+/// command line, or held for a moment) turns green without a save or a restart.
+#[tokio::test]
+async fn opening_the_secrets_card_refreshes_the_secrets_line() -> Result<()> {
+    use omni_core::health::{checks, Health};
+
+    let dir = TempDir::new()?;
+    let repo = Repository::new(dir.path().join("omni.db"))?;
+    let admin = repo.create_user("it@example.gr", PASSWORD, UserRole::Admin, "Admin", None)?;
+    let token = omni_core::auth::generate_session_token();
+    repo.create_session(admin, &token, 1)?;
+
+    let path = dir.path().join("secrets.bin");
+    std::fs::write(&path, b"a store from another machine")?;
+    let store = omni_core::secrets::SecretStore::new(&path);
+    let state = AppState::new(repo, AppConfig::default(), dir.path().join("config.json"))
+        .with_secret_store(store.clone());
+    state.health.set(checks::SECRETS, store.check());
+    assert_eq!(state.health.get(checks::SECRETS).expect("a secrets line").state, Health::Down);
+
+    // `omni-ingest secrets reset` and `secrets set` from a console, behind the app.
+    assert!(store.set_aside_unreadable()?.is_some());
+    store.set("graph.client_secret", "invented-console-secret")?;
+
+    let res = WebServer::build_router(state.clone())
+        .layer(MockConnectInfo("127.0.0.1:1".parse::<SocketAddr>().unwrap()))
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/secrets")
+                .header("x-omni-request", "1")
+                .header("cookie", format!("omni_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let line = state.health.get(checks::SECRETS).expect("a secrets line");
+    assert_eq!((line.state, line.detail.as_deref()), (Health::Ok, Some("the secret store opens")), "opening the card did not refresh the line");
+    Ok(())
+}
+
 fn state_logs(dir: &TempDir) -> Result<Vec<String>> {
     let repo = Repository::new(dir.path().join("omni.db"))?;
     Ok(repo

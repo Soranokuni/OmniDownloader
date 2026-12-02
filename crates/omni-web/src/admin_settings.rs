@@ -38,7 +38,7 @@ use omni_core::secrets::keys;
 use crate::auth::{
     build_session_cookie, internal_error, ApiError, LimiterIp, RequireAdmin, RequireAdminAllowDefault,
 };
-use crate::routes::validate_password;
+use crate::routes::{save_secret, validate_password};
 use crate::state::AppState;
 
 type JsonResult = Result<Json<serde_json::Value>, ApiError>;
@@ -585,10 +585,7 @@ pub async fn api_admin_save_mail(
     }
     // The secret first: if it cannot be stored nothing changes. Never in config.json.
     if !secret.is_empty() {
-        state
-            .secrets
-            .set(keys::GRAPH_CLIENT_SECRET, secret)
-            .map_err(internal_error("Could not store the client secret."))?;
+        save_secret(&state, keys::GRAPH_CLIENT_SECRET, secret, "Could not store the client secret.")?;
         next.graph.client_secret = secret.to_string();
     }
     let changed = next.graph.tenant_id != cfg.graph.tenant_id
@@ -806,10 +803,7 @@ pub async fn api_admin_save_advanced(
         return Err(ApiError::bad_request("Trusting the proxy header needs at least one trusted proxy network."));
     }
     if !new_tls_password.is_empty() {
-        state
-            .secrets
-            .set(keys::TLS_PASSWORD, new_tls_password)
-            .map_err(internal_error("Could not store the certificate passphrase."))?;
+        save_secret(&state, keys::TLS_PASSWORD, new_tls_password, "Could not store the certificate passphrase.")?;
         restart = true;
     }
     next.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;

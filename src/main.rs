@@ -278,6 +278,9 @@ enum SecretAction {
     Set { key: String },
     /// Remove a secret
     Clear { key: String },
+    /// Set aside a secret store that cannot be opened (renamed beside it, never
+    /// deleted), so the secrets can be entered again. Stop the service first
+    Reset,
 }
 
 #[derive(Subcommand)]
@@ -1130,6 +1133,7 @@ async fn main() -> Result<()> {
                 SecretAction::List => omni_cli::SecretSubcommand::List,
                 SecretAction::Set { key } => omni_cli::SecretSubcommand::Set { key },
                 SecretAction::Clear { key } => omni_cli::SecretSubcommand::Clear { key },
+                SecretAction::Reset => omni_cli::SecretSubcommand::Reset,
             };
             omni_cli::handle_secrets_command(&store, sub)?;
         }
@@ -1617,6 +1621,9 @@ async fn run_daemon(
             omni_core::health::Check::degraded(config_notes.join(" "))
         },
     );
+    // A secret store that cannot be opened is red until it is reset and a
+    // secret saved again (P17.9b); the web handlers refresh it on each save.
+    health.set(omni_core::health::checks::SECRETS, secret_store.check());
     // The background tasks' internal errors (P17.3): each loop's iteration runs
     // under `guarded`, which catches a panic, logs it and keeps the loop going.
     let faults = TaskFaults::new();
@@ -4387,6 +4394,29 @@ mod tests {
         assert!(
             at("config_notes.push(last_good_not_written_note(&e));") < at("omni_core::health::checks::CONFIG,"),
             "the note is pushed after the `config` line is set"
+        );
+    }
+
+    /// P17.9b: `omni-ingest secrets reset` reaches the store's set-aside, and
+    /// run_daemon reports the store on the `secrets` health line at start.
+    #[test]
+    fn secrets_reset_is_a_command_and_the_daemon_reports_the_store() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["omni-ingest", "secrets", "reset"]).expect("secrets reset parses");
+        assert!(matches!(cli.command, Some(super::Commands::Secrets { action: super::SecretAction::Reset })));
+
+        let main = scan_code(include_str!("main.rs"));
+        let entry = fn_text(&main, "", "main").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            entry.contains("SecretAction::Reset => omni_cli::SecretSubcommand::Reset,"),
+            "`secrets reset` is not handed to the CLI's reset"
+        );
+        let daemon = fn_text(&main, "", "run_daemon").split_whitespace().collect::<Vec<_>>().join(" ");
+        let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
+        assert!(
+            at("let health = HealthState::new();")
+                < at("health.set(omni_core::health::checks::SECRETS, secret_store.check());"),
+            "run_daemon does not set the `secrets` line from the store"
         );
     }
 

@@ -154,6 +154,9 @@ export async function api(path, options = {}) {
         message = 'Σφάλμα στον διακομιστή. Δοκιμάστε ξανά· αν επαναλαμβάνεται, ενημερώστε τον διαχειριστή.';
       } else if (err.code === 'NOT_FOUND') {
         message = 'Δεν βρέθηκε· ίσως αφαιρέθηκε στο μεταξύ.';
+      } else if (err.code === 'SECRET_STORE_UNREADABLE') {
+        // A secret save refused because the store cannot be opened (P17.9b).
+        message = "Η αποθήκη κωδικών δεν ανοίγει, γι' αυτό δεν γράφτηκε τίποτα: μια εγγραφή τώρα θα έσβηνε όλους τους άλλους κωδικούς. Αν το αρχείο ήρθε από άλλο μηχάνημα ή έχει χαλάσει, σταματήστε την υπηρεσία, τρέξτε «omni-ingest secrets reset», ξεκινήστε την ξανά και καταχωρίστε τους κωδικούς από τον πίνακα διαχείρισης.";
       }
     }
     throw new ApiError(err.code || String(response.status), message, response.status);

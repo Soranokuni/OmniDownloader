@@ -14,9 +14,9 @@
  * on screen and where its search field is.
  */
 
-import { el } from '/static/app.js?v=6';
-import { t } from '/static/text.js?v=11';
-import { infoDialog, dialogOpen } from '/static/dialog.js?v=12';
+import { el } from '/static/app.js?v=7';
+import { t } from '/static/text.js?v=12';
+import { infoDialog, dialogOpen } from '/static/dialog.js?v=13';
 
 const actions = new WeakMap();
 let scope = () => null;

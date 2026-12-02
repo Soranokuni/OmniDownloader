@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 29),
-        ("inbox.js", 37),
-        ("approval.js", 24),
-        ("notify.js", 24),
-        ("mcr.js", 63),
-        ("status.js", 12),
+        ("desk.js", 30),
+        ("inbox.js", 38),
+        ("approval.js", 25),
+        ("notify.js", 25),
+        ("mcr.js", 64),
+        ("status.js", 13),
         ("status.css", 12),
-        ("worklist.js", 12),
-        ("undo.js", 13),
-        ("dialog.js", 12),
-        ("keys.js", 10),
-        ("sound.js", 9),
-        ("board.js", 5),
-        ("user.js", 22),
-        ("toast.js", 12),
-        ("text.js", 11),
-        ("text.el.js", 11),
+        ("worklist.js", 13),
+        ("undo.js", 14),
+        ("dialog.js", 13),
+        ("keys.js", 11),
+        ("sound.js", 10),
+        ("board.js", 6),
+        ("user.js", 23),
+        ("toast.js", 13),
+        ("text.js", 12),
+        ("text.el.js", 12),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -1019,6 +1019,41 @@ fn the_desk_is_laid_out_for_the_control_room() {
     }
     for page in ["mcr.html", "user.html", "board.html"] {
         assert!(!assets.get(page).unwrap().contains("style=\""), "{page} has an inline style");
+    }
+}
+
+/// P17.9b: a secret save refused because the store cannot be opened comes with
+/// its own code, and a Greek page says why in Greek instead of the generic
+/// server-error text (`api()` in app.js); an English page keeps the server's text.
+#[test]
+fn a_refused_secret_save_is_told_in_greek_on_a_greek_page() {
+    let assets = all_assets();
+    let app = assets.get("static/app.js").expect("app.js shipped");
+    let code: String = app.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    let greek = code
+        .split("if (document.documentElement.lang === 'el') {")
+        .nth(1)
+        .and_then(|s| s.split("\n    }\n").next())
+        .expect("the Greek branch of api()");
+    let message = greek
+        .split("err.code === 'SECRET_STORE_UNREADABLE'")
+        .nth(1)
+        .and_then(|s| s.split("message = \"").nth(1))
+        .and_then(|s| s.split("\";").next())
+        .expect("no Greek text for SECRET_STORE_UNREADABLE in api()");
+    assert_eq!(
+        message,
+        "Η αποθήκη κωδικών δεν ανοίγει, γι' αυτό δεν γράφτηκε τίποτα: μια εγγραφή τώρα θα έσβηνε όλους τους άλλους κωδικούς. \
+         Αν το αρχείο ήρθε από άλλο μηχάνημα ή έχει χαλάσει, σταματήστε την υπηρεσία, τρέξτε «omni-ingest secrets reset», \
+         ξεκινήστε την ξανά και καταχωρίστε τους κωδικούς από τον πίνακα διαχείρισης."
+    );
+    // The server sends that code.
+    assert!(include_str!("../src/routes.rs").contains("\"SECRET_STORE_UNREADABLE\""), "the server never sends the code");
+    // app.js changed in this item: every page imports it at v=7.
+    for (name, src) in &assets {
+        for (i, _) in src.match_indices("/static/app.js?v=") {
+            assert!(src[i..].starts_with("/static/app.js?v=7'"), "{name} imports an old app.js");
+        }
     }
 }
 
@@ -1647,8 +1682,8 @@ fn the_desk_counts_itself_reminds_held_videos_and_names_the_login_sites() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=22"), "user.html does not import user.js?v=22");
-    assert!(!page.contains("/static/user.js?v=21"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=23"), "user.html does not import user.js?v=23");
+    assert!(!page.contains("/static/user.js?v=22"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1664,11 +1699,11 @@ fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=47"), "admin.html does not import admin.js?v=47");
-    assert!(!admin.contains("/static/admin.js?v=46"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=48"), "admin.html does not import admin.js?v=48");
+    assert!(!admin.contains("/static/admin.js?v=47"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
-    assert!(login.contains("/static/login.js?v=7"), "login.html does not import login.js?v=7");
-    assert!(!login.contains("/static/login.js?v=6"), "login.html still imports the old login.js");
+    assert!(login.contains("/static/login.js?v=8"), "login.html does not import login.js?v=8");
+    assert!(!login.contains("/static/login.js?v=7"), "login.html still imports the old login.js");
 
     let js = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(js.contains("password_change_required"), "admin.js ignores the first-run flag");
@@ -1790,7 +1825,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["17".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["18".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");

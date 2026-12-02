@@ -8,12 +8,12 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, render } from '/static/app.js?v=6';
-import { toast } from '/static/toast.js?v=12';
-import { STATUS } from '/static/status.js?v=12';
-import { deferAction, undoToast } from '/static/undo.js?v=13';
-import { confirmDialog } from '/static/dialog.js?v=12';
-import { t, tn } from '/static/text.js?v=11';
+import { api, el, render } from '/static/app.js?v=7';
+import { toast } from '/static/toast.js?v=13';
+import { STATUS } from '/static/status.js?v=13';
+import { deferAction, undoToast } from '/static/undo.js?v=14';
+import { confirmDialog } from '/static/dialog.js?v=13';
+import { t, tn } from '/static/text.js?v=12';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];

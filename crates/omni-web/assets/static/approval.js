@@ -9,13 +9,13 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, fmtDuration, safeHref } from '/static/app.js?v=6';
-import { toast } from '/static/toast.js?v=12';
-import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=29';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=12';
-import { navCard } from '/static/keys.js?v=10';
-import { statusBadge } from '/static/status.js?v=12';
-import { t, tn } from '/static/text.js?v=11';
+import { api, el, fmtDuration, safeHref } from '/static/app.js?v=7';
+import { toast } from '/static/toast.js?v=13';
+import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=30';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=13';
+import { navCard } from '/static/keys.js?v=11';
+import { statusBadge } from '/static/status.js?v=13';
+import { t, tn } from '/static/text.js?v=12';
 
 const cards = new Map(); // job id -> { node, job, expiry }
 let wantedFocus = null;
