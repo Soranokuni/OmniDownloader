@@ -158,6 +158,14 @@ const LAZY_SCROLL_LIMIT: Duration = Duration::from_secs(8);
 const GLOMEX_PASS_LIMIT: Duration = Duration::from_secs(10);
 /// Frames the consent bypass visits per round.
 const CONSENT_MAX_FRAMES: usize = 20;
+/// One consent round (top document and every frame) may take this long. The
+/// normal sniff's first round and both rounds of the diagnostic run use it.
+const CONSENT_ROUND_LIMIT: Duration = Duration::from_secs(8);
+/// The diagnostic run's second consent round, counted from the end of the
+/// navigation: a dialog that renders late (Sourcepoint, Quantcast). It runs
+/// only while the 15 s settle still has at least `CONSENT_ROUND_MIN` left.
+const DIAG_SECOND_CONSENT_AFTER: Duration = Duration::from_secs(6);
+const CONSENT_ROUND_MIN: Duration = Duration::from_secs(1);
 
 const LIVE_RUN_CAP_SECS: u64 = 40;
 /// A recipe has at most this many live steps, and a wait at most this long
@@ -421,7 +429,10 @@ impl StreamSniffer {
     /// from (plan P10.2): the page is opened with recorders for Media Source
     /// and DRM requests in place before its own scripts run, every player is
     /// scrolled into view and started muted, and what the page then shows is
-    /// read. Never used by the normal sniff; the page is only observed.
+    /// read. Never used by the normal sniff. It blocks the same ad patterns as
+    /// the normal sniff and accepts a cookie-consent dialog in any frame
+    /// (twice, inside the settle); beyond that the page is only observed
+    /// (P17.17).
     ///
     /// Bounded by `budget_secs`; on a timeout or a launch failure it returns
     /// what it has (possibly nothing) rather than an error.
@@ -492,7 +503,7 @@ impl StreamSniffer {
             Ok(p) => p,
             Err(e) => return warn!("StreamSniffer: diagnostic run could not open a page: {e}"),
         };
-        if let Ok(params) = SetBlockedUrLsParams::builder().urls(UnifiedAdBlocker::global().generate_cdp_blocked_patterns()).build() {
+        if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns_for(target_url)).build() {
             let _ = page.execute(params).await;
         }
 
@@ -589,19 +600,27 @@ impl StreamSniffer {
             }
         }
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let settle = Duration::from_secs(15);
+        let settle_end = started + settle;
         // The load may never finish on a page with a live player; the wait
         // below is what bounds it.
         let _ = tokio::time::timeout(settle, page.goto(target_url)).await;
+        let loaded_at = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let _ = page.evaluate(COOKIE_BYPASS_JS).await;
+        // Consent as the normal sniff gives it: the top document and every frame,
+        // because Sourcepoint and Quantcast dialogs live in an iframe (P17.17).
+        let _ = tokio::time::timeout(CONSENT_ROUND_LIMIT, Self::consent_all_frames(browser, &page)).await;
 
         let _ = page.evaluate(LAZY_SCROLL_KEEP_JS).await;
 
-        if let Some(rest) = settle.checked_sub(started.elapsed()) {
-            tokio::time::sleep(rest).await;
+        // A second round for a dialog that renders late, only inside the settle.
+        let second = tokio::time::Instant::now().max(loaded_at + DIAG_SECOND_CONSENT_AFTER);
+        if second + CONSENT_ROUND_MIN <= settle_end {
+            tokio::time::sleep_until(second).await;
+            let _ = tokio::time::timeout_at(settle_end.min(second + CONSENT_ROUND_LIMIT), Self::consent_all_frames(browser, &page)).await;
         }
+        tokio::time::sleep_until(settle_end).await;
 
         if !actions.is_empty() {
             // A fixed read, no selector involved: is the page still loading?
@@ -741,9 +760,8 @@ impl StreamSniffer {
             .map_err(|e| anyhow!("Failed opening page: {}", e))?;
 
         // 1. Injected CDP Hardware Ad-Blocking: Instruct Chrome to drop ad sockets immediately
-        let blocker = UnifiedAdBlocker::global();
         // Never a pattern that matches the page itself: a path with "vast" in it is an article.
-        let blocked_patterns = patterns_not_matching(blocker.generate_cdp_blocked_patterns(), target_url);
+        let blocked_patterns = blocked_patterns_for(target_url);
         if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns).build() {
             let _ = page.execute(params).await;
         }
@@ -831,7 +849,7 @@ impl StreamSniffer {
 
         // 4. Bypass Cookie Consent (OneTrust, Didomi, Quantcast, Sourcepoint, Google Funding Choices,
         // Greek portals) in the top document and in every frame; a second round at ~3 s is in the poll loop.
-        let _ = tokio::time::timeout(Duration::from_secs(8), Self::consent_all_frames(browser, &page)).await;
+        let _ = tokio::time::timeout(CONSENT_ROUND_LIMIT, Self::consent_all_frames(browser, &page)).await;
         let mut second_consent_done = false;
 
         // 5. Programmatic Lazy-Scroll (Operational Protocol from PDF Benchmark)
@@ -1730,6 +1748,14 @@ fn patterns_not_matching(patterns: Vec<String>, target_url: &str) -> Vec<String>
     patterns.into_iter().filter(|p| !glob_matches(p, target_url)).collect()
 }
 
+/// The ad-block patterns a page load installs: the global list without any
+/// pattern that would block `target_url` itself (an article whose path has
+/// "vast" or "/ads/" in it). The normal sniff and the diagnostic run both use
+/// this, so they block the same requests (P17.17).
+fn blocked_patterns_for(target_url: &str) -> Vec<String> {
+    patterns_not_matching(UnifiedAdBlocker::global().generate_cdp_blocked_patterns(), target_url)
+}
+
 /// What a live run can say about the recipe that asked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveRun {
@@ -2039,6 +2065,39 @@ mod tests {
         assert!(glob_matches("*teads.tv*", "https://s.teads.tv/x"));
         assert!(!glob_matches("*teads.tv*", "https://example.gr/x"));
         assert!(glob_matches("*/ads/*", "https://example.gr/ads/a"));
+    }
+
+    /// P17.17: both page loads take their patterns from `blocked_patterns_for`,
+    /// which spares the page itself and keeps blocking the ad hosts.
+    #[test]
+    fn blocked_patterns_for_spares_the_page_and_keeps_the_ad_hosts() {
+        init_blocker();
+        for page in ["https://www.example.gr/news/vast-majority-of-voters", "https://www.example.gr/ads/story-about-ads"] {
+            let kept = blocked_patterns_for(page);
+            assert!(kept.iter().all(|p| !glob_matches(p, page)), "a pattern blocks {page}");
+            assert!(kept.iter().any(|p| p.contains("doubleclick")), "no doubleclick pattern for {page}");
+            assert!(kept.iter().any(|p| p == "*/vpaid*"), "no */vpaid* pattern for {page}");
+        }
+    }
+
+    /// P17.17: the diagnostic run installs the same patterns as the sniff and
+    /// gives consent in every frame, each round bounded.
+    #[test]
+    fn the_diagnostic_run_blocks_and_consents_like_the_sniff() {
+        let production = production_source();
+        assert_eq!(production.matches("generate_cdp_blocked_patterns(").count(), 1);
+        let start = production.find("async fn diagnose_page(").unwrap();
+        let end = production.find("async fn run_live_actions").unwrap();
+        let diag = &production[start..end];
+        assert!(diag.contains("blocked_patterns_for(target_url)"));
+        assert!(!diag.contains("evaluate(COOKIE_BYPASS_JS)"));
+        assert_eq!(diag.matches("consent_all_frames(").count(), 2);
+        for line in diag.lines().filter(|l| l.contains("consent_all_frames(")) {
+            assert!(line.contains("timeout"), "an unbounded consent round: {line}");
+        }
+        let start = production.find("async fn sniff_page(").unwrap();
+        let end = production.find("async fn consent_all_frames").unwrap();
+        assert!(production[start..end].contains("blocked_patterns_for(target_url)"));
     }
 
     #[test]
