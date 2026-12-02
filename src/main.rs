@@ -1257,6 +1257,12 @@ async fn run_daemon(
     mut service_shutdown_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     log_redactions: Option<Redactions>,
 ) -> Result<()> {
+    // Every process this daemon starts, the browser's own children included,
+    // ends with it, also after a crash or a forced stop (P17.18).
+    match omni_core::process::contain_children() {
+        Ok(c) => info!("Child processes end with this process ({c:?})"),
+        Err(e) => warn!("Child processes could not be tied to this process ({e:#}); a browser may outlive a crash"),
+    }
 
     info!("============================================================");
     info!("   OMNIDOWNLOADER BROADCAST INGEST ENGINE v1.0.0            ");
@@ -4401,6 +4407,18 @@ mod tests {
             let n = fn_text(&watcher, "    ", name).matches("panic_as_error(caught(").count();
             assert_eq!(n, 2, "`{name}` has {n} panic_as_error(caught(…)) instead of 2 (the fetch and the reading of a mail)");
         }
+    }
+
+    /// P17.18: the daemon puts itself in its kill-on-close job before anything
+    /// else, so a browser or tool it starts ends with it, and only there.
+    #[test]
+    fn the_daemon_holds_its_children() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        assert_eq!(daemon.matches("contain_children(").count(), 1, "run_daemon does not join its own job exactly once");
+        let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
+        assert!(at("contain_children(") < at("load_or_last_good("), "run_daemon joins its job only after the config load");
+        assert_eq!(main.matches("contain_children(").count(), 1, "contain_children is called outside run_daemon");
     }
 
     /// P17.9a: a config.json that cannot be read starts the daemon on its last

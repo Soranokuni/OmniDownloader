@@ -247,7 +247,10 @@ where
         // agent, a terminal that groups its children, the SCM in some
         // configurations) the flag makes CreateProcess fail outright with
         // ERROR_ACCESS_DENIED. Windows 8 and later nest job objects, so a plain
-        // spawn can still be assigned to our kill-on-close job below.
+        // spawn can still be assigned to our kill-on-close job below. Under the
+        // daemon that job nests inside the daemon's own job ([`contain_children`],
+        // P17.18): the daemon's job allows breakaway for the restart helper only
+        // by flag; everything else stays in.
         let _ = kill_tree;
         cmd.creation_flags(creation_flags(below_normal));
     }
@@ -519,13 +522,53 @@ pub fn detached_command_line(program: &Path, args: &[&str]) -> Result<String> {
 ///
 /// `program` must be a full path (no search, no shell). The child gets no
 /// window and no console, breaks away from our job object, and inherits no
-/// handle. Returns its process id.
+/// handle. Returns its process id. The daemon's own job ([`contain_children`],
+/// P17.18) allows breakaway for this helper only by flag; everything else
+/// stays in.
 pub fn spawn_detached(program: &Path, args: &[&str]) -> Result<u32> {
     if !program.is_absolute() {
         anyhow::bail!("spawn_detached needs a full path, not {program:?}");
     }
     let line = detached_command_line(program, args)?;
     spawn_detached_os(program, &line)
+}
+
+/// What [`contain_children`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Containment {
+    Joined,
+    AlreadyJoined,
+    Unsupported,
+}
+
+/// The limits of the daemon's own job (P17.18): every process it starts ends
+/// when it ends; a child started with CREATE_BREAKAWAY_FROM_JOB (only
+/// [`spawn_detached`]) may leave. Never SILENT_BREAKAWAY_OK: that would let
+/// every child leave.
+pub const OWN_JOB_LIMITS: u32 = 0x0000_2000 /* KILL_ON_JOB_CLOSE */ | 0x0000_0800 /* BREAKAWAY_OK */;
+
+/// Put this process in a job whose close kills everything in it, and keep
+/// the handle for the life of the process (P17.18). Windows closes it when
+/// the process ends, however it ends, and then ends every process this one
+/// started (the headless browser and its own children, yt-dlp, ffmpeg).
+/// The handle is never closed by us: closing it would kill this process too.
+/// The per-tool jobs of [`run`] nest inside it (Windows 8+).
+pub fn contain_children() -> Result<Containment> {
+    #[cfg(windows)]
+    {
+        static CONTAINED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut contained = CONTAINED.lock().unwrap_or_else(|p| p.into_inner());
+        if *contained {
+            return Ok(Containment::AlreadyJoined);
+        }
+        win_job::contain_self()?;
+        *contained = true;
+        Ok(Containment::Joined)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Containment::Unsupported)
+    }
 }
 
 #[cfg(windows)]
@@ -699,6 +742,39 @@ mod win_job {
     // of a single run is sound.
     unsafe impl Send for JobHandle {}
     unsafe impl Sync for JobHandle {}
+
+    /// Put this process in a new job with [`super::OWN_JOB_LIMITS`] (P17.18).
+    /// On success the job handle is leaked on purpose: closing it would end
+    /// this process and everything it started. Windows closes it when the
+    /// process ends.
+    pub fn contain_self() -> Result<()> {
+        use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `info` lives for the call; the job handle is ours and is
+        // closed on every error path; GetCurrentProcess is a pseudo-handle
+        // that needs no close.
+        unsafe {
+            let job = CreateJobObjectW(None, None).map_err(|e| anyhow!("CreateJobObjectW failed: {e}"))?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT(super::OWN_JOB_LIMITS);
+            if let Err(e) = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) {
+                let _ = CloseHandle(job);
+                return Err(anyhow!("SetInformationJobObject failed: {e}"));
+            }
+            if let Err(e) = AssignProcessToJobObject(job, GetCurrentProcess()) {
+                let _ = CloseHandle(job);
+                return Err(anyhow!("AssignProcessToJobObject(self) failed: {e}"));
+            }
+            // Leaked on purpose: never closed while this process lives.
+            let _ = job;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -722,6 +798,16 @@ mod tests {
         assert_eq!(DETACHED_FLAGS & 0x0800_0000, 0x0800_0000, "no window");
         assert_eq!(DETACHED_FLAGS & 0x0000_0008, 0x0000_0008, "no console");
         assert_eq!(DETACHED_FLAGS & 0x0100_0000, 0x0100_0000, "out of our job object");
+    }
+
+    /// P17.18: the daemon's own job kills on close and lets a child leave only
+    /// when it asks by flag (the restart helper), never silently.
+    #[test]
+    fn the_own_job_lets_only_flagged_children_leave() {
+        assert_ne!(OWN_JOB_LIMITS & 0x2000, 0, "KILL_ON_JOB_CLOSE");
+        assert_ne!(OWN_JOB_LIMITS & 0x0800, 0, "BREAKAWAY_OK, for the restart helper");
+        assert_eq!(OWN_JOB_LIMITS & 0x1000, 0, "never SILENT_BREAKAWAY_OK");
+        assert_ne!(DETACHED_FLAGS & 0x0100_0000, 0, "the helper asks to break away");
     }
 
     fn shell() -> &'static Path {
