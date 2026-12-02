@@ -470,7 +470,10 @@ the pinned build", "missing" or a version) and an **Install** / **Repair**
 button. Install downloads the exact pinned build and checks its checksum;
 jobs wait while the file is swapped. **Admin → Maintenance → Download engine** shows the
 installed and latest yt-dlp, with **Update yt-dlp now** and a rollback to
-the previous build. If the service stops while the nightly update is still
+the previous build. Each answer the card needs is waited for at most 30 seconds
+(the installed yt-dlp's own version, then GitHub's latest release); one that does
+not come shows as «Unknown» or «Error running binary» instead of keeping the page
+waiting. If the service stops while the nightly update is still
 checking a new yt-dlp or Deno build, the next start puts the previous build back; the next
 update run checks the release again.
 

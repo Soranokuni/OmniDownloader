@@ -1,11 +1,10 @@
 use anyhow::{Context, Result};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::info;
@@ -13,12 +12,24 @@ use tracing::info;
 use crate::toolpins::ToolPin;
 use crate::update_gate::UpdateGate;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DependencyStatus {
-    pub name: String,
-    pub installed: bool,
-    pub path: String,
-    pub version: String,
+/// Where the release lookups go (tests point them at a loopback listener).
+const GITHUB_API: &str = "https://api.github.com";
+/// A release lookup that cannot even connect gives up after this.
+const LOOKUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A release lookup (one small JSON answer) ends within this, answered or not.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// The version answer of an installed yt-dlp or Deno: the legacy one-file
+/// yt-dlp takes 4-18 s to start (P2.10).
+pub const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The client of a release lookup: a connect limit and a total limit, so a
+/// GitHub that never answers cannot keep a page or a task waiting.
+fn lookup_client(timeout: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("OmniDownloader-Rust/1.0")
+        .connect_timeout(LOOKUP_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
+        .build()?)
 }
 
 pub struct DependencyManager {
@@ -44,39 +55,6 @@ impl DependencyManager {
 
     pub fn get_bin_dir(&self) -> &Path {
         &self.bin_dir
-    }
-
-    pub fn scan(&self) -> Vec<DependencyStatus> {
-        let tools = [
-            ("yt-dlp", "yt-dlp.exe", "--version"),
-            ("ffmpeg", "ffmpeg.exe", "-version"),
-            ("ffprobe", "ffprobe.exe", "-version"),
-            ("bmxtranswrap", "bmxtranswrap.exe", ""),
-            // yt-dlp's JavaScript runtime for YouTube (plan P6.8).
-            ("deno", "deno.exe", "--version"),
-        ];
-
-        let mut results = Vec::new();
-        for (name, filename, ver_flag) in tools {
-            let path = if name == "yt-dlp" { self.ytdl_live() } else { self.bin_dir.join(filename) };
-            if path.exists() {
-                let ver = self.get_tool_version(&path, name, ver_flag);
-                results.push(DependencyStatus {
-                    name: name.to_string(),
-                    installed: true,
-                    path: path.to_string_lossy().to_string(),
-                    version: ver,
-                });
-            } else {
-                results.push(DependencyStatus {
-                    name: name.to_string(),
-                    installed: false,
-                    path: "Missing".to_string(),
-                    version: "Missing".to_string(),
-                });
-            }
-        }
-        results
     }
 
     pub fn find_binary(&self, name: &str) -> Option<PathBuf> {
@@ -118,52 +96,28 @@ impl DependencyManager {
         }
     }
 
-    fn get_tool_version(&self, path: &Path, name: &str, flag: &str) -> String {
-        let mut cmd = Command::new(path);
-        if !flag.is_empty() {
-            cmd.arg(flag);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        match cmd.output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let combined = format!("{}\n{}", stdout, stderr);
-
-                if name == "yt-dlp" || name == "deno" {
-                    stdout.lines().next().unwrap_or("Installed").trim().to_string()
-                } else if name == "ffmpeg" || name == "ffprobe" {
-                    let re = Regex::new(r"version\s+([^\s]+)").unwrap();
-                    if let Some(caps) = re.captures(&combined) {
-                        caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "Installed".into())
-                    } else {
-                        "Installed".into()
-                    }
-                } else if name == "bmxtranswrap" {
-                    let re = Regex::new(r"bmx\s+v([^\s,]+)").unwrap();
-                    if let Some(caps) = re.captures(&combined) {
-                        caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "Installed".into())
-                    } else {
-                        "Installed".into()
-                    }
-                } else {
-                    "Installed".into()
-                }
-            }
-            Err(_) => "Error running binary".into(),
-        }
+    /// The version an installed tool prints for `flag`, `None` when it could
+    /// not run, gave no version or did not answer within [`VERSION_TIMEOUT`].
+    /// HANDOFF §4.2: "External tools only via `omni_core::process::run`": a
+    /// probe that hangs has its tree killed, and its cwd is `bin/`, never the
+    /// service's CWD (hard rule 5).
+    async fn tool_version(&self, exe: &Path, name: &str, flag: &str) -> Option<String> {
+        probe_output(exe, &[flag], &self.bin_dir, VERSION_TIMEOUT)
+            .await
+            .and_then(|o| parse_tool_version(name, &o))
     }
 
     pub async fn check_ytdl_update(&self, channel: &str) -> Result<(bool, String, String)> {
+        self.check_ytdl_update_at(GITHUB_API, channel, LOOKUP_TIMEOUT).await
+    }
+
+    /// [`Self::check_ytdl_update`] against `api_base` with a total limit of `timeout`.
+    async fn check_ytdl_update_at(&self, api_base: &str, channel: &str, timeout: Duration) -> Result<(bool, String, String)> {
         let local_path = self.ytdl_live();
         let local_ver = if local_path.exists() {
-            self.get_tool_version(&local_path, "yt-dlp", "--version")
+            self.tool_version(&local_path, "yt-dlp", "--version")
+                .await
+                .unwrap_or_else(|| "Error running binary".into())
         } else {
             "Missing".into()
         };
@@ -173,13 +127,21 @@ impl DependencyManager {
         } else {
             "yt-dlp/yt-dlp"
         };
-        let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+        let api_url = format!("{api_base}/repos/{repo}/releases/latest");
 
-        let client = reqwest::Client::builder()
-            .user_agent("OmniDownloader-Rust/1.0")
-            .build()?;
+        let client = lookup_client(timeout)?;
 
-        let resp = client.get(&api_url).send().await?.json::<serde_json::Value>().await?;
+        // HANDOFF §4.11: "reqwest errors carry URLs: use `.without_url()`."
+        let resp = client
+            .get(&api_url)
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .context("the yt-dlp release lookup failed")?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.without_url())
+            .context("the yt-dlp release lookup failed")?;
         let remote_ver = resp.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
         let clean_remote = remote_ver.trim_start_matches('v').trim();
@@ -292,11 +254,15 @@ impl DependencyManager {
             .get(&sums_url)
             .send()
             .await
+            .map_err(|e| e.without_url())
             .context("Failed fetching SHA2-256SUMS")?
             .error_for_status()
+            .map_err(|e| e.without_url())
             .context("SHA2-256SUMS request failed")?
             .text()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())
+            .context("reading SHA2-256SUMS failed")?;
 
         let expected = expected_sha256(&sums, YTDL_ZIP).ok_or_else(|| {
             anyhow::anyhow!(
@@ -310,11 +276,15 @@ impl DependencyManager {
             .get(&zip_url)
             .send()
             .await
+            .map_err(|e| e.without_url())
             .with_context(|| format!("Failed downloading {YTDL_ZIP}"))?
             .error_for_status()
+            .map_err(|e| e.without_url())
             .with_context(|| format!("{YTDL_ZIP} request failed"))?
             .bytes()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())
+            .context("reading the yt-dlp download failed")?;
 
         let actual = sha256_hex(&bytes);
         if actual != expected {
@@ -432,30 +402,30 @@ impl DependencyManager {
 
     /// `deno --version`'s first line ("deno 2.9.7 (stable, …)") reduced to
     /// "2.9.7"; `None` when there is no working deno.
-    pub fn deno_version(&self) -> Option<String> {
+    pub async fn deno_version(&self) -> Option<String> {
         let live = self.deno_live();
         if !live.is_file() {
             return None;
         }
-        let out = self.get_tool_version(&live, "deno", "--version");
-        parse_deno_version(&out)
+        self.tool_version(&live, "deno", "--version").await
     }
 
     /// The newest Deno release tag ("v2.9.7").
     pub async fn latest_deno_tag(&self) -> Result<String> {
-        let client = reqwest::Client::builder()
-            .user_agent("OmniDownloader-Rust/1.0")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = lookup_client(LOOKUP_TIMEOUT)?;
         let resp = client
-            .get("https://api.github.com/repos/denoland/deno/releases/latest")
+            .get(format!("{GITHUB_API}/repos/denoland/deno/releases/latest"))
             .send()
             .await
+            .map_err(|e| e.without_url())
             .context("Deno release lookup failed")?
             .error_for_status()
+            .map_err(|e| e.without_url())
             .context("Deno release lookup failed")?
             .json::<serde_json::Value>()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())
+            .context("Deno release lookup failed")?;
         resp.get("tag_name")
             .and_then(|v| v.as_str())
             .map(str::to_string)
@@ -494,11 +464,15 @@ impl DependencyManager {
             .get(format!("{base}/{ZIP}.sha256sum"))
             .send()
             .await
+            .map_err(|e| e.without_url())
             .context("Failed fetching the Deno checksum")?
             .error_for_status()
+            .map_err(|e| e.without_url())
             .context("Deno checksum request failed")?
             .text()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())
+            .context("reading the Deno checksum failed")?;
         let expected = sha256_in_text(&sums)
             .ok_or_else(|| anyhow::anyhow!("the Deno checksum file has no SHA-256; refusing an unverified binary"))?;
 
@@ -507,11 +481,15 @@ impl DependencyManager {
             .get(format!("{base}/{ZIP}"))
             .send()
             .await
+            .map_err(|e| e.without_url())
             .context("Failed downloading Deno")?
             .error_for_status()
+            .map_err(|e| e.without_url())
             .context("Deno download failed")?
             .bytes()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())
+            .context("reading the Deno download failed")?;
         let actual = sha256_hex(&bytes);
         if actual != expected {
             anyhow::bail!(
@@ -523,7 +501,7 @@ impl DependencyManager {
         let exe = extract_from_zip(&bytes, "deno.exe")?;
         let staged = self.deno_staged();
         std::fs::write(&staged, &exe).with_context(|| format!("Failed writing {staged:?}"))?;
-        let version = parse_deno_version(&self.get_tool_version(&staged, "deno", "--version"));
+        let version = self.tool_version(&staged, "deno", "--version").await;
         let Some(version) = version else {
             let _ = std::fs::remove_file(&staged);
             anyhow::bail!("the downloaded Deno does not run on this machine; nothing was installed");
@@ -1308,9 +1286,9 @@ pub fn parse_tool_version(name: &str, output: &str) -> Option<String> {
 }
 
 /// Run `exe args` for a version answer: stdout then stderr, `None` when it
-/// could not run or timed out.
-async fn probe_output(exe: &Path, args: &[&str], cwd: &Path) -> Option<String> {
-    let opts = crate::process::RunOpts::new(PROBE_TIMEOUT).capture_stdout().with_current_dir(cwd);
+/// could not run or did not finish within `limit` (its tree is then killed).
+async fn probe_output(exe: &Path, args: &[&str], cwd: &Path, limit: Duration) -> Option<String> {
+    let opts = crate::process::RunOpts::new(limit).capture_stdout().with_current_dir(cwd);
     let out = crate::process::run(exe, args.iter().copied(), opts).await.ok()?;
     if out.timed_out || out.cancelled {
         return None;
@@ -1576,7 +1554,7 @@ impl DependencyManager {
                 version = match st.cached_version(&path) {
                     Some(v) => v,
                     None => {
-                        let out = probe_output(&path, &[flag], &self.bin_dir).await;
+                        let out = probe_output(&path, &[flag], &self.bin_dir, PROBE_TIMEOUT).await;
                         let v = out.and_then(|o| parse_tool_version(name, &o));
                         st.remember_version(&path, v.clone());
                         v
@@ -1799,7 +1777,7 @@ impl DependencyManager {
         if let Some(hook) = &self.probe_hook {
             return if hook(exe) { Ok(()) } else { Err(anyhow::anyhow!("{what} {} does not pass its check; nothing changed", pin.tool)) };
         }
-        match probe_output(exe, pin.probe_args, &self.bin_dir).await {
+        match probe_output(exe, pin.probe_args, &self.bin_dir, PROBE_TIMEOUT).await {
             Some(o) if probe_matches(pin, &o) => Ok(()),
             Some(_) => anyhow::bail!("{what} {} does not report {}; nothing changed", pin.tool, pin.probe_contains),
             None => anyhow::bail!("{what} {} does not run on this machine; nothing changed", pin.tool),
@@ -2020,6 +1998,106 @@ mod tests {
             Some("2.9.7")
         );
         assert_eq!(parse_deno_version("Error running binary"), None);
+    }
+
+    /// P17.19: a version probe that never answers is given up at its limit
+    /// (and its tree killed by `process::run`) instead of hanging the caller.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_version_probe_that_never_answers_is_given_up_at_its_limit() {
+        let tmp = TempDir::new().unwrap();
+        let start = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(15),
+            probe_output(
+                Path::new(r"C:\Windows\System32\PING.EXE"),
+                &["-n", "60", "127.0.0.1"],
+                tmp.path(),
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("the probe outlived its own limit");
+        let elapsed = start.elapsed();
+        eprintln!("probe gave up after {elapsed:?}");
+        assert!(out.is_none(), "a probe that timed out must give no output");
+        assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+        // A probe that timed out gives no version.
+        assert_eq!(parse_tool_version("deno", ""), None);
+        assert_eq!(VERSION_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_version_probe_that_never_answers_is_given_up_at_its_limit() {
+        eprintln!("WARNING: skipped, the stand-in probe is the Windows PING.EXE");
+    }
+
+    /// P17.19: the yt-dlp update lookup ends within its limit when the server
+    /// never answers, and its error names no address (HANDOFF §4.11).
+    #[tokio::test]
+    async fn an_update_lookup_that_gets_no_answer_ends_within_its_limit_and_names_no_address() {
+        if ["HTTP_PROXY", "ALL_PROXY", "http_proxy"].iter().any(|k| std::env::var_os(k).is_some()) {
+            eprintln!("WARNING: skipped, a proxy is configured and the request would go to it");
+            return;
+        }
+        // The OS completes the handshake; nobody ever answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let mgr = DependencyManager::new(tmp.path());
+
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            mgr.check_ytdl_update_at(&format!("http://{addr}"), "stable", Duration::from_secs(2)),
+        )
+        .await
+        .expect("the lookup outlived its own limit");
+        let elapsed = start.elapsed();
+        eprintln!("lookup gave up after {elapsed:?}");
+        let e = res.expect_err("a lookup with no answer must fail");
+        assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+        let port = addr.port().to_string();
+        for text in [format!("{e:#}"), format!("{e:?}")] {
+            assert!(!text.contains("127.0.0.1"), "the error names the address: {text}");
+            assert!(!text.contains(&port), "the error names the port: {text}");
+        }
+        drop(listener);
+    }
+
+    /// P17.19 source pin: no tool is spawned outside `process::run`, and every
+    /// reqwest client has a total limit.
+    #[test]
+    fn no_tool_runs_outside_the_process_runner_and_every_client_has_a_timeout() {
+        let src = include_str!("dependencies.rs");
+        let split = ["\n#[cfg(test)]\nmod ", "tests {"].concat();
+        let prod = src.split_once(split.as_str()).map(|(p, _)| p).expect("the test module marker was not found");
+
+        let bare_command = concat!("std::process", "::Command");
+        assert!(!prod.contains(bare_command), "a std Command is used outside process::run");
+        let command_new = concat!("Command", "::new(");
+        assert!(!prod.contains(command_new), "a Command is built outside process::run");
+        let output_call = concat!(".out", "put()");
+        assert!(!prod.contains(output_call), "a tool is run with .output()");
+
+        let builder = concat!("reqwest::Client", "::builder()");
+        let build = concat!(".bu", "ild()");
+        let timeout = concat!(".time", "out(");
+        let mut seen = 0;
+        for (at, _) in prod.match_indices(builder) {
+            let rest = &prod[at..];
+            let end = rest.find(build).expect("a client builder with no build()");
+            assert!(rest[..end].contains(timeout), "a reqwest client has no timeout: {}", &rest[..end]);
+            seen += 1;
+        }
+        assert!(seen >= 4, "expected the release and download clients, saw {seen}");
+
+        let check = concat!("pub async fn check_ytdl", "_update(");
+        let body = &prod[prod.find(check).expect("check_ytdl_update not found")..];
+        let body = &body[check.len()..];
+        let body = &body[..body.find("\n    pub ").unwrap_or(body.len())];
+        assert!(body.contains(concat!("LOOKUP", "_TIMEOUT")), "check_ytdl_update has no limit");
     }
 
     #[test]

@@ -1967,14 +1967,13 @@ pub async fn api_admin_dependencies(
 ) -> JsonResult {
     let channel = state.config.read().await.ytdl_channel.clone();
     let dep_mgr = DependencyManager::new(crate::admin_tools::tool_bin_dir(&state).await);
-    let scan = dep_mgr.scan();
-    let (update_avail, remote_ver, local_ver) = dep_mgr
-        .check_ytdl_update(&channel)
-        .await
-        .unwrap_or((false, "Unknown".into(), "Unknown".into()));
+    // The lookup's errors carry no URL (`without_url`), so logging them is safe.
+    let (update_avail, remote_ver, local_ver) = dep_mgr.check_ytdl_update(&channel).await.unwrap_or_else(|e| {
+        tracing::warn!("yt-dlp update check failed: {e:#}");
+        (false, "Unknown".into(), "Unknown".into())
+    });
 
     Ok(Json(serde_json::json!({
-        "dependencies": scan,
         "ytdl_update_available": update_avail,
         "ytdl_remote": remote_ver,
         "ytdl_installed": local_ver

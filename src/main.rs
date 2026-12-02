@@ -966,7 +966,7 @@ async fn main() -> Result<()> {
             if !ensure_deno(&deps, &health, config.ytdl_auto_update_nightly).await {
                 println!("  ✗ Deno: {}", health.get(omni_core::health::checks::DENO).and_then(|c| c.detail).unwrap_or_default());
             } else {
-                println!("  ✓ Deno {} (for YouTube)", deps.deno_version().unwrap_or_default());
+                println!("  ✓ Deno {} (for YouTube)", deps.deno_version().await.unwrap_or_default());
             }
             println!("Checking the browser…");
             selfcheck::check_browser(&health).await;
@@ -1549,7 +1549,7 @@ async fn run_daemon(
     info!("  ffprobe:      {:?}", ffprobe_path);
     info!("  bmxtranswrap: {:?}", bmxtranswrap_path);
     info!("  yt-dlp:       {:?}", ytdl_path);
-    match deno_banner_line(&dep_mgr) {
+    match deno_banner_line(&dep_mgr).await {
         (true, line) => info!("{line}"),
         (false, line) => warn!("{line}"),
     }
@@ -3039,8 +3039,8 @@ fn ytdl_verdict_action(verdict: &UpdateVerdict, channel: &str, sha16: &str) -> V
 /// updates are on. Returns whether a working Deno is in place.
 /// The banner's Deno line (P6.8b): yt-dlp needs Deno for YouTube, and a banner
 /// without it made a present `bin/deno.exe` look missing. `true` = found.
-fn deno_banner_line(dep_mgr: &DependencyManager) -> (bool, String) {
-    match dep_mgr.deno_version() {
+async fn deno_banner_line(dep_mgr: &DependencyManager) -> (bool, String) {
+    match dep_mgr.deno_version().await {
         Some(v) => (true, format!("  deno:         {:?} ({v})", dep_mgr.deno_live())),
         None => (false, format!("  deno:         missing from {:?}: YouTube downloads fail", dep_mgr.get_bin_dir())),
     }
@@ -3048,7 +3048,7 @@ fn deno_banner_line(dep_mgr: &DependencyManager) -> (bool, String) {
 
 async fn ensure_deno(dep_mgr: &DependencyManager, health: &HealthState, auto: bool) -> bool {
     use omni_core::health::{checks, Check};
-    if let Some(v) = dep_mgr.deno_version() {
+    if let Some(v) = dep_mgr.deno_version().await {
         health.set(checks::DENO, Check::ok(format!("Deno {v}")));
         return true;
     }
@@ -3092,7 +3092,7 @@ async fn nightly_deno_update(
     mail: &omni_email::watcher::LiveMail,
 ) -> omni_core::scheduler::TaskOutcome {
     use omni_core::scheduler::TaskOutcome;
-    let Some(installed) = dep_mgr.deno_version() else {
+    let Some(installed) = dep_mgr.deno_version().await else {
         let _swap = gate.lock_swaps().await;
         return if ensure_deno(dep_mgr, health, true).await { TaskOutcome::Ok } else { TaskOutcome::Failed };
     };
@@ -3234,7 +3234,7 @@ async fn nightly_deno_update(
         }
     };
     drop(swap);
-    if let Some(v) = dep_mgr.deno_version() {
+    if let Some(v) = dep_mgr.deno_version().await {
         health.set(omni_core::health::checks::DENO, omni_core::health::Check::ok(format!("Deno {v}")));
     }
     outcome
@@ -3993,11 +3993,11 @@ fn sweep_evidence_with(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_banner_names_deno_even_when_it_is_missing() {
+    #[tokio::test]
+    async fn the_banner_names_deno_even_when_it_is_missing() {
         // An empty bin dir that need not exist: nothing is written.
         let dir = std::env::temp_dir().join(format!("omni-p68b-{}", std::process::id()));
-        let (found, line) = super::deno_banner_line(&omni_core::dependencies::DependencyManager::new(&dir));
+        let (found, line) = super::deno_banner_line(&omni_core::dependencies::DependencyManager::new(&dir)).await;
         assert!(!found);
         assert!(line.contains("deno:") && line.contains("missing"), "{line}");
     }
