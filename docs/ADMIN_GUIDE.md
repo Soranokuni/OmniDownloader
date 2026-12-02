@@ -1102,7 +1102,7 @@ the second route.
 | `NETWORK` | yes | network problem |
 | `RATE_LIMITED` | yes | the platform is refusing downloads for now (YouTube's bot check, HTTP 429, "try again later"); nothing new starts there for 2 minutes (§5.3 `pacing`). When the retries run out, the card adds the site's cookie advice (§6.1). The same bot check on X, Facebook or Instagram is `LOGIN_REQUIRED` |
 | `HTTP_403` | yes | the source refused; try later or another link |
-| `EXTRACT_TIMEOUT`, `DOWNLOAD_TIMEOUT` | yes | download timed out |
+| `EXTRACT_TIMEOUT`, `DOWNLOAD_TIMEOUT` | yes | download timed out: no data arrived for 10 minutes, or the download was still running after 4 hours |
 | `DELIVERY_FAILED`, `DELIVER_TIMEOUT` | yes | could not write to the watchfolder: check the share and the service account's rights |
 | `LOW_DISK` | yes | free disk space |
 | `LIVE_STREAM` | yes | still live, or a premiere not yet started: checked again 10, 30, 60 and 120 minutes after the first try found it live (the checks stop at the age limit, `retry.max_age_mins`, counted from when it was queued), then review. While it waits it is in the late strip as «Ζωντανή μετάδοση· επόμενος έλεγχος HH:MM» |

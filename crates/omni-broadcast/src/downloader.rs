@@ -39,6 +39,14 @@ impl std::fmt::Display for DownloadError {
 
 impl std::error::Error for DownloadError {}
 
+/// The longest a download may run, however steadily it progresses (P17.14):
+/// a long programme over a slow link, not a flat 30 minutes.
+pub const DOWNLOAD_WALL_CLOCK: Duration = Duration::from_secs(4 * 3600);
+
+/// A download that prints no line for this long is stopped (P17.14): with
+/// `--progress`, yt-dlp prints a line per progress update, so silence means stalled.
+pub const DOWNLOAD_IDLE: Duration = Duration::from_secs(10 * 60);
+
 /// Options for one download.
 pub struct DownloadOpts<'a> {
     /// Sent with the request. Many Greek portals 403 a bare fetch of a stream
@@ -56,7 +64,10 @@ pub struct DownloadOpts<'a> {
     pub insecure_tls: bool,
     pub max_height: u32,
     pub concurrent_fragments: u32,
+    /// The wall clock of the whole download ([`DOWNLOAD_WALL_CLOCK`] by default).
     pub timeout: Duration,
+    /// A download that prints nothing for this long has stalled (P17.14).
+    pub idle_timeout: Duration,
     pub cancel: Option<CancellationToken>,
     /// Deno, for YouTube's JavaScript challenge (plan P6.8). `download`
     /// fills it from `bin/` when the caller leaves it empty.
@@ -119,7 +130,8 @@ impl Default for DownloadOpts<'_> {
             insecure_tls: false,
             max_height: 1080,
             concurrent_fragments: 4,
-            timeout: Duration::from_secs(1800),
+            timeout: DOWNLOAD_WALL_CLOCK,
+            idle_timeout: DOWNLOAD_IDLE,
             cancel: None,
             js_runtime: None,
             ffmpeg: None,
@@ -379,6 +391,7 @@ fn cancelled_before_start() -> RunOutcome {
         stderr_tail: String::new(),
         timed_out: false,
         cancelled: true,
+        stalled: false,
     }
 }
 
@@ -698,6 +711,11 @@ impl Downloader {
             // restart or reap, then an override to a new link) as "already
             // downloaded": that would deliver the old link's video (P1.16).
             "--force-overwrites".into(),
+            // `--print` implies `--quiet`, which hides progress; without this
+            // flag the pinned yt-dlp prints no OMNIPROGRESS line, the desk's
+            // bar never moves, the platform turn is held to the end (P11.4),
+            // and the idle limit would kill every long download (P17.14).
+            "--progress".into(),
             "--newline".into(),
             "--no-warnings".into(),
             "--no-color".into(),
@@ -795,7 +813,7 @@ impl Downloader {
         let turn: TurnSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let first_progress = turn.clone();
 
-        let mut run_opts = RunOpts::new(opts.timeout).on_stdout_line(move |line| {
+        let mut run_opts = RunOpts::new(opts.timeout).with_idle_timeout(opts.idle_timeout).on_stdout_line(move |line| {
             if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
                 if let Some(p) = progress_line(rest, &first_progress) {
                     on_progress(p);
@@ -830,11 +848,12 @@ impl Downloader {
             } else {
                 classify_download_error(&outcome.stderr_tail)
             };
-            return Err(DownloadError {
-                code,
-                message: scrub_error(first_error_line(&outcome.stderr_tail), opts.cookie_values),
-            }
-            .into());
+            let line = if outcome.timed_out {
+                timeout_message(outcome.stalled, opts.idle_timeout, opts.timeout, &outcome.stderr_tail)
+            } else {
+                first_error_line(&outcome.stderr_tail)
+            };
+            return Err(DownloadError { code, message: scrub_error(line, opts.cookie_values) }.into());
         }
 
         // `--print after_move:filepath` gives the real path. Fall back to a
@@ -1581,6 +1600,20 @@ pub(crate) fn first_error_line(stderr: &str) -> String {
         .collect()
 }
 
+/// What a timed-out download says (P17.14): whether it stalled (`idle`) or
+/// ran past its wall clock (`wall`), then yt-dlp's last word, if any.
+fn timeout_message(stalled: bool, idle: Duration, wall: Duration, stderr: &str) -> String {
+    let mut text = if stalled {
+        format!("yt-dlp received nothing for {} min and was stopped", idle.as_secs() / 60)
+    } else {
+        format!("yt-dlp was still downloading after {} min and was stopped", wall.as_secs() / 60)
+    };
+    if !stderr.trim().is_empty() {
+        text.push_str(&format!("; last line: {}", first_error_line(stderr)));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2121,6 +2154,154 @@ mod tests {
         assert_eq!(exe("ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
         assert_eq!(exe("ffmpeg"), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
         assert_eq!(hardening_args(None), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
+    }
+
+    /// P17.14: only the download asks yt-dlp for progress lines (`--print`
+    /// hides them otherwise); a probe's stdout is its answer and stays clean.
+    #[test]
+    fn a_download_asks_for_progress_and_a_probe_does_not() {
+        let url = "https://www.example.gr/news/1";
+        let args = Downloader::build_args(url, Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
+        let i = args.iter().position(|a| a == "--progress").expect("the download asks for --progress");
+        assert_eq!(args[i + 1], "--newline", "{args:?}");
+        let dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        let jar = Path::new("C:/temp/jobs/7/cookies.txt");
+        for (name, a) in [
+            ("probe", dl.probe_args(url)),
+            ("page_videos", dl.page_videos_args(url)),
+            ("probe_media", dl.probe_media_args(url)),
+            ("probe_candidate", dl.probe_candidate_args(url, Some("https://r.example"), Some("UA"), Some("a=1"))),
+            ("probe_info", dl.probe_info_args(url)),
+            ("cookie test", crate::cookie_file::test_args(None, jar, url)),
+        ] {
+            assert!(!a.iter().any(|x| x == "--progress"), "{name}: {a:?}");
+        }
+        let d = DownloadOpts::default();
+        assert_eq!(d.timeout, Duration::from_secs(4 * 3600));
+        assert_eq!(d.idle_timeout, Duration::from_secs(10 * 60));
+    }
+
+    /// P17.14: a timed-out download says which limit stopped it.
+    #[test]
+    fn a_timeout_says_whether_the_download_stalled_or_ran_too_long() {
+        assert_eq!(
+            timeout_message(true, DOWNLOAD_IDLE, DOWNLOAD_WALL_CLOCK, ""),
+            "yt-dlp received nothing for 10 min and was stopped"
+        );
+        let long = timeout_message(false, DOWNLOAD_IDLE, DOWNLOAD_WALL_CLOCK, "ERROR: x");
+        assert!(long.ends_with("after 240 min and was stopped; last line: ERROR: x"), "{long}");
+        assert!(long.starts_with("yt-dlp was still downloading"), "{long}");
+    }
+
+    /// Serves `body` as `video/mp4` to every request on loopback, paced so a
+    /// download takes about a second. The task ends when aborted.
+    async fn serve_clip(body: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = std::sync::Arc::new(body);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                        if head.len() > 65536 {
+                            return;
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if !head.starts_with(b"HEAD ") {
+                        for chunk in body.chunks(256 * 1024) {
+                            if sock.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    /// P17.14: the idle limit rests on this. With `--print` (which implies
+    /// `--quiet`) the pinned yt-dlp printed no progress line at all; with
+    /// `--progress` it does, on stdout, and the `--print` path is still read
+    /// from the same stream. Loopback only, no external network.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_prints_progress_lines_for_a_download() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let body: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+        let (port, server) = serve_clip(body.clone()).await;
+        let url = format!("http://127.0.0.1:{port}/clip.mp4");
+        let tmp = tempfile::tempdir().unwrap();
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default());
+
+        // Through `download`, as a job runs it.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let file = tokio::time::timeout(
+            Duration::from_secs(120),
+            dl.download(1, &url, &tmp.path().join("a"), DownloadOpts::default(), move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .await
+        .expect("the loopback download finishes")
+        .expect("the loopback download succeeds");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), body.len() as u64);
+        assert!(seen.load(Ordering::Relaxed) >= 1, "no progress line reached the callback");
+
+        // The same arguments, every stdout line kept: each progress line
+        // parses, and the one other line is the `--print` path of the file.
+        let dir = tmp.path().join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let out = run(
+            &ytdl,
+            args,
+            RunOpts::new(Duration::from_secs(120)).on_stdout_line(move |l| sink.lock().unwrap().push(l.to_string())),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert!(out.success, "stderr: {}", out.stderr_tail);
+        let lines = lines.lock().unwrap().clone();
+        let (progress, other): (Vec<String>, Vec<String>) = lines.into_iter().partition(|l| l.starts_with("OMNIPROGRESS "));
+        assert!(!progress.is_empty(), "no progress line on stdout; other lines {other:?}, stderr {:?}", out.stderr_tail);
+        for p in &progress {
+            assert!(parse_progress(p.strip_prefix("OMNIPROGRESS ").unwrap()).is_some(), "unparsed: {p:?}");
+        }
+        let other: Vec<String> = other.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        assert_eq!(other.len(), 1, "only the --print path besides progress: {other:?}");
+        let printed = printed_path_in_dir(&other, &dir).expect("the --print path is read");
+        assert_eq!(std::fs::metadata(&printed).unwrap().len(), body.len() as u64);
+        assert!(!out.stderr_tail.contains("OMNIPROGRESS"), "progress went to stderr: {:?}", out.stderr_tail);
+        eprintln!("progress lines: {}, path line: {:?}", progress.len(), other[0]);
     }
 
     /// The pinned yt-dlp knows the four flags by these names: a `--simulate`

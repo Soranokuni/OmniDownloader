@@ -220,6 +220,7 @@ mod tests {
             stderr_tail: "Writing frame 41000 of 90000\n".into(),
             timed_out: true,
             cancelled: false,
+            stalled: false,
         };
         let text = format!("{:#}", timed_out(o, Duration::from_secs(1_569), 7, 27 << 30));
         assert!(

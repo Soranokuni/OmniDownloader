@@ -19,6 +19,8 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -62,6 +64,9 @@ pub struct RunOpts {
     pub current_dir: Option<std::path::PathBuf>,
     /// Run at below-normal CPU priority (background work next to a live ingest).
     pub below_normal: bool,
+    /// Killed like a timeout when neither stdout nor stderr completes a line
+    /// for this long. Every line on either stream resets it (P17.14).
+    pub idle_timeout: Option<Duration>,
 }
 
 impl RunOpts {
@@ -74,7 +79,14 @@ impl RunOpts {
             cancel: None,
             current_dir: None,
             below_normal: false,
+            idle_timeout: None,
         }
+    }
+
+    /// See [`RunOpts::idle_timeout`].
+    pub fn with_idle_timeout(mut self, d: Duration) -> Self {
+        self.idle_timeout = Some(d);
+        self
     }
 
     pub fn capture_stdout(mut self) -> Self {
@@ -118,6 +130,9 @@ pub struct RunOutcome {
     pub stderr_tail: String,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// The idle limit fired: no line on either stream for that long. Then
+    /// `timed_out` is set too, so every `timed_out` check still holds.
+    pub stalled: bool,
 }
 
 impl RunOutcome {
@@ -126,6 +141,13 @@ impl RunOutcome {
     pub fn ok_or_err(self, tool: &str) -> Result<RunOutcome> {
         if self.success {
             return Ok(self);
+        }
+        if self.stalled {
+            return Err(anyhow!(
+                "{tool} stopped producing output and was killed after {:.0}s; process tree killed. stderr tail: {}",
+                self.elapsed.as_secs_f64(),
+                trim_for_message(&self.stderr_tail)
+            ));
         }
         if self.timed_out {
             return Err(anyhow!(
@@ -181,9 +203,18 @@ where
         cancel,
         current_dir,
         below_normal,
+        idle_timeout,
     } = opts;
 
     let started = Instant::now();
+    // Milliseconds since `started` of the last line either stream completed
+    // (0 at spawn): what the idle limit measures from (P17.14).
+    let activity = Arc::new(AtomicU64::new(0));
+    let stamp = {
+        let activity = activity.clone();
+        move || activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed)
+    };
+    let stamp_err = stamp.clone();
 
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -243,6 +274,10 @@ where
                 match err.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        // A `\n` or `\r` ends a line on stderr (yt-dlp, ffmpeg's stats).
+                        if buf[..n].iter().any(|&b| b == b'\n' || b == b'\r') {
+                            stamp_err();
+                        }
                         tail.extend_from_slice(&buf[..n]);
                         if tail.len() > 2 * stderr_tail_bytes + 8192 {
                             tail.drain(..tail.len() - stderr_tail_bytes);
@@ -268,6 +303,9 @@ where
                     if n == 0 {
                         break;
                     }
+                    if buf[..n].contains(&b'\n') {
+                        stamp();
+                    }
                 }
                 String::new()
             }
@@ -280,6 +318,9 @@ where
                     if n == 0 {
                         break;
                     }
+                    if buf[..n].contains(&b'\n') {
+                        stamp();
+                    }
                     bytes.extend_from_slice(&buf[..n]);
                 }
                 String::from_utf8_lossy(&bytes).into_owned()
@@ -288,6 +329,7 @@ where
                 let mut reader = BufReader::new(out);
                 let mut line = Vec::with_capacity(1024);
                 while let Ok(true) = next_line(&mut reader, &mut line, LINE_CAP).await {
+                    stamp();
                     let text = String::from_utf8_lossy(&line);
                     cb(text.trim_end_matches(['\r', '\n']));
                 }
@@ -298,6 +340,7 @@ where
 
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut stalled = false;
 
     let status = {
         let wait = child.wait();
@@ -311,11 +354,37 @@ where
                 None => std::future::pending::<()>().await,
             }
         };
+        tokio::pin!(cancelled_fut);
 
-        tokio::select! {
-            res = &mut wait => res.ok(),
-            _ = &mut sleep => { timed_out = true; None }
-            _ = cancelled_fut => { cancelled = true; None }
+        // This loop really loops (P17.14): the idle branch goes round again
+        // when a line arrived while it slept. It is not the never-looping
+        // `loop` P17.13 removed. `biased` puts the child's exit first, so a
+        // child that exits at the limit is not marked as stalled.
+        loop {
+            let idle_fut = async {
+                match idle_timeout {
+                    Some(idle) => {
+                        let last = Duration::from_millis(activity.load(Ordering::Relaxed));
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(started + last + idle)).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                res = &mut wait => break res.ok(),
+                _ = &mut cancelled_fut => { cancelled = true; break None }
+                _ = &mut sleep => { timed_out = true; break None }
+                _ = idle_fut => {
+                    let idle = idle_timeout.unwrap_or_default();
+                    let last = Duration::from_millis(activity.load(Ordering::Relaxed));
+                    if started.elapsed() >= last + idle {
+                        timed_out = true;
+                        stalled = true;
+                        break None;
+                    }
+                }
+            }
         }
     };
 
@@ -354,6 +423,7 @@ where
         stderr_tail,
         timed_out,
         cancelled,
+        stalled,
     })
 }
 
@@ -676,6 +746,7 @@ mod tests {
         .await
         .unwrap();
         assert!(out.timed_out, "expected a timeout, got {out:?}");
+        assert!(!out.stalled, "a wall-clock timeout is not a stall");
         assert!(!out.success);
         // Must return promptly rather than waiting out the full 30 s.
         assert!(
@@ -823,6 +894,88 @@ mod tests {
             .unwrap();
         assert!(out.stderr_tail.len() <= DEFAULT_STDERR_TAIL_BYTES, "{} bytes", out.stderr_tail.len());
         assert!(out.stderr_tail.ends_with("boom"), "tail ends {:?}", &out.stderr_tail[out.stderr_tail.len().saturating_sub(20)..]);
+    }
+
+    /// Prints `tick` eight times, a second apart, to stdout or (`to_stderr`) stderr.
+    fn ticking_args(to_stderr: bool) -> Vec<String> {
+        if cfg!(windows) {
+            let redirect = if to_stderr { " 1>&2" } else { "" };
+            vec!["/c".into(), format!("for /l %i in (1,1,8) do @(echo tick{redirect}& ping -n 2 127.0.0.1 >nul)")]
+        } else {
+            let redirect = if to_stderr { " >&2" } else { "" };
+            vec!["-c".into(), format!("for i in 1 2 3 4 5 6 7 8; do echo tick{redirect}; sleep 1; done")]
+        }
+    }
+
+    /// P17.14: a child that keeps printing runs past its idle limit.
+    #[tokio::test]
+    async fn a_child_that_keeps_printing_is_not_stalled() {
+        use std::sync::atomic::AtomicUsize;
+        let lines = Arc::new(AtomicUsize::new(0));
+        let counter = lines.clone();
+        let out = run(
+            shell(),
+            ticking_args(false),
+            RunOpts::new(Duration::from_secs(30))
+                .with_idle_timeout(Duration::from_secs(3))
+                .on_stdout_line(move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }),
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "got {out:?}");
+        assert!(!out.stalled && !out.timed_out, "got {out:?}");
+        assert!(out.elapsed >= Duration::from_secs(6), "took {:?}", out.elapsed);
+        let n = lines.load(Ordering::Relaxed);
+        assert!(n >= 7, "{n} lines");
+    }
+
+    /// P17.14: a line on stderr resets the idle limit as well.
+    #[tokio::test]
+    async fn stderr_lines_also_count_as_activity() {
+        let out = run(
+            shell(),
+            ticking_args(true),
+            RunOpts::new(Duration::from_secs(30)).with_idle_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "got {out:?}");
+        assert!(!out.stalled && !out.timed_out, "got {out:?}");
+        assert!(out.stderr_tail.contains("tick"), "tail was {:?}", out.stderr_tail);
+    }
+
+    /// P17.14: a child that prints nothing is killed at the idle limit, and
+    /// reads as timed out too.
+    #[tokio::test]
+    async fn a_silent_child_is_killed_at_the_idle_limit() {
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            run(
+                shell(),
+                sleep_args(30),
+                RunOpts::new(Duration::from_secs(60)).with_idle_timeout(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("the idle limit must fire long before the 60 s wall clock")
+        .unwrap();
+        assert!(out.timed_out && out.stalled && !out.success, "got {out:?}");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(10), "took {took:?}");
+        let err = out.ok_or_err("t").unwrap_err().to_string();
+        assert!(err.contains("stopped producing output"), "error was {err}");
+    }
+
+    /// P17.14: without an idle limit a silent child is left alone, as for
+    /// every caller that does not ask for one.
+    #[tokio::test]
+    async fn no_idle_limit_means_no_idle_kill() {
+        let out = run(shell(), sleep_args(3), RunOpts::new(Duration::from_secs(30))).await.unwrap();
+        assert!(out.success, "got {out:?}");
+        assert!(!out.stalled && !out.timed_out, "got {out:?}");
     }
 
     #[tokio::test]
