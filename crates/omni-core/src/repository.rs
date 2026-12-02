@@ -903,6 +903,77 @@ impl DeskExtras {
     }
 }
 
+/// Copy `conn`'s whole database into a new file `dest` with SQLite's online
+/// backup API: one consistent snapshot (a read transaction), including what is
+/// still in the WAL, written as one self-contained file (journal_mode DELETE).
+/// An existing `dest` is replaced. Leaves `conn` with no open transaction.
+/// Blocking.
+///
+/// Shared by the nightly backup ([`Repository::backup_database_with`]) and the
+/// pre-migration backup (P17.11), which runs on the migration connection: a
+/// read left open there would make the migration's own transaction fail, so
+/// that case is an error here, never a silent success.
+pub(crate) fn copy_database(conn: &rusqlite::Connection, dest: &Path, during_copy: &mut dyn FnMut()) -> Result<()> {
+    match std::fs::remove_file(dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("could not replace {dest:?}")),
+    }
+    let mut copy = rusqlite::Connection::open(dest).with_context(|| format!("could not create {dest:?}"))?;
+    // The snapshot: a read transaction the backup step then uses as its own.
+    // Under WAL it neither blocks another process's writer nor waits for it.
+    conn.execute_batch("BEGIN DEFERRED").context("could not start the backup's read")?;
+    let snapshot = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .context("could not start the backup's read");
+    if let Err(e) = snapshot {
+        let _ = conn.execute_batch("ROLLBACK");
+        ensure_read_ended(conn)?;
+        return Err(e);
+    }
+    during_copy();
+    let copied = copy_pages(conn, &mut copy);
+    let _ = conn.execute_batch("ROLLBACK");
+    ensure_read_ended(conn)?;
+    copied?;
+    // The copy carries the live file's WAL flag: one self-contained file
+    // instead, so no `-wal`/`-shm` is left beside it (restoring it, the
+    // daemon turns WAL on again). Set on the copy only, never on `conn`.
+    copy.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))
+        .context("could not finish the backup file")?;
+    copy.close().map_err(|(_, e)| e).context("could not close the backup file")?;
+    Ok(())
+}
+
+/// After the backup's `ROLLBACK`: `conn` must be back in autocommit.
+fn ensure_read_ended(conn: &rusqlite::Connection) -> Result<()> {
+    anyhow::ensure!(conn.is_autocommit(), "the backup's read could not be ended");
+    Ok(())
+}
+
+/// Every page of `conn`'s database into `copy`, in one backup step.
+fn copy_pages(conn: &rusqlite::Connection, copy: &mut rusqlite::Connection) -> Result<()> {
+    {
+        use rusqlite::backup::StepResult;
+        let backup = rusqlite::backup::Backup::new(conn, copy).context("could not start the backup")?;
+        // -1: every page in one step. Busy or locked (another process holds
+        // the database): try again for up to a minute, then fail.
+        let mut waits = 0;
+        loop {
+            match backup.step(-1).context("the backup did not complete")? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                StepResult::Busy | StepResult::Locked if waits < 240 => {
+                    waits += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                other => anyhow::bail!("the backup could not get the database: {other:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The SQL functions every pooled connection has (P14.8c):
 /// `omni_normalize(url)` is [`crate::urlnorm::normalize`], so a statement that
 /// brings a row back to the queue writes its dedup key by today's rules in the
@@ -4317,54 +4388,7 @@ impl Repository {
     /// whatever commits meanwhile is not in the copy, and is not held up.
     pub fn backup_database_with(&self, dest: &Path, during_copy: &mut dyn FnMut()) -> Result<()> {
         let conn = self.pool.get()?;
-        match std::fs::remove_file(dest) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("could not replace {dest:?}")),
-        }
-        let mut copy = rusqlite::Connection::open(dest).with_context(|| format!("could not create {dest:?}"))?;
-        // The snapshot: a read transaction the backup step then uses as its own.
-        conn.execute_batch("BEGIN DEFERRED").context("could not start the backup's read")?;
-        let snapshot = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-            .context("could not start the backup's read");
-        if let Err(e) = snapshot {
-            let _ = conn.execute_batch("ROLLBACK");
-            return Err(e);
-        }
-        during_copy();
-        let copied = Self::copy_pages(&conn, &mut copy);
-        let _ = conn.execute_batch("ROLLBACK");
-        copied?;
-        // The copy carries the live file's WAL flag: one self-contained file
-        // instead, so no `-wal`/`-shm` is left beside it (restoring it, the
-        // daemon turns WAL on again).
-        copy.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))
-            .context("could not finish the backup file")?;
-        copy.close().map_err(|(_, e)| e).context("could not close the backup file")?;
-        Ok(())
-    }
-
-    /// Every page of `conn`'s database into `copy`, in one backup step.
-    fn copy_pages(conn: &rusqlite::Connection, copy: &mut rusqlite::Connection) -> Result<()> {
-        {
-            use rusqlite::backup::StepResult;
-            let backup = rusqlite::backup::Backup::new(conn, copy).context("could not start the backup")?;
-            // -1: every page in one step. Busy or locked: try again for up to a minute.
-            let mut waits = 0;
-            loop {
-                match backup.step(-1).context("the backup did not complete")? {
-                    StepResult::Done => break,
-                    StepResult::More => {}
-                    StepResult::Busy | StepResult::Locked if waits < 240 => {
-                        waits += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    other => anyhow::bail!("the backup could not get the database: {other:?}"),
-                }
-            }
-        }
-        Ok(())
+        copy_database(&conn, dest, during_copy)
     }
 
     /// Jobs waiting for a person (P11.14): in review, for a manual download, or
