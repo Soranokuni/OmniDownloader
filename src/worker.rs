@@ -1129,7 +1129,11 @@ async fn run_job_steps(
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let sniffed = StreamSniffer::extract_with_evidence(&orig_url, 25).await;
+        let Some(sniffed) = until_cancelled(&cancel, StreamSniffer::extract_with_evidence(&orig_url, 25)).await else {
+            // The canceller owns the status (HANDOFF §4.3): nothing is written here.
+            info!("Job #{job_id}: cancelled while the page was being read; the browser is closed");
+            return Ok(());
+        };
         snapshot = Some(sniffed.snapshot);
         let early_end = sniff_result_end(
             sniff_first,
@@ -2242,6 +2246,15 @@ fn after_failed_sniff(previous: anyhow::Error, sniff_err: anyhow::Error) -> anyh
                 .context(ErrorCode::IsPhoto.as_str())
         }
         _ => previous,
+    }
+}
+
+/// `run`, or `None` when the job's cancel (MCR's cancel, a lost lease) fires
+/// first. Dropping `run` closes the browser it started (P17.16).
+async fn until_cancelled<T>(cancel: &CancellationToken, run: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        r = run => Some(r),
+        _ = cancel.cancelled() => None,
     }
 }
 
@@ -3516,6 +3529,50 @@ mod tests {
         assert!(photo < at("assess_failed_page("));
         assert!(photo < at("repair::after_failure_with("));
         assert!(src.contains("if falls_back_to_ytdlp(sniff_first, end) && !is_photo_failure(&process_result) {"));
+    }
+
+    /// P17.16: MCR's cancel ends the wait for a sniff at once, and the sniff
+    /// (with the browser it holds) is dropped.
+    #[tokio::test]
+    async fn a_cancel_ends_the_wait_for_a_sniff() {
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(1), until_cancelled(&token, std::future::pending::<()>())).await;
+        assert_eq!(waited.expect("the cancel was not heard"), None);
+
+        let fresh = CancellationToken::new();
+        assert_eq!(until_cancelled(&fresh, async { 7 }).await, Some(7));
+
+        // What the sniff holds is dropped on cancel.
+        let token = CancellationToken::new();
+        let (held, gone) = tokio::sync::oneshot::channel::<()>();
+        let run = async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        };
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let wait = tokio::spawn(async move { until_cancelled(&token, run).await });
+        let dropped = tokio::time::timeout(std::time::Duration::from_secs(1), gone).await;
+        assert!(matches!(dropped, Ok(Err(_))), "the sniff was not dropped: {dropped:?}");
+        assert_eq!(wait.await.unwrap(), None);
+    }
+
+    /// P17.16: the job's sniff is awaited under the job's cancel.
+    #[test]
+    fn the_job_sniff_hears_the_cancel() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        assert_eq!(src.matches("extract_with_evidence(").count(), 1);
+        let line = src.lines().find(|l| l.contains("extract_with_evidence(")).unwrap();
+        assert!(line.contains("until_cancelled(&cancel,"), "{line}");
     }
 
     /// A mistyped YouTube id (2026-10-07): the card said «Απρόβλεπτο
