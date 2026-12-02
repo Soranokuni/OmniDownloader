@@ -813,15 +813,21 @@ impl Downloader {
         let turn: TurnSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let first_progress = turn.clone();
 
-        let mut run_opts = RunOpts::new(opts.timeout).with_idle_timeout(opts.idle_timeout).on_stdout_line(move |line| {
-            if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
-                if let Some(p) = progress_line(rest, &first_progress) {
-                    on_progress(p);
+        // A stream yt-dlp hands to ffmpeg (an HLS it cannot fetch natively)
+        // prints nothing until the end, so the growth of the files in the
+        // job's download folder counts as activity too (P17.14).
+        let mut run_opts = RunOpts::new(opts.timeout)
+            .with_idle_timeout(opts.idle_timeout)
+            .with_activity_dir(output_dir)
+            .on_stdout_line(move |line| {
+                if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
+                    if let Some(p) = progress_line(rest, &first_progress) {
+                        on_progress(p);
+                    }
+                } else if !line.trim().is_empty() {
+                    sink.lock().unwrap().push(line.trim().to_string());
                 }
-            } else if !line.trim().is_empty() {
-                sink.lock().unwrap().push(line.trim().to_string());
-            }
-        });
+            });
         if let Some(token) = opts.cancel.clone() {
             run_opts = run_opts.with_cancel(token);
         }
@@ -2302,6 +2308,129 @@ mod tests {
         assert_eq!(std::fs::metadata(&printed).unwrap().len(), body.len() as u64);
         assert!(!out.stderr_tail.contains("OMNIPROGRESS"), "progress went to stderr: {:?}", out.stderr_tail);
         eprintln!("progress lines: {}, path line: {:?}", progress.len(), other[0]);
+    }
+
+    /// Serves the files of `dir` on loopback, each `.ts` segment after `delay`.
+    async fn serve_dir(dir: PathBuf, delay: Duration) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let dir = dir.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                        if head.len() > 65536 {
+                            return;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+                    let name = path.trim_start_matches('/');
+                    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+                    let body = if ok { std::fs::read(dir.join(name)).ok() } else { None };
+                    let Some(body) = body else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    };
+                    let kind = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
+                    if name.ends_with(".ts") {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if !text.starts_with("HEAD ") {
+                        let _ = sock.write_all(&body).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    /// P17.14 review: a stream yt-dlp hands to its ffmpeg downloader (our
+    /// download arguments plus `--downloader ffmpeg`), against a loopback HLS
+    /// of eight segments served one every 2 s. The pinned 2026.08.19 printed
+    /// nothing on stdout or stderr until the end (17 s); under the download's
+    /// own options, scaled to an 8 s idle limit, the growing file keeps it alive.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_on_the_ffmpeg_route_shows_activity() {
+        use std::sync::{Arc, Mutex};
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("index.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=16:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=16",
+                "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        let (port, server) = serve_dir(site, Duration::from_secs(2)).await;
+        let url = format!("http://127.0.0.1:{port}/index.m3u8");
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default());
+
+        let dir = tmp.path().join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
+        let last = args.pop().unwrap();
+        args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+        // Seen with the pinned tool: `source.mp4.part` appears at about 5.6 s
+        // (ffmpeg reads the first segments first), then grows by 256 KiB at
+        // most 3.6 s apart; 8 s leaves room for the idle/4 sampling.
+        let idle = Duration::from_secs(8);
+        let started = std::time::Instant::now();
+        let first_line = Arc::new(Mutex::new(None::<Duration>));
+        let sink = first_line.clone();
+        let out = run(
+            &ytdl,
+            args,
+            RunOpts::new(Duration::from_secs(120)).with_idle_timeout(idle).with_activity_dir(&dir).on_stdout_line(move |_| {
+                sink.lock().unwrap().get_or_insert(started.elapsed());
+            }),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let first_line = *first_line.lock().unwrap();
+        eprintln!("ffmpeg route: elapsed {:.1} s, first stdout line at {first_line:?}, stderr {:?}", out.elapsed.as_secs_f64(), out.stderr_tail);
+        if first_line.is_some_and(|t| t < idle) {
+            eprintln!("WARNING: this yt-dlp now prints early on its ffmpeg route; the folder growth was not what kept it alive");
+        }
+        assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
+        assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
+        assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
     }
 
     /// The pinned yt-dlp knows the four flags by these names: a `--simulate`

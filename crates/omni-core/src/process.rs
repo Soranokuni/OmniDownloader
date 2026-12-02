@@ -67,6 +67,10 @@ pub struct RunOpts {
     /// Killed like a timeout when neither stdout nor stderr completes a line
     /// for this long. Every line on either stream resets it (P17.14).
     pub idle_timeout: Option<Duration>,
+    /// With an idle limit: growth of the files directly in this folder counts
+    /// as activity too, sampled at most every 30 s off the async threads. For
+    /// yt-dlp on its ffmpeg route, which prints nothing until the end.
+    pub activity_dir: Option<std::path::PathBuf>,
 }
 
 impl RunOpts {
@@ -80,12 +84,19 @@ impl RunOpts {
             current_dir: None,
             below_normal: false,
             idle_timeout: None,
+            activity_dir: None,
         }
     }
 
     /// See [`RunOpts::idle_timeout`].
     pub fn with_idle_timeout(mut self, d: Duration) -> Self {
         self.idle_timeout = Some(d);
+        self
+    }
+
+    /// See [`RunOpts::activity_dir`].
+    pub fn with_activity_dir<P: AsRef<Path>>(mut self, dir: P) -> Self {
+        self.activity_dir = Some(dir.as_ref().to_path_buf());
         self
     }
 
@@ -204,6 +215,7 @@ where
         current_dir,
         below_normal,
         idle_timeout,
+        activity_dir,
     } = opts;
 
     let started = Instant::now();
@@ -356,6 +368,24 @@ where
         };
         tokio::pin!(cancelled_fut);
 
+        // Growth of the files in `activity_dir`, sampled every idle/4 (at
+        // most every 30 s), counts as activity. A sample runs on the blocking
+        // pool and is never awaited inline: a folder whose listing hangs (a
+        // UNC temp, an antivirus scan) must not stop this loop from seeing
+        // the exit, the cancel or either limit. At most one sample is in
+        // flight; one that has not returned counts as no activity. The first
+        // one to return is the baseline.
+        let watch = match (idle_timeout, &activity_dir) {
+            (Some(idle), Some(dir)) => Some((dir.clone(), (idle / 4).clamp(Duration::from_millis(100), Duration::from_secs(30)))),
+            _ => None,
+        };
+        let mut sampler = watch.as_ref().map(|(_, every)| {
+            let mut i = tokio::time::interval_at(tokio::time::Instant::now() + *every, *every);
+            i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            i
+        });
+        let mut sample: Option<tokio::task::JoinHandle<u64>> = watch.as_ref().map(|(dir, _)| start_folder_sample(dir.clone()));
+        let mut last_size: Option<u64> = None;
         // This loop really loops (P17.14): the idle branch goes round again
         // when a line arrived while it slept. It is not the never-looping
         // `loop` P17.13 removed. `biased` puts the child's exit first, so a
@@ -375,6 +405,30 @@ where
                 res = &mut wait => break res.ok(),
                 _ = &mut cancelled_fut => { cancelled = true; break None }
                 _ = &mut sleep => { timed_out = true; break None }
+                done = async {
+                    match sample.as_mut() {
+                        Some(h) => h.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    sample = None;
+                    if let Ok(size) = done {
+                        if last_size.is_some_and(|l| l != size) {
+                            activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                        last_size = Some(size);
+                    }
+                }
+                _ = async {
+                    match sampler.as_mut() {
+                        Some(i) => { i.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let (None, Some((dir, _))) = (&sample, &watch) {
+                        sample = Some(start_folder_sample(dir.clone()));
+                    }
+                }
                 _ = idle_fut => {
                     let idle = idle_timeout.unwrap_or_default();
                     let last = Duration::from_millis(activity.load(Ordering::Relaxed));
@@ -541,6 +595,27 @@ async fn next_line<R: AsyncBufRead + Unpin>(
             return Ok(true);
         }
     }
+}
+
+/// The total size of the files directly in `dir` (0 when it cannot be read),
+/// started on the blocking pool; the caller polls the handle. Each file's own
+/// metadata, not the directory entry's: on NTFS the entry of a file still
+/// open for writing lags behind.
+fn start_folder_sample(dir: std::path::PathBuf) -> tokio::task::JoinHandle<u64> {
+    tokio::task::spawn_blocking(move || {
+        // Tests stand in for a folder whose listing hangs.
+        #[cfg(test)]
+        if dir.ends_with(tests::HANGING_FOLDER) {
+            std::thread::sleep(tests::HANG_FOR);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+        entries
+            .flatten()
+            .filter_map(|e| std::fs::metadata(e.path()).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    })
 }
 
 /// Await a pipe-drain task, abandoning it if an orphan is holding the pipe open.
@@ -967,6 +1042,92 @@ mod tests {
         assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(10), "took {took:?}");
         let err = out.ok_or_err("t").unwrap_err().to_string();
         assert!(err.contains("stopped producing output"), "error was {err}");
+    }
+
+    /// A silent child in `dir` that appends to `grow.bin` once a second,
+    /// `writes` times, then sleeps `then_secs` with the file unchanged.
+    fn growing_args(writes: u32, then_secs: u32) -> Vec<String> {
+        if cfg!(windows) {
+            vec![
+                "/c".into(),
+                format!("(for /l %i in (1,1,{writes}) do @(echo x>>grow.bin& ping -n 2 127.0.0.1 >nul))& ping -n {} 127.0.0.1 >nul", then_secs + 1),
+            ]
+        } else {
+            vec!["-c".into(), format!("for i in $(seq {writes}); do echo x >> grow.bin; sleep 1; done; sleep {then_secs}")]
+        }
+    }
+
+    /// P17.14 review: yt-dlp on its ffmpeg route prints nothing until the
+    /// end. A silent child whose file in the activity folder keeps growing
+    /// runs past the idle limit.
+    #[tokio::test]
+    async fn a_silent_child_whose_file_grows_is_not_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(
+            shell(),
+            growing_args(8, 0),
+            RunOpts::new(Duration::from_secs(30))
+                .with_current_dir(dir.path())
+                .with_idle_timeout(Duration::from_secs(3))
+                .with_activity_dir(dir.path()),
+        )
+        .await
+        .unwrap();
+        assert!(out.success && !out.stalled && !out.timed_out, "got {out:?}");
+        assert!(out.elapsed >= Duration::from_secs(6), "took {:?}", out.elapsed);
+    }
+
+    /// P17.14 review: once the file stops growing, the idle limit still fires.
+    #[tokio::test]
+    async fn a_silent_child_whose_file_stops_growing_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            run(
+                shell(),
+                growing_args(2, 30),
+                RunOpts::new(Duration::from_secs(60))
+                    .with_current_dir(dir.path())
+                    .with_idle_timeout(Duration::from_secs(3))
+                    .with_activity_dir(dir.path()),
+            ),
+        )
+        .await
+        .expect("the idle limit must fire once the file stops growing")
+        .unwrap();
+        assert!(out.timed_out && out.stalled && !out.success, "got {out:?}");
+        assert!(started.elapsed() < Duration::from_secs(12), "took {:?}", started.elapsed());
+    }
+
+    /// A folder name whose size sample blocks for [`HANG_FOR`] (see `start_folder_sample`).
+    pub(super) const HANGING_FOLDER: &str = "omni-hanging-folder-sample";
+    pub(super) const HANG_FOR: Duration = Duration::from_secs(8);
+
+    /// P17.14 review: a size sample that hangs (a UNC temp, an antivirus
+    /// scan) must not keep the run from seeing its wall clock or the child's
+    /// exit. With the sample awaited inline, the run waited out the hang.
+    #[tokio::test]
+    async fn a_hanging_folder_sample_does_not_hold_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = dir.path().join(HANGING_FOLDER);
+        let opts = || RunOpts::new(Duration::from_millis(1500)).with_idle_timeout(Duration::from_secs(10)).with_activity_dir(&hanging);
+
+        let started = Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(30), run(shell(), sleep_args(30), opts()))
+            .await
+            .expect("the run must end")
+            .unwrap();
+        assert!(out.timed_out && !out.stalled && !out.success, "got {out:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "the wall clock waited for the sample: {:?}", started.elapsed());
+
+        let started = Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(30), run(shell(), echo_args("done"), opts()))
+            .await
+            .expect("the run must end")
+            .unwrap();
+        assert!(out.success, "got {out:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "the exit waited for the sample: {:?}", started.elapsed());
     }
 
     /// P17.14: without an idle limit a silent child is left alone, as for
