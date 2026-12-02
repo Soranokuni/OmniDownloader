@@ -361,6 +361,9 @@ pub fn is_video_platform(url: &str) -> bool {
 
 pub struct Downloader {
     ytdl_path: PathBuf,
+    /// When set, each run takes the live yt-dlp of this `bin\` at its start
+    /// (`ytdl_exe_in`), instead of `ytdl_path` (P17.20c).
+    live_bin: Option<PathBuf>,
     /// `deno.exe` next to yt-dlp, when it is there.
     deno: Option<PathBuf>,
     /// The ffmpeg the daemon resolved, handed to every run ([`hardening_args`]).
@@ -597,6 +600,7 @@ impl Downloader {
             .find(|p| p.is_file());
         Self {
             ytdl_path,
+            live_bin: None,
             deno,
             ffmpeg: ffmpeg.map(Path::to_path_buf),
             cookie_jar: None,
@@ -604,6 +608,24 @@ impl Downloader {
             pacer: pacer.clone(),
             on_wait: None,
             fail_fast: true,
+        }
+    }
+
+    /// Each run takes the live yt-dlp of `bin_dir` when it starts (the folder
+    /// build once installed, else the one-file exe), so a build installed or
+    /// updated during the run is used by the next run (P17.20c). Swaps rename
+    /// whole folders, so a run always starts a complete build. `None`: the
+    /// path given to [`Self::new`] (a `ytdl_path` set in config.json).
+    pub fn resolving_live_in(mut self, bin_dir: Option<&Path>) -> Self {
+        self.live_bin = bin_dir.map(Path::to_path_buf);
+        self
+    }
+
+    /// The yt-dlp the next run starts.
+    pub fn ytdl(&self) -> PathBuf {
+        match &self.live_bin {
+            Some(bin) => omni_core::dependencies::ytdl_exe_in(bin),
+            None => self.ytdl_path.clone(),
         }
     }
 
@@ -630,7 +652,12 @@ impl Downloader {
         cancel: Option<&CancellationToken>,
         early: Option<&TurnSlot>,
     ) -> Result<RunOutcome> {
-        paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, || run(&self.ytdl_path, args, opts)).await
+        paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, || {
+            // Resolved when the turn comes, as the run starts (P17.20c).
+            let ytdl = self.ytdl();
+            async move { run(&ytdl, args, opts).await }
+        })
+        .await
     }
 
     /// A probe's run, as `run_capture` runs it: stdout kept. The public probes
@@ -844,7 +871,7 @@ impl Downloader {
         let outcome = self
             .run_ytdlp(url, args, run_opts, opts.cancel.as_ref(), Some(&turn))
             .await
-            .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl_path))?;
+            .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))?;
 
         if !outcome.success {
             let code = if outcome.timed_out {
@@ -885,6 +912,7 @@ impl Downloader {
         // no referer or user agent.
         let prober = Downloader {
             ytdl_path: self.ytdl_path.clone(),
+            live_bin: self.live_bin.clone(),
             deno: self.deno.clone(),
             ffmpeg: opts.ffmpeg.map(Path::to_path_buf),
             cookie_jar: opts.cookie_jar.map(Path::to_path_buf).or_else(|| self.cookie_jar.clone()),
@@ -3150,6 +3178,30 @@ mod platform_probe_tests {
             .unwrap_err();
         assert_eq!(tokio::time::Instant::now() - t0, RATE_LIMIT_COOL_DOWN);
         assert!(e.contains("could not run yt-dlp"), "{e}");
+    }
+
+    /// P17.20c: a downloader that resolves the live yt-dlp starts, at each run,
+    /// the build `bin\` holds then: the one-file exe, then the folder build once
+    /// it is installed. Neither file runs here, so the spawn error names it.
+    #[tokio::test]
+    async fn each_run_starts_the_live_yt_dlp_of_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        let legacy = bin.join("yt-dlp.exe");
+        let folder = bin.join("yt-dlp").join("yt-dlp.exe");
+        std::fs::write(&legacy, b"not a program").unwrap();
+        let dl = Downloader::new(&legacy, None, &HostPacer::default()).resolving_live_in(Some(bin));
+        let url = "https://example.invalid/clip";
+        let e = dl.probe_info(url, Duration::from_secs(10)).await.unwrap_err();
+        assert!(e.contains(&format!("{legacy:?}")), "the one-file build was not started: {e}");
+        // The background install (or a nightly) puts the folder build in place.
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(&folder, b"not a program either").unwrap();
+        let e = dl.probe_info(url, Duration::from_secs(10)).await.unwrap_err();
+        assert!(e.contains(&format!("{folder:?}")), "the next run did not start the folder build: {e}");
+        // A fixed path (a `ytdl_path` in config.json) stays fixed.
+        let fixed = Downloader::new(&legacy, None, &HostPacer::default()).resolving_live_in(None);
+        assert_eq!(fixed.ytdl(), legacy);
     }
 
     /// P11.15a4: a file-locker share's download is logged by its site, never by

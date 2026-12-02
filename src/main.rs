@@ -1515,6 +1515,12 @@ async fn run_daemon(
     // Jobs a worker is still busy with: a retry from MCR waits for them.
     let busy_jobs = omni_core::busy::BusyJobs::new();
 
+    // Only the Windows service locks its folders; a console run would lock the developer out.
+    // Before the raced phase, never inside it: a Stop that dropped it would kill icacls
+    // between `/inheritance:r` and the grants, and leave data\ with no usable entry for
+    // the next start to open omni.db with (P17.20c).
+    lock_down_install(service_mode, &[paths.data.clone(), temp_path.clone()], &health).await;
+
     // The start-up phase (P17.20), raced against the stop: a Stop or Ctrl+C
     // while a step waits (the self-tests, a share that hangs, start-up recovery)
     // ends the daemon at once. Nothing leases before recovery has run; a stop
@@ -1657,6 +1663,10 @@ async fn run_daemon(
         // One pacer for every yt-dlp run of the daemon (P11.4): jobs, the repair ladder,
         // the canaries, the self-check and the benchmark take turns at a platform.
         .with_pacing(config.pacing.per_host_concurrency, config.pacing.min_gap_secs)
+        // Jobs and the repair ladder take the live yt-dlp at each run, so the folder
+        // build installed in the background and every nightly update reach them
+        // without a restart (P17.20c). A `ytdl_path` in config.json stays fixed.
+        .with_live_ytdl(config.ytdl_path.is_none().then(|| bin_dir.clone()))
         // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
         .with_second_route(true));
 
@@ -1744,8 +1754,8 @@ async fn run_daemon(
         }
 
         // The yt-dlp folder build, in the background so the panel does not wait on
-        // the download. This run keeps the yt-dlp path resolved above; the folder
-        // build takes effect at the next start (P17.20).
+        // the download (P17.20). Jobs and the repair ladder take the live yt-dlp at
+        // each run, so the next run after the install uses it (P17.20c).
         if config.ytdl_path.is_none() {
             let (health, faults) = (health.clone(), faults.clone());
             let bin_dir = bin_dir.clone();
@@ -1810,8 +1820,6 @@ async fn run_daemon(
         // The admin's Test URL: a dry run of the ladder; its world is set once the workers' exists.
         let url_tester = Arc::new(repair::AdminTester::new());
         omni_core::cookies::refresh_health(&repo, &health);
-        // Only the Windows service locks its folders; a console run would lock the developer out.
-        lock_down_install(service_mode, &[paths.data.clone(), temp_path.clone()], &health).await;
         // The «pinned tools» health line; the panel's installs refresh it and share the hash cache.
         {
             let override_map: std::collections::HashMap<String, PathBuf> = tool_overrides.iter().cloned().collect();
@@ -3400,8 +3408,8 @@ fn report_unverified(repo: &Repository, tool: &str, found: omni_core::dependenci
 /// self-check. Any failure leaves the one-file exe in use, and a dated marker
 /// that skips the next starts' attempts for a day (P17.20).
 ///
-/// Runs in the background beside the daemon: this run's jobs keep the path
-/// resolved at start-up, so the folder build is used from the next start.
+/// Runs in the background beside the daemon. Jobs and the repair ladder take
+/// the live yt-dlp at each run (P17.20c), so the next run uses the folder build.
 async fn ensure_ytdl_folder_build(dep_mgr: &DependencyManager, channel: &str, auto: bool, gate: &UpdateGate) {
     if !auto || dep_mgr.ytdl_is_folder_build() || !dep_mgr.ytdl_legacy().is_file() {
         return;
@@ -3424,7 +3432,9 @@ async fn ensure_ytdl_folder_build(dep_mgr: &DependencyManager, channel: &str, au
     }
     // The one swapper at a time: the nightly update and the admin's Install
     // stage into the same `yt-dlp.staged`. No drain: the apply creates
-    // bin\yt-dlp\ and never renames the one-file exe this run's jobs use.
+    // bin\yt-dlp\ in one rename and never touches the one-file exe, so a run
+    // already started keeps its build and the next one starts the complete
+    // folder build of the same release.
     let _swap = gate.lock_swaps().await;
     if dep_mgr.ytdl_is_folder_build() {
         return;
@@ -3435,7 +3445,7 @@ async fn ensure_ytdl_folder_build(dep_mgr: &DependencyManager, channel: &str, au
         Ok(Ok(_)) => match dep_mgr.apply_staged_ytdl() {
             Ok(p) => {
                 note_folder_build(bin, true, chrono::Utc::now());
-                info!("yt-dlp {version} now runs from {p:?}; {legacy:?} is kept as the fallback; it is used from the next start");
+                info!("yt-dlp {version} now runs from {p:?}; {legacy:?} is kept as the fallback");
             }
             Err(e) => {
                 dep_mgr.discard_staged_ytdl();
@@ -3464,7 +3474,12 @@ fn folder_build_due(bin_dir: &std::path::Path, now: chrono::DateTime<chrono::Utc
     let Ok(text) = std::fs::read_to_string(bin_dir.join(FOLDER_BUILD_MARKER)) else {
         return true;
     };    match chrono::DateTime::parse_from_rfc3339(text.trim()) {
-        Ok(at) => now.signed_duration_since(at.with_timezone(&chrono::Utc)) >= chrono::Duration::hours(24),
+        // A marker dated ahead of `now` (a clock that was wrong once, or a `bin\`
+        // copied from another machine) would block the install until that date.
+        Ok(at) => {
+            let age = now.signed_duration_since(at.with_timezone(&chrono::Utc));
+            age < chrono::Duration::zero() || age >= chrono::Duration::hours(24)
+        }
         Err(_) => true,
     }
 }
@@ -4156,6 +4171,7 @@ mod tests {
         super::note_folder_build(bin, false, t0);
         assert!(!super::folder_build_due(bin, t0 + chrono::Duration::hours(23)), "a failure 23 h ago is not due yet");
         assert!(super::folder_build_due(bin, t0 + chrono::Duration::hours(24)), "a failure 24 h ago is due");
+        assert!(super::folder_build_due(bin, t0 - chrono::Duration::hours(1)), "a marker dated in the future is due");
         std::fs::write(bin.join(super::FOLDER_BUILD_MARKER), "garbage").unwrap();
         assert!(super::folder_build_due(bin, t0), "an unparsable marker is due");
         super::note_folder_build(bin, false, t0);
@@ -4376,6 +4392,10 @@ mod tests {
         }
         // (v) Nothing leases before recovery has run.
         assert!(at("recover_with_retries(") < at("let worker_loop = tokio::spawn("), "the worker loop starts before recovery");
+        // (v-b) The folder lockdown always completes: before the raced phase, so a Stop
+        // cannot kill icacls between `/inheritance:r` and the grants (P17.20c).
+        assert_eq!(daemon.matches("lock_down_install(").count(), 1, "run_daemon locks its folders more than once");
+        assert!(at("lock_down_install(") < at("unless_stopped(&mut stop,"), "the folder lockdown runs inside the phase a Stop drops");
         // (vi) The archive overlap and volume checks run on the blocking pool, unbounded.
         let blocking: Vec<String> = call_args(daemon, "spawn_blocking", 1).into_iter().filter_map(|a| a.first().cloned()).collect();
         assert_eq!(daemon.matches("ArchiveSettings::from_config(").count(), 1);

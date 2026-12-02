@@ -372,6 +372,30 @@ mod waiting_rule_tests {
         assert_eq!(engine.wait_line(8).as_deref(), Some("other job"));
     }
 
+    /// P17.20c: a job's yt-dlp is the live build of `bin\` when its download
+    /// starts, not the path fixed when the daemon started: once the folder
+    /// build is installed, the next job runs it.
+    #[test]
+    fn a_jobs_yt_dlp_is_the_live_build_when_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let bin = p("bin");
+        std::fs::create_dir_all(bin.join("yt-dlp")).unwrap();
+        let legacy = bin.join("yt-dlp.exe");
+        std::fs::write(&legacy, b"one-file").unwrap();
+        let engine = BroadcastEngine::new(repo, legacy.clone(), p("f"), p("p"), p("b"), p("temp"), p("watch")).with_live_ytdl(Some(bin.clone()));
+        assert_eq!(engine.ytdl_live_bin(), Some(bin.as_path()));
+        assert_eq!(engine.downloader_for(1, JobStage::Download).ytdl(), legacy);
+        let folder = bin.join("yt-dlp").join("yt-dlp.exe");
+        std::fs::write(&folder, b"folder").unwrap();
+        assert_eq!(engine.downloader_for(2, JobStage::Download).ytdl(), folder, "the next job kept the start-up yt-dlp");
+        assert_eq!(engine.clone().downloader_for(3, JobStage::Extract).ytdl(), folder, "a clone of the engine (the ladder's) did not");
+        // No live bin (a `ytdl_path` in config.json): the fixed path.
+        let fixed = engine.with_live_ytdl(None);
+        assert_eq!(fixed.downloader_for(4, JobStage::Download).ytdl(), legacy);
+    }
+
     /// P11.3a: the age limit on automatic retries is two hours unless set,
     /// and a set value is read as 30..=360 minutes.
     #[test]
@@ -632,6 +656,9 @@ pub async fn switch_watchfolder(
 pub struct BroadcastEngine {
     repo: Repository,
     ytdl_path: PathBuf,
+    /// When set, every yt-dlp run takes the live build of this `bin\` as it
+    /// starts, not `ytdl_path` (P17.20c, [`Self::with_live_ytdl`]).
+    ytdl_live_bin: Option<PathBuf>,
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     bmxtranswrap_path: PathBuf,
@@ -727,7 +754,25 @@ impl BroadcastEngine {
 
     /// A downloader on this engine's pacer, its waits written to job `job_id`'s history.
     fn downloader_for(&self, job_id: i64, stage: JobStage) -> Downloader {
-        Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer).for_a_job().on_pace_wait(self.pace_note(job_id, stage))
+        Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer)
+            .resolving_live_in(self.ytdl_live_bin.as_deref())
+            .for_a_job()
+            .on_pace_wait(self.pace_note(job_id, stage))
+    }
+
+    /// Every yt-dlp run of the jobs (and of the repair ladder, which asks
+    /// [`Self::ytdl_live_bin`]) takes the live build of `bin_dir` as it starts:
+    /// a folder build installed or updated while the daemon runs reaches the
+    /// next run, not only the next start (P17.20c). `None` (a `ytdl_path` set
+    /// in config.json): the path given to [`Self::new`].
+    pub fn with_live_ytdl(mut self, bin_dir: Option<PathBuf>) -> Self {
+        self.ytdl_live_bin = bin_dir;
+        self
+    }
+
+    /// The `bin\` whose live yt-dlp every run takes, when set ([`Self::with_live_ytdl`]).
+    pub fn ytdl_live_bin(&self) -> Option<&Path> {
+        self.ytdl_live_bin.as_deref()
     }
 
     /// Count one more wait of `job_id` (the first of a series when `first`).
@@ -913,6 +958,7 @@ impl BroadcastEngine {
         Self {
             repo,
             ytdl_path,
+            ytdl_live_bin: None,
             ffmpeg_path,
             ffprobe_path,
             bmxtranswrap_path,

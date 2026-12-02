@@ -241,6 +241,18 @@ impl ToolProber {
         self
     }
 
+    /// yt-dlp probes take the live build of `bin_dir` as they start (P17.20c,
+    /// [`Downloader::resolving_live_in`]).
+    pub fn resolving_live_in(mut self, bin_dir: Option<&std::path::Path>) -> Self {
+        self.downloader = self.downloader.map(|d| d.resolving_live_in(bin_dir));
+        self
+    }
+
+    /// The yt-dlp the next platform probe starts; `None` without one.
+    pub fn ytdl(&self) -> Option<PathBuf> {
+        self.downloader.as_ref().map(Downloader::ytdl)
+    }
+
     async fn ffprobe(&self, cand: &Candidate, url: &url::Url) -> Result<ProbeInfo, String> {
         let mut args: Vec<String> = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
             .iter()
