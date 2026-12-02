@@ -19,6 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
+use omni_core::selftest::{on_blocking_thread, WATCHFOLDER_PROBE_TIMEOUT};
 use tracing::{info, warn};
 
 /// A staging file (`.{name}.mxf.tmp`) or start-up probe untouched for this long
@@ -205,6 +206,14 @@ fn rename_landed(final_len: Option<u64>, written: u64, staging_exists: bool) -> 
     final_len == Some(written) && !staging_exists
 }
 
+/// [`rename_landed`] asked of the share: the final file's size and whether
+/// the staging file is still there. Blocking file I/O (P17.12b): called only
+/// through `on_blocking_thread`.
+fn rename_landed_on_share(final_dest: &Path, staging: &Path, written: u64) -> bool {
+    let final_len = std::fs::metadata(final_dest).ok().filter(|m| m.is_file()).map(|m| m.len());
+    rename_landed(final_len, written, staging.exists())
+}
+
 /// Remove the leftovers of interrupted copies and probes from the top level of
 /// the watchfolder (P1.22). Only `.<name>.mxf.tmp` and `.omni-probe-<pid>.tmp`
 /// files, only when old enough, not being written by this process and not open
@@ -328,8 +337,23 @@ impl WatchfolderDelivery {
             )));
         }
 
-        let (mut final_dest, mut filename, mut n, staged) =
-            Self::pick_free_name(watchfolder_dir, slug).await.map_err(DeliveryError::refused)?;
+        // The name lookups touch the share (up to 999 `exists()` calls): on the
+        // blocking pool, bounded (P17.12b). The pick, its claim and its checks
+        // stay one closure, so two workers delivering one slug still pick as
+        // before. A share that does not answer in time is waited for; a name
+        // that could not be checked is never used.
+        let limit = WATCHFOLDER_PROBE_TIMEOUT;
+        let (dir, owned_slug) = (watchfolder_dir.to_path_buf(), slug.to_string());
+        let picked = on_blocking_thread(limit, move || Self::pick_free_name(&dir, &owned_slug)).await;
+        let (mut final_dest, mut filename, mut n, staged) = match picked {
+            Some(pick) => pick.map_err(DeliveryError::refused)?,
+            None => {
+                return Err(anyhow::Error::new(DeliveryError::Unreachable(format!(
+                    "The watchfolder did not answer within {} s while a name was chosen for {slug}",
+                    limit.as_secs()
+                ))))
+            }
+        };
 
         // Always stage through a hidden temporary file in the *destination*
         // directory. The same-volume rename shortcut is deliberately not used:
@@ -385,7 +409,15 @@ impl WatchfolderDelivery {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Taken since the pick: the next free name, same staging file.
                     let taken = filename.clone();
-                    let next = Self::next_free_after(watchfolder_dir, slug, n);
+                    let (dir, owned_slug) = (watchfolder_dir.to_path_buf(), slug.to_string());
+                    let next = on_blocking_thread(limit, move || Self::next_free_after(&dir, &owned_slug, n)).await;
+                    let Some(next) = next else {
+                        let _ = tokio::fs::remove_file(&temp_dest).await;
+                        return Err(anyhow::Error::new(DeliveryError::Unreachable(format!(
+                            "The watchfolder did not answer within {} s after {taken} was found taken",
+                            limit.as_secs()
+                        ))));
+                    };
                     let Some((next_n, next_name)) = next else {
                         let _ = tokio::fs::remove_file(&temp_dest).await;
                         return Err(DeliveryError::refused(anyhow!(
@@ -400,8 +432,12 @@ impl WatchfolderDelivery {
                     // An SMB rename can succeed while its reply is lost: then the file
                     // is there under its final name and the staging file is gone, and
                     // delivering again would put the video on air twice.
-                    let final_len = std::fs::metadata(&final_dest).ok().filter(|m| m.is_file()).map(|m| m.len());
-                    if rename_landed(final_len, written, temp_dest.exists()) {
+                    // Asked off the async thread, bounded: no answer counts as not
+                    // landed, the video waits, and the marker written by
+                    // `before_rename` settles it at the next lease (never a second copy).
+                    let (to, from) = (final_dest.clone(), temp_dest.clone());
+                    let landed = on_blocking_thread(limit, move || rename_landed_on_share(&to, &from, written)).await;
+                    if landed == Some(true) {
                         warn!("The rename to {filename} reported an error ({e}) but the file arrived complete; treating it as delivered");
                         break;
                     }
@@ -437,7 +473,8 @@ impl WatchfolderDelivery {
     /// registry as part of the pick, so the choice itself is race-free. A staging
     /// file that is old, unopened and not in flight is a leftover of an
     /// interrupted copy and is reclaimed (P1.22) instead of costing a `_N`.
-    async fn pick_free_name(dir: &Path, slug: &str) -> Result<(PathBuf, String, u32, StagingClaim)> {
+    /// Blocking file I/O on the share: called only through `on_blocking_thread`.
+    fn pick_free_name(dir: &Path, slug: &str) -> Result<(PathBuf, String, u32, StagingClaim)> {
         for n in 1..=999u32 {
             let filename = if n == 1 {
                 format!("{slug}.mxf")
@@ -1083,6 +1120,52 @@ mod tests {
         assert_eq!(kind(&err), "unreachable", "{err:#}");
         assert!(err.to_string().contains("Failed copying"), "{err}");
         assert!(names(&watchfolder).is_empty(), "{:?}", names(&watchfolder));
+    }
+
+    /// P17.12b: a pick that ran out of time keeps its claim only until it
+    /// ends; dropping its late result releases the name for the next delivery.
+    #[tokio::test]
+    async fn a_claim_taken_by_a_pick_that_ran_out_of_time_is_released_when_it_ends() {
+        let (_d, watchfolder, _work) = scratch().await;
+        let path = watchfolder.join(".9_ANNA_CLIP.mxf.tmp");
+        let p = path.clone();
+        let late = on_blocking_thread(Duration::from_millis(10), move || {
+            let claim = StagingClaim::try_new(p).expect("the test path is free");
+            std::thread::sleep(Duration::from_millis(200));
+            Some(claim)
+        })
+        .await;
+        assert!(late.is_none(), "the pick answered within its limit");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let reclaimed = loop {
+            if let Some(claim) = StagingClaim::try_new(path.clone()) {
+                break Some(claim);
+            }
+            if std::time::Instant::now() > deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(reclaimed.is_some(), "the claim of a pick that ran out of time was never released");
+    }
+
+    /// P17.12b: `deliver_with` asks the share nothing on the async thread;
+    /// every name lookup and the landed check go through `on_blocking_thread`.
+    #[test]
+    fn the_share_is_asked_only_off_the_async_threads() {
+        let src = include_str!("delivery.rs");
+        // Built in two parts so this test's own text is never the match.
+        let start = src.find(concat!("\n    pub async fn ", "deliver_with")).expect("deliver_with");
+        let len = src[start..].find("\n    }\n").expect("the end of deliver_with");
+        let body = &src[start..start + len];
+        assert!(!body.contains("std::fs::"), "deliver_with calls std::fs:: inline");
+        assert!(!body.contains(".exists()"), "deliver_with calls .exists() inline");
+        for call in ["pick_free_name(", "next_free_after(", "rename_landed_on_share("] {
+            let lines: Vec<&str> = body.lines().filter(|l| l.contains(call)).collect();
+            assert_eq!(lines.len(), 1, "{call} is called once in deliver_with: {lines:?}");
+            assert!(lines[0].contains("on_blocking_thread("), "{call} runs inline: {}", lines[0]);
+        }
     }
 
     #[test]

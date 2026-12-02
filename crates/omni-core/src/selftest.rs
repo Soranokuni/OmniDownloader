@@ -305,6 +305,27 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// Run blocking file I/O that may touch a share (P17.12) on the blocking pool,
+/// for at most `limit`: "Blocking work … goes through `spawn_blocking`; never
+/// `block_on` inside an async context." `None` when it did not answer in time
+/// or panicked. A blocking task cannot be cancelled: one that ran out of time
+/// keeps running to its end on the blocking pool, and its result is dropped
+/// then (so anything it holds, such as a staging claim, is released only at
+/// that moment).
+pub async fn on_blocking_thread<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(f)).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(join)) => {
+            tracing::warn!("A blocking file check panicked: {join}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Minimum free space before the panel goes amber.
@@ -737,5 +758,32 @@ mod tests {
         assert_eq!(health.get(checks::TOOLS).unwrap().state, Health::Down);
         // The watchfolder was created, so that check passes even here.
         assert_eq!(health.get(checks::WATCHFOLDER).unwrap().state, Health::Ok);
+    }
+
+    /// P17.12b: a share that hangs holds up neither the caller beyond the
+    /// limit nor the async thread it runs on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bounded_blocking_call_leaves_the_async_thread_free() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let set = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            set.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let hung = on_blocking_thread(Duration::from_millis(300), || {
+            std::thread::sleep(Duration::from_secs(2));
+            1
+        })
+        .await;
+        assert_eq!(hung, None, "a call that ran out of time gave an answer");
+        assert!(started.elapsed() < Duration::from_millis(1500), "waited {:?}", started.elapsed());
+        assert!(flag.load(Ordering::SeqCst), "the async thread was blocked while the call ran");
+
+        assert_eq!(on_blocking_thread(Duration::from_secs(1), || 7).await, Some(7));
     }
 }

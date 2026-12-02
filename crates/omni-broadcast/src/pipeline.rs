@@ -305,6 +305,20 @@ mod progress_gate_tests {
 mod waiting_rule_tests {
     use super::*;
 
+    /// P17.12b: the transcode stage reads free space off the async threads,
+    /// bounded; `room_for` itself stays sync for its other callers.
+    #[test]
+    fn the_transcode_stage_reads_free_space_off_the_async_threads() {
+        let src = include_str!("pipeline.rs");
+        // Built in two parts so this test's own text (above the stage) is not found.
+        let start = src.find(concat!("\n    async fn ", "finish_from_source(")).expect("finish_from_source");
+        let len = src[start..].find("\n    }\n").expect("the end of finish_from_source");
+        let stage = &src[start..start + len];
+        let calls: Vec<&str> = stage.lines().filter(|l| l.contains("room_for(")).collect();
+        assert_eq!(calls.len(), 1, "one room_for call in the transcode stage: {calls:?}");
+        assert!(calls[0].contains("on_blocking_thread("), "room_for runs inline: {}", calls[0]);
+    }
+
     /// B1 of P11.2a: a waiting video is not copied into a share without room
     /// for it and 64 MiB; unknown space is not held against it.
     #[test]
@@ -1446,13 +1460,24 @@ impl BroadcastEngine {
         // database down with it. Waiting may fix it: LOW_DISK goes back to
         // the queue for 10 min, three times, and then to review (a clip that
         // needs more room than the volume has fails the same way every run).
+        // The free space is read off the async threads, for at most 15 s
+        // (P17.12b); a volume that does not answer is not held against the job.
         if let Ok(probe) = transcoder.probe_source(&downloaded_file).await {
-            if let Err(why) = room_for(probe.duration_secs, &job_temp, &self.watchfolder_dir()) {
-                warn!("Job #{job_id}: {why}");
-                let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &why);
-                drop(encoder);
-                WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
-                return Err(anyhow::anyhow!("{}: {why}", ErrorCode::LowDisk.as_str()).context(ErrorCode::LowDisk.as_str()));
+            let (d, t, w) = (probe.duration_secs, job_temp.clone(), self.watchfolder_dir());
+            let limit = omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT;
+            match omni_core::selftest::on_blocking_thread(limit, move || room_for(d, &t, &w)).await {
+                Some(Ok(())) => {}
+                Some(Err(why)) => {
+                    warn!("Job #{job_id}: {why}");
+                    let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &why);
+                    drop(encoder);
+                    WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
+                    return Err(anyhow::anyhow!("{}: {why}", ErrorCode::LowDisk.as_str()).context(ErrorCode::LowDisk.as_str()));
+                }
+                None => warn!(
+                    "Job #{job_id}: free space could not be read within {} s; not held against the job",
+                    limit.as_secs()
+                ),
             }
         }
         let mut write_progress = progress_writer(self.repo.clone(), job_id);
