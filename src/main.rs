@@ -1494,9 +1494,6 @@ async fn run_daemon(
     // A yt-dlp update the last run swapped in but stopped before judging (P11.7b).
     report_unverified(&repo, "yt-dlp", dep_mgr.recover_unverified_ytdl());
     report_unverified(&repo, "Deno", dep_mgr.recover_unverified_deno());
-    if config.ytdl_path.is_none() {
-        ensure_ytdl_folder_build(&dep_mgr, &config.ytdl_channel, config.ytdl_auto_update_nightly).await;
-    }
     let ffmpeg_path = resolve_ffmpeg(&config, &dep_mgr);
     let ffprobe_path = config
         .ffprobe_path
@@ -1698,6 +1695,20 @@ async fn run_daemon(
             if done.is_none() {
                 health.set(omni_core::health::checks::DENO, one_shot_failed());
             }
+        });
+    }
+
+    // The yt-dlp folder build, in the background so the panel does not wait on
+    // the download. This run keeps the yt-dlp path resolved above; the folder
+    // build takes effect at the next start (P17.20).
+    if config.ytdl_path.is_none() {
+        let (health, faults) = (health.clone(), faults.clone());
+        let bin_dir = bin_dir.clone();
+        let channel = config.ytdl_channel.clone();
+        let auto = config.ytdl_auto_update_nightly;
+        let gate = update_gate.clone();
+        tokio::spawn(async move {
+            guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&DependencyManager::new(&bin_dir), &channel, auto, &gate)).await;
         });
     }
 
@@ -3308,11 +3319,21 @@ fn report_unverified(repo: &Repository, tool: &str, found: omni_core::dependenci
 /// Replace a one-file yt-dlp with the folder build of the *same release*
 /// (plan P2.10): same extractors, ~3-17 s less per yt-dlp start. A newer
 /// release still only arrives through the nightly update and its
-/// self-check. Any failure leaves the one-file exe in use.
-async fn ensure_ytdl_folder_build(dep_mgr: &DependencyManager, channel: &str, auto: bool) {
+/// self-check. Any failure leaves the one-file exe in use, and a dated marker
+/// that skips the next starts' attempts for a day (P17.20).
+///
+/// Runs in the background beside the daemon: this run's jobs keep the path
+/// resolved at start-up, so the folder build is used from the next start.
+async fn ensure_ytdl_folder_build(dep_mgr: &DependencyManager, channel: &str, auto: bool, gate: &UpdateGate) {
     if !auto || dep_mgr.ytdl_is_folder_build() || !dep_mgr.ytdl_legacy().is_file() {
         return;
     }
+    let bin = dep_mgr.get_bin_dir();
+    if !folder_build_due(bin, chrono::Utc::now()) {
+        info!("yt-dlp folder build: the last attempt failed less than a day ago; the nightly update installs it");
+        return;
+    }
+    let failed = || note_folder_build(bin, false, chrono::Utc::now());
     let legacy = dep_mgr.ytdl_legacy();
     let version = match omni_core::process::run_capture(&legacy, ["--version"], Duration::from_secs(60)).await {
         Ok(o) if o.success => o.stdout.lines().next().unwrap_or("").trim().to_string(),
@@ -3320,23 +3341,67 @@ async fn ensure_ytdl_folder_build(dep_mgr: &DependencyManager, channel: &str, au
     };
     if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
         warn!("yt-dlp folder build not installed: could not read the version of {legacy:?}");
+        failed();
+        return;
+    }
+    // The one swapper at a time: the nightly update and the admin's Install
+    // stage into the same `yt-dlp.staged`. No drain: the apply creates
+    // bin\yt-dlp\ and never renames the one-file exe this run's jobs use.
+    let _swap = gate.lock_swaps().await;
+    if dep_mgr.ytdl_is_folder_build() {
         return;
     }
     info!("Installing the folder build of yt-dlp {version} (starts in ~1 s instead of 4-18 s)");
     let staged = tokio::time::timeout(Duration::from_secs(120), dep_mgr.stage_ytdl_release(channel, Some(&version))).await;
     match staged {
         Ok(Ok(_)) => match dep_mgr.apply_staged_ytdl() {
-            Ok(p) => info!("yt-dlp {version} now runs from {p:?}; {legacy:?} is kept as the fallback"),
+            Ok(p) => {
+                note_folder_build(bin, true, chrono::Utc::now());
+                info!("yt-dlp {version} now runs from {p:?}; {legacy:?} is kept as the fallback; it is used from the next start");
+            }
             Err(e) => {
                 dep_mgr.discard_staged_ytdl();
                 warn!("yt-dlp folder build not installed: {e:#}");
+                failed();
             }
         },
-        Ok(Err(e)) => warn!("yt-dlp folder build not installed: {e:#}"),
+        Ok(Err(e)) => {
+            warn!("yt-dlp folder build not installed: {e:#}");
+            failed();
+        }
         Err(_) => {
             dep_mgr.discard_staged_ytdl();
             warn!("yt-dlp folder build not installed: download took over 2 minutes");
+            failed();
         }
+    }
+}
+
+/// In `bin\`: the RFC 3339 UTC time of the last failed folder-build attempt (P17.20).
+const FOLDER_BUILD_MARKER: &str = "yt-dlp.folder-build-failed";
+
+/// Whether a start-up folder-build attempt is due: no marker, an unreadable
+/// or unparsable one, or one 24 h old or more.
+fn folder_build_due(bin_dir: &std::path::Path, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Ok(text) = std::fs::read_to_string(bin_dir.join(FOLDER_BUILD_MARKER)) else {
+        return true;
+    };    match chrono::DateTime::parse_from_rfc3339(text.trim()) {
+        Ok(at) => now.signed_duration_since(at.with_timezone(&chrono::Utc)) >= chrono::Duration::hours(24),
+        Err(_) => true,
+    }
+}
+
+/// Clear the marker after an install, or date it after a failed attempt.
+fn note_folder_build(bin_dir: &std::path::Path, installed: bool, now: chrono::DateTime<chrono::Utc>) {
+    let marker = bin_dir.join(FOLDER_BUILD_MARKER);
+    if installed {
+        if let Err(e) = std::fs::remove_file(&marker) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("Could not remove {marker:?}: {e}");
+            }
+        }
+    } else if let Err(e) = std::fs::write(&marker, now.to_rfc3339()) {
+        warn!("Could not write {marker:?}: {e}");
     }
 }
 
@@ -4002,6 +4067,43 @@ mod tests {
         assert!(line.contains("deno:") && line.contains("missing"), "{line}");
     }
 
+    /// P17.20: a failed folder-build attempt skips the next starts for a day; a
+    /// success clears the mark.
+    #[test]
+    fn a_failed_folder_build_waits_a_day_and_a_success_clears_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        let t0 = chrono::Utc::now();
+        assert!(super::folder_build_due(bin, t0), "no marker: due");
+        super::note_folder_build(bin, false, t0);
+        assert!(!super::folder_build_due(bin, t0 + chrono::Duration::hours(23)), "a failure 23 h ago is not due yet");
+        assert!(super::folder_build_due(bin, t0 + chrono::Duration::hours(24)), "a failure 24 h ago is due");
+        std::fs::write(bin.join(super::FOLDER_BUILD_MARKER), "garbage").unwrap();
+        assert!(super::folder_build_due(bin, t0), "an unparsable marker is due");
+        super::note_folder_build(bin, false, t0);
+        super::note_folder_build(bin, true, t0);
+        assert!(!bin.join(super::FOLDER_BUILD_MARKER).exists(), "a success removes the marker");
+        super::note_folder_build(bin, true, t0);
+    }
+
+    /// P17.20: a one-file yt-dlp that does not run fails before any download, and
+    /// leaves the dated marker.
+    #[tokio::test]
+    async fn a_legacy_exe_that_does_not_run_leaves_the_mark_without_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        std::fs::write(bin.join("yt-dlp.exe"), b"not a program").unwrap();
+        let gate = omni_core::update_gate::UpdateGate::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::ensure_ytdl_folder_build(&omni_core::dependencies::DependencyManager::new(bin), "stable", true, &gate),
+        )
+        .await
+        .expect("the attempt ends within 10 s");
+        assert!(bin.join(super::FOLDER_BUILD_MARKER).is_file(), "the failed attempt is marked");
+        assert!(!super::folder_build_due(bin, chrono::Utc::now()), "the next start skips it");
+    }
+
     #[tokio::test]
     async fn console_mode_never_restricts_the_folders() {
         use omni_core::health::checks;
@@ -4351,10 +4453,24 @@ mod tests {
             ("queue reaper", 1),
             ("share watch", 1),
             ("disk watch", 1),
+            ("yt-dlp folder build", 1),
         ] {
             let found = guarded.iter().filter(|a| **a == format!("\"{task}\"")).count();
             assert_eq!(found, times, "`{task}` is not run under guarded(…) in run_daemon {times} time(s); guarded tasks: {guarded:?}");
         }
+        // P17.20: the yt-dlp folder build runs in the background, never inline before the
+        // panel opens, and after this run's yt-dlp path is resolved.
+        let folder_build = call_args(daemon, "guarded", 4)
+            .into_iter()
+            .find(|a| a.get(2).map(String::as_str) == Some("\"yt-dlp folder build\""))
+            .and_then(|a| a.get(3).cloned())
+            .expect("the yt-dlp folder build's guarded call");
+        assert!(folder_build.contains("ensure_ytdl_folder_build("), "{folder_build}");
+        assert_eq!(daemon.matches("ensure_ytdl_folder_build(").count(), 1, "run_daemon installs the folder build outside its guarded task");
+        assert!(
+            daemon.find("let ytdl_path =").expect("the yt-dlp path") < daemon.find("ensure_ytdl_folder_build(").unwrap(),
+            "the folder build is started before this run's yt-dlp path is resolved"
+        );
         // P17.12: the worker loop records the disk sampler's figures and asks no volume itself.
         assert!(daemon.contains("record_disks("), "the worker loop does not record the sampler's disk figures");
         assert!(!daemon.contains("check_disks("), "run_daemon reads the disks inline again");

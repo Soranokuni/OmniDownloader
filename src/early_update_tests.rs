@@ -305,7 +305,7 @@ fn an_update_marks_its_pending_verdict_around_the_swap_and_start_up_recovers_it(
     // A marker that could not be cleared is audited, not only logged (P11.7b2).
     assert!(update[clear..unlock].contains("\n            let _ = repo.log_audit(\n                \"ERROR\","), "the failed clear is audited");
     let start = main.find("\n    report_unverified(&repo, \"yt-dlp\", dep_mgr.recover_unverified_ytdl());").expect("start-up recovery");
-    assert!(start < main.find("ensure_ytdl_folder_build(&dep_mgr,").unwrap(), "before the tools are resolved");
+    assert!(start < main.find("ensure_ytdl_folder_build(").unwrap(), "before the tools are resolved");
 }
 
 /// P11.7c: the Deno update marks its pending verdict before the swap, clears it
