@@ -221,6 +221,22 @@ async fn a_photo_job_takes_another_link() -> Result<()> {
     Ok(())
 }
 
+/// P17.34c: no unpaged list of the whole queue; every caller names a view.
+#[tokio::test]
+async fn a_job_list_needs_a_view() -> Result<()> {
+    let app = App::new()?;
+    let (status, _) = app.send("GET", "/api/jobs", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "GET /api/jobs without a view");
+    let (status, _) = app.send("GET", "/api/jobs?my=true", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the old my=true list is gone");
+    let (status, _) = app.send("GET", "/api/jobs?journalist=NOBODY", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the old journalist= list is gone");
+    let (status, json) = app.send("GET", "/api/jobs?view=live", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json["jobs"].is_array());
+    Ok(())
+}
+
 #[tokio::test]
 async fn jobs_api_full_lifecycle() -> Result<()> {
     let app = App::new()?;
@@ -245,8 +261,8 @@ async fn jobs_api_full_lifecycle() -> Result<()> {
     let made = app.repo.get_job(job_id)?.unwrap();
     assert_eq!((made.human_touched, made.touch_reason), (false, None));
 
-    // 2. List
-    let (status, json) = app.send("GET", "/api/jobs", &app.mcr_token, None).await?;
+    // 2. List (the pending job is on the live view)
+    let (status, json) = app.send("GET", "/api/jobs?view=live", &app.mcr_token, None).await?;
     assert_eq!(status, StatusCode::OK);
     let jobs = json.get("jobs").unwrap().as_array().unwrap();
     assert!(jobs

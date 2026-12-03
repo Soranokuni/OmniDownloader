@@ -256,7 +256,7 @@ async fn a_default_session_is_limited_to_the_change_form_and_a_normal_admin_is_n
     let normal = normal_session(&a).await;
 
     // Refused: MCR, user and admin routes alike.
-    for uri in ["/api/jobs", "/api/jobs/mine", "/api/admin/selfcheck", "/api/user/prefs", "/api/admin/tools"] {
+    for uri in ["/api/jobs?view=live", "/api/jobs/mine", "/api/admin/selfcheck", "/api/user/prefs", "/api/admin/tools"] {
         let r = send(&a, "GET", uri, LOOPBACK, Some(&locked), None, None).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}");
         assert_eq!(r.code(), "PASSWORD_CHANGE_REQUIRED", "{uri}");
@@ -284,7 +284,7 @@ async fn a_default_session_is_limited_to_the_change_form_and_a_normal_admin_is_n
     );
 
     // Negative control: the other administrator is unaffected while the default account is live.
-    for uri in ["/api/jobs", "/api/admin/selfcheck", "/api/admin/tools", "/api/auth/me"] {
+    for uri in ["/api/jobs?view=live", "/api/admin/selfcheck", "/api/admin/tools", "/api/auth/me"] {
         let r = send(&a, "GET", uri, REMOTE, Some(&normal), None, None).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.body);
     }
@@ -339,7 +339,7 @@ async fn changing_the_password_lifts_the_limit_without_a_restart() -> Result<()>
 
     let r = login(&a, LOOPBACK, None, "admin", "a-brand-new-passphrase").await;
     let fresh = token_of(&r);
-    assert_eq!(send(&a, "GET", "/api/jobs", LOOPBACK, Some(&fresh), None, None).await.status, StatusCode::OK);
+    assert_eq!(send(&a, "GET", "/api/jobs?view=live", LOOPBACK, Some(&fresh), None, None).await.status, StatusCode::OK);
     Ok(())
 }
 
@@ -361,7 +361,7 @@ async fn another_admin_resetting_the_default_password_lifts_the_limit() -> Resul
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!a.state.default_admin_live.load(std::sync::atomic::Ordering::Relaxed));
     let fresh = token_of(&login(&a, LOOPBACK, None, "admin", "a-brand-new-passphrase").await);
-    assert_eq!(send(&a, "GET", "/api/jobs", LOOPBACK, Some(&fresh), None, None).await.status, StatusCode::OK);
+    assert_eq!(send(&a, "GET", "/api/jobs?view=live", LOOPBACK, Some(&fresh), None, None).await.status, StatusCode::OK);
     Ok(())
 }
 
@@ -484,11 +484,11 @@ async fn an_unreadable_forwarded_header_from_a_trusted_proxy_is_not_the_proxy_it
 
     // Control: the proxy on this machine with no forwarded header is the machine
     // itself, which the default allowlist lets into the MCR API.
-    let r = raw(&a, "GET", "/api/jobs", LOOPBACK, None, None).await;
+    let r = raw(&a, "GET", "/api/jobs?view=live", LOOPBACK, None, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 
     // A non-ASCII line: the client is unknown, so it is on no allowlist.
-    let r = raw(&a, "GET", "/api/jobs", LOOPBACK, Some(b"\xff"), None).await;
+    let r = raw(&a, "GET", "/api/jobs?view=live", LOOPBACK, Some(b"\xff"), None).await;
     assert!(
         r.status == StatusCode::UNAUTHORIZED || r.status == StatusCode::FORBIDDEN,
         "got {} {}",
@@ -496,7 +496,7 @@ async fn an_unreadable_forwarded_header_from_a_trusted_proxy_is_not_the_proxy_it
         r.body
     );
     // ... and so is garbage reached in the walk.
-    let r = raw(&a, "GET", "/api/jobs", LOOPBACK, Some(b"not-an-address"), None).await;
+    let r = raw(&a, "GET", "/api/jobs?view=live", LOOPBACK, Some(b"not-an-address"), None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 
     // The loopback-only default login is refused, and no session is made.

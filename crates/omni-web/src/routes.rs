@@ -463,10 +463,9 @@ pub use omni_core::auth::validate_password;
 
 #[derive(Deserialize)]
 pub struct JobsQuery {
-    my: Option<bool>,
     journalist: Option<String>,
     /// `live`, `review`, `approval`, `completed` or `late`: one page of an MCR
-    /// desk list (plan P7.1). Without it, the old unpaged list.
+    /// desk list (plan P7.1). Required: without it, 400 (P17.34c).
     view: Option<omni_core::models::JobsView>,
     page: Option<i64>,
     per_page: Option<i64>,
@@ -707,7 +706,7 @@ pub async fn api_preview_frame(RequireMcr(_p): RequireMcr, AxumPath(id): AxumPat
 }
 
 pub async fn api_get_jobs(
-    RequireMcr(principal): RequireMcr,
+    RequireMcr(_): RequireMcr,
     Query(query): Query<JobsQuery>,
     State(state): State<AppState>,
 ) -> JsonResult {
@@ -776,19 +775,8 @@ pub async fn api_get_jobs(
         }
         return Ok(Json(body));
     }
-    let jobs = if query.my == Some(true) {
-        let Some(user) = principal.user() else {
-            return Err(ApiError::unauthorized());
-        };
-        state.repo.get_user_jobs(user.id)
-    } else if let Some(ref j) = query.journalist {
-        state.repo.get_jobs_by_journalist(j)
-    } else {
-        state.repo.get_all_jobs()
-    }
-    .map_err(internal_error("Could not read the job queue."))?;
-
-    Ok(Json(serde_json::json!({ "jobs": jobs })))
+    // No unpaged list of the whole queue (P17.34c): every page asks for a view.
+    Err(ApiError::bad_request("A view is required: live, review, approval, completed or late."))
 }
 
 pub async fn api_get_job(

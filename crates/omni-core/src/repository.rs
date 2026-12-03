@@ -3745,17 +3745,6 @@ impl Repository {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
-    pub fn get_jobs_by_journalist(&self, journalist: &str) -> Result<Vec<Job>> {
-        let conn = self.pool.get()?;
-        let mut stmt = conn.prepare("SELECT * FROM queue WHERE journalist = ? ORDER BY created_at DESC")?;
-        let rows = stmt.query_map(params![journalist.to_uppercase()], Self::map_job_row)?;
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r?);
-        }
-        Ok(list)
-    }
-
     pub fn get_user_jobs(&self, user_id: i64) -> Result<Vec<Job>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(USER_JOBS_SQL)?;
