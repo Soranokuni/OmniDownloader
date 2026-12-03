@@ -670,7 +670,7 @@ mod tests {
         feed.line(Step::Start, "  Starting the service…");
         let s = feed.snapshot();
         let page = ProgressPage { work: Work::Install, version: "1.0.0".into() };
-        assert!(progress_content(&page, Lang::En, &s).ends_with("Now: Starting the service"));
+        assert!(progress_content(&page, Lang::En, &s).ends_with("Current step: Setup starts the service."));
         assert_eq!(progress_details(&s), "  Copied omni-ingest.exe\n  Starting the service…");
     }
 }

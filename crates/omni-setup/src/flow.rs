@@ -137,7 +137,7 @@ impl Accounts {
 }
 
 fn cancelled() -> Finished {
-    Finished { code: ExitCode::Cancelled.code(), error: Some("Nothing was changed.".into()) }
+    Finished { code: ExitCode::Cancelled.code(), error: Some("Setup did not change anything.".into()) }
 }
 
 /// Show the Finished page for `outcome` and end with its exit code.
