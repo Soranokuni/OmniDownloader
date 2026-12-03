@@ -26,6 +26,8 @@ mod alerts;
 mod benchmark;
 mod canary;
 mod cookies_cli;
+#[cfg(debug_assertions)]
+mod dev_seed_load;
 mod early_update;
 mod egress;
 mod panics;
@@ -246,6 +248,21 @@ enum Commands {
     /// dev config (refused on the install's own config and database).
     #[cfg(debug_assertions)]
     DevSeedRepair,
+    /// Debug builds only: fill a throwaway database with production-sized mail
+    /// and jobs, then time the desk's queries. Refused on the install's own
+    /// config and database.
+    #[cfg(debug_assertions)]
+    DevSeedLoad {
+        /// Mail rate: 45 mails a day times this
+        #[arg(long, default_value_t = 1)]
+        scale: u32,
+        /// Days of mail and jobs
+        #[arg(long, default_value_t = 90)]
+        days: u32,
+        /// Only print the report of the database as it is
+        #[arg(long)]
+        report_only: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1072,6 +1089,17 @@ async fn cli_main() -> Result<()> {
             dev_hold_guard(&paths, config_given, &db_path)?;
             dev_seed_repair(&Repository::new(&db_path)?)?;
             println!("Seeded invented sites, recipes and repair attempts.");
+        }
+        #[cfg(debug_assertions)]
+        Some(Commands::DevSeedLoad { scale, days, report_only }) => {
+            let config_given = std::env::args().any(|a| a == "-c" || a == "--config" || a.starts_with("--config="));
+            let config = AppConfig::load_from_file(&paths.config)
+                .with_context(|| format!("Failed loading configuration from {:?}", paths.config))?;
+            let db_path = paths.resolve(&config.database_path);
+            dev_hold_guard(&paths, config_given, &db_path)?;
+            let repo = Repository::new(&db_path)?;
+            let per_day = dev_seed_load::MAILS_PER_DAY * scale.max(1);
+            dev_seed_load::run(config, &repo, &db_path, per_day, days, report_only).await?;
         }
         Some(Commands::Report { what }) => report_cli::run(&paths, what)?,
         Some(Commands::MailHistory { last }) => {

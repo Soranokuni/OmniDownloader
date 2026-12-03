@@ -143,6 +143,49 @@ pub const INBOX_JOB_SQL: &str =
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
 
+/// Debug builds only (`dev-seed-load`, P17.30): how one seeded job is aged and settled.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct SeedRow {
+    pub id: i64,
+    pub status: JobStatus,
+    pub stage: JobStage,
+    pub progress: f64,
+    pub error_code: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub cleared_at: Option<DateTime<Utc>>,
+    /// `delivered_at` is `completed_at` when this is set.
+    pub file_path: Option<String>,
+    pub stage_timings_json: Option<String>,
+    pub compliance_json: Option<String>,
+    pub candidates_json: Option<String>,
+    pub submitted_by_user_id: Option<i64>,
+    pub not_before: Option<DateTime<Utc>>,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Debug builds only (`dev-seed-load`, P17.30): one `held_outputs` row.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct SeedHeld {
+    pub job_id: i64,
+    pub path: String,
+    pub bytes: i64,
+    pub sha256: String,
+    pub duration: Option<f64>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// `None`: waiting for MCR.
+    pub decision: Option<String>,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
+    pub delivered_path: Option<String>,
+}
+
 /// What one `purge_old_records` run removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetentionCounts {
@@ -7251,6 +7294,107 @@ impl Repository {
             params![decision, image_distance, attempt_id],
         )?;
         Ok(())
+    }
+
+    /// Debug builds only, for `dev-seed-load` (P17.30): age and settle jobs that
+    /// `enqueue` already made ("Jobs are created only via `Repository::enqueue`";
+    /// this creates none). One transaction per 500 rows.
+    #[cfg(debug_assertions)]
+    pub fn dev_settle_seeded(&self, rows: &[SeedRow]) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        for chunk in rows.chunks(500) {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE queue SET status = ?, stage = ?, progress = ?, error_code = ?,
+                        created_at = ?, updated_at = ?, completed_at = ?, delivered_at = ?, cleared_at = ?,
+                        file_path = ?, stage_timings_json = ?, compliance_json = ?, candidates_json = ?,
+                        submitted_by_user_id = ?, not_before = ?, lease_owner = ?, lease_expires_at = ?
+                     WHERE id = ?",
+                )?;
+                for r in chunk {
+                    let delivered_at = r.file_path.as_ref().and(r.completed_at);
+                    stmt.execute(params![
+                        r.status.as_str(),
+                        r.stage.as_str(),
+                        r.progress,
+                        r.error_code,
+                        timestamps::format(r.created_at),
+                        timestamps::format(r.updated_at),
+                        r.completed_at.map(timestamps::format),
+                        delivered_at.map(timestamps::format),
+                        r.cleared_at.map(timestamps::format),
+                        r.file_path,
+                        r.stage_timings_json,
+                        r.compliance_json,
+                        r.candidates_json,
+                        r.submitted_by_user_id,
+                        r.not_before.map(timestamps::format),
+                        r.lease_owner,
+                        r.lease_expires_at.map(timestamps::format),
+                        r.id,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Debug builds only, for `dev-seed-load` (P17.30): held-video records of
+    /// seeded jobs, with the columns migration 18 defines.
+    #[cfg(debug_assertions)]
+    pub fn dev_seed_held(&self, rows: &[SeedHeld]) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO held_outputs
+                   (job_id, path, bytes, sha256, duration, created_at, expires_at, decision, decided_by, decided_at, reason, delivered_path)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for h in rows {
+                stmt.execute(params![
+                    h.job_id,
+                    h.path,
+                    h.bytes,
+                    h.sha256,
+                    h.duration,
+                    timestamps::format(h.created_at),
+                    timestamps::format(h.expires_at),
+                    h.decision,
+                    h.decided_by,
+                    h.decided_at.map(timestamps::format),
+                    h.reason,
+                    h.delivered_path,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Debug builds only, for `dev-seed-load`'s report (P17.30): SQLite's plan
+    /// of `sql`, one line per step. `sql` is a constant of this crate, never input.
+    #[cfg(debug_assertions)]
+    pub fn dev_explain(&self, sql: &str, params: &[String]) -> Result<Vec<String>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Debug builds only, for `dev-seed-load`'s report (P17.30): how many ids
+    /// `sql` returns and how long that took. `sql` is a constant, never input.
+    #[cfg(debug_assertions)]
+    pub fn dev_time_ids(&self, sql: &str) -> Result<(usize, std::time::Duration)> {
+        let conn = self.pool.get()?;
+        let start = std::time::Instant::now();
+        let mut stmt = conn.prepare(sql)?;
+        let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((ids.len(), start.elapsed()))
     }
 
     /// Every site the daemon keeps health for, the broken first, with its
