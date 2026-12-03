@@ -170,7 +170,7 @@ async fn a_hostile_job_url_is_returned_as_data_and_never_as_markup() -> Result<(
         .layer(MockConnectInfo("127.0.0.1:1".parse::<SocketAddr>()?))
         .oneshot(
             Request::builder()
-                .uri("/api/jobs")
+                .uri("/api/jobs?view=review")
                 .header("cookie", format!("omni_session={token}"))
                 .body(Body::empty())?,
         )
@@ -382,7 +382,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("inbox.js", 38),
         ("approval.js", 25),
         ("notify.js", 25),
-        ("mcr.js", 67),
+        ("mcr.js", 68),
         ("status.js", 13),
         ("status.css", 12),
         ("worklist.js", 13),
@@ -2211,4 +2211,35 @@ fn a_hidden_desk_fetches_no_list_and_refreshes_when_shown() {
         .find(|l| l.contains("addEventListener('visibilitychange'"))
         .expect("no visibilitychange listener on the desk");
     assert!(listener.contains("refresh()"), "the visibilitychange listener does not refresh: {listener}");
+}
+
+/// P17.35b: the offers card, the health panel and the banner are redrawn only when what
+/// they show changed, so focus on a button and a text selection survive the 5 s poll.
+#[test]
+fn the_desk_skips_unchanged_redraws() {
+    let assets = all_assets();
+    let mcr = assets.get("static/mcr.js").expect("mcr.js shipped");
+    let code = |src: &str| src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    let compares = |src: &str| -> Vec<usize> {
+        src.match_indices("dataset.sig ===").chain(src.match_indices("dataset.sig !==")).map(|(i, _)| i).collect()
+    };
+    let renders = |src: &str| -> Vec<usize> { src.match_indices("render(").map(|(i, _)| i).collect() };
+
+    // renderOffers: the compare comes before any render.
+    let offers = code(function_body(mcr, "renderOffers"));
+    let first_render = *renders(&offers).first().expect("renderOffers renders");
+    assert!(compares(&offers).iter().any(|&c| c < first_render), "renderOffers redraws without comparing its signature:\n{offers}");
+
+    // paintHealth: the service-down branch and the full panel each compare before rendering.
+    let health = code(function_body(mcr, "paintHealth"));
+    let r = renders(&health);
+    assert!(r.len() >= 2, "paintHealth has its two renders:\n{health}");
+    let c = compares(&health);
+    assert!(c.iter().any(|&i| i < r[0]), "paintHealth's down branch redraws every poll:\n{health}");
+    assert!(c.iter().any(|&i| i > r[0] && i < r[r.len() - 1]), "paintHealth redraws the panel every poll:\n{health}");
+
+    // The banner in loadStatusOnce.
+    let status = code(function_body(mcr, "loadStatusOnce"));
+    let at = status.find("render(banner,").expect("loadStatusOnce renders the banner");
+    assert!(compares(&status).iter().any(|&i| i < at), "the health banner redraws every poll:\n{status}");
 }

@@ -217,12 +217,19 @@ async function loadStatusOnce() {
   const banner = document.getElementById('health-banner');
   if (problems.length === 0) {
     banner.hidden = true;
+    banner.dataset.sig = '';
   } else {
     banner.hidden = false;
-    // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
-    render(banner, el('div', { class: 'card attention' },
-      el('strong', {}, t(problems.some(([name, c]) => name !== 'mail' && c.state === 'down') ? 'health.banner.stopped' : 'health.banner.attention')),
-      ...problems.map(([name, c]) => el('div', { class: 'banner-line' }, healthTextNodes(name, c, data)))));
+    const headline = problems.some(([name, c]) => name !== 'mail' && c.state === 'down') ? 'health.banner.stopped' : 'health.banner.attention';
+    // Redrawn only on a change (P17.35b): a selection in it survives the 5 s poll.
+    const sig = JSON.stringify([headline, problems, data.sites || null]);
+    if (banner.dataset.sig !== sig) {
+      banner.dataset.sig = sig;
+      // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
+      render(banner, el('div', { class: 'card attention' },
+        el('strong', {}, t(headline)),
+        ...problems.map(([name, c]) => el('div', { class: 'banner-line' }, healthTextNodes(name, c, data)))));
+    }
   }
   renderSelfheal(data.selfheal);
   watchStatus(data);
@@ -276,11 +283,18 @@ function paintHealth(data) {
   document.getElementById('health-text').textContent = s.text;
   healthPill.dataset.tone = s.tone;
   if (!data) {
+    if (healthPanel.dataset.sig === 'down') return;
+    healthPanel.dataset.sig = 'down';
     render(healthPanel, el('p', { class: 'hp-line' }, t('health.panel.down')));
     return;
   }
   const checks = data.checks || {};
   const q = data.queue;
+  // Redrawn only on a change (P17.35b): focus and a selection in the panel survive the 5 s poll.
+  const sig = JSON.stringify([s.text, s.count, checks, data.sites || null, data.disk?.watchfolder?.free_gb ?? null,
+    data.disk?.temp?.free_gb ?? null, q ? [q.pending, q.running, q.approval] : null]);
+  if (healthPanel.dataset.sig === sig) return;
+  healthPanel.dataset.sig = sig;
   const lines = Object.entries(checks).map(([name, c]) => {
     const bad = c.state !== 'ok';
     let tech = null;
@@ -464,11 +478,19 @@ function offersOf(job) {
 
 function renderOffers(targetId, jobs) {
   const withOffers = jobs.filter((j) => offersOf(j).length > 0);
+  const target = document.getElementById(targetId);
+  if (!target) return;
+  // Redrawn only on a change (P17.35b): focus on an offer's button survives the poll.
+  const sig = withOffers.length === 0
+    ? ''
+    : JSON.stringify(withOffers.map((j) => [j.id, fileName(j), offersOf(j), j.offer_slugs || null]));
+  if (target.dataset.sig === sig) return;
+  target.dataset.sig = sig;
   if (withOffers.length === 0) {
-    render(targetId);
+    render(target);
     return;
   }
-  render(targetId, el('div', { class: 'card stack' },
+  render(target, el('div', { class: 'card stack' },
     el('h3', { class: 'job-name' }, t('offers.title')),
     el('p', { class: 'note flat' }, t('offers.note')),
     ...withOffers.flatMap((job) => offersOf(job).map((offer) => {
