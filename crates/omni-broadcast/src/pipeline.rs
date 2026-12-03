@@ -224,12 +224,12 @@ impl ProgressGate {
 
 /// A progress callback for one stage of one job: owns its own gate, so the
 /// first line of the next stage is written at once. Errors are ignored, as
-/// progress is display only.
-fn progress_writer(repo: Repository, job_id: i64) -> impl FnMut(f64, &str, &str) + Send + 'static {
+/// progress is display only; a run that lost the lease (`owner`) writes nothing.
+fn progress_writer(repo: Repository, job_id: i64, owner: String) -> impl FnMut(f64, &str, &str) + Send + 'static {
     let mut gate = ProgressGate::new();
     move |percent, speed, eta| {
         if gate.allow(Instant::now(), percent) {
-            let _ = repo.update_job_progress(job_id, percent, speed, eta);
+            let _ = repo.update_job_progress(job_id, &owner, percent, speed, eta);
         }
     }
 }
@@ -276,8 +276,10 @@ mod progress_gate_tests {
             .enqueue(&NewJob::new("https://news.example/story-1", "1_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
             .unwrap()
             .job_id();
+        // Progress lands only for the run that holds the lease.
+        assert_eq!(repo.lease_job("w-test", 60).unwrap().map(|j| j.id), Some(id));
 
-        let mut write = progress_writer(repo.clone(), id);
+        let mut write = progress_writer(repo.clone(), id, "w-test".to_string());
         let started = Instant::now();
         write(10.0, "1MiB/s", "00:10");
         assert_eq!(row_progress(&repo, id), 10.0);
@@ -295,7 +297,7 @@ mod progress_gate_tests {
         assert_eq!(row_progress(&repo, id), 100.0);
 
         // The next stage has its own gate: its first value is written at once.
-        let mut next = progress_writer(repo.clone(), id);
+        let mut next = progress_writer(repo.clone(), id, "w-test".to_string());
         next(5.0, "2.0x", "01:00");
         assert_eq!(row_progress(&repo, id), 5.0);
     }
@@ -1241,7 +1243,7 @@ impl BroadcastEngine {
 
         // 1. Download stage
         let raw_download_res =
-            self.download_source(job_id, &url, &job_temp, SourceContext { referer, user_agent, cookies }, &cancel, FormatRoute::Usual).await;
+            self.download_source(job_id, owner, &url, &job_temp, SourceContext { referer, user_agent, cookies }, &cancel, FormatRoute::Usual).await;
 
         let downloaded_file = match raw_download_res {
             Ok(path) => path,
@@ -1277,6 +1279,7 @@ impl BroadcastEngine {
     async fn download_source(
         &self,
         job_id: i64,
+        owner: &str,
         url: &str,
         job_temp: &Path,
         context: SourceContext<'_>,
@@ -1307,7 +1310,7 @@ impl BroadcastEngine {
                     ..Default::default()
                 },
                 {
-                    let mut write = progress_writer(self.repo.clone(), job_id);
+                    let mut write = progress_writer(self.repo.clone(), job_id, owner.to_string());
                     move |prog| write(prog.percent, &prog.speed, &prog.eta)
                 },
             )
@@ -1426,10 +1429,10 @@ impl BroadcastEngine {
             (source, false)
         } else {
             self.enter_stage(job_id, owner, JobStage::Download, job_temp).await?;
-            let path = self.download_source(job_id, &job.url, job_temp, context, cancel, FormatRoute::Second).await?;
+            let path = self.download_source(job_id, owner, &job.url, job_temp, context, cancel, FormatRoute::Second).await?;
             (path, true)
         };
-        let _ = self.repo.update_job_progress(job_id, 0.0, "Remuxing", "--:--");
+        let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Remuxing", "--:--");
         let remuxed = crate::second_route::remux(&self.ffmpeg_path, &self.ffprobe_path, &source, job_temp, cancel.clone()).await?;
         if downloaded {
             let _ = tokio::fs::remove_file(&source).await;
@@ -1471,7 +1474,7 @@ impl BroadcastEngine {
         let encoder = match self.encoder_slots.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                let _ = self.repo.update_job_progress(job_id, 0.0, "Waiting for encoder", "--:--");
+                let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for encoder", "--:--");
                 let _ = self.repo.record_event(
                     job_id,
                     "INFO",
@@ -1494,7 +1497,7 @@ impl BroadcastEngine {
             drop(encoder);
             return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await);
         }
-        let _ = self.repo.update_job_progress(job_id, 0.0, "Transcoding", "--:--");
+        let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 
         let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path);
         if let Some(t) = &cancel {
@@ -1526,7 +1529,7 @@ impl BroadcastEngine {
                 ),
             }
         }
-        let mut write_progress = progress_writer(self.repo.clone(), job_id);
+        let mut write_progress = progress_writer(self.repo.clone(), job_id, owner.to_string());
         let transcode_res = transcoder
             .transcode(job_id, &downloaded_file, &job_temp, move |prog| {
                 write_progress(prog.percent, &prog.speed, &prog.eta)
@@ -1555,7 +1558,7 @@ impl BroadcastEngine {
         // stage is REWRAP, which is when a rename starts being refused, so
         // one either lands here or is turned down; never half-applied.
         let slug = self.repo.get_job(job_id).ok().flatten().map(|j| j.slug).unwrap_or(slug);
-        let _ = self.repo.update_job_progress(job_id, 99.0, "Rewrapping", "--:--");
+        let _ = self.repo.update_job_progress(job_id, owner, 99.0, "Rewrapping", "--:--");
 
         let rewrapper = Rewrapper::new(&self.bmxtranswrap_path);
         let final_temp_mxf = match rewrapper
@@ -1602,7 +1605,7 @@ impl BroadcastEngine {
         };
 
         if let Ok(json) = serde_json::to_string(&report) {
-            let _ = self.repo.set_compliance_report(job_id, &json);
+            let _ = self.repo.set_compliance_report(job_id, owner, &json);
         }
 
         if !report.pass {
@@ -1692,7 +1695,7 @@ impl BroadcastEngine {
 
         // 6. Record the file.
         let dest_str = delivered.path.to_string_lossy().to_string();
-        let _ = self.repo.update_job_progress(job_id, 100.0, "Completed", "00:00");
+        let _ = self.repo.update_job_progress(job_id, owner, 100.0, "Completed", "00:00");
         match self.repo.set_delivered_file(job_id, owner, &dest_str, duration) {
             Ok(true) => {}
             Ok(false) => warn!("Job #{job_id}: lease lost after delivery; the file {dest_str} is in the watchfolder"),
@@ -2319,7 +2322,7 @@ impl BroadcastEngine {
             }
         };
         if let Ok(json) = serde_json::to_string(&report) {
-            let _ = self.repo.set_compliance_report(job_id, &json);
+            let _ = self.repo.set_compliance_report(job_id, owner, &json);
         }
         if !report.pass {
             let summary = report.summary();
@@ -2398,7 +2401,7 @@ impl BroadcastEngine {
         }
 
         let dest_str = delivered.path.to_string_lossy().to_string();
-        let _ = self.repo.update_job_progress(job_id, 100.0, "Completed", "00:00");
+        let _ = self.repo.update_job_progress(job_id, owner, 100.0, "Completed", "00:00");
         match self.repo.record_held_delivery(job_id, owner, &dest_str, duration) {
             Ok(true) => {}
             Ok(false) => {

@@ -100,12 +100,28 @@ fn clean_aliases(aliases: &[String]) -> Vec<String> {
     aliases.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect()
 }
 
-/// The finished jobs retention may delete: terminal, past the cutoff (?1), not held (?2 = batch).
+/// The finished jobs retention may delete: terminal, past the cutoff (?1), with
+/// no held video waiting or approved (?2 = batch).
 pub const PURGE_JOB_IDS_SQL: &str = "SELECT id FROM queue
      WHERE status IN ('COMPLETED','COMPLETED_MANUAL','FAILED','REQUIRES_REVIEW','MANUAL_DOWNLOAD','CANCELLED')
        AND COALESCE(completed_at, updated_at) < ?1
-       AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id)
+       AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id
+                       AND (h.decision IS NULL OR h.decision = 'approved'))
      LIMIT ?2";
+/// The admin purge's pick: [`PURGE_JOB_IDS_SQL`] for completed jobs only.
+pub const PURGE_COMPLETED_IDS_SQL: &str = "SELECT id FROM queue
+     WHERE status IN ('COMPLETED','COMPLETED_MANUAL')
+       AND COALESCE(completed_at, updated_at) < ?1
+       AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id
+                       AND (h.decision IS NULL OR h.decision = 'approved'))
+     LIMIT ?2";
+/// One batch (?1) of decided held-video records whose job is gone. A waiting or
+/// approved record whose job is gone stays the held sweep's (`Forget`).
+pub const PURGE_ORPHAN_HELD_SQL: &str = "DELETE FROM held_outputs WHERE job_id IN
+     (SELECT h.job_id FROM held_outputs h
+      WHERE h.decision IS NOT NULL AND h.decision <> 'approved'
+        AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.id = h.job_id)
+      LIMIT ?1)";
 /// One batch of old audit entries (?1 = cutoff, ?2 = batch). Never the newest entry:
 /// an empty audit table would let `ensure_default_admin` create Admin / Admin again.
 pub const PURGE_AUDIT_SQL: &str = "DELETE FROM audit_logs WHERE id IN
@@ -133,9 +149,11 @@ pub struct RetentionCounts {
     /// One line per part that failed; the other parts still ran.
     pub errors: Vec<String>,
     pub jobs: usize,
-    /// Timeline rows that went with those jobs (and any orphan found).
+    /// Timeline rows that went with those jobs.
     pub job_events: usize,
     pub evidence: usize,
+    /// Held-video records of purged jobs, and decided ones whose job was already gone.
+    pub held: usize,
     pub audit: usize,
     pub mail: usize,
     pub sessions: usize,
@@ -145,7 +163,7 @@ pub struct RetentionCounts {
 
 impl RetentionCounts {
     pub fn total(&self) -> usize {
-        self.jobs + self.job_events + self.evidence + self.audit + self.mail + self.sessions + self.outcomes
+        self.jobs + self.job_events + self.evidence + self.held + self.audit + self.mail + self.sessions + self.outcomes
     }
 }
 
@@ -1974,13 +1992,17 @@ impl Repository {
     /// Kept whether the job passed or failed: on a failure it is what the MCR
     /// drawer shows the operator, and on a success it is the record of what was
     /// verified about a file that is now on air.
-    pub fn set_compliance_report(&self, job_id: i64, report_json: &str) -> Result<()> {
+    ///
+    /// Only for the run that holds the lease: an older run's report must not
+    /// replace the one for the file actually delivered. False when nothing was written.
+    pub fn set_compliance_report(&self, job_id: i64, owner: &str, report_json: &str) -> Result<bool> {
         let conn = self.pool.get()?;
-        conn.execute(
-            "UPDATE queue SET compliance_json = ?, updated_at = ? WHERE id = ?",
-            params![report_json, timestamps::now_string(), job_id],
+        let n = conn.execute(
+            "UPDATE queue SET compliance_json = ?, updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![report_json, timestamps::now_string(), job_id, owner],
         )?;
-        Ok(())
+        Ok(n == 1)
     }
 
     /// Jobs currently leased by this host, for the status endpoint and the
@@ -3541,12 +3563,18 @@ impl Repository {
         }))
     }
 
-    pub fn update_job_progress(&self, id: i64, progress: f64, speed: &str, eta: &str) -> Result<()> {
+    /// Progress of the run that holds the lease; a run that lost it writes
+    /// nothing and sends no event. False when nothing was written.
+    pub fn update_job_progress(&self, id: i64, owner: &str, progress: f64, speed: &str, eta: &str) -> Result<bool> {
         let conn = self.pool.get()?;
-        conn.execute(
-            "UPDATE queue SET progress = ?, speed = ?, eta = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-            params![progress, speed, eta, id],
+        let n = conn.execute(
+            "UPDATE queue SET progress = ?, speed = ?, eta = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![progress, speed, eta, id, owner],
         )?;
+        if n != 1 {
+            return Ok(false);
+        }
         if let Some(bus) = &self.events {
             // The status and stage are looked up only when the throttle lets an event through.
             bus.job_progress(id, progress, speed, eta, || {
@@ -3558,7 +3586,7 @@ impl Repository {
                 row.ok().flatten()
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn get_job(&self, id: i64) -> Result<Option<Job>> {
@@ -4334,15 +4362,19 @@ impl Repository {
         Ok(())
     }
 
-    pub fn purge_completed_jobs(&self, older_than_days: i64) -> Result<usize> {
-        let conn = self.pool.get()?;
-        let threshold = Utc::now() - Duration::days(older_than_days);
-        let count = conn.execute(
-            "DELETE FROM queue WHERE status IN ('COMPLETED','COMPLETED_MANUAL') AND updated_at < ?",
-            params![threshold.to_rfc3339()],
-        )?;
-        self.log_audit("INFO", "ADMIN", &format!("Purged {} completed jobs older than {} days", count, older_than_days))?;
-        Ok(count)
+    /// The admin page's purge: retention's batched path with the admin's
+    /// cutoff; the route writes the one audit row. Each batch commits on its
+    /// own, so a later batch's error comes with the jobs already purged.
+    pub fn purge_completed_jobs(&self, older_than_days: i64) -> (usize, Option<anyhow::Error>) {
+        let (counts, error) = self.purge_completed_jobs_with(older_than_days, RETENTION_BATCH);
+        (counts.jobs, error)
+    }
+
+    /// [`Self::purge_completed_jobs`] with the batch size a test can make small.
+    fn purge_completed_jobs_with(&self, older_than_days: i64, batch: i64) -> (RetentionCounts, Option<anyhow::Error>) {
+        let mut counts = RetentionCounts::default();
+        let cutoff = timestamps::format(Utc::now() - Duration::days(older_than_days));
+        let error = self.purge_jobs_in_batches(PURGE_COMPLETED_IDS_SQL, &cutoff, batch, &mut counts).err();        (counts, error)
     }
 
     /// Discard every failed and review job; each gets its `discarded` outcome
@@ -7076,9 +7108,11 @@ impl Repository {
     ///
     /// Jobs are removed in batches of `RETENTION_BATCH`, one immediate
     /// transaction each. Their events and repair attempts go by CASCADE; the
-    /// evidence row (no FK) goes in the same transaction, and the evidence sweep
-    /// removes the file once its job is gone. A job that ever had a `held_outputs`
-    /// row is never touched. The parts are independent: one failing is recorded
+    /// evidence row (no FK) and the held-video record go in the same transaction,
+    /// and the evidence sweep removes the file once its job is gone. A job whose
+    /// held video still waits or is approved is never touched; a decided
+    /// held record whose job is already gone is removed by the `held` part. The
+    /// parts are independent: one failing is recorded
     /// in `errors` and the others still run. When anything was removed one audit
     /// row says so, written last. The audit purge never deletes the newest entry,
     /// so the table is never left empty (`ensure_default_admin` reads it) even if
@@ -7093,14 +7127,7 @@ impl Repository {
             }
         };
         note("jobs", self.purge_old_jobs(&job_cutoff, &mut counts));
-        note(
-            "timeline",
-            self.pool.get().map_err(anyhow::Error::from).and_then(|conn| {
-                // Belt for the cascade: a timeline row whose job is gone.
-                counts.job_events += conn.execute("DELETE FROM job_events WHERE job_id NOT IN (SELECT id FROM queue)", [])?;
-                Ok(())
-            }),
-        );
+        note("held", self.delete_batches_of(PURGE_ORPHAN_HELD_SQL, &mut counts.held));
         note(
             "audit",
             self.delete_in_batches(PURGE_AUDIT_SQL, &timestamps::format(now - Duration::days(AUDIT_KEEP_DAYS)), &mut counts.audit),
@@ -7126,8 +7153,8 @@ impl Repository {
                 "INFO",
                 "retention",
                 &format!(
-                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s){}",
-                    counts.jobs, counts.job_events, counts.evidence, counts.audit, counts.mail, counts.sessions, counts.outcomes,
+                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s){}",
+                    counts.jobs, counts.job_events, counts.evidence, counts.held, counts.audit, counts.mail, counts.sessions, counts.outcomes,
                     if counts.errors.is_empty() { String::new() } else { format!("; {} part(s) failed", counts.errors.len()) }
                 ),
             ) {
@@ -7139,14 +7166,21 @@ impl Repository {
 
     /// The jobs part of `purge_old_records`; adds to `counts` batch by batch.
     fn purge_old_jobs(&self, cutoff: &str, counts: &mut RetentionCounts) -> Result<()> {
+        self.purge_jobs_in_batches(PURGE_JOB_IDS_SQL, cutoff, RETENTION_BATCH, counts)
+    }
+
+    /// Delete the jobs `select_sql` (?1 = cutoff, ?2 = batch) picks, with their
+    /// evidence and held rows, one immediate transaction per batch, until a
+    /// batch comes up short; adds to `counts` after each batch.
+    fn purge_jobs_in_batches(&self, select_sql: &str, cutoff: &str, batch: i64, counts: &mut RetentionCounts) -> Result<()> {
         loop {
             let mut conn = self.pool.get()?;
             // Immediate: a heartbeat committing between the select and the delete
             // would otherwise fail a deferred transaction with SQLITE_BUSY_SNAPSHOT.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let ids: Vec<i64> = {
-                let mut stmt = tx.prepare(PURGE_JOB_IDS_SQL)?;
-                let rows = stmt.query_map(params![cutoff, RETENTION_BATCH], |r| r.get(0))?;
+                let mut stmt = tx.prepare(select_sql)?;
+                let rows = stmt.query_map(params![cutoff, batch], |r| r.get(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             if ids.is_empty() {
@@ -7162,6 +7196,10 @@ impl Repository {
                 "DELETE FROM job_evidence WHERE job_id IN (SELECT value FROM json_each(?))",
                 params![json],
             )?;
+            let held = tx.execute(
+                "DELETE FROM held_outputs WHERE job_id IN (SELECT value FROM json_each(?))",
+                params![json],
+            )?;
             let jobs = tx.execute(
                 "DELETE FROM queue WHERE id IN (SELECT value FROM json_each(?))",
                 params![json],
@@ -7169,8 +7207,9 @@ impl Repository {
             tx.commit()?;
             counts.job_events += events;
             counts.evidence += evidence;
+            counts.held += held;
             counts.jobs += jobs;
-            if (ids.len() as i64) < RETENTION_BATCH {
+            if (ids.len() as i64) < batch {
                 return Ok(());
             }
         }
@@ -7182,6 +7221,19 @@ impl Repository {
         let conn = self.pool.get()?;
         loop {
             let n = conn.execute(sql, params![cutoff, RETENTION_BATCH])?;
+            *total += n;
+            if (n as i64) < RETENTION_BATCH {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Run a `?1 = batch` delete until a batch comes up short, adding to
+    /// `total` after each batch so a later failure keeps the count.
+    fn delete_batches_of(&self, sql: &str, total: &mut usize) -> Result<()> {
+        let conn = self.pool.get()?;
+        loop {
+            let n = conn.execute(sql, params![RETENTION_BATCH])?;
             *total += n;
             if (n as i64) < RETENTION_BATCH {
                 return Ok(());
@@ -9681,7 +9733,7 @@ mod tests {
             )?;
             assert!(!repo.get_job_events(id, 50)?.is_empty());
             let held: Vec<_> = (0..held_count).map(|_| repo.pool.get()).collect::<std::result::Result<_, _>>()?;
-            assert_eq!(repo.purge_completed_jobs(30)?, 1);
+            assert!(matches!(repo.purge_completed_jobs(30), (1, None)));
             drop(held);
             let left: i64 = repo
                 .pool
@@ -9985,11 +10037,126 @@ mod tests {
         repo.update_job_status(id, JobStatus::RequiresReview, None, None, None)?;
         assert!(repo.mark_completed_manually(id)?);
         repo.pool.get()?.execute(
-            "UPDATE queue SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+            // When it finished decides (P17.26b), so both go back.
+            "UPDATE queue SET completed_at = '2020-01-01T00:00:00.000Z', updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
             params![id],
         )?;
-        assert_eq!(repo.purge_completed_jobs(30)?, 1);
+        assert!(matches!(repo.purge_completed_jobs(30), (1, None)));
         assert!(repo.get_job(id)?.is_none());
+        Ok(())
+    }
+
+    /// A job made by `enqueue`, then set to `status` with the given timestamps.
+    fn purge_job(repo: &Repository, n: usize, status: &str, completed_at: Option<String>, updated_at: String) -> Result<i64> {
+        let id = repo
+            .enqueue(&NewJob::new(&format!("https://purge{n}.example/v"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        repo.pool.get()?.execute(
+            "UPDATE queue SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+            params![status, completed_at, updated_at, id],
+        )?;
+        Ok(id)
+    }
+
+    fn rows_of(repo: &Repository, table: &str, id: i64) -> Result<i64> {
+        Ok(repo.pool.get()?.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE job_id = ?"), params![id], |r| r.get(0))?)
+    }
+
+    fn hold(repo: &Repository, id: i64, decision: Option<&str>) -> Result<()> {
+        repo.pool.get()?.execute(
+            "INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at, decision)
+             VALUES (?, 'h.mxf', 1, 'ab', 'x', 'y', ?)",
+            params![id, decision],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_admin_purge_takes_children_and_decided_held_rows_in_batches() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let old = timestamps::format(Utc::now() - Duration::days(40));
+        let mut doomed = vec![];
+        for n in 0..5 {
+            let id = purge_job(&repo, n, "COMPLETED", Some(old.clone()), old.clone())?;
+            repo.record_event(id, "INFO", None, "one")?;
+            repo.record_event(id, "INFO", None, "two")?;
+            repo.record_evidence(id, &format!("e{n}.json"), 1)?;
+            doomed.push(id);
+        }
+        hold(&repo, doomed[0], Some("delivered"))?;
+        let waiting = purge_job(&repo, 10, "COMPLETED", Some(old.clone()), old.clone())?;
+        hold(&repo, waiting, None)?;
+        let review = purge_job(&repo, 11, "REQUIRES_REVIEW", Some(old.clone()), old.clone())?;
+
+        let (c, error) = repo.purge_completed_jobs_with(30, 2);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!((c.jobs, c.held, c.evidence), (5, 1, 5));
+        assert!(c.job_events >= 10, "{}", c.job_events);
+        assert!(repo.get_job(waiting)?.is_some(), "a held video still waiting keeps its job");
+        assert_eq!(rows_of(&repo, "held_outputs", waiting)?, 1);
+        assert!(repo.get_job(review)?.is_some(), "only completed jobs are purged");
+        for id in doomed {
+            assert!(repo.get_job(id)?.is_none());
+            for t in ["job_events", "job_evidence", "held_outputs"] {
+                assert_eq!(rows_of(&repo, t, id)?, 0, "{t} rows of purged job {id}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_later_purge_batch_keeps_the_count_already_committed() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let old = timestamps::format(Utc::now() - Duration::days(40));
+        for n in 0..5 {
+            purge_job(&repo, n, "COMPLETED", Some(old.clone()), old.clone())?;
+        }
+        // Batch 1 takes two jobs (5 -> 3 left); the first delete of batch 2 fails,
+        // whichever jobs the select picks.
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER fail_second_batch BEFORE DELETE ON queue
+             WHEN (SELECT COUNT(*) FROM queue WHERE status = 'COMPLETED') <= 3
+             BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+        )?;
+        let (c, error) = repo.purge_completed_jobs_with(30, 2);
+        assert!(error.is_some(), "the second batch failed");
+        assert_eq!(c.jobs, 2, "the committed batch is still reported");
+        let left: i64 = repo.pool.get()?.query_row("SELECT COUNT(*) FROM queue", [], |r| r.get(0))?;
+        assert_eq!(left, 3, "batch 1 committed, batch 2 rolled back");
+        Ok(())
+    }
+
+    #[test]
+    fn the_admin_purge_writes_no_audit_row_of_its_own() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let old = timestamps::format(Utc::now() - Duration::days(40));
+        purge_job(&repo, 0, "COMPLETED", Some(old.clone()), old)?;
+        let audit = |repo: &Repository| -> Result<i64> {
+            Ok(repo.pool.get()?.query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?)
+        };
+        let before = audit(&repo)?;
+        assert!(matches!(repo.purge_completed_jobs(30), (1, None)));
+        assert_eq!(audit(&repo)?, before, "the route writes the one audit row");
+        Ok(())
+    }
+
+    #[test]
+    fn the_admin_purge_goes_by_when_the_job_finished() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let now = Utc::now();
+        let at = |d: Duration| timestamps::format(now - d);
+        let recent = purge_job(&repo, 0, "COMPLETED", Some(at(Duration::days(29) + Duration::hours(23))), at(Duration::days(29) + Duration::hours(23)))?;
+        let old = purge_job(&repo, 1, "COMPLETED", Some(at(Duration::days(30) + Duration::hours(1))), at(Duration::days(30) + Duration::hours(1)))?;
+        // Finished 40 days ago, renamed yesterday: when it finished decides.
+        let touched = purge_job(&repo, 2, "COMPLETED", Some(at(Duration::days(40))), at(Duration::days(1)))?;
+        assert!(matches!(repo.purge_completed_jobs(30), (2, None)));
+        assert!(repo.get_job(recent)?.is_some());
+        assert!(repo.get_job(old)?.is_none());
+        assert!(repo.get_job(touched)?.is_none());
         Ok(())
     }
 
@@ -10317,8 +10484,8 @@ mod tests {
         let v = next(&mut rx);
         assert_eq!((v["type"].as_str(), v["id"].as_i64(), v["stage"].as_str()), (Some("job"), Some(id), Some("PROBE")));
         assert_eq!(v["status"], "RUNNING");
-        repo.update_job_progress(id, 10.0, "x", "--")?;
-        repo.update_job_progress(id, 11.0, "x", "--")?;
+        assert!(repo.update_job_progress(id, owner, 10.0, "x", "--")?);
+        assert!(repo.update_job_progress(id, owner, 11.0, "x", "--")?);
         let v = next(&mut rx);
         assert_eq!(v["progress"], 10.0);
         assert_eq!(v["speed"], "x");
@@ -10331,6 +10498,53 @@ mod tests {
         repo.finish(id, owner, JobStatus::Completed, None, None, None)?;
         let v = next(&mut rx);
         assert_eq!((v["status"].as_str(), v["stage"].as_str(), v["progress"].as_f64()), (Some("COMPLETED"), Some("DONE"), Some(100.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_and_the_report_need_the_lease() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let id = repo.enqueue(&NewJob::new("https://example.gr/lease/1", "1_ARGYRI_LEASE", "ARGYRI"), DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+        assert_eq!(repo.lease_job("w1", 60)?.map(|j| j.id), Some(id));
+        let row = |repo: &Repository| -> Result<(f64, String, Option<String>)> {
+            Ok(repo.pool.get()?.query_row(
+                "SELECT progress, updated_at, compliance_json FROM queue WHERE id = ?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        assert!(repo.update_job_progress(id, "w1", 40.0, "1x", "00:10")?);
+        assert_eq!(row(&repo)?.0, 40.0);
+        assert!(repo.set_compliance_report(id, "w1", r#"{"pass":true}"#)?);
+        assert!(!repo.update_job_progress(id, "w2", 60.0, "1x", "00:05")?, "another run's write");
+        assert_eq!(row(&repo)?.0, 40.0);
+
+        assert_eq!(repo.cancel_job(id)?, CancelOutcome::Cancelled);
+        let after_cancel = row(&repo)?;
+        assert!(!repo.update_job_progress(id, "w1", 70.0, "1x", "00:01")?, "a cancelled run's write");
+        assert!(!repo.set_compliance_report(id, "w1", r#"{"pass":false}"#)?);
+        let now = row(&repo)?;
+        assert_eq!(now.0, 40.0);
+        assert_eq!(now.1, after_cancel.1, "updated_at must not move");
+        assert_eq!(now.2.as_deref(), Some(r#"{"pass":true}"#));
+        Ok(())
+    }
+
+    #[test]
+    fn a_progress_write_without_the_lease_sends_no_event() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let id = repo.enqueue(&NewJob::new("https://example.gr/lease/2", "1_ARGYRI_EVENT", "ARGYRI"), DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+        assert_eq!(repo.lease_job("w1", 60)?.map(|j| j.id), Some(id));
+        let bus = crate::events::EventBus::new();
+        let mut rx = bus.subscribe();
+        let repo = repo.with_events(bus);
+        assert!(!repo.update_job_progress(id, "w2", 60.0, "1x", "00:05")?);
+        assert!(
+            matches!(rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+            "a run without the lease must not move the desk's bar"
+        );
         Ok(())
     }
 
@@ -10399,7 +10613,7 @@ mod tests {
         assert_eq!(leased.stage, JobStage::Extract);
 
         // 4. Progress and Stage Updates
-        repo.update_job_progress(job_id, 45.5, "12.4MB/s", "00:15")?;
+        assert!(repo.update_job_progress(job_id, owner, 45.5, "12.4MB/s", "00:15")?);
         repo.set_stage(job_id, owner, JobStage::Transcode)?;
 
         let current_job = repo.get_job(job_id)?.expect("Job must exist");

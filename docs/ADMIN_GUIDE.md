@@ -854,7 +854,7 @@ action button names what it does.
 | **Download engine** | yt-dlp version, update now, roll back |
 | **Toolchain** | install or repair ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno |
 | **Credentials** | set or clear the secrets above |
-| **Database maintenance** | purge completed jobs older than 7–90 days; vacuum (refused while jobs run) |
+| **Database maintenance** | purge completed jobs older than 7–90 days, with their timeline, evidence and decided held records (a job whose held video still waits is kept), in batches; vacuum (refused while jobs run) |
 | **Diagnostic bundle** | **Download the diagnostic bundle**: one zip for support: the service log of the last 7 days (at most 8 MB per day and 40 MB in all, the newest first), `config.json`, the health checks, the tool versions and the last 50 failed jobs with their history. Known secret values are written as `***`; web addresses lose user name, password and query (`?…`); cookie and authorization headers and `omni_session` are `<removed>`; secret-named settings are `<removed>`. Tokens that look like plain words (only letters, or under 8 characters) after a `…token` name or `Bearer` may remain. The encrypted secret store, cookie jars, the database and sessions are never in it. The zip is also kept in `temp\diagnostics` (the newest three); making one is in the audit log. One is made at a time: a second click meanwhile, or any error, shows a short page saying so with a link back |
 | **Autonomy** | how often a video reached air with nobody touching it, and why a person was needed (below) |
 | **Self-heal** | the last 30 days of overnight retries on news sites that stopped giving video (nothing is downloaded) |
@@ -989,7 +989,7 @@ What the `retention` task keeps in the database, and for how long (fixed, not co
 
 | Records | Kept |
 |---|---|
-| Finished jobs (completed, failed, needs review, manual download, cancelled) with their timeline | 90 days after they finished; a job waiting, running or awaiting approval is never removed, and a job that ever had a held output is kept, with its timeline |
+| Finished jobs (completed, failed, needs review, manual download, cancelled) with their timeline | 90 days after they finished; a job waiting, running or awaiting approval is never removed, nor one whose held video is still waiting or approved and not yet delivered (once that is decided it goes like any other, with its held record) |
 | Handled-mail records | 90 days after the mail was received |
 | Audit log | 365 days |
 | Expired sessions | removed daily |

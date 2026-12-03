@@ -1963,18 +1963,31 @@ pub async fn api_admin_purge(
             "Choose a retention window of at least one day.",
         ));
     }
-    let count = state
-        .repo
-        .purge_completed_jobs(payload.older_than_days)
+    // Off the async threads: the batched purge may wait on the busy timeout.
+    let repo = state.repo.clone();
+    let days = payload.older_than_days;
+    let (count, error) = tokio::task::spawn_blocking(move || repo.purge_completed_jobs(days))
+        .await
+        .map_err(anyhow::Error::from)
         .map_err(internal_error("Could not purge the archive."))?;
-    let _ = state.repo.log_audit(
-        "WARN",
-        "ADMIN",
-        &format!(
-            "{} purged {} completed jobs older than {} days",
-            admin.email, count, payload.older_than_days
-        ),
-    );
+    // Each batch commits on its own: the jobs already purged before a failing
+    // batch still get their audit row.
+    if count > 0 || error.is_none() {
+        let _ = state.repo.log_audit(
+            "WARN",
+            "ADMIN",
+            &format!(
+                "{} purged {} completed jobs older than {} days{}",
+                admin.email,
+                count,
+                payload.older_than_days,
+                if error.is_some() { " before the purge failed" } else { "" }
+            ),
+        );
+    }
+    if let Some(e) = error {
+        return Err(internal_error("Could not purge the archive.")(e));
+    }
     Ok(Json(
         serde_json::json!({ "status": "ok", "purged_count": count }),
     ))
