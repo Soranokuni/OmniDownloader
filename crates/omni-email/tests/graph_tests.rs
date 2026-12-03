@@ -43,6 +43,8 @@ struct Mock {
     next_link: Option<String>,
     /// displayName → id, keyed by parent id ("" = mailbox root).
     folders: Vec<(String, String, String)>,
+    /// Default (mutable) ids of mails moved: no longer found by that id.
+    moved_away: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -68,7 +70,7 @@ async fn handler(State(mock): State<Shared>, req: Request) -> Response {
         path: path.clone(),
         query: query_decoded.clone(),
         auth: auth.clone(),
-        prefer,
+        prefer: prefer.clone(),
         body: body.clone(),
     });
 
@@ -97,6 +99,13 @@ async fn handler(State(mock): State<Shared>, req: Request) -> Response {
 
     let base = "/v1.0/users/ingest@example.gr";
     let rest = path.strip_prefix(base).unwrap_or_else(|| panic!("unexpected path {path}"));
+    if method == Method::GET && rest.strip_prefix("/messages/").is_some_and(|id| m.moved_away.iter().any(|g| g == id)) {
+        return (
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":"ErrorItemNotFound","message":"The specified object was not found in the store."}}"#,
+        )
+            .into_response();
+    }
     match (method, rest) {
         (Method::GET, "/mailFolders/Inbox/messages") if query_decoded.contains("$top=1&") => {
             json_resp(json!({ "value": [ { "id": "AAMk-1" } ] }))
@@ -146,7 +155,18 @@ async fn handler(State(mock): State<Shared>, req: Request) -> Response {
         ]})),
         (Method::GET, "/messages/AAMk-2/attachments/att-1/$value") => "video-bytes".into_response(),
         (Method::PATCH, r) if r.starts_with("/messages/") => json_resp(json!({})),
-        (Method::POST, r) if r.ends_with("/move") => json_resp(json!({ "id": "moved" })),
+        // Graph's documented behaviour: a default id changes on a move, an
+        // immutable one stays (P17.27). `/messages/moved` has no route.
+        (Method::POST, r) if r.ends_with("/move") => {
+            let old = r.trim_start_matches("/messages/").trim_end_matches("/move").to_string();
+            let id = if prefer.contains("IdType=\"ImmutableId\"") {
+                old
+            } else {
+                m.moved_away.push(old);
+                "moved".to_string()
+            };
+            json_resp(json!({ "id": id }))
+        }
         (Method::POST, r) if r.ends_with("/reply") => StatusCode::ACCEPTED.into_response(),
         (Method::GET, "/mailFolders/Inbox") => json_resp(json!({ "id": "inbox", "displayName": "Inbox", "unreadItemCount": 4 })),
         (Method::GET, r) if r == "/mailFolders" || r.ends_with("/childFolders") => {
@@ -554,6 +574,81 @@ async fn a_trickling_attachment_ends_at_its_size_deadline() {
     assert!(took >= Duration::from_millis(3500) && took < Duration::from_secs(6), "took {took:?}");
     assert!(!dest.exists());
     assert!(!dest.with_extension("part").exists());
+}
+
+/// A loopback address where nothing listens (connection refused).
+fn closed_base() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// P17.27: a reqwest error carries its URL, which names the mailbox (every
+/// Graph call) or the tenant (the login): stripped before it reaches the log
+/// and the health line, and still read as temporary (P17.8).
+#[tokio::test]
+async fn a_graph_error_names_neither_the_mailbox_nor_the_tenant() {
+    let (_mock, addr) = start().await;
+    let mock_base = format!("http://{addr}");
+    let cfg = GraphConfig {
+        tenant_id: "tenant-1".into(),
+        client_id: "client-1".into(),
+        mailbox: "ingest@example.gr".into(),
+        client_secret: "s3cret".into(),
+        ..Default::default()
+    };
+
+    let src = GraphMailSource::with_endpoints(cfg.clone(), &mock_base, &closed_base());
+    let e = src.fetch_mail("AAMk-1").await.unwrap_err();
+    let text = format!("{e:#}");
+    assert!(!text.contains("/users/"), "{text}");
+    assert!(!text.contains("ingest@example.gr"), "{text}");
+    assert!(text.contains("cannot reach Graph"), "{text}");
+    assert!(omni_email::source::temporary_fetch_error(&e).is_some(), "no longer temporary: {text}");
+
+    let src = GraphMailSource::with_endpoints(cfg, &closed_base(), &mock_base);
+    let e = src.list_changed(since(), 10).await.unwrap_err();
+    let text = format!("{e:#}");
+    assert!(!text.contains("tenant-1"), "{text}");
+    assert!(text.contains("cannot reach login.microsoftonline.com"), "{text}");
+}
+
+/// P17.27: every Graph request asks for ids that survive a move; the login
+/// does not.
+#[tokio::test]
+async fn every_graph_request_asks_for_immutable_ids() {
+    let (mock, addr) = start().await;
+    let src = source_with(addr, "s3cret", true);
+    src.list_changed(since(), 10).await.unwrap();
+    let m2 = src.fetch_mail("AAMk-2").await.unwrap();
+    assert_eq!(m2.attachments.len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    src.download_attachment("AAMk-2", "att-1", &dir.path().join("source.mp4")).await.unwrap();
+    src.mark_processed("AAMk-1", MailOutcome::Processed).await.unwrap();
+
+    let m = mock.lock().unwrap();
+    let calls = graph_calls(&m);
+    assert!(calls.iter().any(|c| c.path.ends_with("/move")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.path.ends_with("/$value")), "{calls:?}");
+    for c in &calls {
+        assert!(c.prefer.contains("IdType=\"ImmutableId\""), "{} {} without immutable ids: {:?}", c.method, c.path, c.prefer);
+    }
+    let logins: Vec<&Seen> = m.seen.iter().filter(|s| s.path.ends_with("/token")).collect();
+    assert!(!logins.is_empty());
+    assert!(logins.iter().all(|s| s.prefer.is_empty()), "{logins:?}");
+}
+
+/// P17.27: with `write_access` on, a processed mail is moved; its stored id
+/// still reads it (Reprocess). The mock imitates Graph's move semantics.
+#[tokio::test]
+async fn a_moved_mail_is_read_again_by_the_id_it_had() {
+    let (_mock, addr) = start().await;
+    let src = source_with(addr, "s3cret", true);
+    src.fetch_mail("AAMk-1").await.unwrap();
+    src.mark_processed("AAMk-1", MailOutcome::Processed).await.unwrap();
+    let again = src.fetch_mail("AAMk-1").await.expect("the moved mail is read again by its stored id");
+    assert_eq!(again.internet_message_id, "<g1@example.gr>");
 }
 
 #[tokio::test]

@@ -521,11 +521,11 @@ impl DependencyManager {
         let prev = self.deno_previous();
         if live.exists() {
             let _ = std::fs::remove_file(&prev);
-            std::fs::rename(&live, &prev).with_context(|| format!("Failed moving {live:?} aside"))?;
+            rename_patiently(&live, &prev).with_context(|| format!("Failed moving {live:?} aside"))?;
         }
-        if let Err(e) = std::fs::rename(&staged, &live) {
+        if let Err(e) = rename_patiently(&staged, &live) {
             if prev.exists() {
-                let _ = std::fs::rename(&prev, &live);
+                let _ = rename_patiently(&prev, &live);
             }
             return Err(e).with_context(|| format!("Failed installing Deno as {live:?}"));
         }
@@ -542,7 +542,7 @@ impl DependencyManager {
         let live = self.deno_live();
         // One rename that replaces the live file: a failure leaves the Deno
         // that was live in place (P11.4), never no Deno at all.
-        std::fs::rename(&prev, &live)
+        rename_patiently(&prev, &live)
             .with_context(|| format!("Could not put the previous Deno in place; the Deno that was live is still at {live:?}"))?;
         info!("Rolled Deno back to the previous build");
         Ok(())
@@ -773,7 +773,7 @@ impl DependencyManager {
         self.recover_unverified(
             DENO_VERIFYING_MARKER,
             state,
-            |from| std::fs::rename(from, &live).map_err(Into::into),
+            |from| rename_patiently(from, &live).map_err(Into::into),
             || self.deno_live_sha256(),
             || self.rollback_deno(),
         )
@@ -940,13 +940,26 @@ fn swap_previous_in(live: &Path, prev: &Path, staged: &Path, rename: impl Fn(&Pa
 }
 
 fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_patiently_with(from, to, |a, b| std::fs::rename(a, b))
+}
+
+/// [`rename_patiently`] with the single rename injected (tests): five tries,
+/// 200 ms × try apart, no sleep after the last.
+fn rename_patiently_with(
+    from: &Path,
+    to: &Path,
+    mut once: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    const TRIES: u64 = 5;
     let mut last = None;
-    for attempt in 0..5 {
-        match std::fs::rename(from, to) {
+    for attempt in 0..TRIES {
+        match once(from, to) {
             Ok(()) => return Ok(()),
             Err(e) => last = Some(e),
         }
-        std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+        if attempt + 1 < TRIES {
+            std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+        }
     }
     Err(last.expect("five attempts"))
 }
@@ -1978,6 +1991,57 @@ fn extract_pinned_members(zip_path: &Path, pin: &ToolPin, dest: &Path) -> Result
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_rename_held_for_a_moment_succeeds_on_a_later_try() {
+        let dir = TempDir::new().unwrap();
+        let from = dir.path().join("deno.exe.new");
+        let to = dir.path().join("deno.exe");
+        std::fs::write(&from, b"new deno").unwrap();
+        let mut calls = 0;
+        let held_twice = |a: &Path, b: &Path| {
+            calls += 1;
+            if calls <= 2 {
+                Err(std::io::Error::other("held by a scanner"))
+            } else {
+                std::fs::rename(a, b)
+            }
+        };
+        rename_patiently_with(&from, &to, held_twice).expect("the third try renames");
+        assert_eq!(calls, 3);
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"new deno");
+
+        let mut calls = 0;
+        let err = rename_patiently_with(&to, &from, |_: &Path, _: &Path| {
+            calls += 1;
+            Err(std::io::Error::other(format!("held {calls}")))
+        })
+        .expect_err("always held");
+        assert_eq!(calls, 5);
+        assert_eq!(err.to_string(), "held 5", "the last error is returned");
+        assert!(to.exists());
+    }
+
+    #[test]
+    fn no_deno_swap_renames_only_once() {
+        let src = include_str!("dependencies.rs");
+        // Built from parts so this test's own text never matches.
+        let bare = format!("{}::{}::{}(", "std", "fs", "rename");
+        let patient = format!("{}_{}(", "rename", "patiently");
+        for name in ["apply_staged_deno", "rollback_deno", "recover_unverified_deno"] {
+            let start = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name} not found"));
+            let rest = &src[start + 3..];
+            let end = ["\n    pub fn ", "\n    fn ", "\n}\n"]
+                .iter()
+                .filter_map(|n| rest.find(n))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(!body.contains(&bare), "{name} renames only once: {body}");
+            assert!(body.contains(&patient), "{name} must use the patient rename");
+        }
+    }
 
     #[test]
     fn deno_checksums_and_versions_read_in_the_shapes_deno_publishes() {

@@ -238,8 +238,6 @@ impl Assist {
         let answer = match self.client.chat_json(SYSTEM_PROMPT, &user, &schema(), self.cfg.max_tokens).await {
             Ok(v) => {
                 self.note_success();
-                // Names and keywords only, never the mail; for tuning.
-                tracing::debug!("LLM assist answer for '{}': {v}", mail.subject);
                 v
             }
             Err(e) => {
@@ -609,6 +607,22 @@ pub async fn interpret(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P17.27: the model's answer never reaches the log.
+    #[test]
+    fn the_model_answer_is_not_logged() {
+        let src = include_str!("assist.rs");
+        let start = src.find("pub async fn refine(").expect("refine");
+        let rest = &src[start..];
+        let end = ["\n    pub ", "\n    fn ", "\n    async fn ", "\n}\n"]
+            .iter()
+            .filter_map(|n| rest[1..].find(n).map(|i| i + 1))
+            .min()
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(body.contains("chat_json("), "the pin must cover the call to the model");
+        assert!(!body.contains("{v}"), "refine logs the model's answer");
+    }
 
     fn mail() -> InboundMail {
         InboundMail {

@@ -637,7 +637,7 @@ For HTTPS set `tls.cert_path` to a `.pfx`; store its passphrase with
 |---|---|
 | `tenant_id`, `client_id` | the Entra ID app registration |
 | `mailbox` | the ingest mailbox address |
-| `write_access` | `false` (default): the mailbox is never changed. `true` (needs `Mail.ReadWrite`): processed mail is marked read and moved to `processed_folder`, failed mail to `failed_folder` |
+| `write_access` | `false` (default): the mailbox is never changed. `true` (needs `Mail.ReadWrite`): processed mail is marked read and moved to `processed_folder`, failed mail to `failed_folder`. Mail moved this way can still be read again (**Reprocess**, «Να διαβαστεί ξανά»): the service asks Graph for ids that stay the same when a mail is moved. A mail moved before this version cannot. |
 | `client_secret_expires` | the day the client secret expires, `YYYY-MM-DD` (absent: not entered). The `mail` health line turns amber 30 days before and red 7 days before and after. Not a secret, and not in the answer file |
 
 The client secret goes into the secret store, never into `config.json`:

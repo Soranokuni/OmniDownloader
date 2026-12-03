@@ -38,6 +38,10 @@ const MESSAGE_FIELDS: &str =
     "id,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,lastModifiedDateTime,body,hasAttachments";
 const HEADER_FIELDS: &str = "id,internetMessageId,subject,from,receivedDateTime,lastModifiedDateTime";
 
+/// Graph's default message id changes when a mail is moved; the stored id must
+/// survive `write_access`'s moves (P17.27).
+const IMMUTABLE_IDS: &str = "IdType=\"ImmutableId\"";
+
 pub const LOGIN_BASE: &str = "https://login.microsoftonline.com";
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com";
 
@@ -290,6 +294,8 @@ impl GraphMailSource {
             ])
             .send()
             .await
+            // The URL names the tenant: never in the log (P17.27).
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach login.microsoftonline.com")?;
         let status = resp.status();
         if !status.is_success() {
@@ -303,7 +309,7 @@ impl GraphMailSource {
             let first_line = code.lines().next().unwrap_or("").chars().take(200).collect::<String>();
             bail!("Graph login failed ({status}): {first_line}");
         }
-        let t: TokenResponse = resp.json().await.context("unreadable token response")?;
+        let t: TokenResponse = resp.json().await.map_err(reqwest::Error::without_url).context("unreadable token response")?;
         let life = Duration::from_secs(t.expires_in).saturating_sub(TOKEN_MARGIN);
         *guard = Some(Token {
             value: t.access_token.clone(),
@@ -318,7 +324,15 @@ impl GraphMailSource {
         let mut refreshed = false;
         loop {
             let token = self.token(refreshed).await?;
-            let resp = build(&self.http).bearer_auth(&token).send().await.context("cannot reach Graph")?;
+            // Every Graph URL names the mailbox: the error keeps its type (P17.8
+            // reads it) but not its URL (P17.27).
+            let resp = build(&self.http)
+                .bearer_auth(&token)
+                .header("Prefer", IMMUTABLE_IDS)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("cannot reach Graph")?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED && !refreshed {
                 refreshed = true;
@@ -352,7 +366,7 @@ impl GraphMailSource {
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T> {
         let resp = self.send(|c| c.get(url.clone())).await?;
-        resp.json().await.context("unreadable Graph response")
+        resp.json().await.map_err(reqwest::Error::without_url).context("unreadable Graph response")
     }
 
     async fn send_json(&self, method: Method, url: Url, body: serde_json::Value) -> Result<Response> {
@@ -385,6 +399,7 @@ impl GraphMailSource {
                         .await?
                         .json()
                         .await
+                        .map_err(reqwest::Error::without_url)
                         .context("unreadable folder-creation response")?;
                     created.id
                 }
@@ -631,7 +646,7 @@ impl MailSource for GraphMailSource {
             loop {
                 let wait_until = deadline.min(tokio::time::Instant::now() + t.idle);
                 let chunk = match tokio::time::timeout_at(wait_until, resp.chunk()).await {
-                    Ok(r) => r.context("attachment download interrupted")?,
+                    Ok(r) => r.map_err(reqwest::Error::without_url).context("attachment download interrupted")?,
                     Err(_) if tokio::time::Instant::now() >= deadline => {
                         return Err(anyhow!(
                             "the attachment did not arrive within {} s (60 s plus its size at 1 MB/s)",
