@@ -25,6 +25,7 @@ fn the_daemon_writes_a_rotating_log_that_never_contains_a_secret() {
         filter: "info".to_string(),
         json: false,
         retention_days: 30,
+        ..Default::default()
     };
 
     // `console: false` — the test asserts on the file, and a redacted copy on

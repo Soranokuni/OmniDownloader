@@ -535,7 +535,7 @@ directory.
 | `data\backups\` | database backups taken before migrations |
 | `data\signin-profile\` | the browser profile used by `cookies sign-in` |
 | `bin\` | the tools |
-| `logs\omni-ingest.YYYY-MM-DD.log` | daily log, 30 days, secrets removed |
+| `logs\omni-ingest.YYYY-MM-DD.log` | daily log, 30 days and at most `log.max_total_mb` (2048 MB) for the older days together (the oldest removed first each night; the file being written is never removed), secrets removed |
 | `temp\jobs\<id>\` | a job's working files (removed when it finishes) |
 | `temp\held\<id>\` | repaired videos waiting for approval |
 | `archive\YYYY\MM\DD\` | the downloaded source of each delivered job + a `.json` sidecar, kept 14 days |
@@ -677,6 +677,7 @@ again on its own.
 | `retention_days` | 7 | how long working files of finished jobs are kept |
 | `mail_text_retention_days` | 30 | how long mail text is kept for the desk (in effect at most 90: the handled-mail records themselves are removed after 90 days) |
 | `archive.enabled`, `archive.retention_days` | true, 14 | archive of downloaded sources |
+| `log.retention_days`, `log.max_total_mb` | 30, 2048 | daily log files kept, and the most the older ones may take together (MB; 0 = no size cap); read when the service starts. An environment variable `RUST_LOG` on the service replaces `log.filter`; the log then says so at every start |
 | `retry.max_age_mins` | 120 | no automatic retry for a job older than this, counted from when it was queued or from MCR's last «Δοκιμή ξανά» (read as 30 to 360); see §10 |
 | `retry.late_after_mins`, `retry.late_after_urgent_mins` | 10, 5 | minutes after which a job that is waiting or running (not yet delivered) counts as late, ordinary and urgent, counted like `retry.max_age_mins` (read as 1 to 120). A late job is listed in the desk's «Καθυστερούν» strip with its reason, and the desk sounds once; a live stream waiting for its next check is listed whatever its age. See the User Guide, §4.9 |
 | `retry.second_chance_window_mins` | 120 | a job waiting in review goes back to the queue on its own when what it failed on is fixed: a new yt-dlp or Deno kept after the nightly self-check (jobs that failed to find or read the video), a cookie jar uploaded, signed in or tested good (that site's jobs that needed a login or were rate-limited), a news site that works again (that site's jobs that failed to find the video). Once per cause, at most once for a site and three times in all, never a job a person acted on («Δοκιμή ξανά», cancel, «Το έβαλα στο Dalet», reject, wrong video, an offered video queued…), never a job whose link is already queued or was delivered again meanwhile, and only while the job is younger than this, counted like `retry.max_age_mins` (read as 30 to 360, and never longer than `retry.max_age_mins`). The job's history says «Αυτόματη επανάληψη» and why |

@@ -393,6 +393,10 @@ fn init_logging(cli: &Cli, paths: &AppPaths) -> Result<Option<LogGuard>> {
     let redactions = Redactions::new(values);
 
     let guard = omni_core::logging::init(&paths.logs, &config.log, console, redactions)?;
+    // RUST_LOG replaces the configured filter, chromiumoxide=off included (P17.25).
+    if let Some(note) = omni_core::logging::env_filter_note(std::env::var("RUST_LOG").ok().as_deref(), &config.log.filter) {
+        tracing::warn!("{note}");
+    }
     Ok(Some(guard))
 }
 
@@ -2119,6 +2123,7 @@ async fn run_daemon(
                 canary: canary_env.clone(),
                 evidence_days: config.repair.evidence_days.max(1),
                 evidence_max_bytes: config.repair.evidence_max_mb.saturating_mul(1024 * 1024),
+                log_max_total_mb: config.log.max_total_mb,
                 early_ytdl: early_ytdl.clone(),
                 mail: live_mail.clone(),
             };
@@ -3572,6 +3577,8 @@ struct MaintenanceContext {
     mail_text_retention_days: i64,
     evidence_days: i64,
     evidence_max_bytes: u64,
+    /// `log.max_total_mb`, read at start like `retention_days` (P17.25).
+    log_max_total_mb: u64,
     health: HealthState,
     canary: Arc<canary::CanaryEnv>,
     /// The early yt-dlp update (P11.4d); the nightly run holds its running lock.
@@ -3884,6 +3891,7 @@ async fn run_one_task(
             // blocking thread for all of them, never an async worker (P17.21).
             let (repo, temp_path, paths) = (repo.clone(), ctx.temp_path.clone(), ctx.paths.clone());
             let (retention_days, evidence_days, evidence_max_bytes) = (ctx.retention_days, ctx.evidence_days, ctx.evidence_max_bytes);
+            let (logs, mb) = (ctx.paths.logs.clone(), ctx.log_max_total_mb);
             match joined(tokio::task::spawn_blocking(move || {
                 // Orphaned per-job workspaces. The start-up sweep only runs at
                 // start-up, and a machine that stays up for a month accumulates
@@ -3909,6 +3917,18 @@ async fn run_one_task(
                 sweep_evidence(&repo, &temp_path.join("evidence"), evidence_days, evidence_max_bytes);
                 // A benchmark killed mid-run leaves cookie copies behind; nothing running, nothing kept.
                 benchmark::sweep_idle_scratch(&repo, &paths);
+                // The old daily logs stay under log.max_total_mb; the file being written stays (P17.25).
+                match omni_core::logging::trim_logs(&logs, mb.saturating_mul(1024 * 1024)) {
+                    Ok(t) => {
+                        if !t.removed.is_empty() {
+                            info!("Retention: removed {} old log file(s), {} MB, to keep logs under {} MB", t.removed.len(), t.freed / 1_048_576, mb);
+                        }
+                        for f in &t.failed {
+                            warn!("Retention: old log not removed: {f}");
+                        }
+                    }
+                    Err(e) => warn!("Retention: logs not trimmed: {e}"),
+                }
             })
             .await)
             {
@@ -4934,7 +4954,7 @@ mod tests {
         let arm = &rest[..end];
         let blocking: Vec<String> = call_args(arm, "spawn_blocking", 1).into_iter().filter_map(|a| a.into_iter().next()).collect();
         let sweeps = blocking.iter().find(|b| b.contains("sweep_orphan_job_dirs(")).expect("no spawn_blocking holds the sweeps");
-        for (callee, n) in [("sweep_orphan_job_dirs(", 3), ("sweep_evidence(", 1), ("sweep_idle_scratch(", 1)] {
+        for (callee, n) in [("sweep_orphan_job_dirs(", 3), ("sweep_evidence(", 1), ("sweep_idle_scratch(", 1), ("trim_logs(", 1)] {
             assert_eq!(arm.matches(callee).count(), n, "`{callee}` calls in the retention arm");
             assert_eq!(sweeps.matches(callee).count(), n, "`{callee}` runs outside the blocking closure");
         }

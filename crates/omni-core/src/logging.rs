@@ -46,6 +46,15 @@ pub struct LogConfig {
     /// How many daily files to keep.
     #[serde(default = "default_log_retention_days")]
     pub retention_days: usize,
+
+    /// The old daily files together are kept under this many MB by the nightly
+    /// retention (oldest first, never the newest); 0 switches the cap off.
+    #[serde(default = "default_log_max_total_mb")]
+    pub max_total_mb: u64,
+}
+
+fn default_log_max_total_mb() -> u64 {
+    2048
 }
 
 fn default_log_filter() -> String {
@@ -63,8 +72,91 @@ impl Default for LogConfig {
             filter: default_log_filter(),
             json: false,
             retention_days: default_log_retention_days(),
+            max_total_mb: default_log_max_total_mb(),
         }
     }
+}
+
+/// The daily files are `omni-ingest.YYYY-MM-DD.log` (the appender's prefix and suffix).
+pub const LOG_PREFIX: &str = "omni-ingest.";
+pub const LOG_SUFFIX: &str = ".log";
+
+/// What [`trim_logs`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Trimmed {
+    /// The removed files' names, oldest first.
+    pub removed: Vec<String>,
+    /// Bytes the removed files held.
+    pub freed: u64,
+    /// Bytes the dated files still hold.
+    pub left: u64,
+    /// `"{name}: {error}"` for each file that could not be removed.
+    pub failed: Vec<String>,
+}
+
+/// Keep the dated daily logs in `dir` under `max_total_bytes` (P17.25): the
+/// oldest go first, the newest (the file being written) never. Only names of
+/// the form `omni-ingest.YYYY-MM-DD.log` are counted or touched. `0` is off.
+/// The newest by date, not by the local date: the appender dates in UTC.
+pub fn trim_logs(dir: &Path, max_total_bytes: u64) -> std::io::Result<Trimmed> {
+    if max_total_bytes == 0 {
+        return Ok(Trimmed::default());
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Trimmed::default()),
+        Err(e) => return Err(e),
+    };
+    let mut files: Vec<(chrono::NaiveDate, String, u64)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(date) = name
+            .strip_prefix(LOG_PREFIX)
+            .and_then(|r| r.strip_suffix(LOG_SUFFIX))
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            continue;
+        }
+        files.push((date, name, meta.len()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Trimmed::default();
+    let mut total: u64 = files.iter().map(|f| f.2).sum();
+    // The newest is the file being written: never removed.
+    let older = files.len().saturating_sub(1);
+    for (_, name, len) in &files[..older] {
+        if total <= max_total_bytes {
+            break;
+        }
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => {
+                out.removed.push(name.clone());
+                out.freed += len;
+                total -= len;
+            }
+            Err(e) => out.failed.push(format!("{name}: {e}")),
+        }
+    }
+    out.left = total;
+    Ok(out)
+}
+
+/// The start-up warning when `RUST_LOG` replaces the configured filter
+/// (P17.25). `None` when it is unset, blank or does not parse: the configured
+/// filter applies then.
+pub fn env_filter_note(env: Option<&str>, configured: &str) -> Option<String> {
+    let env = env?;
+    if env.trim().is_empty() || EnvFilter::try_new(env).is_err() {
+        return None;
+    }
+    Some(format!(
+        "RUST_LOG is set to `{env}`: it replaces the configured log filter `{configured}` (chromiumoxide=off included) until it is removed from the service's environment"
+    ))
 }
 
 /// Values that must never appear in a log line.
@@ -517,5 +609,73 @@ mod tests {
         // chromiumoxide at info drowns every other line in the file, which is
         // how a 30-day retention turns into three days of useful history.
         assert!(LogConfig::default().filter.contains("chromiumoxide=off"));
+        assert_eq!(LogConfig::default().max_total_mb, 2048);
+    }
+
+    fn day_log(dir: &Path, date: &str, len: usize) {
+        std::fs::write(dir.join(format!("{LOG_PREFIX}{date}{LOG_SUFFIX}")), vec![b'x'; len]).unwrap();
+    }
+
+    /// P17.25: the old daily logs go oldest first until under the cap; the
+    /// newest and anything that is not a dated log stay.
+    #[test]
+    fn old_logs_go_oldest_first_until_under_the_cap_and_the_newest_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02"] {
+            day_log(dir.path(), d, 3_000);
+        }
+        std::fs::write(dir.path().join("omni-ingest.panic.log"), vec![b'p'; 50_000]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), vec![b'n'; 50_000]).unwrap();
+        let t = trim_logs(dir.path(), 7_000).unwrap();
+        assert_eq!(
+            t.removed,
+            vec!["omni-ingest.2026-11-28.log", "omni-ingest.2026-11-29.log", "omni-ingest.2026-11-30.log"]
+        );
+        assert_eq!(t.freed, 9_000);
+        assert_eq!(t.left, 6_000);
+        assert!(t.failed.is_empty());
+        assert!(dir.path().join("omni-ingest.2026-12-01.log").exists());
+        assert!(dir.path().join("omni-ingest.2026-12-02.log").exists());
+        assert_eq!(std::fs::metadata(dir.path().join("omni-ingest.panic.log")).unwrap().len(), 50_000);
+        assert_eq!(std::fs::metadata(dir.path().join("notes.txt")).unwrap().len(), 50_000);
+    }
+
+    #[test]
+    fn the_newest_log_is_kept_even_over_the_cap_and_zero_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        day_log(dir.path(), "2026-12-02", 10_000);
+        let t = trim_logs(dir.path(), 1_000).unwrap();
+        assert!(t.removed.is_empty(), "{t:?}");
+        assert_eq!(t.left, 10_000);
+        assert!(dir.path().join("omni-ingest.2026-12-02.log").exists());
+
+        day_log(dir.path(), "2026-11-30", 10_000);
+        day_log(dir.path(), "2026-12-01", 10_000);
+        assert_eq!(trim_logs(dir.path(), 0).unwrap(), Trimmed::default());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3, "cap 0 removes nothing");
+        let missing = dir.path().join("no-such-folder");
+        assert_eq!(trim_logs(&missing, 0).unwrap(), Trimmed::default());
+    }
+
+    #[test]
+    fn under_the_cap_nothing_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["2026-11-30", "2026-12-01", "2026-12-02"] {
+            day_log(dir.path(), d, 3_000);
+        }
+        let t = trim_logs(dir.path(), 9_000).unwrap();
+        assert!(t.removed.is_empty(), "{t:?}");
+        assert_eq!(t.left, 9_000);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_rust_log_override_is_named() {
+        assert_eq!(env_filter_note(None, "info,chromiumoxide=off"), None);
+        assert_eq!(env_filter_note(Some("  "), "info,chromiumoxide=off"), None);
+        let note = env_filter_note(Some("debug"), "info,chromiumoxide=off").expect("a note");
+        assert!(note.contains("`debug`"), "{note}");
+        assert!(note.contains("chromiumoxide=off"), "{note}");
+        assert_eq!(env_filter_note(Some("foo=notalevel"), "info,chromiumoxide=off"), None);
     }
 }

@@ -529,6 +529,10 @@ mod tests {
         assert!(unknown_keys(&serde_json::to_value(AppConfig::default()).unwrap()).is_empty(), "every written key is known");
         let example: Value = serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
         assert!(unknown_keys(&example).is_empty(), "{:?}", unknown_keys(&example));
+        // P17.25: the log size cap is a known key, and a slip in it is named.
+        let slip = unknown_keys(&json!({ "log": { "max_total_md": 1 } }));
+        assert_eq!(slip.len(), 1, "{slip:?}");
+        assert_eq!(slip[0].closest.as_deref(), Some("log.max_total_mb"), "{slip:?}");
     }
 
     /// The settings lane auto added (P11.9, P11.15, P14.4) are known keys, and a
