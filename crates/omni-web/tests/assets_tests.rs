@@ -382,7 +382,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("inbox.js", 38),
         ("approval.js", 25),
         ("notify.js", 25),
-        ("mcr.js", 66),
+        ("mcr.js", 67),
         ("status.js", 13),
         ("status.css", 12),
         ("worklist.js", 13),
@@ -2195,4 +2195,20 @@ fn a_photo_card_takes_another_link() {
         "job) {\n  return job.status === 'REQUIRES_REVIEW' || job.status === 'MANUAL_DOWNLOAD' || job.status === 'FAILED';",
         "a photo must not need a person"
     );
+}
+
+/// P17.32: a hidden desk tab fetches no list, and refreshes when it is shown again.
+#[test]
+fn a_hidden_desk_fetches_no_list_and_refreshes_when_shown() {
+    let assets = all_assets();
+    let mcr = assets.get("static/mcr.js").expect("mcr.js shipped");
+    let code = |src: &str| src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    let refresh = code(function_body(mcr, "refresh"));
+    assert!(refresh.contains("if (document.hidden) return;"), "refresh() fetches while hidden:\n{refresh}");
+    let all = code(mcr);
+    let listener = all
+        .lines()
+        .find(|l| l.contains("addEventListener('visibilitychange'"))
+        .expect("no visibilitychange listener on the desk");
+    assert!(listener.contains("refresh()"), "the visibilitychange listener does not refresh: {listener}");
 }

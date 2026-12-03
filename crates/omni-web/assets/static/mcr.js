@@ -391,6 +391,10 @@ function showCounts(counts) {
 let refreshing = false;
 let refreshAgain = false;
 async function refresh() {
+  // A hidden desk tab fetches no list (P17.32); it refreshes when shown
+  // again (the visibilitychange listener). Status, the late strip and the
+  // chimes go on while hidden.
+  if (document.hidden) return;
   // One at a time; a request that arrives meanwhile (a tab click during the
   // five-second refresh) runs as soon as the current one ends, instead of
   // being dropped and leaving the new tab's placeholder on screen.
@@ -1530,5 +1534,7 @@ function scheduleLive() {
 openLive();
 // Events are an accelerator; the poll stays the source of truth (new, requeued
 // and reaped jobs and health changes send none), so it never depends on the stream.
+// A hidden tab skips the lists (refresh); shown again, it catches up at once.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(reloadAll, 5000);
 reloadAll();

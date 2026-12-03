@@ -848,6 +848,7 @@ pub async fn api_create_job(
             ApiError::bad_request("Ο σύνδεσμος δεν μπήκε στην ουρά.")
         })?
         .job_id();
+    state.inbox.invalidate();
 
     state.broadcast_job_event("job_created", job_id);
     Ok(Json(
@@ -1117,6 +1118,7 @@ pub async fn api_queue_offer(
         .repo
         .enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
         .map_err(internal_error("Could not queue that video."))?;
+    state.inbox.invalidate();
     offer.queued_job_id = Some(result.job_id());
     let index = offer.index_str.clone();
 
@@ -2614,37 +2616,35 @@ pub struct MailsQuery {
     focus: Option<String>,
 }
 
-/// One page of the mail view's list: handled mail and links added by hand,
-/// newest first, within the days the mail text is kept.
-/// The Email tab's entries received since `since`.
-fn inbox_entries(state: &AppState, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<omni_email::inbox::Entry>, ApiError> {
-    let mails = state.repo.inbox_mail_rows(since).map_err(internal_error("Could not read the mail list."))?;
-    let extra = omni_email::inbox::referenced_job_ids(&mails);
-    // A day of slack for jobs: a mail's received time is the server's clock.
-    let jobs = state
-        .repo
-        .inbox_job_rows(since - chrono::Duration::days(1), &extra)
-        .map_err(internal_error("Could not read the mail list."))?;
-    Ok(omni_email::inbox::entries(mails, jobs, since))
+/// The days the mail text is kept, and the window of the shared build (P17.32):
+/// at least the two days the settlements need.
+async fn mail_window(state: &AppState) -> (i64, i64) {
+    let days = state.config.read().await.mail_text_retention_days.clamp(1, 3650);
+    (days, days.max(2))
 }
 
 /// Recent emails (and links added by hand) with whether all their videos
 /// have ended (plan P5.4). The desk polls this on every tab and chimes for
 /// an entry that turned settled. Two days back: what is still in play.
+/// Read from the Email tab's shared build (P17.32).
 pub async fn api_get_mail_settlements(RequireMcr(_): RequireMcr, State(state): State<AppState>) -> JsonResult {
+    let (_, window) = mail_window(&state).await;
+    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
     let since = chrono::Utc::now() - chrono::Duration::days(2);
-    let entries = inbox_entries(&state, since)?;
-    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&entries, since) })))
+    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&all, since) })))
 }
 
+/// One page of the mail view's list: handled mail and links added by hand,
+/// newest first, within the days the mail text is kept.
 pub async fn api_get_mails(
     RequireMcr(_): RequireMcr,
     Query(query): Query<MailsQuery>,
     State(state): State<AppState>,
 ) -> JsonResult {
-    let days = state.config.read().await.mail_text_retention_days.clamp(1, 3650);
+    let (days, window) = mail_window(&state).await;
+    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
     let since = chrono::Utc::now() - chrono::Duration::days(days);
-    let entries = inbox_entries(&state, since)?;
+    let entries = crate::inbox_cache::received_since(&all, since);
     let page = omni_email::inbox::page_with_focus(
         entries,
         query.filter,
@@ -2922,19 +2922,19 @@ pub async fn api_mail_queue_link(
         .repo
         .enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
         .map_err(internal_error("Could not queue that link."))?;
-    state
-        .repo
-        .append_mail_job(
-            &mail.internet_message_id,
-            &serde_json::json!({
-                "index_str": index,
-                "slug": slug,
-                "url": link.url,
-                "status": new.status.as_str(),
-                "result": result,
-            }),
-        )
-        .map_err(internal_error("Could not record the link with its email."))?;
+    let appended = state.repo.append_mail_job(
+        &mail.internet_message_id,
+        &serde_json::json!({
+            "index_str": index,
+            "slug": slug,
+            "url": link.url,
+            "status": new.status.as_str(),
+            "result": result,
+        }),
+    );
+    // The job is queued even if its mail's record was not updated.
+    state.inbox.invalidate();
+    appended.map_err(internal_error("Could not record the link with its email."))?;
     let job_id = result.job_id();
     if result.is_new() {
         let _ = state.repo.record_event(
@@ -2982,6 +2982,7 @@ pub async fn api_mail_reprocess(
         .repo
         .request_mail_reprocess(&mail.internet_message_id, &principal.audit_label())
         .map_err(|_| ApiError::bad_request("Αυτό το email δεν μπορεί να διαβαστεί ξανά από το γραμματοκιβώτιο."))?;
+    state.inbox.invalidate();
     audit_action(
         &state,
         &principal,
@@ -3027,6 +3028,7 @@ pub async fn api_mail_remember_sender(
         .repo
         .add_journalist_email(&surname, &address)
         .map_err(internal_error("Could not save the address."))?;
+    state.inbox.invalidate();
     let already = match added {
         AddressAdded::Added => false,
         AddressAdded::AlreadyTheirs => true,

@@ -202,6 +202,9 @@ pub struct AppState {
     /// sampler last read it (P17.12): the status route and `/metrics` never ask
     /// a volume themselves. Empty in tests that record none.
     pub disks: omni_core::disk_watch::DiskWatch,
+    /// The Email tab's entries, built at most once every few seconds and
+    /// shared by every desk and by the settlement poll (P17.32).
+    pub inbox: crate::inbox_cache::InboxCache,
 }
 
 /// Concurrent Argon2 hash/verify jobs the panel allows.
@@ -265,6 +268,7 @@ impl AppState {
             repair_mode,
             desks: omni_core::held::DeskPresence::new(),
             disks: omni_core::disk_watch::DiskWatch::new(),
+            inbox: crate::inbox_cache::InboxCache::new(),
         }
     }
 
