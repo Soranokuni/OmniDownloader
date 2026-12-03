@@ -192,6 +192,33 @@ fn a_failed_task_shows_on_the_health_lines_from_the_stored_rows() {
     assert!(db.detail.unwrap().contains("last backup"));
 }
 
+/// P17.21: a task whose last good run is older than twice its interval turns
+/// `maintenance` amber from the stored rows, without having failed.
+#[test]
+fn an_overdue_task_shows_on_the_line_from_the_stored_rows() {
+    use omni_core::health::{checks, Health, HealthState};
+    use omni_core::scheduler::{default_tasks, TaskOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omni.db");
+    let repo = Repository::new(&db).unwrap();
+    repo.ensure_scheduled_tasks(&default_tasks()).unwrap();
+    repo.record_task_run("retention", TaskOutcome::Ok, None, 10).unwrap();
+    let health = HealthState::new();
+    omni_core::maintenance::refresh_health(&repo, &health);
+    assert_eq!(health.get(checks::MAINTENANCE).unwrap().state, Health::Ok);
+
+    let three_days_ago = omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::days(3));
+    Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE scheduled_tasks SET last_run = ?1 WHERE name = 'retention'", rusqlite::params![three_days_ago])
+        .unwrap();
+    omni_core::maintenance::refresh_health(&repo, &health);
+    let line = health.get(checks::MAINTENANCE).unwrap();
+    assert_eq!(line.state, Health::Degraded);
+    let detail = line.detail.unwrap();
+    assert!(detail.contains("more than twice its interval: retention"), "{detail}");
+}
+
 /// A sound database passes; a damaged one fails with the integrity prefix the
 /// `database` health line turns red on.
 #[test]

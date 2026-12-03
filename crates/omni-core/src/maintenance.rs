@@ -7,7 +7,8 @@
 //! * A weekly `PRAGMA quick_check` of the live database, with its own health
 //!   line (`database`).
 //! * One health line (`maintenance`) that turns amber while any scheduled task
-//!   failed on its last run, and names it.
+//!   failed on its last run or has not run for twice its interval, and names
+//!   it.
 //!
 //! Only files named exactly `omni-YYYY-MM-DD.db` (and their `.tmp`) in the
 //! backups folder are ever written or removed here; the taxonomy backups in
@@ -18,11 +19,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 
 use crate::health::{checks, Check, HealthState};
 use crate::repository::Repository;
-use crate::scheduler::TaskStatus;
+use crate::scheduler::{TaskSpec, TaskStatus};
 
 /// The daily backup task's name (`scheduled_tasks`).
 pub const BACKUP_TASK: &str = "db_backup";
@@ -197,17 +198,34 @@ fn local_time(at: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 /// The `maintenance` line: amber while an enabled task failed on its last
-/// run, naming every such task; green otherwise.
-pub fn maintenance_check(tasks: &[TaskStatus]) -> Check {
+/// run, or has not run for more than twice its interval (P17.21), naming
+/// every such task; green otherwise. A task that never ran is not overdue.
+pub fn maintenance_check(tasks: &[TaskStatus], specs: &[TaskSpec], now: DateTime<Utc>) -> Check {
     let failed: Vec<&str> = tasks
         .iter()
         .filter(|t| t.enabled && t.last_outcome.as_deref() == Some("failed"))
         .map(|t| t.name.as_str())
         .collect();
-    if failed.is_empty() {
+    let overdue: Vec<String> = tasks
+        .iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| {
+            let spec = specs.iter().find(|s| s.name == t.name)?;
+            let last = t.last_run?;
+            (now - last > spec.cadence.period() * 2).then(|| format!("{} (last run {})", t.name, local_time(last)))
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !failed.is_empty() {
+        parts.push(format!("maintenance task failed on its last run: {}", failed.join(", ")));
+    }
+    if !overdue.is_empty() {
+        parts.push(format!("maintenance task has not run for more than twice its interval: {}", overdue.join(", ")));
+    }
+    if parts.is_empty() {
         Check::ok("every maintenance task worked on its last run")
     } else {
-        Check::degraded(format!("maintenance task failed on its last run: {}; see Administration → Maintenance", failed.join(", ")))
+        Check::degraded(parts.join("; ") + "; see Administration → Maintenance")
     }
 }
 
@@ -239,10 +257,11 @@ pub fn database_check(tasks: &[TaskStatus]) -> Option<Check> {
 /// Set both lines from the task rows. Bookkeeping: an unreadable schedule
 /// leaves the lines as they are.
 pub fn refresh_health(repo: &Repository, health: &HealthState) {
-    let Ok(tasks) = repo.list_scheduled_tasks(&crate::scheduler::default_tasks()) else {
+    let specs = crate::scheduler::default_tasks();
+    let Ok(tasks) = repo.list_scheduled_tasks(&specs) else {
         return;
     };
-    health.set_if_changed(checks::MAINTENANCE, maintenance_check(&tasks));
+    health.set_if_changed(checks::MAINTENANCE, maintenance_check(&tasks, &specs, Utc::now()));
     match database_check(&tasks) {
         Some(c) => health.set_if_changed(checks::DATABASE, c),
         None => health.remove(checks::DATABASE),
@@ -312,11 +331,12 @@ mod tests {
 
     #[test]
     fn a_failed_task_turns_the_maintenance_line_amber_and_names_it() {
+        let (specs, now) = (crate::scheduler::default_tasks(), chrono::Utc::now());
         let mut tasks = vec![task("retention", Some("ok"), None), task("vacuum", None, None), task(BACKUP_TASK, Some("skipped"), None)];
-        assert_eq!(maintenance_check(&tasks).state, Health::Ok);
+        assert_eq!(maintenance_check(&tasks, &specs, now).state, Health::Ok);
         tasks.push(task(BACKUP_TASK, Some("failed"), Some("disk full")));
         tasks.push(task("cookie_test", Some("failed"), Some("x")));
-        let c = maintenance_check(&tasks);
+        let c = maintenance_check(&tasks, &specs, now);
         assert_eq!(c.state, Health::Degraded);
         let detail = c.detail.unwrap();
         assert!(detail.contains("db_backup, cookie_test"), "{detail}");
@@ -324,7 +344,42 @@ mod tests {
         // A switched-off task is not reported.
         let mut off = task("adblock_update", Some("failed"), None);
         off.enabled = false;
-        assert_eq!(maintenance_check(&[off]).state, Health::Ok);
+        assert_eq!(maintenance_check(&[off], &specs, now).state, Health::Ok);
+    }
+
+    /// P17.21: a task that silently stopped running shows on the line.
+    #[test]
+    fn a_task_that_has_not_run_for_twice_its_interval_turns_the_line_amber() {
+        let (specs, now) = (crate::scheduler::default_tasks(), chrono::Utc::now());
+        let ran = |name: &str, days: i64| {
+            let mut t = task(name, Some("ok"), None);
+            t.last_run = Some(now - chrono::Duration::days(days));
+            t
+        };
+        let check = |tasks: &[TaskStatus]| maintenance_check(tasks, &specs, now);
+
+        let late = check(&[ran("retention", 3)]);
+        assert_eq!(late.state, Health::Degraded);
+        let detail = late.detail.unwrap();
+        assert!(detail.contains("more than twice its interval: retention (last run "), "{detail}");
+        assert_eq!(check(&[ran("retention", 1)]).state, Health::Ok);
+        // The 30-day compaction: 40 days is within twice its interval, 61 is not.
+        assert_eq!(check(&[ran("vacuum", 40)]).state, Health::Ok);
+        let vacuum = check(&[ran("vacuum", 61)]);
+        assert_eq!(vacuum.state, Health::Degraded);
+        assert!(vacuum.detail.unwrap().contains("vacuum"));
+        // Switched off, or never run: not overdue.
+        let mut off = ran("retention", 3);
+        off.enabled = false;
+        assert_eq!(check(&[off]).state, Health::Ok);
+        assert_eq!(check(&[task("retention", None, None)]).state, Health::Ok);
+        // A failed task and an overdue one: one line naming both.
+        let both = check(&[task(BACKUP_TASK, Some("failed"), Some("disk full")), ran("retention", 3)]);
+        assert_eq!(both.state, Health::Degraded);
+        let detail = both.detail.unwrap();
+        assert!(detail.contains("failed on its last run: db_backup; maintenance task has not run"), "{detail}");
+        assert!(detail.contains("retention"), "{detail}");
+        assert!(detail.ends_with("; see Administration → Maintenance"), "{detail}");
     }
 
     /// SQLite refusing its own file is damage; any other failure is not.

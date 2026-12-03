@@ -4915,6 +4915,34 @@ impl Repository {
         Ok(out)
     }
 
+    /// Make a run that a stop cut short due again, when that is still useful
+    /// ([`crate::scheduler::lost_run`], P17.21): its claim moved `next_run`
+    /// forward but no run was recorded. Returns the names re-armed.
+    pub fn rearm_lost_runs(
+        &self,
+        specs: &[crate::scheduler::TaskSpec],
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let mut rearmed = Vec::new();
+        for task in self.list_scheduled_tasks(specs)? {
+            let Some(spec) = specs.iter().find(|s| s.name == task.name) else {
+                continue;
+            };
+            if !crate::scheduler::lost_run(spec.cadence, task.enabled, task.next_run, task.last_run, now) {
+                continue;
+            }
+            let conn = self.pool.get()?;
+            let changed = conn.execute(
+                "UPDATE scheduled_tasks SET next_run = ? WHERE name = ? AND enabled = 1",
+                params![timestamps::format(now - Duration::seconds(1)), task.name],
+            )?;
+            if changed == 1 {
+                rearmed.push(task.name);
+            }
+        }
+        Ok(rearmed)
+    }
+
     /// Claim a task for this process.
     ///
     /// Pushes `next_run` forward *before* the work starts, so a task that
@@ -9540,6 +9568,37 @@ mod tests {
             assert_eq!(pragma("busy_timeout"), 30000, "connection {i}: busy_timeout");
             assert_eq!(pragma("synchronous"), 2, "connection {i}: synchronous (2 = FULL)");
         }
+        Ok(())
+    }
+
+    /// P17.21: a claim moved `next_run` a day forward and the service stopped
+    /// before the run recorded; the next start makes it due again.
+    #[test]
+    fn a_claimed_run_that_never_recorded_is_due_again_after_a_restart() -> Result<()> {
+        use chrono::Timelike;
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let now = Utc::now();
+        // Its slot was two minutes ago (yesterday 23:5x just after midnight).
+        let slot = (now - Duration::minutes(2)).with_timezone(&chrono::Local);
+        let cadence = crate::scheduler::Cadence::DailyAt { hour: slot.hour(), minute: slot.minute() };
+        let specs = vec![crate::scheduler::TaskSpec {
+            name: "nightly_probe",
+            description: "test",
+            cadence,
+            jitter: std::time::Duration::ZERO,
+        }];
+        repo.ensure_scheduled_tasks(&specs)?;
+        assert!(repo.run_task_now("nightly_probe")?);
+        assert!(repo.claim_task("nightly_probe", cadence.next_after(now))?);
+        repo.pool.get()?.execute(
+            "UPDATE scheduled_tasks SET last_run = ? WHERE name = ?",
+            params![timestamps::format(now - Duration::days(2)), "nightly_probe"],
+        )?;
+        assert!(repo.due_tasks()?.is_empty(), "the claim moved next_run forward");
+
+        assert_eq!(repo.rearm_lost_runs(&specs, now)?, vec!["nightly_probe".to_string()]);
+        assert_eq!(repo.due_tasks()?, vec!["nightly_probe".to_string()]);
         Ok(())
     }
 

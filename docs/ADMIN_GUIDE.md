@@ -965,8 +965,13 @@ before every delete or import.
 | `cookie_test` | daily 05:30 | test each cookie jar |
 | `vacuum` | every 30 days, 04:30 | compact the database |
 
-A task that fails on its last run turns the **maintenance** health line amber
-and names it; its next good run clears it. The **database** line shows the
+A task that fails on its last run, or has not run for more than twice its
+interval (for example a daily task that has not run for two days), turns the
+**maintenance** health line amber and names it; its next good run clears it. A
+run cut short by a stop of the service runs again at the next start when its
+time was less than 6 hours before, or when the task runs less often than daily
+(the compaction, the integrity check); otherwise it waits for its next time.
+The **database** line shows the
 last integrity check and the last backup; it turns red if the check finds the
 database damaged. Then stop the service, move `data\omni.db` together with
 `omni.db-wal` and `omni.db-shm` (if present) to another folder, copy the newest
@@ -1012,7 +1017,7 @@ Green = ok, amber = degraded, red = down.
 | `lockdown` | the `data` and `temp` folders are not restricted to SYSTEM, Administrators and the service account |
 | `archive` | the archive disk is low |
 | `config` | `config.json` has a key no setting reads (amber; usually a typo, named with the closest known key, e.g. `watchfoldr_path` → `watchfolder_path`), or a value outside the range the service reads it in (§5). Correct the file and restart the service |
-| `maintenance` | a scheduled task failed on its last run (amber), named in the line; its next good run clears it (§7) |
+| `maintenance` | a scheduled task failed on its last run, or has not run for more than twice its interval (amber), named in the line; its next good run clears it (§7) |
 | `database` | shown once the weekly integrity check has run, with the last backup; amber when the check could not run, red when it finds the database damaged: restore the newest backup (§7) |
 | `workers` | a job run hit an internal error in the last 24 hours (amber). Before delivery the job goes back to the queue once (after 30 s), then to review; during delivery it is never queued again: it is finished as delivered when its file is in the watchfolder, otherwise it goes to review with `DELIVERY_UNCONFIRMED`. If it repeats, send `logs\` to support. Red: the queue worker loop itself stopped; the service stops with an error, Windows starts it again, and start-up recovery judges the jobs that were running |
 | `tasks` | a background task (mail polling, the scheduler, the lease reaper, the share watch, the alerts, the model check, the metrics upkeep, or the Deno and browser checks at start-up) hit an internal error in the last 24 hours (amber; the line names it and the time, and the task keeps running), or one task did so 3 times in 10 minutes (red). The log has the details; if it repeats, restart the service and send `logs\` to support |

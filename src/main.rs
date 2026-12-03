@@ -2000,6 +2000,15 @@ async fn run_daemon(
             let specs = omni_core::scheduler::default_tasks();
             repo.ensure_scheduled_tasks(&specs)
                 .context("Failed registering the maintenance tasks")?;
+            // A run a stop cut short (claimed, never recorded) runs again now while that is useful (P17.21).
+            match repo.rearm_lost_runs(&specs, chrono::Utc::now()) {
+                Ok(names) => {
+                    for n in names {
+                        info!("Maintenance [{n}]: its last run was cut short by a stop; it runs again now");
+                    }
+                }
+                Err(e) => warn!("Could not check the maintenance schedule for runs cut short: {e:#}"),
+            }
             // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
             omni_core::maintenance::refresh_health(&repo, &health);
 
@@ -2077,6 +2086,8 @@ async fn run_daemon(
                             // Outside the guarded body, so faults age out even while it fails.
                             health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
                             guarded(&alerts_faults, &health_alerts, "alerts", async {
+                                // Here, not in the scheduler loop, so a stuck scheduler still turns an overdue task amber (P17.21).
+                                omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts);
                                 let waiting = match repo_alerts.jobs_waiting_for_person() {
                                     Ok(w) => Some(w),
                                     Err(e) => {
@@ -4728,6 +4739,25 @@ mod tests {
             let n = fn_text(&watcher, "    ", name).matches("panic_as_error(caught(").count();
             assert_eq!(n, 2, "`{name}` has {n} panic_as_error(caught(…)) instead of 2 (the fetch and the reading of a mail)");
         }
+    }
+
+    /// P17.21: start-up re-arms a run a stop cut short before the scheduler
+    /// loop starts, and the alerts tick refreshes the `maintenance` line on
+    /// its own, so a stuck scheduler still shows an overdue task.
+    #[test]
+    fn start_up_re_arms_lost_runs_and_the_alerts_tick_refreshes_maintenance() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        assert_eq!(daemon.matches("rearm_lost_runs(").count(), 1, "run_daemon does not re-arm lost runs exactly once");
+        let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
+        assert!(at("ensure_scheduled_tasks(") < at("rearm_lost_runs("), "lost runs are re-armed before the tasks are registered");
+        assert!(at("rearm_lost_runs(") < at("run_due_tasks("), "lost runs are re-armed after the scheduler loop starts");
+        let alerts = call_args(daemon, "guarded", 4)
+            .into_iter()
+            .find(|a| a.get(2).map(String::as_str) == Some("\"alerts\""))
+            .and_then(|a| a.get(3).cloned())
+            .expect("the alerts' guarded block");
+        assert!(alerts.contains("maintenance::refresh_health("), "the alerts tick does not refresh the maintenance line: {alerts}");
     }
 
     /// P17.18: the daemon puts itself in its kill-on-close job before anything
