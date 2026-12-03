@@ -968,7 +968,8 @@ before every delete or import.
 A task that fails on its last run, or has not run for more than twice its
 interval (for example a daily task that has not run for two days), turns the
 **maintenance** health line amber and names it; its next good run clears it. A
-run cut short by a stop of the service runs again at the next start when its
+run cut short by a stop of the service runs again once the service is back and
+its time is more than 2 hours past (sooner, it may still be running), when that
 time was less than 6 hours before, or when the task runs less often than daily
 (the compaction, the integrity check); otherwise it waits for its next time.
 The **database** line shows the

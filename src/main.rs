@@ -1991,84 +1991,7 @@ async fn run_daemon(
         }
 
 
-        // 3. Maintenance scheduler (plan P6.6).
-        //
-        // Replaces `if now.format("%H") == "03"` inside an hourly tick, which could
-        // not express a time off the hour, could not notice a run missed while the
-        // machine was off, and recorded nothing about whether last night worked.
-        {
-            let specs = omni_core::scheduler::default_tasks();
-            repo.ensure_scheduled_tasks(&specs)
-                .context("Failed registering the maintenance tasks")?;
-            // A run a stop cut short (claimed, never recorded) runs again now while that is useful (P17.21).
-            match repo.rearm_lost_runs(&specs, chrono::Utc::now()) {
-                Ok(names) => {
-                    for n in names {
-                        info!("Maintenance [{n}]: its last run was cut short by a stop; it runs again now");
-                    }
-                }
-                Err(e) => warn!("Could not check the maintenance schedule for runs cut short: {e:#}"),
-            }
-            // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
-            omni_core::maintenance::refresh_health(&repo, &health);
-
-            let repo_sched = repo.clone();
-            let mut sched_rx = shutdown_tx.subscribe();
-            let ctx = MaintenanceContext {
-                bin_dir: bin_dir.clone(),
-                temp_path: temp_path.clone(),
-                paths: paths.clone(),
-                db_path: db_path.clone(),
-                ytdl_channel: config.ytdl_channel.clone(),
-                ytdl_enabled: config.ytdl_auto_update_nightly,
-                adblock_enabled: config.adblock_auto_update_nightly,
-                gate: update_gate.clone(),
-                retention_days: config.retention_days.max(1),
-                archive: delivery_paths.clone(),
-                mail_text_retention_days: config.mail_text_retention_days.max(1),
-                health: health.clone(),
-                canary: canary_env.clone(),
-                evidence_days: config.repair.evidence_days.max(1),
-                evidence_max_bytes: config.repair.evidence_max_mb.saturating_mul(1024 * 1024),
-                early_ytdl: early_ytdl.clone(),
-                mail: live_mail.clone(),
-            };
-            let mut early_ytdl_rx = early_ytdl_rx;
-            let sched_faults = faults.clone();
-
-            tokio::spawn(async move {
-                // A minute is fine: these tasks are nightly, and the cost of a tick
-                // is one indexed query against four rows.
-                let mut tick = tokio::time::interval(Duration::from_secs(60));
-                let mut jars_seen = None;
-                loop {
-                    tokio::select! {
-                        _ = sched_rx.recv() => break,
-                        _ = tick.tick() => {
-                            guarded(&sched_faults, &ctx.health, "scheduler", async {
-                                omni_core::cookies::refresh_health_if_changed(&repo_sched, &ctx.health, &mut jars_seen);
-                                run_due_tasks(&repo_sched, &specs, &ctx).await;
-                            })
-                            .await;
-                        }
-                        // In this loop, so never beside a nightly task; a request that waited
-                        // for one is dropped by the 6-hour rule (P11.4d).
-                        Some(platform) = early_ytdl_rx.recv() => {
-                            guarded(
-                                &sched_faults,
-                                &ctx.health,
-                                "scheduler",
-                                ctx.early_ytdl
-                                    .run_requested(&repo_sched, platform, chrono::Utc::now(), |drain| early_ytdl_update(&repo_sched, &ctx, drain)),
-                            )
-                            .await;
-                        }
-                    }
-                }
-            });
-        }
-
-        // 3b. Alerts beyond the open tab (P11.14): a red health line, jobs waiting for a
+        // 3. Alerts beyond the open tab (P11.14): a red health line, jobs waiting for a
         // person, a silent mailbox, written to the Event Log once per transition. A console
         // run writes them to the file log only.
         {
@@ -2162,6 +2085,79 @@ async fn run_daemon(
                 }
             }
             Err(e) => error!("Orphan recovery failed: {e:?}"),
+        }
+
+        // 4b. Maintenance scheduler (plan P6.6).
+        //
+        // Replaces `if now.format("%H") == "03"` inside an hourly tick, which could
+        // not express a time off the hour, could not notice a run missed while the
+        // machine was off, and recorded nothing about whether last night worked.
+        // After recovery, so a task due at start (a VACUUM) never holds the write
+        // lock while recovery waits out its busy timeout (P17.21d).
+        {
+            let specs = omni_core::scheduler::default_tasks();
+            repo.ensure_scheduled_tasks(&specs)
+                .context("Failed registering the maintenance tasks")?;
+            // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
+            omni_core::maintenance::refresh_health(&repo, &health);
+
+            let repo_sched = repo.clone();
+            let mut sched_rx = shutdown_tx.subscribe();
+            let ctx = MaintenanceContext {
+                bin_dir: bin_dir.clone(),
+                temp_path: temp_path.clone(),
+                paths: paths.clone(),
+                db_path: db_path.clone(),
+                ytdl_channel: config.ytdl_channel.clone(),
+                ytdl_enabled: config.ytdl_auto_update_nightly,
+                adblock_enabled: config.adblock_auto_update_nightly,
+                gate: update_gate.clone(),
+                retention_days: config.retention_days.max(1),
+                archive: delivery_paths.clone(),
+                mail_text_retention_days: config.mail_text_retention_days.max(1),
+                health: health.clone(),
+                canary: canary_env.clone(),
+                evidence_days: config.repair.evidence_days.max(1),
+                evidence_max_bytes: config.repair.evidence_max_mb.saturating_mul(1024 * 1024),
+                early_ytdl: early_ytdl.clone(),
+                mail: live_mail.clone(),
+            };
+            let mut early_ytdl_rx = early_ytdl_rx;
+            let sched_faults = faults.clone();
+
+            tokio::spawn(async move {
+                // A minute is fine: these tasks are nightly, and the cost of a tick
+                // is one indexed query against four rows.
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                let mut jars_seen = None;
+                loop {
+                    tokio::select! {
+                        _ = sched_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&sched_faults, &ctx.health, "scheduler", async {
+                                omni_core::cookies::refresh_health_if_changed(&repo_sched, &ctx.health, &mut jars_seen);
+                                // Every tick, the first one at start (P17.21): this loop runs one task at a
+                                // time, so no claim it made is still running when this looks.
+                                rearm_cut_short_runs(&repo_sched, &specs);
+                                run_due_tasks(&repo_sched, &specs, &ctx).await;
+                            })
+                            .await;
+                        }
+                        // In this loop, so never beside a nightly task; a request that waited
+                        // for one is dropped by the 6-hour rule (P11.4d).
+                        Some(platform) = early_ytdl_rx.recv() => {
+                            guarded(
+                                &sched_faults,
+                                &ctx.health,
+                                "scheduler",
+                                ctx.early_ytdl
+                                    .run_requested(&repo_sched, platform, chrono::Utc::now(), |drain| early_ytdl_update(&repo_sched, &ctx, drain)),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
         }
 
         // 5. Sweep scratch directories left behind by jobs that are no longer
@@ -3605,6 +3601,19 @@ async fn early_ytdl_update(repo: &Repository, ctx: &MaintenanceContext, drain: D
     run
 }
 
+/// Make a run a stop cut short (claimed, never recorded) due again while that
+/// is still useful (P17.21). Only from the scheduler loop, between its tasks.
+fn rearm_cut_short_runs(repo: &Repository, specs: &[omni_core::scheduler::TaskSpec]) {
+    match repo.rearm_lost_runs(specs, chrono::Utc::now()) {
+        Ok(names) => {
+            for n in names {
+                info!("Maintenance [{n}]: its last run was cut short by a stop; it runs again now");
+            }
+        }
+        Err(e) => warn!("Could not check the maintenance schedule for runs cut short: {e:#}"),
+    }
+}
+
 /// Run whatever is due, recording the outcome of each (plan P6.6).
 async fn run_due_tasks(
     repo: &Repository,
@@ -4748,17 +4757,28 @@ mod tests {
         }
     }
 
-    /// P17.21: start-up re-arms a run a stop cut short before the scheduler
-    /// loop starts, and the alerts tick refreshes the `maintenance` line on
-    /// its own, so a stuck scheduler still shows an overdue task.
+    /// P17.21: every scheduler tick (the first at start) re-arms a run a stop
+    /// cut short, between its tasks, never beside one; the scheduler starts
+    /// after start-up recovery (P17.21d); and the alerts tick refreshes the
+    /// `maintenance` line on its own, so a stuck scheduler still shows an
+    /// overdue task.
     #[test]
     fn start_up_re_arms_lost_runs_and_the_alerts_tick_refreshes_maintenance() {
         let main = scan_code(include_str!("main.rs"));
         let daemon = fn_text(&main, "", "run_daemon");
-        assert_eq!(daemon.matches("rearm_lost_runs(").count(), 1, "run_daemon does not re-arm lost runs exactly once");
+        assert_eq!(daemon.matches("rearm_cut_short_runs(").count(), 1, "run_daemon does not re-arm lost runs exactly once");
+        assert_eq!(main.matches("rearm_lost_runs(").count(), 1, "lost runs are re-armed outside rearm_cut_short_runs");
         let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
-        assert!(at("ensure_scheduled_tasks(") < at("rearm_lost_runs("), "lost runs are re-armed before the tasks are registered");
-        assert!(at("rearm_lost_runs(") < at("run_due_tasks("), "lost runs are re-armed after the scheduler loop starts");
+        assert!(at("recover_with_retries(") < at("ensure_scheduled_tasks("), "the scheduler is set up before start-up recovery");
+        assert!(at("recover_with_retries(") < at("run_due_tasks("), "the scheduler loop starts before start-up recovery");
+        let tick = call_args(daemon, "guarded", 4)
+            .into_iter()
+            .filter(|a| a.get(2).map(String::as_str) == Some("\"scheduler\""))
+            .filter_map(|a| a.get(3).cloned())
+            .find(|body| body.contains("run_due_tasks("))
+            .expect("the scheduler tick's guarded block");
+        let re_arm = tick.find("rearm_cut_short_runs(").unwrap_or_else(|| panic!("the scheduler tick does not re-arm lost runs: {tick}"));
+        assert!(re_arm < tick.find("run_due_tasks(").unwrap(), "lost runs are re-armed after the tick's tasks ran: {tick}");
         let alerts = call_args(daemon, "guarded", 4)
             .into_iter()
             .find(|a| a.get(2).map(String::as_str) == Some("\"alerts\""))

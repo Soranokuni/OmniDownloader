@@ -9622,33 +9622,43 @@ mod tests {
     }
 
     /// P17.21: a claim moved `next_run` a day forward and the service stopped
-    /// before the run recorded; the next start makes it due again.
+    /// before the run recorded; it is made due again once the claim is old
+    /// enough not to be a run still going on in another daemon (P17.21d).
     #[test]
     fn a_claimed_run_that_never_recorded_is_due_again_after_a_restart() -> Result<()> {
         use chrono::Timelike;
         let temp_db = NamedTempFile::new()?;
         let repo = Repository::new(temp_db.path())?;
         let now = Utc::now();
-        // Its slot was two minutes ago (yesterday 23:5x just after midnight).
-        let slot = (now - Duration::minutes(2)).with_timezone(&chrono::Local);
-        let cadence = crate::scheduler::Cadence::DailyAt { hour: slot.hour(), minute: slot.minute() };
-        let specs = vec![crate::scheduler::TaskSpec {
-            name: "nightly_probe",
+        // Daily at the local hour:minute `ago` before now (yesterday's if that wraps midnight).
+        let daily_since = |ago: Duration| {
+            let slot = (now - ago).with_timezone(&chrono::Local);
+            crate::scheduler::Cadence::DailyAt { hour: slot.hour(), minute: slot.minute() }
+        };
+        let spec = |name: &'static str, cadence| crate::scheduler::TaskSpec {
+            name,
             description: "test",
             cadence,
             jitter: std::time::Duration::ZERO,
-        }];
+        };
+        let specs = vec![
+            spec("lost_probe", daily_since(Duration::hours(3))),
+            spec("young_probe", daily_since(Duration::minutes(10))),
+        ];
         repo.ensure_scheduled_tasks(&specs)?;
-        assert!(repo.run_task_now("nightly_probe")?);
-        assert!(repo.claim_task("nightly_probe", cadence.next_after(now))?);
-        repo.pool.get()?.execute(
-            "UPDATE scheduled_tasks SET last_run = ? WHERE name = ?",
-            params![timestamps::format(now - Duration::days(2)), "nightly_probe"],
-        )?;
-        assert!(repo.due_tasks()?.is_empty(), "the claim moved next_run forward");
+        for s in &specs {
+            assert!(repo.run_task_now(s.name)?);
+            assert!(repo.claim_task(s.name, s.cadence.next_after(now))?);
+            repo.pool.get()?.execute(
+                "UPDATE scheduled_tasks SET last_run = ? WHERE name = ?",
+                params![timestamps::format(now - Duration::days(2)), s.name],
+            )?;
+        }
+        assert!(repo.due_tasks()?.is_empty(), "the claims moved next_run forward");
 
-        assert_eq!(repo.rearm_lost_runs(&specs, now)?, vec!["nightly_probe".to_string()]);
-        assert_eq!(repo.due_tasks()?, vec!["nightly_probe".to_string()]);
+        // The 3-hour-old claim is lost; the 10-minute-old one may still be running elsewhere.
+        assert_eq!(repo.rearm_lost_runs(&specs, now)?, vec!["lost_probe".to_string()]);
+        assert_eq!(repo.due_tasks()?, vec!["lost_probe".to_string()]);
         Ok(())
     }
 

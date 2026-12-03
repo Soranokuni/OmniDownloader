@@ -85,6 +85,9 @@ impl Cadence {
 pub const REARM_WITHIN_HOURS: i64 = 6;
 /// ... or whatever its age when the next regular run is further away than this.
 pub const REARM_IF_NEXT_BEYOND_HOURS: i64 = 24;
+/// A claim is taken for lost only once its slot is more than this far in the
+/// past: a run younger than that may still be going on in another daemon.
+pub const REARM_CLAIM_AGE_HOURS: i64 = 2;
 
 /// Whether a task's last claimed run never recorded (a stop during its jitter
 /// or its work) and should run again now (P17.21).
@@ -105,7 +108,10 @@ pub fn lost_run(
     };
     // The slot the claim that wrote `next_run` was for (premise 2: no fixed grid, so from `next_run`).
     let prev = cadence.prev_before(next);
-    if prev > now {
+    // A claim younger than this may still be running in another daemon on the same database
+    // (P17.21d). `now - prev` is the claim's age when it was made at its slot; a late claim
+    // (after a night switched off, or "Run now") is younger than that.
+    if now - prev <= chrono::Duration::hours(REARM_CLAIM_AGE_HOURS) {
         return false;
     }
     // A run that recorded wrote `last_run` at or after its claim, so after `prev`; a task never
@@ -417,16 +423,21 @@ mod tests {
         let daily = Cadence::DailyAt { hour: 3, minute: 0 };
         let next = Some(local(2026, 6, 11, 3, 0));
         let last = Some(local(2026, 6, 9, 3, 15));
-        // Ten minutes after the lost slot.
-        assert!(lost_run(daily, true, next, last, local(2026, 6, 10, 3, 10)));
+        // Two hours and ten minutes after the lost slot.
+        let lost_at = local(2026, 6, 10, 5, 10);
+        assert!(lost_run(daily, true, next, last, lost_at));
+        // Ten minutes after it: the run may still be going on in another daemon (P17.21d).
+        assert!(!lost_run(daily, true, next, last, local(2026, 6, 10, 3, 10)));
+        // Three hours after it: lost.
+        assert!(lost_run(daily, true, next, last, local(2026, 6, 10, 6, 0)));
         // Seven hours after it, with the next run within a day: wait for it.
         assert!(!lost_run(daily, true, next, last, local(2026, 6, 10, 10, 0)));
         // The run finished.
-        assert!(!lost_run(daily, true, next, Some(local(2026, 6, 10, 3, 5)), local(2026, 6, 10, 3, 10)));
+        assert!(!lost_run(daily, true, next, Some(local(2026, 6, 10, 3, 5)), lost_at));
         // Never run: a new task scheduled forward.
-        assert!(!lost_run(daily, true, next, None, local(2026, 6, 10, 3, 10)));
+        assert!(!lost_run(daily, true, next, None, lost_at));
         // Switched off.
-        assert!(!lost_run(daily, false, next, last, local(2026, 6, 10, 3, 10)));
+        assert!(!lost_run(daily, false, next, last, lost_at));
         // Already due.
         assert!(!lost_run(daily, true, Some(local(2026, 6, 10, 2, 0)), last, local(2026, 6, 10, 3, 10)));
         // A 30-day task lost hours ago still runs: its next run is a month away.
