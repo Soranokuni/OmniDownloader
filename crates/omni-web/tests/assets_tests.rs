@@ -382,7 +382,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("inbox.js", 38),
         ("approval.js", 25),
         ("notify.js", 25),
-        ("mcr.js", 65),
+        ("mcr.js", 66),
         ("status.js", 13),
         ("status.css", 12),
         ("worklist.js", 13),
@@ -390,7 +390,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("dialog.js", 13),
         ("keys.js", 11),
         ("sound.js", 10),
-        ("board.js", 7),
+        ("board.js", 8),
         ("user.js", 24),
         ("toast.js", 13),
         ("text.js", 12),
@@ -448,7 +448,10 @@ fn every_page_links_the_same_app_css_version() {
 fn the_late_strip_is_loaded_every_cycle_and_reconciled_in_place() {
     let assets = all_assets();
     let mcr = assets.get("static/mcr.js").expect("mcr.js shipped");
-    assert!(mcr.contains("'/api/jobs?view=late'"), "mcr.js does not load the late list");
+    assert!(
+        mcr.contains("`/api/jobs?view=late&per_page=${LATE_ROWS * 2}&counts=0`"),
+        "mcr.js does not load the late list (twice the strip, no badges: P17.31)"
+    );
     assert!(
         mcr.contains("const reloadAll = () => { refresh(); loadStatus(); loadLate(); };"),
         "the late strip is not part of the 5 s cycle on every tab"
@@ -1581,7 +1584,7 @@ fn the_wall_board_only_shows() {
     assert!(!page.contains("<button") && !page.contains("<form") && !page.contains("<input"), "the board has controls");
 
     // What it reads, every 5 s.
-    for source in ["api('/api/system/status')", "api('/api/jobs?view=live&page=1&per_page=50')", "api('/api/held/waiting')"] {
+    for source in ["api('/api/system/status')", "api(`/api/jobs?view=live&page=1&per_page=${RUNNING_SHOWN + 1}&counts=0`)", "api('/api/held/waiting')"] {
         assert!(board.contains(source), "the board does not read {source}");
     }
     assert!(board.contains("setInterval(poll, POLL_MS);") && board.contains("const POLL_MS = 5000;"), "the board does not refresh");
@@ -1689,7 +1692,7 @@ fn the_board_gives_every_request_a_deadline() {
     let poll = function_body(&board, "poll");
     for wrapped in [
         "withDeadline(api('/api/system/status'))",
-        "withDeadline(api('/api/jobs?view=live&page=1&per_page=50'))",
+        "withDeadline(api(`/api/jobs?view=live&page=1&per_page=${RUNNING_SHOWN + 1}&counts=0`))",
         "withDeadline(heldWaiting())",
     ] {
         assert!(poll.contains(wrapped), "a board request has no deadline: {wrapped}");

@@ -82,8 +82,11 @@ function paintHeld(held) {
   document.getElementById('board-held-since').textContent = since ? t('board.held.since', { at: since }) : '';
 }
 
-function paintRunning(jobs) {
+/* `runningTotal`: the status poll's running count, when it answered; the page
+ * holds only the first RUNNING_SHOWN + 1 rows (P17.31). */
+function paintRunning(jobs, runningTotal) {
   const running = jobs.filter((j) => j.status === 'RUNNING');
+  const total = typeof runningTotal === 'number' ? Math.max(runningTotal, running.length) : running.length;
   if (!running.length) {
     render('board-jobs', el('div', { class: 'board-idle' }, t('board.idle')));
     return;
@@ -96,7 +99,7 @@ function paintRunning(jobs) {
       el('div', { class: 'progress board-progress' }, el('span', { style: `width:${progress}%` })),
       el('div', { class: 'board-job-pct mono' }, `${progress.toFixed(0)}%`));
   });
-  if (running.length > RUNNING_SHOWN) rows.push(el('div', { class: 'board-more' }, t('late.more', { n: running.length - RUNNING_SHOWN })));
+  if (total > RUNNING_SHOWN) rows.push(el('div', { class: 'board-more' }, t('late.more', { n: total - RUNNING_SHOWN })));
   render('board-jobs', rows);
 }
 
@@ -115,13 +118,16 @@ async function poll() {
   try {
     const [status, live, held] = await Promise.allSettled([
       withDeadline(api('/api/system/status')),
-      withDeadline(api('/api/jobs?view=live&page=1&per_page=50')),
+      withDeadline(api(`/api/jobs?view=live&page=1&per_page=${RUNNING_SHOWN + 1}&counts=0`)),
       withDeadline(heldWaiting()),
     ]);
     const down = status.status === 'rejected' && (status.reason.code === 'NETWORK' || status.reason.status >= 500);
     document.getElementById('board-offline').hidden = !down;
     if (status.status === 'fulfilled') paintStatus(status.value);
-    if (live.status === 'fulfilled') paintRunning(live.value.jobs || []);
+    if (live.status === 'fulfilled') {
+      const queue = status.status === 'fulfilled' ? status.value.queue : null;
+      paintRunning(live.value.jobs || [], queue ? queue.running : undefined);
+    }
     if (held.status === 'fulfilled') paintHeld(held.value);
     if (status.status === 'fulfilled') {
       document.getElementById('board-updated').textContent = t('board.updated', { at: hhmm(new Date()) });

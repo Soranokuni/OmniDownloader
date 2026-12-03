@@ -10,9 +10,9 @@ use tempfile::TempDir;
 use omni_core::migrations;
 use omni_core::models::{Enqueued, JobStatus, NewJob};
 use omni_core::repository::{
-    Repository, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_KEEP_DAYS, MAIL_KEEP_DAYS,
-    PURGE_AUDIT_SQL, PURGE_JOB_IDS_SQL, PURGE_MAIL_SQL, PURGE_ORPHAN_HELD_SQL, PURGE_OUTCOMES_SQL, RETENTION_BATCH,
-    USER_JOBS_SQL,
+    late_count_sql, Repository, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_COUNTS_SQL,
+    JOB_KEEP_DAYS, MAIL_KEEP_DAYS, PURGE_AUDIT_SQL, PURGE_JOB_IDS_SQL, PURGE_MAIL_SQL, PURGE_ORPHAN_HELD_SQL,
+    PURGE_OUTCOMES_SQL, RETENTION_BATCH, USER_JOBS_SQL,
 };
 use omni_core::timestamps;
 
@@ -449,6 +449,7 @@ fn polled() -> Vec<(&'static str, &'static str, usize, &'static [&'static str], 
         ("purge outcomes", PURGE_OUTCOMES_SQL, 2, &["job_outcomes"], "idx_job_outcomes_ended_at"),
         // held_outputs is small and scanned on purpose; the queue lookup is by key.
         ("purge orphan held", PURGE_ORPHAN_HELD_SQL, 1, &["queue"], ""),
+        ("job counts", JOB_COUNTS_SQL, 1, &["queue"], "idx_queue_counts"),
     ]
 }
 
@@ -488,6 +489,33 @@ fn negative_control_the_plan_check_fails_without_migration_31_indexes() {
     }
     let problems = plan_problems(&f.conn);
     assert!(problems.len() >= 4, "the check must notice the missing indexes: {problems:#?}");
+}
+
+/// The desk's late badge (P17.31) reads an index, not every queue row.
+#[test]
+fn the_late_count_is_not_a_bare_scan() {
+    let f = fixture();
+    let (bad, lines) = bare_scans(&f.conn, &late_count_sql(), 4, &["queue"]);
+    assert!(bad.is_empty(), "late count: bare scan {bad:?} in {lines:?}");}
+
+#[test]
+fn negative_control_the_plan_check_sees_the_old_eight_sum_count_scan() {
+    // The single SELECT `job_counts_since` used before P17.31.
+    let old = "SELECT
+          COALESCE(SUM(status IN ('PENDING','RUNNING')), 0),
+          COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND cleared_at IS NULL), 0),
+          COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NULL), 0),
+          COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL')), 0),
+          COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NOT NULL), 0),
+          COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND completed_at >= ?), 0),
+          COALESCE(SUM(status = 'AWAITING_APPROVAL'), 0),
+          COALESCE(SUM((status IN ('PENDING','RUNNING') AND COALESCE(retry_from, created_at) <=
+             CASE WHEN priority >= 10 THEN ? ELSE ? END)
+             OR (status = 'PENDING' AND error_code = ? AND not_before > ?)), 0)
+        FROM queue";
+    let f = fixture();
+    let (bad, lines) = bare_scans(&f.conn, old, 5, &["queue"]);
+    assert_eq!(bad, vec!["SCAN queue".to_string()], "{lines:?}");
 }
 
 #[test]

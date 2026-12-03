@@ -142,6 +142,15 @@ pub const INBOX_JOB_SQL: &str =
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
+/// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
+/// `job_counts_since`. ?1 is the start of today, stored format.
+pub const JOB_COUNTS_SQL: &str =
+    "SELECT status, cleared_at IS NULL, COUNT(*), COALESCE(SUM(completed_at >= ?1), 0) FROM queue GROUP BY 1, 2";
+
+/// The late badge (P17.31): the late rule of `late_clause`, four bound values.
+pub fn late_count_sql() -> String {
+    format!("SELECT COUNT(*) FROM queue WHERE {}", Repository::late_clause_sql())
+}
 
 /// Debug builds only (`dev-seed-load`, P17.30): how one seeded job is aged and settled.
 #[cfg(debug_assertions)]
@@ -3871,15 +3880,19 @@ impl Repository {
     /// (PENDING, LIVE_STREAM, `not_before` ahead) whatever its age.
     fn late_clause(late: crate::models::LateAfter) -> (String, [String; 4]) {
         let (urgent_cutoff, normal_cutoff) = Self::late_cutoffs(late);
+        let values = [urgent_cutoff, normal_cutoff, crate::models::LIVE_STREAM_CODE.to_string(), timestamps::now_string()];
+        (Self::late_clause_sql(), values)
+    }
+
+    /// The SQL text of `late_clause`; its four values are bound in that order.
+    fn late_clause_sql() -> String {
         // The integer is a compile-time constant, not input; every value is bound.
-        let sql = format!(
+        format!(
             "((status IN ('PENDING','RUNNING') AND COALESCE(retry_from, created_at) <= \
              CASE WHEN priority >= {} THEN ? ELSE ? END) \
              OR (status = 'PENDING' AND error_code = ? AND not_before > ?))",
             crate::models::URGENT_PRIORITY_BOOST
-        );
-        let values = [urgent_cutoff, normal_cutoff, crate::models::LIVE_STREAM_CODE.to_string(), timestamps::now_string()];
-        (sql, values)
+        )
     }
 
     /// Jobs per status, every status present (0 when none), for `/metrics`.
@@ -3906,38 +3919,46 @@ impl Repository {
         late: crate::models::LateAfter,
     ) -> Result<crate::models::JobCounts> {
         let today_start = timestamps::format(day_start_utc);
-        let (late_sql, late_values) = Self::late_clause(late);
-        let values: Vec<String> = std::iter::once(today_start).chain(late_values).collect();
-        let conn = self.pool.get()?;
-        Ok(conn.query_row(
-            &format!(
-                r#"
-            SELECT
-              COALESCE(SUM(status IN ('PENDING','RUNNING')), 0),
-              COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND cleared_at IS NULL), 0),
-              COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NULL), 0),
-              COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL')), 0),
-              COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NOT NULL), 0),
-              COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND completed_at >= ?), 0),
-              COALESCE(SUM(status = 'AWAITING_APPROVAL'), 0),
-              COALESCE(SUM({late_sql}), 0)
-            FROM queue
-            "#
-            ),
-            rusqlite::params_from_iter(values.iter()),
-            |r| {
-                Ok(crate::models::JobCounts {
-                    active: r.get(0)?,
-                    finished: r.get(1)?,
-                    review: r.get(2)?,
-                    completed: r.get(3)?,
-                    review_hidden: r.get(4)?,
-                    completed_today: r.get(5)?,
-                    approval: r.get(6)?,
-                    late: r.get(7)?,
-                })
-            },
-        )?)
+        let (_, late_values) = Self::late_clause(late);
+        let mut conn = self.pool.get()?;
+        // One deferred read transaction: both statements see the same snapshot.
+        let tx = conn.transaction()?;
+        let groups = {
+            let mut stmt = tx.prepare(JOB_COUNTS_SQL)?;
+            let rows = stmt
+                .query_map(params![today_start], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let late: i64 =
+            tx.query_row(&late_count_sql(), rusqlite::params_from_iter(late_values.iter()), |r| r.get(0))?;
+        tx.commit()?;
+
+        let mut c = crate::models::JobCounts { late, ..Default::default() };
+        for (status, uncleared, n, today) in groups {
+            match status.as_str() {
+                "PENDING" | "RUNNING" => c.active += n,
+                "COMPLETED" | "COMPLETED_MANUAL" => {
+                    c.completed += n;
+                    c.completed_today += today;
+                    if uncleared {
+                        c.finished += n;
+                    }
+                }
+                "REQUIRES_REVIEW" | "MANUAL_DOWNLOAD" | "FAILED" => {
+                    if uncleared {
+                        c.review += n;
+                    } else {
+                        c.review_hidden += n;
+                    }
+                }
+                "AWAITING_APPROVAL" => c.approval += n,
+                _ => {}
+            }
+        }
+        Ok(c)
     }
 
     /// Tidy the review tab (plan P7.21): review-status jobs untouched for

@@ -474,6 +474,8 @@ pub struct JobsQuery {
     group: Option<String>,
     /// `1`: the review view also lists the jobs MCR hid (plan P7.21).
     hidden: Option<u8>,
+    /// `0`: leave the tab badge counts out (P17.31). Default: included.
+    counts: Option<u8>,
 }
 
 /// The late limits from the live config, read once per request (P11.3b).
@@ -696,9 +698,9 @@ pub async fn api_get_jobs(
             include_hidden: query.hidden == Some(1),
             late_after: late,
         };
-        // The late strip is one short list: the first 50, no pager (P11.3b).
+        // The late strip is one short list: at most the first 50, no pager (P11.3b, P17.31).
         let (page_no, per_page) = if view == omni_core::models::JobsView::Late {
-            (1, 50)
+            (1, query.per_page.unwrap_or(50).clamp(5, 50))
         } else {
             (query.page.unwrap_or(1), query.per_page.unwrap_or(20))
         };
@@ -706,7 +708,12 @@ pub async fn api_get_jobs(
             .repo
             .list_jobs_page(view, &filter, page_no, per_page)
             .map_err(internal_error("Could not read the job queue."))?;
-        let counts = state.repo.job_counts(late).map_err(internal_error("Could not count the jobs."))?;
+        // `counts=0`: a list that does not show the tab badges skips them (P17.31).
+        let counts = if query.counts == Some(0) {
+            None
+        } else {
+            Some(state.repo.job_counts(late).map_err(internal_error("Could not count the jobs."))?)
+        };
         // Which mail each came from, so the desk can open it (plan P7.11).
         let keys: Vec<String> = page.jobs.iter().filter_map(|j| j.email_message_id.clone()).collect();
         let subjects = state.repo.mail_subjects(&keys).unwrap_or_default();
@@ -735,13 +742,16 @@ pub async fn api_get_jobs(
                 v
             })
             .collect();
-        return Ok(Json(serde_json::json!({
+        let mut body = serde_json::json!({
             "jobs": jobs,
             "total": page.total,
             "page": page.page,
             "per_page": page.per_page,
-            "counts": counts,
-        })));
+        });
+        if let Some(counts) = counts {
+            body["counts"] = serde_json::json!(counts);
+        }
+        return Ok(Json(body));
     }
     let jobs = if query.my == Some(true) {
         let Some(user) = principal.user() else {

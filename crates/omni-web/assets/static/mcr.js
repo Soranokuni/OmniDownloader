@@ -831,7 +831,7 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
  * the cards as they are. */
 async function loadApproval() {
   try {
-    const data = await fetchPage('approval');
+    const data = await fetchPage('approval', { counts: '0' });
     syncApproval(document.getElementById('approval-section'), data.jobs || [], {
       mailLink, historyPanel, markDone: (job) => deskMarkDone(job, refresh), refresh,
     });
@@ -1441,7 +1441,8 @@ async function loadLate() {
   try {
     let data;
     try {
-      data = await api('/api/jobs?view=late');
+      // Twice the strip, so a row hidden by a pending «Αναίρεση» leaves no gap; no badges (P17.31).
+      data = await api(`/api/jobs?view=late&per_page=${LATE_ROWS * 2}&counts=0`);
     } catch (e) { failed(e); return; }
     const jobs = visible('late', data.jobs || []);
     const shown = jobs.slice(0, LATE_ROWS);

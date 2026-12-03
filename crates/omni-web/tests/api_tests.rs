@@ -2026,6 +2026,29 @@ async fn the_late_view_lists_the_late_jobs_oldest_first_and_the_counts_say_how_m
     Ok(())
 }
 
+/// P17.31: a list that does not show the tab badges asks without them, and the
+/// late strip may ask for fewer rows while `total` stays the whole late count.
+#[tokio::test]
+async fn counts_zero_leaves_the_counts_out() -> Result<()> {
+    let app = App::new()?;
+    for n in 0..12 {
+        aged_job(&app, n, 30 + i64::from(n))?;
+    }
+    let (status, page) = app.send("GET", "/api/jobs?view=late&counts=0", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.get("counts").is_none(), "{page}");
+    assert_eq!(page["total"], 12);
+
+    let (_, page) = app.send("GET", "/api/jobs?view=late", &app.mcr_token, None).await?;
+    assert_eq!(page["counts"]["late"], 12, "the default still counts");
+
+    let (_, page) = app.send("GET", "/api/jobs?view=late&per_page=10&counts=0", &app.mcr_token, None).await?;
+    assert_eq!((page["jobs"].as_array().unwrap().len(), page["total"].clone()), (10, json!(12)), "{page}");
+    let (_, page) = app.send("GET", "/api/jobs?view=late&per_page=1", &app.mcr_token, None).await?;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 5, "at least the strip's five rows");
+    Ok(())
+}
+
 #[tokio::test]
 async fn run_now_ends_a_back_off_once_and_leaves_the_audit_trail() -> Result<()> {
     let app = App::new()?;

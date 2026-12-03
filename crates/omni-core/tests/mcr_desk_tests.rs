@@ -307,3 +307,95 @@ fn today_starts_at_the_boundary_given_not_at_utc_midnight() {
     assert_eq!(repo.job_counts_since(boundary - chrono::Duration::minutes(2), LateAfter::default()).unwrap().completed_today, 2);
     assert_eq!(repo.job_counts_since(boundary + chrono::Duration::minutes(2), LateAfter::default()).unwrap().completed_today, 0);
 }
+
+/// P17.31: the grouped count and the separate late count give, for every
+/// status, cleared state, delivery time and late edge, what the definitions say.
+#[test]
+fn the_counts_match_their_definitions_for_every_status() {
+    use chrono::{Duration, Utc};
+    use omni_core::models::{LIVE_STREAM_CODE, URGENT_PRIORITY_BOOST};
+    use omni_core::timestamps::format as ts;
+
+    let (d, repo) = repo();
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    let now = Utc::now();
+    let boundary = now - Duration::hours(5);
+    let mut n = 0;
+    let mut add = |status: JobStatus| {
+        n += 1;
+        let id = repo
+            .enqueue(
+                &NewJob::new(format!("https://example.gr/c/{n}"), format!("{n}_PAPADAKI_STORY"), "PAPADAKI"),
+                DEFAULT_DEDUP_WINDOW_HOURS,
+            )
+            .unwrap()
+            .job_id();
+        conn.execute(
+            "UPDATE queue SET status = ?, created_at = ?, priority = 0 WHERE id = ?",
+            rusqlite::params![status.as_str(), ts(now), id],
+        )
+        .unwrap();
+        id
+    };
+    for status in JobStatus::ALL {
+        for cleared in [false, true] {
+            for completed in [Some(now - Duration::hours(1)), Some(now - Duration::hours(30)), None] {
+                let id = add(status);
+                conn.execute(
+                    "UPDATE queue SET cleared_at = ?, completed_at = ? WHERE id = ?",
+                    rusqlite::params![cleared.then(|| ts(now - Duration::hours(2))), completed.map(ts), id],
+                )
+                .unwrap();
+            }
+        }
+    }
+    // One more visible delivery and review row, so cleared and uncleared differ.
+    let extra_done = add(JobStatus::Completed);
+    conn.execute("UPDATE queue SET completed_at = ? WHERE id = ?", rusqlite::params![ts(now), extra_done]).unwrap();
+    add(JobStatus::Failed);
+    // The late edges.
+    let set = |id: i64, sql: &str, v: rusqlite::types::Value| {
+        conn.execute(&format!("UPDATE queue SET {sql} WHERE id = ?2"), rusqlite::params![v, id]).unwrap();
+    };
+    let past_normal = add(JobStatus::Pending);
+    set(past_normal, "created_at = ?1", ts(now - Duration::minutes(30)).into());
+    let urgent = add(JobStatus::Pending);
+    set(urgent, "created_at = ?1", ts(now - Duration::minutes(7)).into());
+    set(urgent, "priority = ?1", (URGENT_PRIORITY_BOOST as i64).into());
+    let normal_not_yet = add(JobStatus::Pending);
+    set(normal_not_yet, "created_at = ?1", ts(now - Duration::minutes(7)).into());
+    let live = add(JobStatus::Pending);
+    set(live, "error_code = ?1", LIVE_STREAM_CODE.to_string().into());
+    set(live, "not_before = ?1", ts(now + Duration::minutes(10)).into());
+    let running_late = add(JobStatus::Running);
+    set(running_late, "created_at = ?1", ts(now - Duration::minutes(30)).into());
+    let restarted = add(JobStatus::Running);
+    set(restarted, "created_at = ?1", ts(now - Duration::minutes(300)).into());
+    set(restarted, "retry_from = ?1", ts(now).into());
+    let hidden_late = add(JobStatus::Pending);
+    set(hidden_late, "created_at = ?1", ts(now - Duration::minutes(30)).into());
+    set(hidden_late, "cleared_at = ?1", ts(now).into());
+
+    let late = LateAfter::default();
+    let c = repo.job_counts_since(boundary, late).unwrap();
+
+    let jobs = repo.get_all_jobs().unwrap();
+    let is = |j: &omni_core::models::Job, s: &[JobStatus]| s.contains(&j.status);
+    let count = |f: &dyn Fn(&omni_core::models::Job) -> bool| jobs.iter().filter(|j| f(j)).count() as i64;
+    let done = [JobStatus::Completed, JobStatus::CompletedManual];
+    let review = [JobStatus::RequiresReview, JobStatus::ManualDownload, JobStatus::Failed];
+    let oracle = (
+        count(&|j| is(j, &[JobStatus::Pending, JobStatus::Running])),
+        count(&|j| is(j, &done) && j.cleared_at.is_none()),
+        count(&|j| is(j, &review) && j.cleared_at.is_none()),
+        count(&|j| is(j, &done)),
+        count(&|j| is(j, &review) && j.cleared_at.is_some()),
+        count(&|j| is(j, &done) && j.completed_at.is_some_and(|t| t >= boundary)),
+        count(&|j| is(j, &[JobStatus::AwaitingApproval])),
+        count(&|j| j.is_late(now, late)),
+    );
+    let got = (c.active, c.finished, c.review, c.completed, c.review_hidden, c.completed_today, c.approval, c.late);
+    assert_eq!(got, oracle);
+    // The fixture reaches every branch: five late rows count, two near-misses do not.
+    assert_eq!(oracle, (19, 7, 10, 13, 9, 5, 6, 5));
+}
