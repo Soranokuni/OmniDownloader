@@ -371,6 +371,113 @@ async fn a_password_change_needs_the_current_password() -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------
+// P17.23: a database error is "unavailable", not "signed out"
+// ------------------------------------------
+
+/// Rename a table behind the app's back, as a locked or broken database
+/// presents to the session lookup.
+fn rename_table(app: &App, from: &str, to: &str) -> Result<()> {
+    let conn = rusqlite::Connection::open(app._dir.path().join("omni.db"))?;
+    conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+    Ok(())
+}
+
+async fn get_as(app: &App, peer: &str, uri: &str, token: Option<&str>) -> Result<(StatusCode, String)> {
+    let mut builder = Request::builder().uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("cookie", format!("omni_session={token}"));
+    }
+    let res = app
+        .router
+        .clone()
+        .layer(MockConnectInfo(peer.parse::<SocketAddr>()?))
+        .oneshot(builder.body(Body::empty())?)
+        .await?;
+    let status = res.status();
+    let bytes = res.into_body().collect().await?.to_bytes();
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn admin_session(app: &App) -> Result<String> {
+    let user = app.repo.get_user_by_email("it@example.gr")?.unwrap();
+    let token = omni_core::auth::generate_session_token();
+    app.repo
+        .create_session_with_meta(user.id, &token, chrono::Duration::days(1), None, None)?;
+    Ok(token)
+}
+
+#[tokio::test]
+async fn a_database_error_is_unavailable_not_signed_out() -> Result<()> {
+    let app = build(|_| {})?;
+    let token = admin_session(&app)?;
+    let peer = "10.0.0.1:1";
+
+    let (status, body) = get_as(&app, peer, "/api/jobs?view=live", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    rename_table(&app, "sessions", "sessions_gone")?;
+
+    let (status, body) = get_as(&app, peer, "/api/jobs?view=live", Some(&token)).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a database error must not sign the desk out: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(v["error"]["code"], "DATABASE_UNAVAILABLE", "{body}");
+    // No SQLite text reaches the client.
+    assert!(!body.contains("sessions") && !body.to_lowercase().contains("sql"), "{body}");
+
+    // Pages answer 503 too, not a redirect to /login.
+    for page in ["/mcr", "/admin", "/user", "/board", "/"] {
+        let (status, body) = get_as(&app, peer, page, Some(&token)).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{page}: {body}");
+    }
+
+    rename_table(&app, "sessions_gone", "sessions")?;
+    let (status, body) = get_as(&app, peer, "/api/jobs?view=live", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK, "the session must survive the outage: {body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_user_lookup_error_is_unavailable_too() -> Result<()> {
+    let app = build(|_| {})?;
+    let token = admin_session(&app)?;
+    let peer = "10.0.0.1:1";
+
+    // A fresh touch, so the next touch_session reads `sessions` and succeeds.
+    let (status, body) = get_as(&app, peer, "/api/auth/me", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    rename_table(&app, "users", "users_gone")?;
+    let (status, body) = get_as(&app, peer, "/api/auth/me", Some(&token)).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("DATABASE_UNAVAILABLE"), "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_and_idle_tokens_are_still_signed_out() -> Result<()> {
+    let app = build(|_| {})?;
+    let unknown = omni_core::auth::generate_session_token();
+    let (status, body) = get_as(&app, "10.0.0.1:1", "/api/jobs?view=live", Some(&unknown)).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // And a page still sends the browser to the login form.
+    let (status, _) = get_as(&app, "10.0.0.1:1", "/mcr", Some(&unknown)).await?;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_allowlisted_desk_without_a_cookie_needs_no_database() -> Result<()> {
+    let app = build(|c| {
+        c.security.mcr_open_networks.push("10.9.0.0/16".into());
+    })?;
+    rename_table(&app, "sessions", "sessions_gone")?;
+
+    let (status, body) = get_as(&app, "10.9.0.5:1", "/api/jobs?view=live", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
 fn session_token(cookie: String) -> String {
     cookie
         .split(';')

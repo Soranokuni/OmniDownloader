@@ -43,8 +43,12 @@ pub async fn api_metrics(State(state): State<AppState>, req: Request) -> Respons
     let (parts, _) = req.into_parts();
     let from_allowed_network = client_ip(&parts, &trusted, trust_header).is_some_and(|ip| allow.contains(ip));
     if !from_allowed_network {
+        let principal = match resolve_principal(&parts, &state).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
         let admin = matches!(
-            resolve_principal(&parts, &state).await,
+            principal,
             Some(Principal::User(u)) if u.role == UserRole::Admin && !state.default_admin_locks(&u)
         );
         if !admin {

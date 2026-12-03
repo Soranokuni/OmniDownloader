@@ -39,9 +39,27 @@ type JsonResult = ApiResult<Json<serde_json::Value>>;
 // must not be confused, or the panel shows a JSON blob where a login form
 // belongs.
 
+/// A page asked for while the database does not answer (P17.23): a reload
+/// during a long compaction must not look like a sign-out.
+fn unavailable_page() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (axum::http::header::RETRY_AFTER, "10"),
+        ],
+        "Η βάση δεδομένων δεν απαντά αυτή τη στιγμή. Ανανεώστε τη σελίδα σε λίγο· η σύνδεσή σας δεν έληξε.",
+    )
+        .into_response()
+}
+
 pub async fn handle_root(State(state): State<AppState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
-    match resolve_principal(&parts, &state).await {
+    let principal = match resolve_principal(&parts, &state).await {
+        Ok(p) => p,
+        Err(_) => return unavailable_page(),
+    };
+    match principal {
         Some(Principal::User(u)) => match u.role {
             UserRole::Admin => Redirect::temporary("/admin").into_response(),
             UserRole::OpenMcr => Redirect::temporary("/mcr").into_response(),
@@ -56,25 +74,40 @@ pub async fn view_login() -> impl IntoResponse {
     EmbeddedFile("login.html")
 }
 
-pub async fn view_user(principal: Option<RequireUser>) -> Response {
+pub async fn view_user(principal: Result<RequireUser, ApiError>) -> Response {
     match principal {
-        Some(_) => EmbeddedFile("user.html").into_response(),
-        None => Redirect::temporary("/login").into_response(),
+        Ok(_) => EmbeddedFile("user.html").into_response(),
+        Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => unavailable_page(),
+        Err(_) => Redirect::temporary("/login").into_response(),
     }
 }
 
-pub async fn view_mcr(State(state): State<AppState>, principal: MaybePrincipal) -> Response {
+pub async fn view_mcr(
+    State(state): State<AppState>,
+    principal: Result<MaybePrincipal, ApiError>,
+) -> Response {
     desk_page(&state, principal, "mcr.html")
 }
 
 /// The wall board (P12.13): a read-only page in large type for a control-room
 /// monitor. The same access rule as the desk, since it shows the same work.
-pub async fn view_board(State(state): State<AppState>, principal: MaybePrincipal) -> Response {
+pub async fn view_board(
+    State(state): State<AppState>,
+    principal: Result<MaybePrincipal, ApiError>,
+) -> Response {
     desk_page(&state, principal, "board.html")
 }
 
-fn desk_page(state: &AppState, principal: MaybePrincipal, page: &'static str) -> Response {
-    match principal.0 {
+fn desk_page(
+    state: &AppState,
+    principal: Result<MaybePrincipal, ApiError>,
+    page: &'static str,
+) -> Response {
+    let principal = match principal {
+        Ok(p) => p.0,
+        Err(_) => return unavailable_page(),
+    };
+    match principal {
         // The first-run account has only the change-password card, on /admin.
         Some(Principal::User(u)) if state.default_admin_locks(&u) => Redirect::temporary("/admin").into_response(),
         Some(p) if p.is_mcr() => EmbeddedFile(page).into_response(),
@@ -82,10 +115,11 @@ fn desk_page(state: &AppState, principal: MaybePrincipal, page: &'static str) ->
     }
 }
 
-pub async fn view_admin(principal: Option<RequireAdminAllowDefault>) -> Response {
+pub async fn view_admin(principal: Result<RequireAdminAllowDefault, ApiError>) -> Response {
     match principal {
-        Some(_) => EmbeddedFile("admin.html").into_response(),
-        None => Redirect::temporary("/login").into_response(),
+        Ok(_) => EmbeddedFile("admin.html").into_response(),
+        Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => unavailable_page(),
+        Err(_) => Redirect::temporary("/login").into_response(),
     }
 }
 
