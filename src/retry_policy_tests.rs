@@ -1029,7 +1029,7 @@ fn the_retention_pass_sweeps_the_capture_folders() {
     let retention = &src[src.find("\"retention\" => {").unwrap()..];
     let retention = &retention[..retention.find("\n        \"").unwrap_or(retention.len())];
     assert!(
-        retention.contains("sweep_orphan_job_dirs(repo, &ctx.temp_path.join(omni_core::locker::CAPTURES_DIR), ctx.retention_days)"),
+        retention.contains("sweep_orphan_job_dirs(&repo, &temp_path.join(omni_core::locker::CAPTURES_DIR), retention_days)"),
         "the retention pass sweeps temp/captures"
     );
 }
