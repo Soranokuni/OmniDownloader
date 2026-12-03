@@ -382,7 +382,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("inbox.js", 38),
         ("approval.js", 25),
         ("notify.js", 25),
-        ("mcr.js", 64),
+        ("mcr.js", 65),
         ("status.js", 13),
         ("status.css", 12),
         ("worklist.js", 13),
@@ -390,8 +390,8 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("dialog.js", 13),
         ("keys.js", 11),
         ("sound.js", 10),
-        ("board.js", 6),
-        ("user.js", 23),
+        ("board.js", 7),
+        ("user.js", 24),
         ("toast.js", 13),
         ("text.js", 12),
         ("text.el.js", 12),
@@ -1678,12 +1678,63 @@ fn the_desk_counts_itself_reminds_held_videos_and_names_the_login_sites() {
     assert!(page.contains("id=\"help-board\" tabindex=\"-1\" href=\"/board\" target=\"_blank\" rel=\"noopener\""), "no way to the board from the desk");
 }
 
+/// P17.24: a server that takes the connection but never answers shows the board's banner
+/// instead of freezing it; every request of a poll has the 15 s deadline.
+#[test]
+fn the_board_gives_every_request_a_deadline() {
+    let assets = all_assets();
+    let src = assets.get("static/board.js").expect("board.js shipped");
+    let board: String = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    assert!(board.contains("const DEADLINE_MS = 15000;"), "the board has no 15 s deadline");
+    let poll = function_body(&board, "poll");
+    for wrapped in [
+        "withDeadline(api('/api/system/status'))",
+        "withDeadline(api('/api/jobs?view=live&page=1&per_page=50'))",
+        "withDeadline(heldWaiting())",
+    ] {
+        assert!(poll.contains(wrapped), "a board request has no deadline: {wrapped}");
+    }
+    let deadline = function_body(&board, "withDeadline");
+    assert!(deadline.contains("Promise.race("), "the deadline does not race the request");
+    assert!(deadline.contains("code: 'NETWORK'"), "a late answer does not count as not answering");
+    assert!(deadline.contains("clearTimeout"), "the deadline's timer is left running");
+}
+
+/// P17.24: a desk stream the server closed (a restart, a 503, a 403) is opened again on the
+/// desk's own back-off (5 s, at most 30 s), one stream at a time.
+#[test]
+fn the_desk_opens_its_stream_again_after_an_error() {
+    let assets = all_assets();
+    let src = assets.get("static/mcr.js").expect("mcr.js shipped");
+    let mcr: String = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    let open = function_body(&mcr, "openLive");
+    assert!(open.contains("onmessage = onLiveMessage"), "the reopened stream handles no events");
+    let onerror = open.lines().find(|l| l.contains("liveSource.onerror")).expect("the desk's stream has no error handler");
+    assert!(onerror.contains(".close()"), "the failed stream is not closed (a second one could open)");
+    assert!(onerror.contains("scheduleLive()"), "a closed stream is never opened again");
+    let schedule = function_body(&mcr, "scheduleLive");
+    assert!(schedule.contains("setTimeout(openLive"), "the retry does not open the stream");
+    assert!(schedule.contains("Math.min(") && schedule.contains("30000"), "the retry back-off is unbounded");
+    assert_eq!(mcr.matches("new EventSource(").count(), 1, "the desk opens its stream in more than one place");
+}
+
+/// P17.24: /api/events is the desk's (RequireMcr); a journalist is refused it, so /user polls.
+#[test]
+fn the_journalist_page_opens_no_event_stream() {
+    let assets = all_assets();
+    let src = assets.get("static/user.js").expect("user.js shipped");
+    let user: String = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    assert!(!user.contains("EventSource"), "the journalist page opens an event stream");
+    assert!(!user.contains("live("), "the journalist page opens the stream through app.js live()");
+    assert!(user.contains("setInterval(loadMyJobs, 8000)"), "the journalist page does not poll its jobs");
+}
+
 #[test]
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=23"), "user.html does not import user.js?v=23");
-    assert!(!page.contains("/static/user.js?v=22"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=24"), "user.html does not import user.js?v=24");
+    assert!(!page.contains("/static/user.js?v=23"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();

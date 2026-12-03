@@ -1498,13 +1498,35 @@ function onLiveMessage(message) {
 const seenStage = new Map();
 
 let liveSource = null;
-try {
-  // `desk=1`: this is an MCR desk (P11.10). The server counts the desks that
-  // are open, and a held video's approval clock runs only while one is. Only
-  // the desk says so: the admin panel and the wall board open no such stream.
-  liveSource = new EventSource('/api/events?desk=1');
+let liveRetryMs = 5000;
+let liveRetryTimer = null;
+// `desk=1`: this is an MCR desk (P11.10). The server counts the desks that
+// are open, and a held video's approval clock runs only while one is. Only
+// the desk says so: the admin panel and the wall board open no such stream.
+// A stream the server closed (a restart, a 503, a 403) is opened again after
+// 5 s, then at most every 30 s; the approval clock of held videos runs only
+// while one is open.
+function openLive() {
+  liveRetryTimer = null;
+  try {
+    liveSource = new EventSource('/api/events?desk=1');
+  } catch {
+    liveSource = null;
+    scheduleLive();
+    return;
+  }
+  liveSource.onopen = () => { liveRetryMs = 5000; };
   liveSource.onmessage = onLiveMessage;
-} catch { /* polling alone */ }
+  // Any error: close this one and open a new one on our own back-off, so
+  // there is one stream at a time and no browser retry to race.
+  liveSource.onerror = () => { liveSource.close(); liveSource = null; scheduleLive(); };
+}
+function scheduleLive() {
+  if (liveRetryTimer) return;
+  liveRetryTimer = setTimeout(openLive, liveRetryMs);
+  liveRetryMs = Math.min(liveRetryMs * 2, 30000);
+}
+openLive();
 // Events are an accelerator; the poll stays the source of truth (new, requeued
 // and reaped jobs and health changes send none), so it never depends on the stream.
 setInterval(reloadAll, 5000);

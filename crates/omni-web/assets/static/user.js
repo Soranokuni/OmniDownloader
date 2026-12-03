@@ -1,7 +1,7 @@
 /* Journalist panel behaviour (plan P2.3, P2.5). Every word is in text.el.js (P12.7). */
 
 import {
-  api, el, render, live, fmtTime, logout,
+  api, el, render, fmtTime, logout,
 } from '/static/app.js?v=7';
 import { toast } from '/static/toast.js?v=13';
 // A job's state, for the journalist who sent it: the `user` words of the
@@ -311,21 +311,6 @@ document.getElementById('logout-btn').addEventListener('click', logout);
 
 loadMe();
 loadPrefs();
-/* The live feed fires on every server event, progress included; refresh at
- * most once every 2 s, and keep one trailing call so the last change shows. */
-let lastRefresh = 0;
-let trailing = null;
-function refreshThrottled() {
-  const wait = 2000 - (Date.now() - lastRefresh);
-  if (wait <= 0) {
-    lastRefresh = Date.now();
-    loadMyJobs();
-  } else if (trailing === null) {
-    trailing = setTimeout(() => {
-      trailing = null;
-      lastRefresh = Date.now();
-      loadMyJobs();
-    }, wait);
-  }
-}
-live(refreshThrottled, 8000);
+// /api/events is the desk's (RequireMcr): a journalist would be refused it, so this page polls.
+loadMyJobs();
+setInterval(loadMyJobs, 8000);

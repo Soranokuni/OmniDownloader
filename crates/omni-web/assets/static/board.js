@@ -7,6 +7,8 @@
  * fails leaves its part as it was, except that a service that stops
  * answering is said in a banner, and a server without the held route (404)
  * shows no number there rather than an error or a zero it does not know.
+ * A request that does not answer within 15 s counts as not answering (no
+ * abort: api() takes no signal; the browser drops it when the server ends it).
  *
  * Every word is in text.el.js (`board.*`, and the desk's own `health.*`,
  * `stage.*`). Nothing is built from an HTML string: see app.js.
@@ -21,6 +23,7 @@ applyText();
 
 const POLL_MS = 5000;
 const RUNNING_SHOWN = 8;
+const DEADLINE_MS = 15000;
 let polling = false;
 
 /** «14:21», or '' for a missing or unreadable time (never "now"). */
@@ -97,14 +100,23 @@ function paintRunning(jobs) {
   render('board-jobs', rows);
 }
 
+/** `request`, or a NETWORK failure (as the desk's statusWithDeadline, P7.14) past DEADLINE_MS. */
+function withDeadline(request) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(t('service.down')), { code: 'NETWORK' })), DEADLINE_MS);
+  });
+  return Promise.race([request, late]).finally(() => clearTimeout(timer));
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
   try {
     const [status, live, held] = await Promise.allSettled([
-      api('/api/system/status'),
-      api('/api/jobs?view=live&page=1&per_page=50'),
-      heldWaiting(),
+      withDeadline(api('/api/system/status')),
+      withDeadline(api('/api/jobs?view=live&page=1&per_page=50')),
+      withDeadline(heldWaiting()),
     ]);
     const down = status.status === 'rejected' && (status.reason.code === 'NETWORK' || status.reason.status >= 500);
     document.getElementById('board-offline').hidden = !down;
