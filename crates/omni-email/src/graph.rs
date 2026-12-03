@@ -92,6 +92,33 @@ pub struct GraphMailSource {
     token: Mutex<Option<Token>>,
     /// Folder path ("Omni/Processed") → Graph folder id, resolved once.
     folders: Mutex<HashMap<String, String>>,
+    attachment_timing: AttachmentTiming,
+}
+
+/// How long an attachment download may take (P17.22): a base time plus its
+/// size at a slow but sane rate, and an idle limit for a transfer that stops.
+#[derive(Clone, Copy, Debug)]
+pub struct AttachmentTiming {
+    pub base: Duration,
+    pub bytes_per_sec: u64,
+    pub idle: Duration,
+}
+
+impl Default for AttachmentTiming {
+    fn default() -> Self {
+        Self { base: Duration::from_secs(60), bytes_per_sec: 1_048_576, idle: Duration::from_secs(60) }
+    }
+}
+
+/// The largest attachment the parser takes by default
+/// (`parser.max_attachment_mb`); the size assumed when the length is unknown.
+pub const ATTACHMENT_MAX_BYTES: u64 = 2048 * 1024 * 1024;
+
+/// The whole time an attachment of `len` bytes may take.
+pub fn attachment_deadline(len: Option<u64>, t: &AttachmentTiming) -> Duration {
+    let bytes = len.unwrap_or(ATTACHMENT_MAX_BYTES);
+    let rate = t.bytes_per_sec.max(1);
+    t.base.saturating_add(Duration::from_secs(bytes.div_ceil(rate)))
 }
 
 impl std::fmt::Debug for GraphMailSource {
@@ -215,7 +242,14 @@ impl GraphMailSource {
             graph_base: graph_base.trim_end_matches('/').to_string(),
             token: Mutex::new(None),
             folders: Mutex::new(HashMap::new()),
+            attachment_timing: AttachmentTiming::default(),
         }
+    }
+
+    /// Other attachment time limits (tests).
+    pub fn with_attachment_timing(mut self, t: AttachmentTiming) -> Self {
+        self.attachment_timing = t;
+        self
     }
 
     /// `{graph}/v1.0/users/{mailbox}/{segments...}`, each segment escaped.
@@ -573,20 +607,56 @@ impl MailSource for GraphMailSource {
 
     async fn download_attachment(&self, mail_id: &str, attachment_id: &str, dest: &Path) -> Result<PathBuf> {
         let url = self.url(&["messages", mail_id, "attachments", attachment_id, "$value"])?;
-        let mut resp = self.send(|c| c.get(url.clone())).await?;
+        let t = self.attachment_timing;
+        let started = tokio::time::Instant::now();
+        // The client's 60 s total is lifted for this request only: the
+        // deadline below, from the attachment's size, is the real limit.
+        // The answer itself must start within the base limit: the long total
+        // is for the body only (P17.22).
+        let mut resp = tokio::time::timeout(
+            t.base,
+            self.send(|c| c.get(url.clone()).timeout(attachment_deadline(None, &t) + t.idle)),
+        )
+        .await
+        .map_err(|_| anyhow!("Graph did not start sending the attachment within {} s", t.base.as_secs()))??;
+        let limit = attachment_deadline(resp.content_length(), &t);
+        let deadline = started + limit;
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         // Streamed: a 2 GB rush file must not be held in memory.
         let partial = dest.with_extension("part");
         let mut file = tokio::fs::File::create(&partial).await?;
-        while let Some(chunk) = resp.chunk().await.context("attachment download interrupted")? {
-            file.write_all(&chunk).await?;
+        let written: Result<()> = async {
+            loop {
+                let wait_until = deadline.min(tokio::time::Instant::now() + t.idle);
+                let chunk = match tokio::time::timeout_at(wait_until, resp.chunk()).await {
+                    Ok(r) => r.context("attachment download interrupted")?,
+                    Err(_) if tokio::time::Instant::now() >= deadline => {
+                        return Err(anyhow!(
+                            "the attachment did not arrive within {} s (60 s plus its size at 1 MB/s)",
+                            limit.as_secs()
+                        ))
+                    }
+                    Err(_) => return Err(anyhow!("the attachment stopped arriving: nothing for {} s", t.idle.as_secs())),
+                };
+                match chunk {
+                    Some(chunk) => file.write_all(&chunk).await?,
+                    None => break,
+                }
+            }
+            file.flush().await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&partial, dest).await?;
+            Ok(())
         }
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&partial, dest).await?;
+        .await;
+        if let Err(e) = written {
+            // No half-written file is left behind (P17.22).
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(e);
+        }
         Ok(dest.to_path_buf())
     }
 
@@ -623,5 +693,18 @@ impl MailSource for GraphMailSource {
                 detail: e.to_string().chars().take(200).collect(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_attachment_gets_a_minute_plus_its_size_at_1_mb_per_second() {
+        let t = AttachmentTiming::default();
+        assert_eq!(attachment_deadline(Some(150 * 1024 * 1024), &t), Duration::from_secs(210));
+        assert_eq!(attachment_deadline(Some(0), &t), Duration::from_secs(60));
+        assert_eq!(attachment_deadline(None, &t), Duration::from_secs(60 + 2048));
     }
 }

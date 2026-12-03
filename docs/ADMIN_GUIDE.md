@@ -686,7 +686,7 @@ again on its own.
 | `pacing.per_host_concurrency` | 1 | yt-dlp runs starting at one video platform (YouTube, X, Facebook, Instagram, TikTok, Vimeo, Dailymotion, Streamable) at a time, so a mail with many links does not trip the platform's bot check (read as 1 to 4). A download gives its turn back as soon as the video starts transferring, so downloads still overlap; a probe keeps it until it ends. A job waiting for its turn keeps its download slot; a wait over 2 s is written to its history |
 | `pacing.min_gap_secs` | 8 | seconds between two starts on one platform, plus up to 4 s at random (read as 0 to 120; 0 switches the gap off). After a platform refuses a run as a rate limit (`RATE_LIMITED`), nothing new starts there for 2 minutes |
 | `parser.urgent_keywords` | ΕΚΤΑΚΤΟ, BREAKING, URGENT | mail that jumps the queue |
-| `parser.max_attachment_mb` | 2048 | largest attachment taken |
+| `parser.max_attachment_mb` | 2048 | largest attachment taken; an attachment may take 60 s plus 1 s per MB to download, and fails if nothing arrives for 60 s |
 | `adblock_*` | on | blocklists for the page reader, updated nightly |
 | `alerts.waiting_for_person_mins` | 15 | a video waiting for a person (in review, for a manual download, or held for approval) longer than this is written to the Windows Event Log once (read as 1 to 1440) |
 
@@ -711,6 +711,9 @@ OpenRouter, Mistral, Groq or any OpenAI-compatible server), **Load models**,
 **Test**, then **Save and apply**. Keys are stored encrypted. Online
 providers require https and never receive email addresses or phone numbers.
 With the LLM off or down the jobs are the same.
+After a call that fails (no answer within the time limit, or an error), the
+model is not asked for 5 minutes, so a model that hangs delays one mail, not
+the queue behind it; each mail in that time is marked `LLM_ASSIST_SKIPPED`.
 
 ### 5.5 Self-healing extraction (`repair`)
 

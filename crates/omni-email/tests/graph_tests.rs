@@ -14,7 +14,7 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use omni_core::config::GraphConfig;
-use omni_email::graph::{GraphMailSource, RetryAfter};
+use omni_email::graph::{AttachmentTiming, GraphMailSource, RetryAfter};
 use chrono::{TimeZone, Utc};
 use omni_email::source::{MailGone, MailOutcome, MailSource};
 
@@ -402,6 +402,158 @@ async fn attachments_stream_to_disk_and_health_reports_the_inbox() {
     assert_eq!(h.detail, "ingest@example.gr: 4 unread");
 
     source_with(addr, "s3cret", true).reply("AAMk-1", "<p>ok</p>", "ok").await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Attachment time limits (P17.22): a raw loopback server that can send slowly
+// or stop in the middle, which the axum mock cannot.
+// ---------------------------------------------------------------------------
+
+const BIG: usize = 3 * 1024 * 1024;
+
+/// How the attachment is sent: `chunks` writes of `chunk` bytes with `gap`
+/// between them, then the socket is held for `hold` before closing. With
+/// `head_never` the request is read and the socket held without any answer.
+#[derive(Clone, Copy)]
+struct Sending {
+    chunks: usize,
+    chunk: usize,
+    gap: Duration,
+    hold: Duration,
+    head_never: bool,
+}
+
+async fn raw_server(sending: Sending) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or("");
+                if path.ends_with("/oauth2/v2.0/token") {
+                    let body = r#"{"access_token":"t","expires_in":3600}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                if sending.head_never {
+                    tokio::time::sleep(sending.hold).await;
+                    return;
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {BIG}\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                let data = vec![0x5au8; sending.chunk];
+                for _ in 0..sending.chunks {
+                    if socket.write_all(&data).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(sending.gap).await;
+                }
+                tokio::time::sleep(sending.hold).await;
+            });
+        }
+    });
+    addr
+}
+
+fn timed_source(addr: SocketAddr) -> GraphMailSource {
+    source(addr, "s3cret").with_attachment_timing(AttachmentTiming {
+        base: Duration::from_secs(1),
+        bytes_per_sec: 1024 * 1024,
+        idle: Duration::from_millis(300),
+    })
+}
+
+#[tokio::test]
+async fn a_slow_large_attachment_finishes_within_its_size_limit() {
+    // 3 MiB in about 2 s: over the 1 s base, under the 4 s its size allows.
+    let addr = raw_server(Sending { chunks: 48, chunk: 64 * 1024, gap: Duration::from_millis(40), hold: Duration::ZERO, head_never: false }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("jobs").join("8").join("source.mp4");
+    let out = timed_source(addr).download_attachment("AAMk-2", "att-big", &dest).await.unwrap();
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), BIG as u64);
+    assert!(!dest.with_extension("part").exists());
+}
+
+#[tokio::test]
+async fn a_stalled_attachment_ends_at_the_idle_limit_and_leaves_no_part() {
+    // 100 KiB, then nothing while the connection stays open.
+    let addr = raw_server(Sending { chunks: 1, chunk: 100 * 1024, gap: Duration::ZERO, hold: Duration::from_secs(10), head_never: false }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("jobs").join("9").join("source.mp4");
+    let started = std::time::Instant::now();
+    let err = timed_source(addr).download_attachment("AAMk-2", "att-stall", &dest).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    assert!(format!("{err:#}").contains("stopped arriving"), "{err:#}");
+    assert!(!dest.exists());
+    assert!(!dest.with_extension("part").exists(), "a stalled download left its .part behind");
+}
+
+#[tokio::test]
+async fn an_attachment_whose_answer_never_starts_fails_at_the_base_limit() {
+    // The connection is accepted and the request read, but no status line comes.
+    let addr = raw_server(Sending {
+        chunks: 0,
+        chunk: 0,
+        gap: Duration::ZERO,
+        hold: Duration::from_secs(10),
+        head_never: true,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("jobs").join("10").join("source.mp4");
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        timed_source(addr).download_attachment("AAMk-2", "att-silent", &dest),
+    )
+    .await
+    .expect("the wait for the answer's head is not bounded by the base limit");
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+    assert!(!dest.exists());
+    assert!(!dest.with_extension("part").exists());
+}
+
+#[tokio::test]
+async fn a_trickling_attachment_ends_at_its_size_deadline() {
+    // 3 MiB announced (deadline 1 + 3 = 4 s); 1 KiB every 100 ms keeps each
+    // wait under the 300 ms idle limit, so only the size deadline can stop it.
+    let addr = raw_server(Sending {
+        chunks: 200,
+        chunk: 1024,
+        gap: Duration::from_millis(100),
+        hold: Duration::ZERO,
+        head_never: false,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("jobs").join("11").join("source.mp4");
+    let started = std::time::Instant::now();
+    let err = timed_source(addr).download_attachment("AAMk-2", "att-trickle", &dest).await.unwrap_err();
+    let took = started.elapsed();
+    assert!(format!("{err:#}").contains("did not arrive within"), "{err:#}");
+    assert!(took >= Duration::from_millis(3500) && took < Duration::from_secs(6), "took {took:?}");
+    assert!(!dest.exists());
+    assert!(!dest.with_extension("part").exists());
 }
 
 #[tokio::test]

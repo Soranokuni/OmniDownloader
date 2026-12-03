@@ -220,6 +220,46 @@ async fn with_the_llm_down_every_fixture_keeps_the_parsers_jobs() {
     assert!(checked >= 15);
 }
 
+/// P17.22: a model that accepts the connection and never answers costs one
+/// mail its timeout; the mails after it keep the parser's result at once until
+/// the pause ends, and then one call is tried again.
+#[tokio::test]
+async fn a_hung_model_is_asked_once_and_the_next_mails_go_on_without_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            held.push(socket); // never written to
+        }
+    });
+
+    let a = assist(&format!("http://{addr}/v1")).with_pause_after_failure(Duration::from_secs(2));
+    let m = mail("someone@example.org", "Βίντεο σύσκεψης", UNROUTED);
+    let alone = parser::parse(&m, &roster(), &ParserConfig::default());
+
+    let started = Instant::now();
+    for _ in 0..3 {
+        let p = run(&a, &m).await;
+        assert!(p.has_warning(warnings::LLM_ASSIST_SKIPPED));
+        assert_eq!(jobs(&p), jobs(&alone));
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "three mails took {took:?}: the hung model was asked more than once");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let p = run(&a, &m).await;
+    assert!(p.has_warning(warnings::LLM_ASSIST_SKIPPED));
+    assert_eq!(accepted.load(Ordering::SeqCst), 2, "after the pause the model is asked again");
+}
+
 // ---------------------------------------------------------------------------
 // Group tie-break (plan P4.19)
 // ---------------------------------------------------------------------------
