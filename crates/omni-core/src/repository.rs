@@ -3841,19 +3841,46 @@ impl Repository {
         }
         let where_sql = clauses.join(" AND ");
 
-        let conn = self.pool.get()?;
-        let total: i64 = conn.query_row(
+        // Two phases in one read snapshot (P17.33): the sort carries ids only,
+        // then the page's rows are fetched by id. Phase 1 alone decides the
+        // order and the page; the transaction is never written, so dropping it
+        // ends it.
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let total: i64 = tx.query_row(
             &format!("SELECT COUNT(*) FROM queue WHERE {where_sql}"),
             rusqlite::params_from_iter(values.iter()),
             |r| r.get(0),
         )?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT * FROM queue WHERE {where_sql} ORDER BY {order} LIMIT {per_page} OFFSET {}",
-            (page - 1) * per_page
-        ))?;
-        let jobs = stmt
-            .query_map(rusqlite::params_from_iter(values.iter()), Self::map_job_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let page_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id FROM queue WHERE {where_sql} ORDER BY {order} LIMIT {per_page} OFFSET {}",
+                (page - 1) * per_page
+            ))?;
+            let ids = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids
+        };
+        if page_ids.is_empty() {
+            return Ok(crate::models::JobPage { jobs: Vec::new(), total, page, per_page });
+        }
+        let mut by_id: HashMap<i64, Job> = {
+            let mut stmt = tx.prepare("SELECT * FROM queue WHERE id IN (SELECT value FROM json_each(?))")?;
+            let rows = stmt
+                .query_map(params![serde_json::to_string(&page_ids)?], Self::map_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().map(|j| (j.id, j)).collect()
+        };
+        drop(tx);
+        let mut jobs = Vec::with_capacity(page_ids.len());
+        for id in page_ids {
+            match by_id.remove(&id) {
+                Some(job) => jobs.push(job),
+                // Cannot happen inside one snapshot; never panic on it.
+                None => tracing::debug!(job_id = id, "list_jobs_page: a phase-1 id had no row in phase 2"),
+            }
+        }
         Ok(crate::models::JobPage { jobs, total, page, per_page })
     }
 

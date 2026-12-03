@@ -2143,3 +2143,67 @@ async fn the_keyword_preview_is_the_keyword_the_rename_stores() -> Result<()> {
     assert_eq!(preview["keyword"].as_str().map(str::len), Some(20));
     Ok(())
 }
+
+/// P17.33: the desk lists leave out the columns no page reads (the lease
+/// holder, the compliance report, ...), keep what the cards read, and the job
+/// drawer still has the whole row.
+#[tokio::test]
+async fn a_desk_row_carries_no_server_only_fields() -> Result<()> {
+    const SERVER_ONLY: [&str; 9] = [
+        "compliance_json",
+        "stage_timings_json",
+        "lease_owner",
+        "lease_expires_at",
+        "source_path",
+        "ready_path",
+        "ready_sha256",
+        "url_normalized",
+        "email_source",
+    ];
+    let app = App::new()?;
+    // A running job of a mail, with offers and a hint.
+    let running = seed_mail(&app, "<slim1@example.gr>", "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=slim0000001", "https://www.youtube.com/watch?v=slim0000001")?;
+    assert_eq!(app.repo.lease_job("host:1:0", 180)?.map(|j| j.id), Some(running));
+    app.repo.set_candidates(running, Some(&json!([{ "url": "https://cdn.portal.example/v.m3u8", "index_str": "1B", "queued_job_id": null }]).to_string()))?;
+    sql(
+        &app,
+        "UPDATE queue SET compliance_json = '{}', stage_timings_json = '{}', source_path = 'C:/src.mp4',
+                          email_source = 'x@example.gr', error_code = 'NETWORK' WHERE id = ?",
+        rusqlite::params![running],
+    );
+    // A delivered job, still on the live view.
+    let done = app.repo.enqueue(&omni_core::models::NewJob::new("https://example.gr/slim/2", "2_ANNA_SLIM", "ANNA"), 24)?.job_id();
+    assert_eq!(app.repo.lease_job("host:1:0", 180)?.map(|j| j.id), Some(done));
+    assert!(app.repo.finish(done, "host:1:0", JobStatus::Completed, None, None, Some("W:/watch/2_ANNA_SLIM.mxf"))?);
+
+    let has_none = |row: &Value| {
+        for key in SERVER_ONLY {
+            assert!(row.get(key).is_none(), "{key} is on a desk row: {row}");
+        }
+    };
+    let (status, page) = app.send("GET", "/api/jobs?view=live", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let find = |id: i64| page["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).unwrap().clone();
+    let row = find(running);
+    has_none(&row);
+    assert!(row["candidates_json"].is_string(), "{row}");
+    assert!(row["offer_slugs"].is_object(), "{row}");
+    assert!(row["hint"].is_string(), "{row}");
+    let delivered = find(done);
+    has_none(&delivered);
+    assert_eq!(delivered["file_path"], "W:/watch/2_ANNA_SLIM.mxf");
+
+    let (status, view) =
+        app.send("GET", &format!("/api/mails/view?key={}", q("<slim1@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let row = view["jobs"].as_array().unwrap().iter().find(|j| j["id"] == running).unwrap().clone();
+    has_none(&row);
+    assert!(row["candidates_json"].is_string() && row["offer_slugs"].is_object() && row["hint"].is_string(), "{row}");
+
+    // The drawer keeps the whole row for support.
+    let (status, one) = app.send("GET", &format!("/api/jobs/{running}"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["job"]["lease_owner"], "host:1:0");
+    assert_eq!(one["job"]["compliance_json"], "{}");
+    Ok(())
+}

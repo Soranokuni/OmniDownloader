@@ -540,6 +540,28 @@ fn job_for_desk(
     v
 }
 
+/// No desk page reads these (grep of assets/static/*.js, P17.33); /api/jobs/:id keeps them for support.
+const DESK_SERVER_ONLY: &[&str] = &[
+    "compliance_json",
+    "stage_timings_json",
+    "lease_owner",
+    "lease_expires_at",
+    "source_path",
+    "ready_path",
+    "ready_sha256",
+    "url_normalized",
+    "email_source",
+];
+
+/// Removes [`DESK_SERVER_ONLY`] from a desk list row (P17.33).
+fn strip_server_only(v: &mut serde_json::Value) {
+    if let Some(map) = v.as_object_mut() {
+        for key in DESK_SERVER_ONLY {
+            map.remove(*key);
+        }
+    }
+}
+
 /// What the desk needs to approve a held video: the file's SHA-256 (sent
 /// back with the approval), its size and its deadline. `null` unless a video
 /// is waiting for this job (P10.5). From the page's `extras` (P14.6).
@@ -731,6 +753,7 @@ pub async fn api_get_jobs(
             .iter()
             .map(|j| {
                 let mut v = job_for_desk(&state.repo, j, late);
+                strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
@@ -2788,6 +2811,7 @@ pub async fn api_get_mail_view(
         .filter_map(|p| {
             by_id.get(&p.job_id).map(|j| {
                 let mut v = job_for_desk(&state.repo, j, late);
+                strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
