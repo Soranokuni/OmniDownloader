@@ -850,7 +850,7 @@ action button names what it does.
 | **Download engine** | yt-dlp version, update now, roll back |
 | **Toolchain** | install or repair ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno |
 | **Credentials** | set or clear the secrets above |
-| **Database maintenance** | purge completed jobs older than 7–90 days; vacuum |
+| **Database maintenance** | purge completed jobs older than 7–90 days; vacuum (refused while jobs run) |
 | **Diagnostic bundle** | **Download the diagnostic bundle**: one zip for support: the service log of the last 7 days (at most 8 MB per day and 40 MB in all, the newest first), `config.json`, the health checks, the tool versions and the last 50 failed jobs with their history. Known secret values are written as `***`; web addresses lose user name, password and query (`?…`); cookie and authorization headers and `omni_session` are `<removed>`; secret-named settings are `<removed>`. Tokens that look like plain words (only letters, or under 8 characters) after a `…token` name or `Bearer` may remain. The encrypted secret store, cookie jars, the database and sessions are never in it. The zip is also kept in `temp\diagnostics` (the newest three); making one is in the audit log. One is made at a time: a second click meanwhile, or any error, shows a short page saying so with a link back |
 | **Autonomy** | how often a video reached air with nobody touching it, and why a person was needed (below) |
 | **Self-heal** | the last 30 days of overnight retries on news sites that stopped giving video (nothing is downloaded) |
@@ -963,7 +963,7 @@ before every delete or import.
 | `retention` | daily 04:00 | delete expired archive copies, orphaned temp, old login records, old mail text, and the old database records below |
 | `selfcheck` | daily 05:15 | browser check and per-site check links |
 | `cookie_test` | daily 05:30 | test each cookie jar |
-| `vacuum` | every 30 days, 04:30 | compact the database |
+| `vacuum` | every 30 days, 04:30 | compact the database, only while no job runs (new jobs wait until it ends); with jobs running it is tried again the next night at 04:30 |
 
 A task that fails on its last run, or has not run for more than twice its
 interval (for example a daily task that has not run for two days), turns the

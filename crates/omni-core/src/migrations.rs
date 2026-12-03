@@ -970,6 +970,8 @@ pub const PER_CONNECTION_PRAGMAS: &str = "
     PRAGMA busy_timeout = 30000;
     PRAGMA foreign_keys = ON;
     PRAGMA synchronous = FULL;
+    -- a WAL grown by a VACUUM or a big purge shrinks back to 64 MiB at its next reset
+    PRAGMA journal_size_limit = 67108864;
 ";
 
 /// Stored in the database file, so it is set once when the schema is opened,

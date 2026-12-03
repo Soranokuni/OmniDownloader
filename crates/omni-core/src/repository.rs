@@ -4368,10 +4368,22 @@ impl Repository {
         Ok(count)
     }
 
+    /// Compact the database, then truncate the WAL the VACUUM filled (P17.21).
+    /// Blocking; callers go through `maintenance::vacuum_when_idle`. The
+    /// checkpoint is best effort: it never turns a done VACUUM into an error.
     pub fn vacuum_database(&self) -> Result<()> {
         let conn = self.pool.get()?;
         conn.execute_batch("VACUUM;")?;
         self.log_audit("INFO", "ADMIN", "SQLite database vacuum executed.")?;
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            Ok((0, _, _)) => info!("WAL truncated after VACUUM"),
+            Ok((busy, log, checkpointed)) => {
+                warn!(busy, log, checkpointed, "WAL not truncated after VACUUM: readers still held it")
+            }
+            Err(e) => warn!("WAL checkpoint after VACUUM failed: {e}"),
+        }
         Ok(())
     }
 
@@ -4997,6 +5009,17 @@ impl Repository {
         let changed = conn.execute(
             "UPDATE scheduled_tasks SET next_run = ?, enabled = 1 WHERE name = ?",
             params![timestamps::format(Utc::now() - Duration::seconds(1)), name],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Move a task's next run to `at` (P17.21: a VACUUM skipped for running
+    /// jobs is tried again the next night, not a cadence later).
+    pub fn set_task_next_run(&self, name: &str, at: DateTime<Utc>) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE scheduled_tasks SET next_run = ? WHERE name = ?",
+            params![timestamps::format(at), name],
         )?;
         Ok(changed == 1)
     }
@@ -9567,7 +9590,34 @@ mod tests {
             assert_eq!(pragma("foreign_keys"), 1, "connection {i}: foreign_keys");
             assert_eq!(pragma("busy_timeout"), 30000, "connection {i}: busy_timeout");
             assert_eq!(pragma("synchronous"), 2, "connection {i}: synchronous (2 = FULL)");
+            assert_eq!(pragma("journal_size_limit"), 67108864, "connection {i}: journal_size_limit (64 MiB)");
         }
+        Ok(())
+    }
+
+    /// P17.21: a VACUUM rewrites the whole database through the WAL; the
+    /// checkpoint after it leaves no WAL of that size behind.
+    #[test]
+    fn the_wal_is_truncated_after_a_vacuum_while_the_repository_lives() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        {
+            let conn = repo.pool.get()?;
+            conn.execute_batch("CREATE TABLE filler (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")?;
+            for _ in 0..20 {
+                conn.execute_batch(
+                    "INSERT INTO filler (data) SELECT randomblob(10000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) SELECT i FROM n)",
+                )?;
+            }
+            conn.execute_batch("DELETE FROM filler WHERE id % 2 = 0; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        repo.vacuum_database()?;
+
+        let db_len = std::fs::metadata(temp_db.path())?.len();
+        assert!(db_len > 8 * 1024 * 1024, "the filler made a database of {db_len} bytes");
+        let wal = std::path::PathBuf::from(format!("{}-wal", temp_db.path().display()));
+        let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_len <= 1024 * 1024, "the WAL is {wal_len} bytes after the VACUUM (database {db_len})");
         Ok(())
     }
 

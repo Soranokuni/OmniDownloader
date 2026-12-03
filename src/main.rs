@@ -3898,16 +3898,23 @@ async fn run_one_task(
             Ok(TaskOutcome::Ok)
         }
 
-        "vacuum" => {
+        omni_core::scheduler::VACUUM_TASK => {
             // It holds a write lock, which is why it is monthly and at 04:30
-            // rather than opportunistic; off the async threads (P11.13), so
-            // the web panel and the workers' heartbeats keep running.
-            let repo = repo.clone();
-            tokio::task::spawn_blocking(move || repo.vacuum_database())
-                .await
-                .context("the VACUUM task did not finish")?
-                .context("VACUUM failed")?;
-            Ok(TaskOutcome::Ok)
+            // rather than opportunistic; off the async threads (P11.13), and
+            // only while no job runs (P17.21), so no heartbeat waits on it.
+            match omni_core::maintenance::vacuum_when_idle(repo, &ctx.gate).await.context("VACUUM failed")? {
+                omni_core::maintenance::Vacuum::Done => Ok(TaskOutcome::Ok),
+                omni_core::maintenance::Vacuum::JobsRunning => {
+                    use omni_core::scheduler::{Cadence, VACUUM_AT, VACUUM_TASK};
+                    // Not a cadence later: a station busy at 04:30 would never compact.
+                    let next = Cadence::DailyAt { hour: VACUUM_AT.0, minute: VACUUM_AT.1 }.next_after(chrono::Utc::now());
+                    if let Err(e) = repo.set_task_next_run(VACUUM_TASK, next) {
+                        warn!("Maintenance [vacuum]: could not move its next run to the next night: {e:#}");
+                    }
+                    info!("Maintenance [vacuum] skipped: jobs are running; tried again the next night at 04:30");
+                    Ok(TaskOutcome::Skipped)
+                }
+            }
         }
 
         omni_core::maintenance::BACKUP_TASK => {
@@ -4758,6 +4765,30 @@ mod tests {
             .and_then(|a| a.get(3).cloned())
             .expect("the alerts' guarded block");
         assert!(alerts.contains("maintenance::refresh_health("), "the alerts tick does not refresh the maintenance line: {alerts}");
+    }
+
+    /// P17.21: the nightly VACUUM goes through the gate (never under a running
+    /// job) and, skipped, is moved to the next night rather than a month on.
+    #[test]
+    fn the_vacuum_task_goes_through_the_gate() {
+        let main = scan_code(include_str!("main.rs"));
+        let tasks = fn_text(&main, "", "run_one_task");
+        let start = tasks.find("VACUUM_TASK =>").expect("the vacuum arm in run_one_task");
+        // Up to the next arm: a line at the arms' indent with a `=>`.
+        let mut end = tasks.len();
+        let mut at = start + tasks[start..].find('\n').unwrap_or(tasks.len() - start);
+        for line in tasks[at..].split_inclusive('\n') {
+            let indent = line.len() - line.trim_start().len();
+            if indent == 8 && line.contains(" => ") {
+                end = at;
+                break;
+            }
+            at += line.len();
+        }
+        let arm = &tasks[start..end];
+        assert!(arm.contains("vacuum_when_idle("), "the vacuum task does not wait for the gate: {arm}");
+        assert!(arm.contains("set_task_next_run("), "a vacuum skipped for running jobs is not moved to the next night: {arm}");
+        assert!(!tasks.contains("vacuum_database("), "run_one_task compacts the database without the gate");
     }
 
     /// P17.18: the daemon puts itself in its kill-on-close job before anything

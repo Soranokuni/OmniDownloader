@@ -1951,14 +1951,19 @@ pub async fn api_admin_vacuum(
     State(state): State<AppState>,
 ) -> JsonResult {
     // Off the async threads (P11.13): a VACUUM of a large database takes
-    // minutes, and the rest of the panel must keep answering meanwhile.
-    let repo = state.repo.clone();
-    tokio::task::spawn_blocking(move || repo.vacuum_database())
+    // minutes, and the rest of the panel must keep answering meanwhile. Only
+    // while no job runs (P17.21): no heartbeat may wait on its write lock.
+    match omni_core::maintenance::vacuum_when_idle(&state.repo, &state.update_gate)
         .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r)
-        .map_err(internal_error("Could not compact the database."))?;
-    Ok(Json(serde_json::json!({ "status": "ok" })))
+        .map_err(internal_error("Could not compact the database."))?
+    {
+        omni_core::maintenance::Vacuum::Done => Ok(Json(serde_json::json!({ "status": "ok" }))),
+        omni_core::maintenance::Vacuum::JobsRunning => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "JOBS_RUNNING",
+            "Τρέχουν εργασίες· η συμπίεση της βάσης γίνεται μόνο όταν δεν τρέχει καμία. Δοκιμάστε ξανά αργότερα.",
+        )),
+    }
 }
 
 pub async fn api_admin_dependencies(

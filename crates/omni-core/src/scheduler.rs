@@ -214,6 +214,12 @@ pub struct TaskStatus {
     pub last_ms: Option<i64>,
 }
 
+/// The database compaction's name (`scheduled_tasks`).
+pub const VACUUM_TASK: &str = "vacuum";
+/// Its local time (hour, minute); a run skipped for running jobs is tried
+/// again at this time the next night (P17.21).
+pub const VACUUM_AT: (u32, u32) = (4, 30);
+
 /// The maintenance tasks this build knows about.
 ///
 /// Times are spread rather than stacked: the two that download run twenty
@@ -268,12 +274,12 @@ pub fn default_tasks() -> Vec<TaskSpec> {
             jitter: Duration::ZERO,
         },
         TaskSpec {
-            name: "vacuum",
+            name: VACUUM_TASK,
             description: "Compact the database",
             cadence: Cadence::EveryNDaysAt {
                 days: 30,
-                hour: 4,
-                minute: 30,
+                hour: VACUUM_AT.0,
+                minute: VACUUM_AT.1,
             },
             jitter: Duration::ZERO,
         },

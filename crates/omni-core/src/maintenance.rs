@@ -9,6 +9,7 @@
 //! * One health line (`maintenance`) that turns amber while any scheduled task
 //!   failed on its last run or has not run for twice its interval, and names
 //!   it.
+//! * The compaction (VACUUM) runs only while no job runs (P17.21).
 //!
 //! Only files named exactly `omni-YYYY-MM-DD.db` (and their `.tmp`) in the
 //! backups folder are ever written or removed here; the taxonomy backups in
@@ -17,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
@@ -24,6 +26,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use crate::health::{checks, Check, HealthState};
 use crate::repository::Repository;
 use crate::scheduler::{TaskSpec, TaskStatus};
+use crate::update_gate::UpdateGate;
 
 /// The daily backup task's name (`scheduled_tasks`).
 pub const BACKUP_TASK: &str = "db_backup";
@@ -191,6 +194,50 @@ pub fn is_damage(e: &anyhow::Error) -> bool {
     e.chain().filter_map(|c| c.downcast_ref::<rusqlite::Error>()).any(|r| {
         matches!(r.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase))
     })
+}
+
+/// How long a VACUUM waits for running jobs to finish before it gives up. A
+/// worker's pass taken for an empty lease attempt lives milliseconds; a job's
+/// pass lives for the job, and a VACUUM never waits for one.
+pub const VACUUM_IDLE_WAIT: Duration = Duration::from_secs(5);
+
+/// What [`vacuum_when_idle`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Vacuum {
+    Done,
+    /// A job held a gate pass; nothing was compacted.
+    JobsRunning,
+}
+
+/// Compact the database only while no job runs (P17.21).
+pub async fn vacuum_when_idle(repo: &Repository, gate: &UpdateGate) -> Result<Vacuum> {
+    let repo = repo.clone();
+    vacuum_when_idle_with(gate, VACUUM_IDLE_WAIT, move || repo.vacuum_database()).await
+}
+
+/// [`vacuum_when_idle`] with the wait and the work given. The gate is drained
+/// first and held until `vacuum` returns: while it runs no job is leased (so
+/// no heartbeat waits on its write lock), and the swap lock also keeps a tool
+/// swap out. Jobs still running after `wait`: `JobsRunning`, nothing done, the
+/// gate open again.
+pub async fn vacuum_when_idle_with(
+    gate: &UpdateGate,
+    wait: Duration,
+    vacuum: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<Vacuum> {
+    let Some(swap) = gate.begin_swap(wait).await else {
+        return Ok(Vacuum::JobsRunning);
+    };
+    // The guard lives in the blocking task, not in this future: a caller that
+    // goes away (a closed tab, a service stop) must not reopen the gate while
+    // the VACUUM still holds the write lock (P17.21b).
+    tokio::task::spawn_blocking(move || {
+        let _held = swap;
+        vacuum()
+    })
+    .await
+    .context("the VACUUM did not finish")??;
+    Ok(Vacuum::Done)
 }
 
 fn local_time(at: chrono::DateTime<chrono::Utc>) -> String {
@@ -380,6 +427,88 @@ mod tests {
         assert!(detail.contains("failed on its last run: db_backup; maintenance task has not run"), "{detail}");
         assert!(detail.contains("retention"), "{detail}");
         assert!(detail.ends_with("; see Administration → Maintenance"), "{detail}");
+    }
+
+    /// P17.21: a VACUUM never starts under a running job, and while it runs
+    /// no new job gets a pass; the gate is open again either way.
+    #[tokio::test]
+    async fn a_vacuum_waits_for_no_job_and_holds_new_ones_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let gate = UpdateGate::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let pass = gate.try_enter().expect("an open gate gives a pass");
+        let r = ran.clone();
+        let started = std::time::Instant::now();
+        let busy = vacuum_when_idle_with(&gate, Duration::from_millis(100), move || {
+            r.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(busy, Vacuum::JobsRunning);
+        assert!(started.elapsed() < Duration::from_secs(1), "gave up within its wait");
+        assert!(!ran.load(Ordering::SeqCst), "no VACUUM under a running job");
+        assert!(!gate.is_paused(), "the gate is open again");
+        drop(pass);
+
+        let (paused, refused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (p, f, g) = (paused.clone(), refused.clone(), gate.clone());
+        let done = vacuum_when_idle_with(&gate, Duration::from_millis(100), move || {
+            p.store(g.is_paused(), Ordering::SeqCst);
+            f.store(g.try_enter().is_none(), Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(done, Vacuum::Done);
+        assert!(paused.load(Ordering::SeqCst), "the gate is paused while the VACUUM runs");
+        assert!(refused.load(Ordering::SeqCst), "no job gets a pass while the VACUUM runs");
+        assert!(!gate.is_paused(), "the gate is open again after it");
+        assert!(gate.try_enter().is_some());
+    }
+
+    /// P17.21b: the caller going away (the admin closes the tab, a service
+    /// stop) must not reopen the gate while the VACUUM still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_vacuum_call_keeps_the_gate_closed_until_the_vacuum_ends() {
+        use std::sync::mpsc;
+
+        let gate = UpdateGate::new();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (finish_tx, finish_rx) = mpsc::channel::<()>();
+        let (ended_tx, ended_rx) = mpsc::channel::<()>();
+        let g = gate.clone();
+        let call = tokio::spawn(async move {
+            vacuum_when_idle_with(&g, Duration::from_millis(100), move || {
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                ended_tx.send(()).unwrap();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the VACUUM started");
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(gate.is_paused(), "the gate stays closed while the VACUUM runs");
+        assert!(gate.try_enter().is_none(), "no job gets a pass while the VACUUM runs");
+
+        finish_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || ended_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the VACUUM ended");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while gate.is_paused() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!gate.is_paused(), "the gate is open again once the VACUUM ends");
+        assert!(gate.try_enter().is_some());
     }
 
     /// SQLite refusing its own file is damage; any other failure is not.
