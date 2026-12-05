@@ -1,397 +1,662 @@
 # OmniDownloader — Administrator Guide
 
-Installation, configuration, day-to-day maintenance and troubleshooting.
-For the MCR desk and the journalist panel, see the [User Guide](USER_GUIDE.md).
+This guide tells you how to install, configure, maintain and repair the service.
+For the MCR desk and the journalist page, see the [User Guide](USER_GUIDE.md).
+
+This guide uses the ASD-STE100 writing rules. The glossary at the end gives the
+fixed terms and their Greek equivalents. The Greek guide has the same sections
+in the same order.
+
+**CAUTION** marks a risk of data loss, of a second copy on air, or of a wrong
+file on air. **NOTE** gives information. A note comes before the step it
+applies to.
 
 ---
 
 ## 1. Requirements
 
-- Windows 10/11 or Windows Server 2019+, 64-bit.
-- Microsoft Edge or Google Chrome (used headless to read news pages).
-- Internet access (downloads, nightly yt-dlp / Deno / adblock updates).
-- Disk: new jobs stop starting below 5 GB free; plan for tens of GB
-  (working files, a 14-day archive of sources, held videos).
-- For mail: a Microsoft 365 mailbox and an Entra ID app registration with
-  the Microsoft Graph **application** permission `Mail.Read` (or
+- Windows 10/11 or Windows Server 2019 or later, 64-bit.
+- Microsoft Edge or Google Chrome. The service uses it headless to read news
+  pages.
+- Internet access. The service downloads videos and updates yt-dlp, Deno and
+  the adblock lists each night.
+- Disk space. New jobs do not start when free space is below 5 GB. Plan for
+  tens of GB: working files, a 14-day archive of sources, and held videos.
+- For mail: a Microsoft 365 mailbox and an Entra ID app registration. The app
+  needs the Microsoft Graph **application** permission `Mail.Read` (or
   `Mail.ReadWrite`, see §5.2).
 
-Nothing else needs installing: a release carries its own tools and the C++
-runtime they need.
+You do not install other software. Each release contains its tools and the C++
+runtime that the tools need.
 
 ---
 
 ## 2. Installing
 
-A release is built for one architecture, `<arch>` = `x64` or `arm64`, and has
+A release is for one architecture: `<arch>` is `x64` or `arm64`. A release has
 two parts:
 
-- **`OmniIngest-Setup-<version>-<date>-<arch>.exe`**, one file that installs,
-  upgrades, changes the service account and uninstalls, with
-  `OmniIngest-Setup-<version>-<date>-<arch>.exe.sha256` beside it. This is the
-  usual way (§2.1).
-- **`OmniIngest-<version>-<date>-<arch>.zip`** (and the same folder unpacked):
-  `omni-ingest.exe`, `bin\` (ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno, the
-  C++ runtime DLLs), `Install.cmd`, `Uninstall.cmd`, `README.txt`, `docs\`
-  (these guides) and `SHA256SUMS.txt`, for the command-line route (§2.5).
+- **`OmniIngest-Setup-<version>-<date>-<arch>.exe`**. This one file installs,
+  upgrades, changes the service account and uninstalls. The file
+  `OmniIngest-Setup-<version>-<date>-<arch>.exe.sha256` is next to it. This is
+  the usual procedure (§2.1).
+- **`OmniIngest-<version>-<date>-<arch>.zip`** (and the same folder, unpacked).
+  It contains `omni-ingest.exe`, `bin\` (ffmpeg, ffprobe, bmxtranswrap, yt-dlp,
+  Deno, the C++ runtime DLLs), `Install.cmd`, `Uninstall.cmd`, `README.txt`,
+  `docs\` (these guides) and `SHA256SUMS.txt`. Use it for the command-line
+  procedure (§2.5).
 
-A 64-bit Intel or AMD server needs the **x64** files; `arm64` is for Windows
-on ARM. The Setup file carries the release folder inside it.
+A 64-bit Intel or AMD server needs the **x64** files. The `arm64` files are for
+Windows on ARM. The Setup file contains the release folder.
 
-**Building the release package.** From a checkout, into `dist\`:
+**How to build the release package.** In a checkout, run this command. The
+output goes to `dist\`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1 -Arch x64 -ToolsDir D:\Tools\x64\bin -RuntimeDir D:\Tools\x64\vcrt
 ```
 
-- `-Arch x64` (the default) or `-Arch arm64` chooses the Rust target of
-  `omni-ingest.exe` and the Setup program and is part of every output name.
-- `-ToolsDir` (default `bin`) is where `ffmpeg.exe`, `ffprobe.exe`,
-  `bmxtranswrap.exe`, their DLLs, yt-dlp and `deno.exe` are taken from;
-  `-RuntimeDir` (default `%SystemRoot%\System32`) is where the C++ runtime
-  DLLs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` come from.
-- Every `.exe` and `.dll` in the package is checked by its PE header before
-  anything is zipped or packed: an x64 package must hold x64 programs only;
-  an arm64 package may also hold x64 ones (they run under emulation there, and
-  bmxtranswrap exists only as x64). A wrong file stops the script and is named.
-  An x64 package therefore needs the x64 tools and the x64 runtime DLLs; on an
-  ARM64 PC neither the service's own `bin\` (native ARM64 ffmpeg) nor
-  System32's runtime DLLs are x64. No `omni-ingest` command downloads the
-  pinned tool set into a folder; take them from an x64 installation's `bin\`.
-- The script starts the built programs (`--version`, Setup's `--pack`,
-  `--verify`, `/?`): an x64 package can be built on an ARM64 PC, where x64
-  programs run under emulation, but an arm64 package has to be built on an
-  ARM64 machine.
+- `-Arch x64` (the default) or `-Arch arm64` sets the Rust target of
+  `omni-ingest.exe` and of the Setup program. The value is part of each output
+  name.
+- `-ToolsDir` (default `bin`) is the folder for `ffmpeg.exe`, `ffprobe.exe`,
+  `bmxtranswrap.exe`, their DLLs, yt-dlp and `deno.exe`.
+- `-RuntimeDir` (default `%SystemRoot%\System32`) is the folder for the C++
+  runtime DLLs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll`.
+- The script reads the PE header of each `.exe` and `.dll` before it makes the
+  zip or the Setup file. An x64 package must contain only x64 programs. An
+  arm64 package can also contain x64 programs: they run under emulation, and
+  bmxtranswrap is available only as x64. If a file is wrong, the script stops
+  and gives its name.
+- Thus an x64 package needs the x64 tools and the x64 runtime DLLs. On an ARM64
+  PC, the service's own `bin\` (native ARM64 ffmpeg) is not x64. The runtime
+  DLLs in System32 are not x64 either.
+- No `omni-ingest` command downloads the pinned tool set into a folder. Copy
+  the tools from the `bin\` folder of an x64 installation.
+- The script starts the programs that it builds (`--version`, and Setup's
+  `--pack`, `--verify` and `/?`). Thus you can build an x64 package on an ARM64
+  PC, where x64 programs run under emulation. You must build an arm64 package
+  on an ARM64 computer.
 - `omni-ingest.exe --version` and the first line of `OmniIngest-Setup.exe /?`
-  name the version and the commit the program was built from, for example
-  `omni-ingest 1.0.0 (abc1234)`; a build outside a git checkout says
+  show the version and the commit of the build, for example
+  `omni-ingest 1.0.0 (abc1234)`. A build outside a git checkout shows
   `(unknown)`.
 
-### 2.1 Installing with Setup
+### 2.1 Install with Setup
 
-**1. Check the file.** Copy the Setup file and its `.sha256` to the server:
-the one ending in `-x64` for a 64-bit Intel or AMD server, `-arm64` only for
-Windows on ARM. In PowerShell, in their folder:
+**Step 1: Check the file.**
+
+1. Copy the Setup file and its `.sha256` file to the server. Use the file that
+   ends in `-x64` for a 64-bit Intel or AMD server. Use `-arm64` only for
+   Windows on ARM.
+2. Open PowerShell in the folder of the two files.
+3. Run these two lines:
 
 ```powershell
 $f = 'OmniIngest-Setup-1.0.0-20261118-x64.exe'
 (Get-FileHash $f -Algorithm SHA256).Hash -eq (Get-Content "$f.sha256").Split(' ')[0]
 ```
 
-`True` means the file is the one that was built. On `False`, do not run it:
-copy it again.
+The result `True` means that the file is the file that was built. If the
+result is `False`, do not run the file. Copy it again.
 
-**2. Start it.** Double-click the file. It is not code-signed, so Windows
-warns twice:
+**Step 2: Start Setup.**
 
-- On the first run of a downloaded copy, SmartScreen may show **Windows
-  protected your PC**. Click **More info**, check that the file name is the
-  one you checked, then **Run anyway**.
-- Windows then asks for administrator rights and names an unknown publisher.
-  Answer **Yes**. If you answer No, Setup says it needs administrator rights
-  and changes nothing.
+NOTE: The file has no code signature. Thus Windows shows two warnings.
 
-The pages are in Greek when the Windows display language is Greek and in
-English otherwise (`/lang el` or `/lang en` chooses). This guide quotes the
-English pages.
+1. Double-click the file.
+2. If SmartScreen shows **Windows protected your PC**, click **More info**.
+   This can occur at the first run of a downloaded copy.
+3. Make sure that the file name is the name that you checked. Then click
+   **Run anyway**.
+4. Windows asks for administrator rights and shows an unknown publisher.
+   Click **Yes**. If you click No, Setup tells you that it needs administrator
+   rights. It changes nothing.
 
-**3. The pages, in order.**
+The pages are in Greek when the Windows display language is Greek. Otherwise
+they are in English. `/lang el` or `/lang en` sets the language. This guide
+quotes the English pages. Setup's own lines (progress details, reasons for a
+refusal) are in English on the Greek pages too.
 
-| Page | What it shows | What to choose |
+**Step 3: The pages, in sequence.**
+
+| Page | What it shows | What you do |
 |---|---|---|
-| **Install OmniIngest \<version\>** | the folder, `C:\OmniIngest` unless `/dir` gave another | **Install**. To install elsewhere, press **Change folder…** first (a drive root such as `D:\` becomes `D:\OmniIngest`). A folder directly on a drive, or under Program Files, passes the checks in §2.1c. |
-| **Which account should the OmniIngest service run as?** | **The built-in service account (recommended)** and **A Windows account…** | see *The account* below, then **Next >** |
-| the Windows credential prompt **OmniIngest service account** | only after **A Windows account…** | the account as `DOMAIN\user` (or `.\user` for an account of this computer) and its password |
-| **Ready to install OmniIngest \<version\>** | the folder, the account, the service, the firewall rule, and under **Please note:** any warning (§2.1c) | **Install**. **< Back** returns to the account; **Cancel** changes nothing. |
-| **Installing OmniIngest \<version\>…** | the step it is on; **Show details** shows the installer's own lines | wait: the first start of the service can take a few minutes |
-| **OmniIngest is installed.** | the admin page's address | **Close** |
+| **Install OmniIngest \<version\>** | The folder. This is `C:\OmniIngest` unless `/dir` gives a different folder. | Click **Install**. For a different folder, first click **Change folder…**. A drive root such as `D:\` becomes `D:\OmniIngest`. A folder directly on a drive, or under Program Files, passes the checks in §2.1c. |
+| **Select the account for the OmniIngest service** | **The built-in service account (recommended)** and **A Windows account…** | Read *The account* below. Then click **Next >**. |
+| The Windows credential prompt **OmniIngest service account** | This page shows only after **A Windows account…**. | Type the account as `DOMAIN\user` (or `.\user` for an account of this computer) and its password. |
+| **Ready to install OmniIngest \<version\>** | The folder, the account, the service, the firewall rule. Under **Read these notes before you continue:** it shows each warning (§2.1c). | Click **Install**. **< Back** goes back to the account page. **Cancel** changes nothing. |
+| **Setup installs OmniIngest \<version\>…** | The current step. **Show details** shows the installer's own lines. | Wait. The first start of the service can take some minutes. |
+| **OmniIngest is installed.** | The address of the admin page. | Click **Close**. |
 
-**Cancel** on any page before **Install** on the summary changes nothing.
+If you click **Cancel** on a page before **Install** on the summary page,
+Setup changes nothing.
 
 **The account.** The service needs an account that can write to the
-watchfolder. There are three real situations:
+watchfolder. There are three possible conditions:
 
-| The watchfolder is | Choose |
+| The watchfolder is | Select |
 |---|---|
-| a folder on this computer | **The built-in service account (recommended)**: the virtual account `NT SERVICE\OmniIngestService`, no password. |
-| a share on a Windows file server in the same domain that admits this computer's account (`DOMAIN\THIS-PC$` has Modify on the share and on the folder) | **The built-in service account**: it reaches a share as this computer's account. |
-| a NAS, or a share that asks for a user name | **A Windows account…**: a user that has Modify on the share. Setup gives it the right to log on as a service and checks its password with Windows before it touches the service; if Windows refuses, the account page comes back with the reason. |
+| A folder on this computer | **The built-in service account (recommended)**. This is the virtual account `NT SERVICE\OmniIngestService`. It has no password. |
+| A share on a Windows file server in the same domain, and the share accepts the account of this computer (`DOMAIN\THIS-PC$` has Modify on the share and on the folder) | **The built-in service account**. It connects to a share as the account of this computer. |
+| A NAS, or a share that asks for a user name | **A Windows account…**. Use a user that has Modify on the share. Setup gives the user the right "Log on as a service". Setup checks the password with Windows before it changes the service. If Windows refuses the account, the account page shows again with the reason. |
 
-On a new installation Setup does not ask for the watchfolder: it is the
-folder `watchfolder` inside the installation folder until you set the real one
-in the setup wizard (§2.1b). If you already know it is on a NAS, choose the
-Windows account now; otherwise change the account later (§2.2a).
+On a new installation, Setup does not ask for the watchfolder. The watchfolder
+is the folder `watchfolder` in the installation folder. It stays there until
+you set the real watchfolder in the setup wizard (§2.1b). If you know that the
+watchfolder is on a NAS, select the Windows account now. If not, change the
+account later (§2.2a).
 
-When the configuration already names a network share as the watchfolder (a
-folder that kept its data from an earlier installation, or an answer file)
-and the built-in account is chosen, the summary starts with **The watchfolder
-is on a network share**, and its default button is **< Back**, which leads to
-the account page with **A Windows account…** selected. **Install** on that
-summary means: run as the built-in account anyway.
+The configuration can already name a network share as the watchfolder. This
+occurs when a folder kept its data from an earlier installation, or with an
+answer file. If you then select the built-in account, the summary page starts
+with **The watchfolder is on a network share**. Its default button is
+**< Back**. This button opens the account page with **A Windows account…**
+selected. If you click **Install** on that summary, the service runs as the
+built-in account.
 
 **What Setup does to the computer.**
 
-- Creates the installation folder and copies the program and its tools into
-  it (`omni-ingest.exe`, `bin\`), and a copy of Setup itself,
-  `OmniIngest-Setup.exe`, which Apps & Features runs later. The guides stay in
-  the zip.
-- Restricts the folder: inheritance is cut, SYSTEM and Administrators have
-  full control, Users can read. The service account gets Modify only on
-  `data\`, `temp\`, `logs\`, `archive\`, `bin\`, the file `config.json` and a
-  local watchfolder. A watchfolder inside the installation folder also keeps
-  Modify for Authenticated Users, which Dalet's ingest account relies on (the
-  owner can tighten it). The folder itself and the executable get no write
-  right, so no local user can replace the program. Afterwards `data\` and
-  `temp\` are readable only by SYSTEM, Administrators and the service account,
-  so CLI commands against the installation need an elevated prompt.
-- Registers and starts the Windows service **OmniIngestService** (starts with
-  Windows, restarts itself after a failure) and waits up to 4 minutes for it to
-  answer.
-- Adds the Windows Firewall rule **OmniIngest web panel**, which opens the
-  panel's port (8080) on domain and private networks. Not with `/no-firewall`,
-  and not when the panel listens only on `127.0.0.1`.
-- Adds **OmniIngest** to Apps & Features (Settings → Apps), with Modify and
+- It makes the installation folder. It copies the program and its tools into
+  the folder (`omni-ingest.exe`, `bin\`). It also copies Setup itself, as
+  `OmniIngest-Setup.exe`. Apps & Features uses this copy later. The guides
+  stay in the zip.
+- It restricts the folder. It stops inheritance. SYSTEM and Administrators get
+  full control. Users can read.
+- The service account gets Modify only on `data\`, `temp\`, `logs\`,
+  `archive\`, `bin\`, the file `config.json` and a local watchfolder.
+- A watchfolder in the installation folder also keeps Modify for Authenticated
+  Users. The ingest account of Dalet uses this right. The owner can make it
+  stricter.
+- The folder itself and the executable get no write right. Thus no local user
+  can replace the program.
+- After this, only SYSTEM, Administrators and the service account can read
+  `data\` and `temp\`. Thus CLI commands on the installation need an elevated
+  prompt.
+- It registers and starts the Windows service **OmniIngestService**. The
+  service starts with Windows (delayed start) and restarts after a failure.
+  Setup waits up to 4 minutes for the service to answer.
+- It sets the time that Windows waits for the service at a Windows restart or
+  shutdown to 60 seconds (§11).
+- It adds the Windows Firewall rule **OmniIngest web panel**. The rule opens
+  the panel port (8080) on domain and private networks. Setup does not add the
+  rule with `/no-firewall`, or when the panel listens only on `127.0.0.1`.
+- It adds **OmniIngest** to Apps & Features (Settings → Apps), with Modify and
   Uninstall.
-- Writes what it did to `setup.log` in the installation folder (§4).
+- It writes each action to `setup.log` in the installation folder (§4).
 
-**Where it ends.** **Close** on the last page opens
-`http://127.0.0.1:8080/admin` in the browser of this computer. Sign in as
-**`Admin` / `Admin`**, the first-run account. It is created once, on a
-brand-new installation only, and works only from this computer: from any other
-PC the password is refused (it looks like a wrong password, and the attempt is
-audited). The setup wizard (§2.1b) then replaces that account with your own
-administrator and walks you through the watchfolder and the mailbox. Then
-configure the network for MCR desks (§5.1) and optionally the LLM (§5.4).
+**The end of the installation.**
 
-- If the folder already held a database (an uninstall that kept the data),
-  there is no first-run account: the last page says so; sign in with that
-  installation's administrator.
-- Setup started from an already elevated prompt does not open the browser;
-  open the address the last page shows.
-- Signing in from this computer needs the panel to listen on all addresses
-  (`web_host` `0.0.0.0`, the default) or on `127.0.0.1`. If `web_host` names
-  one LAN address, set the password from an elevated prompt instead:
+1. Click **Close** on the last page. The browser of this computer opens
+   `http://127.0.0.1:8080/admin`.
+2. Sign in as **`Admin` / `Admin`**. This is the first-run account.
+3. Do the setup wizard (§2.1b). The wizard replaces the first-run account with
+   your own administrator. It also helps you set the watchfolder and the
+   mailbox.
+4. Configure the network for the MCR desks (§5.1).
+5. If necessary, configure the LLM (§5.4).
+
+The first-run account is made one time, only on a new installation. It works
+only from this computer. From a different PC the password is refused. The
+refusal looks like a wrong password, and the audit log records the attempt.
+
+- If the folder already contains a database (from an uninstall that kept the
+  data), there is no first-run account. The last page tells you this. Sign in
+  with the administrator of that installation.
+- If you start Setup from an elevated prompt, Setup does not open the browser.
+  Open the address that the last page shows.
+- To sign in from this computer, the panel must listen on all addresses
+  (`web_host` `0.0.0.0`, the default) or on `127.0.0.1`. If `web_host` names one
+  LAN address, set the password from an elevated prompt:
   `omni-ingest admin reset-password admin`.
 
 ### 2.1a The watchfolder and its share
 
-Use the share's `\\server\share` path, never a mapped drive letter: a mapping belongs to your Windows session and the service cannot see it. The installer, the setup wizard and the health page refuse a mapped letter. They show the exact path to use wherever the mapping can be resolved: an elevated installer cannot see your desktop's drives, so it reads the mapping your Windows account remembers; the service itself cannot, and then only says that the letter is not usable and asks for the `\\server\share` path.
+Use the `\\server\share` path of the share. Do not use a mapped drive letter.
+A mapping belongs to your Windows session, and the service cannot see it.
+
+The installer, the setup wizard and the health page refuse a mapped letter.
+Where they can find the mapping, they show the correct path. An elevated
+installer cannot see the drives of your desktop. Thus it reads the mapping
+that your Windows account remembers. The service cannot do this. It tells you
+only that the letter is not usable, and asks for the `\\server\share` path.
 
 Share permissions:
 
-- The account the service runs as needs **Modify** on the share. By default that is the server's computer account `DOMAIN\SERVER$`, and that only works on a domain-joined server.
-- For a NAS or a share addressed by IP, run the service as a Windows account the share accepts: **A Windows account…** in Setup (§2.1), or change it later (§2.2a).
-- MCR and Dalet need **Modify** to move files out.
-- Nobody else needs access.
+- The service account needs **Modify** on the share. By default this is the
+  computer account of the server, `DOMAIN\SERVER$`. This works only on a
+  server in a domain.
+- For a NAS, or for a share with an IP address, run the service as a Windows
+  account that the share accepts. Select **A Windows account…** in Setup
+  (§2.1), or change the account later (§2.2a).
+- MCR and Dalet need **Modify** to move files out of the share.
+- No other person needs access.
 
 ### 2.1b The first-setup wizard
 
-A new installation is configured from the browser. Open `http://127.0.0.1:8080/admin` **on the server itself** and sign in with the first-run account `admin` / `Admin` (it works only from the server). The Admin page then shows the wizard full-page instead of the panel. It also appears, for any administrator, while `setup_completed` is `false` in `config.json`, which is what a configuration created by this version starts with. A configuration from an older version has no such key and counts as completed, so an upgrade never shows the wizard.
+You configure a new installation in the browser.
 
-The wizard has three modes, chosen on the first screen. They differ only in how many screens follow:
+1. On the server itself, open `http://127.0.0.1:8080/admin`.
+2. Sign in with the first-run account `admin` / `Admin`. It works only from
+   the server.
+
+The Admin page then shows the wizard on the full page. The wizard also shows,
+for each administrator, while `setup_completed` is `false` in `config.json`.
+A configuration that this version makes starts with `false`. A configuration
+from an older version does not have this key, and counts as complete. Thus an
+upgrade never shows the wizard.
+
+The wizard has three modes. You select the mode on the first screen. The modes
+differ only in the number of screens:
 
 | Mode | Screens |
 |---|---|
-| Beginner | the essentials with safe defaults: administrator account, watchfolder, mail, journalists, tools, check, test download |
-| Intermediate | Beginner plus network access, archive and the language model note (service account, MCR open networks, archive on/off and days, web port) |
-| IT / sysadmin | Intermediate plus TLS, reverse proxy, metrics and the answer file |
+| Beginner | The minimum settings with safe defaults: administrator account, watchfolder, mail, journalists, tools, check, test download. |
+| Intermediate | Beginner, plus network access, archive and the language-model note: service account, MCR open networks, archive on/off and days, web port. |
+| IT / sysadmin | Intermediate, plus TLS, reverse proxy, metrics and the answer file. |
 
-Back and Next move between screens; Next stays disabled until the screen is valid. Every field shows its default and a one-line explanation. The wizard is in Greek; the **English** button at the top switches it to English (§6). This guide quotes the English screens.
+**Back** and **Next** move between the screens. **Next** stays disabled until
+the screen is valid. Each field shows its default and a one-line explanation.
+The wizard is in Greek. The **English** button at the top changes it to
+English (§6). This guide quotes the English screens.
 
-1. **Welcome.** Pick the mode.
-2. **Administrator account** (only while the first-run account still works). Enter a full name, a login (at least 3 characters, no spaces, not `admin`) and a password (at least 12 characters, typed twice; the ticks turn green as the rules are met). On Next the new administrator is created, the first-run `admin` account is switched off and its sessions end, and this browser is signed in as the new administrator. If anything fails, the first-run account stays as it was and you can try again. **Change the password instead** on this screen offers the older route: keep `admin` and only change its password.
-3. **Watchfolder.** Enter the share's `\\server\share` path (placeholder `\\192.168.4.42\FileIngest`), never a mapped drive letter. **Test** runs in the daemon itself, as the account the service runs as: it creates the folder if it is missing, writes a probe file, renames it and deletes it, within 15 seconds. On "access denied" it names the account to grant **Modify** on the share and the folder. Next saves the path and is enabled only after a passing test; it starts filled with where the current setting resolves. When the test says access denied, the screen explains the cause (the service is not running as an account the share accepts) and how to run the service as a named account; on an installation made with Setup, do that with Apps & Features → OmniIngest → Modify (§2.2a). **Skip for now** changes nothing (the first click says what that means and the button becomes **Skip anyway**): files keep going to the current watchfolder (the local default folder next to the program on a new installation, which playout never reads) until you set the share, and the warning says so. See 2.1a.
-4. **Mail (Microsoft 365).** Numbered instructions for the Entra app registration, with a **Copy** button for each value you type there: the name `OmniIngest`, the permission `Mail.Read` (Microsoft Graph, *application*, then "Grant admin consent"), and the `New-ApplicationAccessPolicy` command that limits the app to the ingest mailbox. Then tenant ID, client ID, mailbox, client secret and the day the secret expires (see 5.2). **Test connection** reads the mailbox; Next is enabled only after it passes for exactly the values on the screen (a changed tenant or client needs its secret typed again). The secret goes to the encrypted store and is never shown again. The expiry date is the "Expires" column Entra shows under Certificates & secrets: `Mail.Read` cannot read it, so it is asked here, and the `mail` health line turns amber 30 days before it and red 7 days before. **Skip for now** warns that no email is ingested until a mailbox is set: links are then added by hand on the desk.
-5. **Journalists.** Paste the list from Excel (surname, full name, email; more addresses in further columns or in one cell separated by `;`), or choose a CSV file (comma or semicolon; "CSV UTF-8" or Excel's plain "CSV"). **Preview** shows who would be added, who is already on the list (left exactly as they are) and every line that cannot be imported, with its number and the reason (no surname, not an email address, an address already belonging to someone, a repeated line, `MCR`). **Import** adds the new people after keeping a copy of the list in `data/backups/taxonomy`. Or press **Learn them as mail arrives**: mail from an unknown address is filed under MCR, and on the desk's «Εισερχόμενα» tab MCR picks the journalist once and remembers the sender («Να το θυμάμαι για αυτή τη διεύθυνση»).
-6. **Tools.** yt-dlp, ffmpeg, ffprobe, bmxtranswrap (and Deno) with their state and the pinned build, and **Install** / **Repair** for each that needs it (§3). Next is enabled when every tool is installed at the pinned build. **Skip for now** warns that every video fails at the stage that needs a missing tool and goes to review.
-7. **Network, archive and language model** (Intermediate and IT). Web port, MCR open networks (one CIDR per line; empty means a login for everyone), delivered-source archive on/off and its days. The language model is set on the **LLM assist** card (5.4); **Leave the wizard and open the LLM card** opens it. A short note explains that a NAS or IP share needs the service to run as a named account (§2.2a).
-8. **TLS, reverse proxy and metrics** (IT only). The `.pfx` certificate path and passphrase, whether to trust the proxy header and from which networks, extra allowed host names, `/metrics` on/off and its networks, and **Download answer file**. A trusted-proxy range wider than /24 (IPv4) or /64 (IPv6) is flagged: every machine in it could speak for any client address. The certificate is opened with its passphrase before it is saved; a file that is not a PKCS#12 bundle, or a wrong passphrase, is refused, because it would stop the web listener at the next start.
-9. **Check.** The daemon's current health lines, green, amber or red, each with its hint, a notice if a restart is needed, and the repair mode (`repair.mode`; a new installation runs it in `shadow`: it records what it would have done and changes nothing).
-10. **Test download.** A known-good link goes through every stage like any video: the screen shows the stages as they pass and the job's last lines, and ends with the file name in the watchfolder (`1_MCR_OMNIINGEST_TEST.mxf`, or `_2`, `_3`… if one is there already). Dalet imports it like any file: remove it there if you do not want to keep it. The link is `setup_test_url` in `config.json`, by default YouTube's first video ("Me at the zoo", 19 seconds, `https://www.youtube.com/watch?v=jNQXAC9IVRw`); change it on this screen if this computer cannot reach YouTube. If the test fails, the screen names the error; fix it (Back opens the earlier steps) and start it again with **Start the test download**. **Finish** is enabled only once the file is delivered; it records `setup_completed` and the mode and opens the normal panel. **Skip for now** finishes without the test: the first click says that nothing then proves a video reaches playout, and the button becomes **Skip and finish**. The audit log says which of the two it was. Setup is complete only this way: leaving the wizard earlier (**Open the admin panel**, even right after creating the administrator) leaves it unfinished, and the **Overview** lists it with **Continue the setup wizard**. A brand-new installation always starts with setup pending, even with a `config.json` copied from elsewhere.
+1. **Welcome.** Select the mode.
+2. **Administrator account.** This screen shows only while the first-run
+   account works.
+   - Type a full name.
+   - Type a login: minimum 3 characters, no spaces, not `admin`.
+   - Type a password two times: minimum 12 characters. The ticks become green
+     when the password obeys the rules.
+   - Click **Next**. The service makes the new administrator. It disables the
+     first-run account `admin` and ends its sessions. This browser signs in as
+     the new administrator.
+   - If a step fails, the first-run account does not change. You can try
+     again.
+   - **Change the password instead** gives the older procedure: you keep
+     `admin` and change only its password.
+3. **Watchfolder.**
+   - Type the `\\server\share` path of the share. The placeholder is
+     `\\192.168.4.42\FileIngest`. Do not use a mapped drive letter (§2.1a).
+     The field starts with the folder of the current setting.
+   - Click **Test**. The test runs in the service, as the service account. It
+     makes the folder if it is missing. It writes a probe file, renames it and
+     deletes it. It must finish in 15 seconds.
+   - If the result is "access denied", the screen gives the account that needs
+     **Modify** on the share and on the folder. It tells you the cause: the
+     service does not run as an account that the share accepts. It tells you
+     how to run the service as a named account. On an installation with Setup,
+     use Apps & Features → OmniIngest → Modify (§2.2a).
+   - **Next** saves the path. **Next** is enabled only after a test that
+     passes.
+   - **Skip for now** changes nothing. The first click tells you the result,
+     and the button changes to **Skip anyway**. Files then go to the current
+     watchfolder until you set the share. On a new installation, this is the
+     local default folder next to the program. Playout never reads this
+     folder. A warning tells you this.
+4. **Mail (Microsoft 365).**
+   - The screen gives numbered instructions for the Entra app registration. A
+     **Copy** button is next to each value that you type in Entra: the name
+     `OmniIngest`, the permission `Mail.Read` (Microsoft Graph, *application*,
+     then "Grant admin consent"), and the `New-ApplicationAccessPolicy` command.
+     This command limits the app to the ingest mailbox.
+   - Type the tenant ID, client ID, mailbox, client secret and the expiry date
+     of the secret (§5.2).
+   - Click **Test connection**. The test reads the mailbox. **Next** is enabled
+     only after a test that passes with the values on the screen. If you
+     change the tenant or the client, type the secret again.
+   - The secret goes into the encrypted store. The screen never shows it
+     again.
+   - The expiry date is the "Expires" column that Entra shows under
+     Certificates & secrets. `Mail.Read` cannot read this date, so the wizard
+     asks for it. The `mail` health line becomes amber 30 days before the date
+     and red 7 days before it.
+   - **Skip for now** shows a warning: the service ingests no mail until you
+     set a mailbox. MCR must then add the links on the desk.
+5. **Journalists.**
+   - Paste the list from Excel: surname, full name, email. Put more addresses
+     in more columns, or in one cell with `;` between them.
+   - Or select a CSV file: comma or semicolon, "CSV UTF-8" or the plain "CSV"
+     of Excel.
+   - Click **Preview**. It shows the persons to add, and the persons already
+     on the list (the import does not change them). It shows each line that it
+     cannot import, with its number and the reason: no surname, not an email
+     address, an address of a different person, a repeated line, `MCR`.
+   - Click **Import**. The service keeps a copy of the list in
+     `data/backups/taxonomy`. Then it adds the new persons.
+   - Or click **Learn them as mail arrives**. Mail from an unknown address then
+     goes to MCR. On the desk tab «Εισερχόμενα», MCR selects the journalist one
+     time. The service then remembers the sender («Να το θυμάμαι για αυτή τη
+     διεύθυνση»).
+6. **Tools.** The screen shows yt-dlp, ffmpeg, ffprobe, bmxtranswrap (and
+   Deno), their state and the pinned build. Click **Install** or **Repair** for
+   each tool that needs it (§3). **Next** is enabled when all tools have the
+   pinned build. **Skip for now** shows a warning: each video fails at the
+   stage that needs a missing tool, and goes to review.
+7. **Network, archive and language model** (Intermediate and IT).
+   - Set the web port.
+   - Set the MCR open networks: one CIDR on each line. If the field is empty,
+     all persons must sign in.
+   - Set the archive of delivered sources: on/off and the number of days.
+   - You set the language model on the **LLM assist** card (§5.4). **Leave the
+     wizard and open the LLM card** opens it.
+   - A short note tells you that a NAS or an IP share needs the service to run
+     as a named account (§2.2a).
+8. **TLS, reverse proxy and metrics** (IT only).
+   - Set the path of the `.pfx` certificate and its passphrase.
+   - Set if the service trusts the proxy header, and from which networks.
+   - Set more allowed host names.
+   - Set `/metrics` on/off and its networks.
+   - **Download answer file** gives the answer file.
+   - The wizard marks a trusted-proxy range wider than /24 (IPv4) or /64
+     (IPv6). Each computer in such a range can speak for each client address.
+   - The wizard opens the certificate with its passphrase before it saves it.
+     It refuses a file that is not a PKCS#12 bundle, and a wrong passphrase.
+     Such a certificate stops the web listener at the next start.
+9. **Check.** The screen shows the current health lines of the service: green,
+   amber or red, each with its hint. It shows a notice if a restart is
+   necessary. It shows the repair mode (`repair.mode`). A new installation
+   runs repair in `shadow`: it records what it can do and changes nothing.
+10. **Test download.**
+    - A known-good link goes through all stages, as each video does. The screen
+      shows the stages and the last lines of the job.
+    - At the end, the screen shows the file name in the watchfolder:
+      `1_MCR_OMNIINGEST_TEST.mxf`, or `_2`, `_3`… if that name exists.
+    - Dalet imports the file as it imports all files. If you do not want to
+      keep it, remove it in Dalet.
+    - The link is `setup_test_url` in `config.json`. By default it is the first
+      YouTube video ("Me at the zoo", 19 seconds,
+      `https://www.youtube.com/watch?v=jNQXAC9IVRw`). If this computer cannot
+      connect to YouTube, change the link on this screen.
+    - If the test fails, the screen gives the error. Correct the error (**Back**
+      opens the earlier steps). Then click **Start the test download** again.
+    - **Finish** is enabled only after the file is delivered. **Finish**
+      records `setup_completed` and the mode, and opens the usual panel.
+    - **Skip for now** completes the setup without the test. The first click
+      tells you that then nothing proves that a video gets to playout. The
+      button changes to **Skip and finish**.
+    - The audit log records which of the two you used.
 
-Which settings apply at once and which wait for a restart of the service:
+The setup is complete only through the last screen. If you leave the wizard
+before this (**Open the admin panel**, also immediately after you make the
+administrator), the setup stays incomplete. The **Overview** then shows it,
+with **Continue the setup wizard**. A new installation always starts with the
+setup incomplete, also with a `config.json` copied from a different computer.
 
-| Applies at once | Needs a restart |
+The table shows which settings apply immediately and which settings need a
+restart of the service:
+
+| Applies immediately | Needs a restart |
 |---|---|
-| `setup_completed` and mode, MCR open networks, trust proxy header, trusted proxies, metrics networks, mailbox settings (used from the next mail check), archive on/off and days, watchfolder (between videos, below) | web port, TLS, allowed hosts, metrics on/off |
+| `setup_completed` and mode, MCR open networks, trust proxy header, trusted proxies, metrics networks, mailbox settings (from the next mail check), archive on/off and days, watchfolder (between videos, see below) | web port, TLS, allowed hosts, metrics on/off |
 
-The wizard tells you after each save, and again on the last screen, when a restart is needed. The **Setup** card then has **Restart the service**: the first click says what happens and the button becomes **Restart now**, the second restarts the service (the graceful stop: videos being copied into the watchfolder finish first), and the page reloads when the service answers again, usually within a minute. The button is there only when the program runs as the Windows service. Setup allows the service's own account to stop and start its service, and nothing else (for NetworkService and LocalService the right goes to the service's own SID, `NT SERVICE\OmniIngestService`, not to every service of that account); a second click while a restart is under way does nothing; a service registered by an older version gets this right at the next upgrade.
+The wizard tells you when a restart is necessary: after each save, and again on
+the last screen. The **Setup** card then shows **Restart the service**:
 
-**A new watchfolder** is never switched under a video. On save the queue stops taking new videos and waits for the running ones to finish (at most 10 minutes); then the new folder is used. If videos are still running after that, the save answers that the change is pending, the Setup card shows "New watchfolder pending", files keep going to the current folder, the queue runs normally, and every 30 seconds a check applies the change the moment no video is running. If you save another folder before it applies, only the latest one is used; the earlier one never is. Finished videos that were waiting for the old folder (because it did not answer) go to review as `DELIVERY_UNCONFIRMED`: they are never delivered to the new folder on their own, because an earlier copy may have reached the old one; check it and Dalet, then «Δοκιμή ξανά». From then on only the new folder is watched and written. A watchfolder inside the archive folder (or containing it) is refused.
+1. Click **Restart the service**. The page tells you what occurs, and the
+   button changes to **Restart now**.
+2. Click **Restart now**. The service does the graceful stop: videos that it
+   copies into the watchfolder finish first. Then the service starts again.
+3. The page loads again when the service answers. This usually takes less than
+   one minute.
 
-**Leaving early.** On every screen after the account step, **Open the admin panel** leaves the wizard for this browser session without completing setup; the Setup card then says "Setup not finished", and the wizard returns at the next sign-in.
+The button shows only when the program runs as the Windows service. Setup lets
+the service account stop and start its own service, and nothing more. For
+NetworkService and LocalService, the right goes to the SID of the service,
+`NT SERVICE\OmniIngestService`, not to all services of that account. A second
+click during a restart does nothing. A service that an older version
+registered gets this right at the next upgrade.
 
-**Running it again.** The Admin page has a **Setup** card with **Run setup wizard again**. The account step is skipped when the first-run account no longer exists. The settings the wizard writes are also available on their own, to an administrator, at `GET /api/admin/settings` and the `POST /api/admin/settings/...` routes the screens use.
+**A new watchfolder.** The service never changes the watchfolder under a video.
 
-**The answer file.** `GET /api/admin/settings/answer-file` (the **Download answer file** button) returns the chosen settings as `omni-answers.json`: watchfolder, mode, ports, networks, archive, TLS path, proxy and metrics settings, the mailbox address and the LLM provider. It never contains a secret (not the mailbox client secret, the LLM key or the certificate passphrase); those are entered again on the new machine. It is the record of an installation, and Setup reads it back for a new installation with `/answer` (§2.4); on an installed machine, `omni-ingest setup --answer <file>` applies it to the existing `config.json` (§9). The wizard is the only interactive setup: there is no separate setup page.
+- When you save, the queue stops. It takes no new videos. It waits for the
+  current videos to finish (maximum 10 minutes). Then the service uses the new
+  folder.
+- If videos still run after this time, the save tells you that the change is
+  pending. The Setup card shows "New watchfolder pending". Files continue to go
+  to the current folder, and the queue runs as usual. Every 30 seconds a check
+  applies the change when no video runs.
+- If you save a different folder before the change applies, the service uses
+  only the latest folder. It never uses the earlier one.
+- Finished videos that waited for the old folder (because it did not answer)
+  go to review as `DELIVERY_UNCONFIRMED`.
+
+CAUTION: The service never delivers these videos to the new folder by itself,
+because an earlier copy can be in the old folder. Check the old folder and
+Dalet before you click «Δοκιμή ξανά».
+
+After the change, the service watches and writes only the new folder. The
+service refuses a watchfolder in the archive folder, or a watchfolder that
+contains the archive folder.
+
+**Leave early.** On each screen after the account step, **Open the admin
+panel** closes the wizard for this browser session. The setup stays
+incomplete. The Setup card then shows "Setup not finished", and the wizard
+shows again at the next sign-in.
+
+**Run the wizard again.** The Admin page has a **Setup** card with **Run setup
+wizard again**. The wizard skips the account step when the first-run account
+does not exist. An administrator can also use the settings of the wizard
+through `GET /api/admin/settings` and the `POST /api/admin/settings/...`
+routes that the screens use.
+
+**The answer file.** `GET /api/admin/settings/answer-file` (the **Download
+answer file** button) gives the selected settings as `omni-answers.json`:
+
+- It contains the watchfolder, mode, ports, networks, archive, TLS path, proxy
+  and metrics settings, the mailbox address and the LLM provider.
+- It never contains a secret: not the mailbox client secret, not the LLM key,
+  not the certificate passphrase. Type these again on the new computer.
+- It is the record of an installation. Setup reads it for a new installation
+  with `/answer` (§2.4).
+- On an installed computer, `omni-ingest setup --answer <file>` applies it to
+  the current `config.json` (§9).
+
+The wizard is the only interactive setup. There is no separate setup page.
 
 ### 2.1c What Setup refuses
 
 Setup checks the folder, the configuration and the account before it changes
-anything. A refusal ends on the page **Setup cannot continue** with the reason
-and **Nothing was changed.** (exit code 5; with `/quiet`, the reason is
-printed). On the pages, a refusal about the account (the last five rows)
-brings the account page back instead, with **The account was not accepted:**
-and the reason; a named account keeps the right to log on as a service that
-Setup gave it, nothing else is changed. The messages below are shortened; `<…>` stands for the folder or
-account Setup names.
+anything. A refusal ends on the page **Setup cannot continue**, with the reason
+and **Setup did not change anything.** The exit code is 5. With `/quiet`, Setup prints the
+reason.
 
-| Setup says | What it means | What to do |
+A refusal about the account (the last five rows) opens the account page again,
+with **Setup cannot use this account:** and the reason. A named account keeps
+the right "Log on as a service" that Setup gave it. Setup changes nothing more.
+
+The messages below are short forms. `<…>` is the folder or account that Setup
+names.
+
+| Setup says | Meaning | What to do |
 |---|---|---|
-| `<folder> exists and belongs to <owner>, not to Administrators.` | The folder was made by another account, which can change its permissions at any time. | Choose another folder, or remove this one. If it is yours, run the `icacls "<folder>" /setowner Administrators /T` line the message gives, then Setup again. |
-| `<folder> already exists and <who> can write to it, so files could be planted in it before Setup secures it.` | An existing folder without an installation in it that other users can write to. | Remove the folder and let Setup create it, or choose another one. |
-| `<folder>\omni-ingest.exe belongs to <owner>, not to Administrators, so Setup cannot tell whether this installation is the one you made.` | A program in the folder that no administrator put there. | If it is yours, run the `icacls … /setowner Administrators /T` line the message gives, then Setup again. |
-| `<folder> is reached through a link (<link>). Give the real folder with /dir.` | The folder, or one above it, is a junction or a symbolic link. | Choose the real folder (**Change folder…** or `/dir`). |
-| `<parent> can be renamed or re-permissioned by <who>, so the service's folder could be swapped.` | Someone else may rename a folder above the installation (a folder in a user profile, for example) and swap the whole installation. | Install directly on a drive (`D:\OmniIngest`) or under Program Files, or remove that permission. An existing installation there is upgraded and only warned. |
-| `<path> is a link inside the installation.` | A junction or link inside the folder (for example `data` pointing elsewhere). | Remove it, or give the real folder in `config.json`, and run Setup again. |
-| `Cannot install: Z: is a mapped network drive (\\nas01\ingest). The service cannot see drive mappings; use \\nas01\ingest\… instead.` | The configuration's watchfolder is a drive letter. A mapping belongs to one user's session (§2.1a). | Put the `\\server\share` path into `config.json` or the answer file. |
-| `A network watchfolder needs --account (a domain account), or the computer account granted on the share.` | `/quiet` with a share watchfolder and no `/account`. | Give `/account` (§2.4), or grant this computer's account on the share and give `/account default`. |
+| `<folder> exists and belongs to <owner>, not to Administrators.` | A different account made the folder. That account can change the permissions at any time. | Select a different folder, or remove this folder. If the folder is yours, run the line `icacls "<folder>" /setowner Administrators /T` from the message. Then run Setup again. |
+| `<folder> already exists and <who> can write to it, so files could be planted in it before Setup secures it.` | A folder exists without an installation, and other users can write to it. | Remove the folder and let Setup make it, or select a different folder. |
+| `<folder>\omni-ingest.exe belongs to <owner>, not to Administrators, so Setup cannot tell whether this installation is the one you made.` | No administrator put this program in the folder. | If the program is yours, run the line `icacls … /setowner Administrators /T` from the message. Then run Setup again. |
+| `<folder> is reached through a link (<link>). Give the real folder with /dir.` | The folder, or a folder above it, is a junction or a symbolic link. | Select the real folder (**Change folder…** or `/dir`). |
+| `<parent> can be renamed or re-permissioned by <who>, so the service's folder could be swapped.` | A different user can rename a folder above the installation (for example a folder in a user profile). That user can then replace the full installation. | Install directly on a drive (`D:\OmniIngest`) or under Program Files, or remove that permission. Setup upgrades an installation that already exists there, and only shows a warning. |
+| `<path> is a link inside the installation.` | A junction or a link is in the folder (for example `data` that points to a different folder). | Remove it, or give the real folder in `config.json`. Then run Setup again. |
+| `Cannot install: Z: is a mapped network drive (\\nas01\ingest). The service cannot see drive mappings; use \\nas01\ingest\… instead.` | The watchfolder in the configuration is a drive letter. A mapping belongs to the session of one user (§2.1a). | Put the `\\server\share` path into `config.json` or into the answer file. |
+| `A network watchfolder needs --account (a domain account), or the computer account granted on the share.` | `/quiet` with a share as watchfolder and no `/account`. | Give `/account` (§2.4). Or give the account of this computer access to the share, and give `/account default`. |
 | `<account> needs a password, which an unattended install is never given.` | `/quiet` with an account that has a password. | Run Setup with its pages, or use `/account default`. |
-| `Windows does not know the account <account>; check the spelling (DOMAIN\user or .\user).` | A misspelt account, or one of a domain this computer does not know. | Correct it on the account page. |
-| `Windows did not accept the password given for <account>; …` | A wrong password. | Type it again. |
-| `<account> may not log on as a service on this computer (a Group Policy denies it); …` | A domain policy denies the account "Log on as a service". | Ask the domain administrator to allow it for that account. |
-| `Windows could not reach a domain controller to check <account>. …` | The computer cannot reach a domain controller now. | Check the network and try again. |
-| `The password of <account> has expired…` / `The account <account> is disabled…` / `… is locked out…` | The account cannot log on. | Fix the account in Active Directory (or Computer Management), then try again. |
+| `Windows does not know the account <account>; check the spelling (DOMAIN\user or .\user).` | The account name is wrong, or its domain is not known to this computer. | Correct it on the account page. |
+| `Windows did not accept the password given for <account>; …` | The password is wrong. | Type it again. |
+| `<account> may not log on as a service on this computer (a Group Policy denies it); …` | A domain policy refuses "Log on as a service" for the account. | Ask the domain administrator to allow it for that account. |
+| `Windows could not reach a domain controller to check <account>. …` | The computer cannot connect to a domain controller now. | Check the network and try again. |
+| `The password of <account> has expired…` / `The account <account> is disabled…` / `… is locked out…` | The account cannot sign in. | Correct the account in Active Directory (or Computer Management). Then try again. |
 
-**Folders reached through a mounted volume or a link.** A path outside the
-installation folder that Setup would give the service account rights on (a
-local watchfolder, an archive elsewhere) and that is reached through a link or
-a mounted volume is not refused: Setup does not change its permissions and
-says so under **Please note:** on the summary (with `/quiet`, in `setup.log`),
-with the line to run if that is intended:
+**Folders through a mounted volume or a link.** Setup gives the service account
+rights on some paths outside the installation folder: a local watchfolder, or
+an archive in a different folder. If such a path goes through a link or a
+mounted volume, Setup does not refuse it. Setup does not change its
+permissions. It tells you this under **Read these notes before you continue:** on the summary (with
+`/quiet`, in `setup.log`). It gives the line to run if the path is correct:
 
 ```text
 ! E:\Media\ingest is reached through a link or a mounted volume (E:\Media): Setup did not change its permissions. If that is intended, grant them yourself: icacls "E:\Media\ingest" /grant "NT SERVICE\OmniIngestService:(OI)(CI)M"
 ```
 
-### 2.2 Upgrading
+### 2.2 Upgrade
 
-Run the new Setup file on the server (check its `.sha256` first, §2.1). Its
-first page is **OmniIngest is installed on this computer**, with the folder,
-the version and the account the service runs as.
+1. Check the `.sha256` of the new Setup file (§2.1).
+2. Run the new Setup file on the server. The first page is **OmniIngest is
+   installed on this computer**. It shows the folder, the version and the
+   service account.
+3. Click **Upgrade to \<version\>** (*Setup keeps the settings, the database
+   and the service account.*).
+4. The page **Ready to upgrade OmniIngest to \<version\>** shows what Setup
+   keeps. It ends with *If the new version does not start, Setup puts the
+   previous version back.* Click **Upgrade**.
 
-1. **Upgrade to \<version\>** (*The settings, the database and the service
-   account are kept.*).
-2. **Ready to upgrade OmniIngest to \<version\>** lists what is kept and ends
-   with *If the new version does not start, the previous one is put back.*
-   Press **Upgrade**.
+Setup then does these steps:
 
-Setup stops the service, replaces the program and the broadcast tools (yt-dlp
-and Deno only when they are missing: they update themselves), starts the
-service again and waits up to 4 minutes for it to answer on `/api/health`.
-Kept: `config.json`, the database, the saved passwords and keys, the account
-the service runs as, and the previous program as `omni-ingest.exe.prev`.
-Database migrations run on the first start, after a backup is written to
-`data\backups\`.
+- It stops the service.
+- It replaces the program and the broadcast tools. It replaces yt-dlp and Deno
+  only when they are missing, because they update themselves.
+- It applies the service registration again: description, delayed start,
+  restart actions and the 60-second shutdown wait. Thus an older registration
+  also gets these settings. If this step fails, the upgrade does not fail.
+- It starts the service. It waits up to 4 minutes for an answer on
+  `/api/health`.
 
-How to read the result:
+Setup keeps `config.json`, the database, the saved passwords and keys, the
+service account, and the previous program as `omni-ingest.exe.prev`.
+
+Database migrations run at the first start. Before they run, the service
+writes a backup of the database to `data\backups\` (`omni.db.v<N>.<time>`, where
+`<N>` is the old schema version). The backup includes the newest records, also
+after an unclean stop. If the database is larger than 2 GB, or the disk does
+not have sufficient space, the service makes no backup. The log then shows a
+warning, and the migrations continue. The newest nightly backup (§7) is then
+your copy.
+
+The result:
 
 | Last page | Exit code | Meaning |
 |---|---|---|
 | **OmniIngest was upgraded to \<version\>.** | 0 | Done. |
-| **Setup put the previous state back** | 7 | The new version did not come up; the previous one is back and running, for example *The upgrade failed (The service did not answer on 127.0.0.1:8080 within 240 s) and the previous version was put back; it is running.* Send `setup.log` and `logs\` to support. |
-| **Setup could not put everything back** | 1 | The message lists what was put back, what was not, and whether the service runs. Act on it; `setup.log` has every step. |
-| **Setup could not finish** | 1 (4: a damaged Setup file) | The message, and *The details are in C:\OmniIngest\setup.log.* |
+| **Setup put the previous state back** | 7 | The new version did not start. The previous version is back and runs. Example: *The upgrade failed (The service did not answer on 127.0.0.1:8080 within 240 s) and the previous version was put back; it is running.* Send `setup.log` and `logs\` to support. |
+| **Setup could not put back all of the previous state** | 1 | The message tells you what is back, what is not back, and if the service runs. Do the actions that it gives. `setup.log` has each step. |
+| **Setup could not complete the work** | 1 (4: a damaged Setup file) | The message, and *The details are in C:\OmniIngest\setup.log.* |
 
-After upgrading to this version everyone signs in once again; session tokens
-are now stored hashed.
+After the upgrade to this version, all persons sign in one more time. The
+service now keeps session tokens as hashes.
 
-### 2.2a Changing the service account
+### 2.2a Change the service account
 
-Apps & Features → **OmniIngest** → **Modify** opens Setup on the account page
-(it runs `C:\OmniIngest\OmniIngest-Setup.exe /change-account`). A Setup file
-started by hand offers the same as **Change the account the service runs as**
-on its first page.
+1. Open Apps & Features → **OmniIngest** → **Modify**. Setup opens on the
+   account page. (It runs `C:\OmniIngest\OmniIngest-Setup.exe /change-account`.)
+   A Setup file that you start manually gives the same function as **Change the
+   account the service runs as** on its first page.
+2. The account page shows *The service runs as \<account\> now.* Select the
+   account as in §2.1. Click **Next >**.
+3. The page **Ready to change the service account** shows *Setup will
+   restart the service with the new account. If the service does not start,
+   Setup puts the previous state back.* Click **Change**.
+4. The last page shows **The service now runs as \<account\>.** Setup keeps the
+   files and settings. The new account gets the folder rights of §2.1.
 
-1. The account page says *The service runs as \<account\> now.* Choose as in
-   §2.1, then **Next >**.
-2. **Ready to change the service account**: *The service is restarted under
-   the new account; if it does not start, Setup puts the previous state
-   back.* Press **Change**.
-3. **The service now runs as \<account\>.** Files and settings are kept, and the
-   new account gets the folder rights of §2.1.
-
-If the service does not start under the new account, the last page is **Setup
+If the service does not start with the new account, the last page is **Setup
 put the previous state back** (*The account change failed (…) and was undone;
 it is running.*, exit code 7).
 
-Unattended, for an account without a password:
+For an unattended change to an account without a password, use:
 `OmniIngest-Setup.exe /change-account /account default /quiet`.
 
-### 2.3 Uninstalling
+### 2.3 Uninstall
 
-Apps & Features → **OmniIngest** → **Uninstall**, or run
-`OmniIngest-Setup.exe /uninstall` from the installation folder. The page
-**Remove OmniIngest from this computer?** says what happens:
+1. Open Apps & Features → **OmniIngest** → **Uninstall**. Or run
+   `OmniIngest-Setup.exe /uninstall` from the installation folder.
+2. The page **Remove OmniIngest from this computer?** shows the result:
+   - *Removes:* the Windows service, its firewall rule, the Apps & Features
+     entry and the program files (`omni-ingest.exe` and its `.prev`, the tools
+     and DLLs in `bin\`, `OmniIngest-Setup.exe`).
+   - *Keeps:* `config.json`, the database, the secrets, logs, temp and
+     archive.
+   - *Never removes:* the watchfolder or a video in it.
+3. Click **Remove**. The last page is **The removal is complete** (*OmniIngest was
+   removed.*).
 
-- *Removes:* the Windows service, its firewall rule, the Apps & Features entry
-  and the program files (`omni-ingest.exe` and its `.prev`, the tools and DLLs
-  in `bin\`, `OmniIngest-Setup.exe`).
-- *Keeps:* `config.json`, the database, the secrets, logs, temp and archive.
-- *Never removes:* the watchfolder or any video in it.
+When Setup runs from the installation folder (Apps & Features starts it from
+there), Windows removes its file at the next restart of Windows. The file
+cannot be removed while it runs.
 
-Press **Remove**. The last page is **Removal finished** (*OmniIngest was
-removed.*). When Setup runs from the installation folder (as Apps & Features
-starts it), its own file there is removed at the next restart of Windows,
-because it is the one running.
+**Remove the data too.**
 
-**Removing the data too.** Tick *Also remove the database, the saved passwords
-and keys, the settings, the logs, the temporary files and the archive of
-delivered videos in the installation folder* and press **Remove**. The page
-comes back, now listing what goes with the data, and its default button is
-**Cancel**: press **Remove** there to go ahead. This also removes, inside the
-installation folder only: `config.json` and `config.json.prev`, `setup.log`,
-`data\` (the database and its backups, the secret store, the roster seeds,
-the adblock lists, the sign-in browser profile), `logs\`, `temp\` (including
-videos waiting for MCR approval) and `archive\`. A database, temp or archive
-folder configured outside the installation folder is kept, and the page says
-so. The installation folder itself goes once it is empty.
+CAUTION: This removes the database, the secrets and the videos that wait for
+MCR approval. You cannot restore them.
 
-The watchfolder is never touched: a folder that is the watchfolder or holds it
-is kept wherever it is, and a watchfolder inside the installation folder keeps
-that folder too.
+1. Select *Also remove the database, the saved passwords and keys, the
+   settings, the backups, the logs, the temporary files and the archive of
+   delivered videos from the installation folder*.
+2. Click **Remove**. The page shows again, with the list of data to remove. Its
+   default button is **Cancel**.
+3. Click **Remove** on that page to continue.
 
-If something could not be removed, the last page says how many items and the
-Apps & Features entry stays, so the removal can be run again from there.
+This also removes these items, only in the installation folder:
+
+- `config.json` and `config.json.prev`, and `setup.log`.
+- `data\`: the database and its backups, the secret store, the roster seeds,
+  the adblock lists, the sign-in browser profile.
+- `logs\`.
+- `temp\`, which includes the videos that wait for MCR approval.
+- `archive\`.
+
+Setup keeps a database, temp or archive folder that is configured outside the
+installation folder. The page tells you this. Setup removes the installation
+folder when it is empty.
+
+Setup never touches the watchfolder. It keeps a folder that is the watchfolder
+or contains it, in all locations. A watchfolder in the installation folder
+thus keeps the installation folder too.
+
+If Setup cannot remove an item, the last page gives the number of items. The
+Apps & Features entry stays, so that you can do the removal again from there.
 `Uninstall.cmd` (§2.5) removes only the service and the firewall rule.
 
 ### 2.4 Unattended install
 
-For deployment tools that run as administrator: no page, no question.
+Use this for deployment tools that run as administrator. Setup shows no page
+and asks no question.
 
 ```text
 OmniIngest-Setup-1.0.0-20261118-x64.exe /quiet [/dir <folder>] [/account <name>] [/no-firewall] [/answer <file>]
 ```
 
-- `/quiet` needs an elevated process (otherwise exit code 3) and never asks
-  for elevation. It prints only an error; every line of a run that changed
-  something goes to `setup.log`; a refusal, a cancel or a usage error writes
-  none.
-- `/dir`: the installation folder, an absolute path (default
+- `/quiet` needs an elevated process. If the process is not elevated, the exit
+  code is 3. `/quiet` never asks for elevation. It prints only an error. Each
+  line of a run that changes something goes to `setup.log`. A refusal, a
+  cancel or a usage error writes no line.
+- `/dir` is the installation folder, as an absolute path (default
   `C:\OmniIngest`). For an upgrade, give the folder of the installation.
-- `/account`: only an account without a password: `default` (the virtual
-  account `NT SERVICE\OmniIngestService`), another `NT SERVICE\…` account,
-  `NT AUTHORITY\NetworkService`, `NT AUTHORITY\LocalService` or `LocalSystem`.
-  A user account needs its password, and a password is never given on a
-  command line: install with the pages, or with the default account and change
-  it later with the pages (§2.2a). Without `/account` a new installation runs
-  as the virtual account and an upgrade keeps its account.
-- `/no-firewall`: no firewall rule.
-- `/answer <file>`: the answer file the setup wizard's IT mode exports
-  (**Download answer file**, `omni-answers.json`, §2.1b). It is used only for
-  a new installation: when the folder already has a `config.json`, Setup keeps
-  that and says so. Taken from it: the watchfolder, the web port, the MCR open
-  networks, the proxy and allowed-host settings, the archive, the metrics, the
-  mailbox's tenant, client and address, the LLM mode (`off`, `assist` or
-  `primary`), provider, endpoint and model, and the wizard mode. Never taken: a secret (a key that looks like one refuses
-  the whole file), TLS (the certificate path is checked and noted, not applied:
-  the certificate and its passphrase are not on the new machine), and "setup
-  completed" (a new installation always starts with the wizard). An unknown
-  key or a value of the wrong type refuses the whole file before anything is
-  installed (exit code 5). With `/quiet`, an answer file whose watchfolder is
-  a share needs `/account` too (§2.1c).
+- `/account` accepts only an account without a password: `default` (the
+  virtual account `NT SERVICE\OmniIngestService`), a different
+  `NT SERVICE\…` account, `NT AUTHORITY\NetworkService`,
+  `NT AUTHORITY\LocalService` or `LocalSystem`.
+  - A user account needs its password. A command line never gives a password.
+    Install with the pages, or install with the default account and change it
+    later with the pages (§2.2a).
+  - Without `/account`, a new installation runs as the virtual account. An
+    upgrade keeps its account.
+- `/no-firewall` adds no firewall rule.
+- `/answer <file>` is the answer file from the IT mode of the setup wizard
+  (**Download answer file**, `omni-answers.json`, §2.1b).
+  - Setup uses it only for a new installation. If the folder already has a
+    `config.json`, Setup keeps that file and tells you this.
+  - Setup takes from it: the watchfolder, the web port, the MCR open networks,
+    the proxy and allowed-host settings, the archive, the metrics, the tenant,
+    client and address of the mailbox, the LLM mode (`off`, `assist` or
+    `primary`), provider, endpoint and model, and the wizard mode.
+  - Setup never takes: a secret (a key that looks like a secret refuses the
+    full file); TLS (Setup checks and records the certificate path, but does
+    not apply it, because the certificate and its passphrase are not on the
+    new computer); "setup completed" (a new installation always starts with
+    the wizard).
+  - An unknown key, or a value of the wrong type, refuses the full file before
+    Setup installs anything (exit code 5).
+  - With `/quiet`, an answer file with a share as the watchfolder also needs
+    `/account` (§2.1c).
 
-Setup is a windowed program: a script must wait for it explicitly.
+Setup is a windowed program. A script must wait for it explicitly:
 
 ```bat
 start "" /wait OmniIngest-Setup-1.0.0-20261118-x64.exe /quiet /dir D:\OmniIngest /answer C:\Deploy\omni-answers.json
@@ -403,355 +668,612 @@ $p = Start-Process .\OmniIngest-Setup-1.0.0-20261118-x64.exe -ArgumentList '/qui
 $p.ExitCode
 ```
 
-In Windows PowerShell 5.1, put a value with a space in double quotes inside
-the single ones (`'"D:\Omni Ingest"'`). `& .\OmniIngest-Setup….exe` does not
-reliably wait, and `cmd /c "… > file"` captures nothing; to keep the error
-text, add `-NoNewWindow -RedirectStandardError setup-error.txt` to
-`Start-Process`.
+In Windows PowerShell 5.1, put a value with a space in double quotes inside the
+single quotes (`'"D:\Omni Ingest"'`). `& .\OmniIngest-Setup….exe` does not
+always wait. `cmd /c "… > file"` captures nothing. To keep the error text, add
+`-NoNewWindow -RedirectStandardError setup-error.txt` to `Start-Process`.
 
-The same switches remove it (`/uninstall /quiet`, with `/remove-data` to
-remove the data too) and change the account (`/change-account /account
-<name> /quiet`).
+The same switches remove the installation (`/uninstall /quiet`; add
+`/remove-data` to remove the data too). They also change the account
+(`/change-account /account <name> /quiet`).
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Done. |
-| 1 | Failed; for an upgrade or an account change, the way back did not restore everything (the message says what). See `setup.log`. |
+| 1 | Failed. For an upgrade or an account change, the return to the previous state was not complete (the message tells you what). See `setup.log`. |
 | 2 | Wrong command line. |
 | 3 | Needs administrator rights. |
-| 4 | The Setup file is damaged or incomplete: copy it again and check its `.sha256`. |
-| 5 | Refused before anything was changed (§2.1c). |
-| 6 | Cancelled, or the administrator prompt was declined. |
-| 7 | The upgrade or account change failed and the previous state is back and running. |
+| 4 | The Setup file is damaged or incomplete. Copy it again and check its `.sha256`. |
+| 5 | Refused before Setup changed anything (§2.1c). |
+| 6 | Cancelled, or the administrator prompt was refused. |
+| 7 | The upgrade or the account change failed. The previous state is back and runs. |
 
 ### 2.5 From the command line (Install.cmd)
 
-The zip installs without Setup, at a console. Unzip it into a local folder on
-the server (not on a mapped network drive: the copy of `Install.cmd` that runs
-with administrator rights does not see your drive letters) and
-double-click **`Install.cmd`** (it asks for administrator rights), give the
-Dalet watchfolder when asked, and continue in the browser as in §2.1 (*Where
-it ends*). It installs the same way as Setup, except that there is no Apps &
-Features entry; Setup can upgrade, change the account of and remove such an
-installation later.
+You can install the zip without Setup, in a console window.
+
+NOTE: Do not unzip on a mapped network drive. The copy of `Install.cmd` that
+runs with administrator rights does not see your drive letters.
+
+1. Unzip the zip into a local folder on the server.
+2. Double-click **`Install.cmd`**. It asks for administrator rights.
+3. Type the Dalet watchfolder when it asks.
+4. Continue in the browser as in §2.1 (*The end of the installation*).
+
+`Install.cmd` installs in the same way as Setup, but it makes no Apps &
+Features entry. Setup can later upgrade such an installation, change its
+account and remove it.
 
 | Option | Meaning |
 |---|---|
-| `--watchfolder "\\nas01\ingest"` | the Dalet watchfolder |
-| `--account "NEWSROOM\svc_omni"` | run the service as this account (its password is asked at the console). Default for a new installation: the virtual account `NT SERVICE\OmniIngestService`; `--account LocalSystem` opts out. A network watchfolder needs an account the share accepts (§2.1, *The account*). An upgrade keeps the account; `--account "NT SERVICE\OmniIngestService"` switches an old LocalSystem installation. |
-| `--dir D:\OmniIngest` | install somewhere else |
-| `--port 8081` | another web port |
-| `--yes` | accept the defaults, no questions |
-| `--no-firewall` | do not add the firewall rule |
-| `--import D:\OmniDownloader` | move an existing setup on this PC (config, database, keys, seeds) |
+| `--watchfolder "\\nas01\ingest"` | The Dalet watchfolder. |
+| `--account "NEWSROOM\svc_omni"` | Run the service as this account. The console asks for its password. The default for a new installation is the virtual account `NT SERVICE\OmniIngestService`. `--account LocalSystem` cancels this default. A network watchfolder needs an account that the share accepts (§2.1, *The account*). An upgrade keeps the account. `--account "NT SERVICE\OmniIngestService"` changes an old LocalSystem installation. |
+| `--dir D:\OmniIngest` | Install in a different folder. |
+| `--port 8081` | Use a different web port. |
+| `--yes` | Accept the defaults. Ask no questions. |
+| `--no-firewall` | Do not add the firewall rule. |
+| `--import D:\OmniDownloader` | Move a current setup on this PC (configuration, database, keys, seeds). |
 
-To upgrade, run the new release's `Install.cmd`: it upgrades as in §2.2. To
-uninstall, `Uninstall.cmd` removes the service and the firewall rule; the
-installation folder (database, configuration, logs) stays; delete it by hand
-if you want.
+To upgrade, run the `Install.cmd` of the new release. It upgrades as in §2.2.
+To uninstall, run `Uninstall.cmd`. It removes the service and the firewall
+rule. The installation folder (database, configuration, logs) stays. Delete it
+manually if you want.
 
 ---
 
-## 3. The toolchain
+## 3. The tools
 
-| Tool | Version | How it is kept |
+| Tool | Version | How the service keeps it |
 |---|---|---|
-| ffmpeg / ffprobe, x64 hosts | 9.0.2 (gyan.dev full build) | **pinned** by SHA-256; never upgraded on its own |
-| ffmpeg / ffprobe, ARM64 hosts | 9.0.2-39-g7adfbe40dc (BtbN GPL build, native ARM64) | **pinned** by SHA-256; never upgraded on its own |
-| bmxtranswrap | 1.6.0 (BBC bmx) | **pinned** by SHA-256; never upgraded on its own |
-| yt-dlp | latest stable | verified nightly update at 03:00, previous build kept for rollback |
-| Deno | latest | needed by yt-dlp for YouTube; kept current |
+| ffmpeg / ffprobe, x64 computers | 9.0.2 (gyan.dev full build) | **Pinned** by SHA-256. It never upgrades by itself. |
+| ffmpeg / ffprobe, ARM64 computers | 9.0.2-39-g7adfbe40dc (BtbN GPL build, native ARM64) | **Pinned** by SHA-256. It never upgrades by itself. |
+| bmxtranswrap | 1.6.0 (BBC bmx) | **Pinned** by SHA-256. It never upgrades by itself. |
+| yt-dlp | latest stable | Verified update each night at 03:00. The service keeps the previous build for a rollback. |
+| Deno | latest | yt-dlp needs it for YouTube. The service keeps it current. |
 
-Every delivered file is labelled BT.709 (colour primaries, transfer and
-matrix), both in the MPEG-2 video and in the MXF picture descriptor.
+Each delivered file has the label BT.709 (colour primaries, transfer and
+matrix), in the MPEG-2 video and in the MXF picture descriptor.
 
-**Admin → Maintenance → Toolchain** lists each tool with its state ("pinned build", "not
-the pinned build", "missing" or a version) and an **Install** / **Repair**
-button. Install downloads the exact pinned build and checks its checksum;
-jobs wait while the file is swapped. **Admin → Maintenance → Download engine** shows the
-installed and latest yt-dlp, with **Update yt-dlp now** and a rollback to
-the previous build. If the service stops while the nightly update is still
-checking a new yt-dlp or Deno build, the next start puts the previous build back; the next
-update run checks the release again.
+**Admin → Maintenance → Toolchain** shows each tool with its state ("pinned
+build", "not the pinned build", "missing" or a version), and an **Install** or
+**Repair** button. **Install** downloads the exact pinned build and checks its
+checksum. Jobs wait while the service replaces the file.
 
-The verified yt-dlp update also runs early when one platform (YouTube, X,
-Facebook, Instagram, TikTok, Vimeo, Dailymotion, Streamable) has 3 extraction
-failures in 30 minutes (a rate limit or a login wall does not count), at most
-once every 6 hours and only while the nightly update is on
-(`ytdl_auto_update_nightly`); it waits at most a minute and a half for running
-jobs and tries again later if they are still busy. It is recorded as a run of
-`ytdl_update` noted `early: …` (§7); the 03:00 run still happens. When the new
-build is kept, the jobs waiting in review for it get their second chance
-(§5.3, `retry.second_chance_window_mins`).
+**Admin → Maintenance → Download engine** shows the installed yt-dlp and the
+latest yt-dlp. It has **Update yt-dlp now** and a rollback to the previous
+build. The card waits a maximum of 30 seconds for each answer: first the
+version of the installed yt-dlp, then the latest release on GitHub. If an
+answer does not come, the card shows «Unknown» or «Error running binary». The
+page does not wait longer.
 
-yt-dlp is always started with `--ignore-config`, `--no-plugin-dirs` and
-`--ffmpeg-location` pointing at the pinned ffmpeg in `bin\` (downloads, probes,
-the cookie test, the self-check, the canaries, the benchmark and the repair
-route alike). A `yt-dlp.conf` in the service account's profile or a yt-dlp
-plugin folder is therefore ignored, and a merge always uses the pinned ffmpeg.
+If the service stops while the nightly update checks a new yt-dlp or Deno
+build, the next start puts the previous build back. The next update checks the
+release again.
 
-The service reads the CPU of the machine it runs on. On an ARM64 Windows
-host it installs the native BtbN ARM64 ffmpeg and ffprobe, because the x64
-build runs under emulation there and has hung. Everywhere else, and whenever
-the CPU cannot be determined, it uses the x64 gyan.dev build. bmxtranswrap has
-no ARM64 build: the x64 build is used on every host (emulated on ARM64). A
-start-up install runs only when a file is missing; it then installs that
-tool's whole pinned archive (ffmpeg and ffprobe together). If an x64 ffmpeg is already in
-`bin\` on an ARM64 host, the `pinned_tools` health line says so, and
-**Admin → Maintenance → Toolchain → Repair** replaces it with the native one.
+**Early yt-dlp update.** The verified yt-dlp update also runs before 03:00
+when these conditions are true:
 
-The encoder is pinned on purpose: the broadcast output was validated with
-that exact build. The service never uses an ffmpeg, ffprobe or bmxtranswrap
-found on the system PATH. If one is missing from `bin\` at start-up, the
-service downloads the pinned build (up to 3 minutes, smallest first). If that
-fails, the queue is held, the `pinned_tools` health line says which tool is
-missing, and **Admin → Maintenance → Toolchain → Install** followed by a service restart
-fixes it.
+- One platform (YouTube, X, Facebook, Instagram, TikTok, Vimeo, Dailymotion,
+  Streamable) has 3 extraction failures in 30 minutes. A rate limit or a login
+  wall does not count.
+- The last early update was more than 6 hours ago.
+- The nightly update is on (`ytdl_auto_update_nightly`).
+
+The early update waits a maximum of 1.5 minutes for the current jobs. If they
+are still busy, it tries again later. The service records it as a run of
+`ytdl_update` with the note `early: …` (§7). The 03:00 run also occurs. When the
+service keeps the new build, the jobs in review that wait for it get their
+second chance (§5.3, `retry.second_chance_window_mins`).
+
+**How the service starts yt-dlp.** The service always starts yt-dlp with
+`--ignore-config`, `--no-plugin-dirs`, `--encoding utf-8` and
+`--ffmpeg-location`, which points to the pinned ffmpeg in `bin\`. This applies
+to downloads, probes, the cookie test, the self-check, the canaries, the
+benchmark and the repair route.
+
+- The service ignores a `yt-dlp.conf` in the profile of the service account,
+  and a yt-dlp plugin folder.
+- A merge always uses the pinned ffmpeg.
+- `--encoding utf-8` makes yt-dlp write Greek titles and error messages in a
+  form that the service can read. The Windows language settings have no
+  effect.
+- The service shows the full error of a tool, also when the output contains
+  characters that it cannot decode.
+
+**The CPU of the computer.** The service reads the CPU of its computer.
+
+- On an ARM64 Windows computer, it installs the native BtbN ARM64 ffmpeg and
+  ffprobe. The x64 build runs under emulation there, and it stopped (hung) in
+  the past.
+- On all other computers, and when it cannot read the CPU, it uses the x64
+  gyan.dev build.
+- bmxtranswrap has no ARM64 build. The x64 build is used on all computers (with
+  emulation on ARM64).
+- An install at start-up occurs only when a file is missing. It then installs
+  the full pinned archive of that tool (ffmpeg and ffprobe together).
+- If an x64 ffmpeg is in `bin\` on an ARM64 computer, the `pinned_tools` health
+  line tells you this. **Admin → Maintenance → Toolchain → Repair** replaces it
+  with the native build.
+
+**Why the encoder is pinned.** The broadcast output was validated with that
+exact build. The service never uses an ffmpeg, ffprobe or bmxtranswrap from the
+system PATH. If a tool is missing from `bin\` at start-up, the service
+downloads the pinned build (maximum 3 minutes, smallest first). If this fails:
+
+- The queue stops.
+- The `pinned_tools` health line gives the missing tool.
+
+To correct it:
+
+1. Click **Admin → Maintenance → Toolchain → Install**.
+2. Restart the service.
 
 ---
 
-## 4. Where things are
+## 4. File locations
 
-All paths are relative to the install folder, never to the current
-directory.
+All paths are relative to the installation folder, never to the current
+directory. The global option `--root <folder>` sets a different installation
+folder for a command (§9).
 
-| Path | What |
+| Path | Content |
 |---|---|
-| `config.json` | configuration (no secrets) |
-| `config.json.prev` | `config.json` as it was before the installer last rewrote it |
-| `config.json.v1.bak` | a first-version `config.json` as it was before the move to config v2 (§5), secrets blanked |
-| `omni-ingest.exe.prev` | the previous program, kept by an upgrade |
-| `OmniIngest-Setup.exe` | the copy of Setup that Apps & Features runs for Modify and Uninstall |
-| `setup.log` | what Setup did: each run that changed something, appended under a line with its date (UTC) |
-| `data\omni.db` | the database: queue, mail, users, audit |
-| `data\secrets.bin` | encrypted secret store (Windows DPAPI, tied to this PC) |
-| `data\backups\` | database backups taken before migrations |
-| `data\signin-profile\` | the browser profile used by `cookies sign-in` |
-| `bin\` | the tools |
-| `logs\omni-ingest.YYYY-MM-DD.log` | daily log, 30 days, secrets removed |
-| `temp\jobs\<id>\` | a job's working files (removed when it finishes) |
-| `temp\held\<id>\` | repaired videos waiting for approval |
-| `archive\YYYY\MM\DD\` | the downloaded source of each delivered job + a `.json` sidecar, kept 14 days |
+| `config.json` | The configuration (no secrets). |
+| `config.json.prev` | `config.json` before the installer, or `setup --answer`, last wrote it. |
+| `config.json.v1.bak` | A first-version `config.json` before the change to config v2 (§5), with the secrets removed. |
+| `omni-ingest.exe.prev` | The previous program, from an upgrade. |
+| `OmniIngest-Setup.exe` | The copy of Setup that Apps & Features runs for Modify and Uninstall. |
+| `setup.log` | The actions of Setup. Setup adds each run that changes something, under a line with its date (UTC). |
+| `data\omni.db` | The database: queue, mail, users, audit. |
+| `data\secrets.bin` | The encrypted secret store (Windows DPAPI, tied to this PC). |
+| `data\backups\` | The database backups (before migrations and each night, §7). |
+| `data\backups\config\config.json.last-good` | The last good copy of `config.json` (§5). It contains no secret. |
+| `data\signin-profile\` | The browser profile for `cookies sign-in`. |
+| `bin\` | The tools. |
+| `logs\omni-ingest.YYYY-MM-DD.log` | The daily log, with secrets removed. The service keeps 30 days (`log.retention_days`). The older days together can use a maximum of `log.max_total_mb` (2048 MB). Each night the service removes the oldest files first. It never removes the file that it writes now. |
+| `temp\jobs\<id>\` | The working files of a job. The service removes them when the job ends. |
+| `temp\held\<id>\` | Repaired videos that wait for approval. |
+| `archive\YYYY\MM\DD\` | The downloaded source of each delivered job, and a `.json` sidecar. The service keeps them 14 days. |
 
-**Delivered files** land in the watchfolder as `<index>_<JOURNALIST>_<KEYWORD>.mxf`
-(for example `1A_PAPADAKI_FOTIA.mxf`). The file is written as a hidden
-`.…tmp` and renamed when complete, so Dalet never sees a partial file. An
-existing file is never overwritten: a second delivery becomes `…_2.mxf`.
+NOTE: The log never contains a web address from a Graph error or from the yt-dlp
+update check. It does not contain the answer of the language model.
 
-If a copy is interrupted, the leftover hidden `.<name>.mxf.tmp` file (and a
-leftover `.omni-probe-<number>.tmp`) is removed automatically once it is older
-than 10 minutes and nothing has it open, at start-up and when its name is next
-needed; finished `.mxf` files and any other file are never touched. The job
-records where the file is going just before the final rename, so after a crash
-or restart a video that is already in the watchfolder is never delivered a
-second time: the job is finished as delivered ("Recovered after a restart").
-If the share cannot be read at that moment, the job waits for the watchfolder
-(§11.1) with that record; when the share answers, a file that is there finishes
-the job without a second copy, a file that is not there sends it to review
-(`DELIVERY_UNCONFIRMED`: check Dalet before retrying), and otherwise the job
-runs again from its link.
+**Delivered files.** Delivered files go into the watchfolder as
+`<index>_<JOURNALIST>_<KEYWORD>.mxf` (for example `1A_PAPADAKI_FOTIA.mxf`).
+
+- The service writes the file as a hidden `.…tmp` file. It renames the file
+  when it is complete. Thus Dalet never sees a partial file.
+- The service never overwrites a file. A second delivery becomes `…_2.mxf`.
+- If a copy stops before the end, a hidden `.<name>.mxf.tmp` file stays (and
+  possibly a `.omni-probe-<number>.tmp` file). The service removes such a file
+  when it is older than 10 minutes and no program has it open. It does this at
+  start-up, and when it needs the name again. It never touches finished `.mxf`
+  files or other files.
+
+**No second delivery after a crash.** Just before the final rename, the job
+records the name of the file. Thus after a crash or a restart, the service
+never delivers a second time a video that is already in the watchfolder. The
+job ends as delivered ("Recovered after a restart").
+
+If the share does not answer at that time, the job waits for the watchfolder
+(§11.1) with that record. When the share answers:
+
+- If the file is there, the job ends without a second copy.
+- If the file is not there, the job goes to
+  review (`DELIVERY_UNCONFIRMED`). Check Dalet before you try again.
+- In all other conditions, the job runs again from its link.
 
 ---
 
 ## 5. Configuration
 
-The service's write right on `config.json` is an entry on that file itself, so
-edit it in place (Notepad is fine); a tool that replaces the file drops the
-right, and running the installer again restores it.
+Most settings are on the Admin page. The other settings are in `config.json`.
+`config.example.json` shows each key.
 
-Most settings are on the Admin page. The rest are in `config.json`; restart
-the service after editing it. `config.example.json` shows every key.
+**How to edit config.json.**
 
-**Config v2.** The first versions kept some settings at the top of the file.
-At its first start a newer version moves them into their sections by itself:
-`ollama_endpoint` and `ollama_model` become `llm.endpoint` and `llm.model`,
-`email_poll_interval_secs` becomes `mail.poll_interval_secs`, and the IMAP-era
-`imap_*` and `email_*` keys are removed (IMAP is no longer supported; the
-mailbox is the `graph` section). The old file is kept beside it as
-`config.json.v1.bak` (`config.json.v1.2.bak` and so on if that name is taken;
-a copy is never overwritten), with any password or secret in it blanked. If
-the service account may not create files in the installation folder, the copy
-goes to `data\backups\config\` instead, and the log says so. If the new file
-cannot be written and `config.json` is no longer as it was, the log names the
-copy that holds the previous settings. The
-service log lists each key it moved. If a key is in both places, the one in
-the section is kept.
+NOTE: The write right of the service on `config.json` is an entry on that file
+itself. A tool that replaces the file removes the right. If this occurs, run
+the installer again to restore it.
 
-**A value that cannot be used.** The service names the key, the value and the
-fix, in the log and in the error when it refuses to start, for example
+1. Edit the file in place (Notepad is applicable).
+2. Save the file.
+3. Restart the service.
+
+The service ignores one UTF-8 byte-order mark at the start of the file.
+(Windows PowerShell 5.1 writes one.)
+
+**Config v2.** The first versions kept some settings at the top of the file. At
+its first start, a newer version moves them into their sections:
+
+- `ollama_endpoint` and `ollama_model` become `llm.endpoint` and `llm.model`.
+- `email_poll_interval_secs` becomes `mail.poll_interval_secs`.
+- The service removes the old `imap_*` and `email_*` keys. IMAP is not
+  supported. The mailbox is the `graph` section.
+- If a key is in the two locations, the service keeps the key in the section.
+- The service log gives each key that it moved.
+
+The service keeps the old file next to the new file as `config.json.v1.bak`
+(`config.json.v1.2.bak` and so on if that name exists). It never overwrites a
+copy. It removes all passwords and secrets from the copy. If the service
+account cannot make files in the installation folder, the copy goes to
+`data\backups\config\`, and the log tells you this. If the service cannot write
+the new file and `config.json` changed, the log gives the copy that contains
+the previous settings.
+
+**The last good copy.** After each save that is successful, from the panel or
+from the service, the service writes a last good copy:
+`data\backups\config\config.json.last-good`. Each start that can use
+`config.json` also writes the copy. Thus the copy always contains the last
+configuration that was fully saved or that started correctly. It never
+contains a secret. The service writes it only when `data\` is next to
+`config.json`. If the service cannot write the copy at start, the `config`
+health line becomes amber.
+
+**A config.json that is not usable.** `config.json` can be missing. It can be
+not valid after a power cut during a save, or after an error in a manual edit.
+It can contain a value that the service cannot start with. In these
+conditions, the service starts with the last good copy. It tells you this on
+the `config` health line and with a Warning in the Event Log. A valid
+`config.json` always has priority over the copy.
+
+1. If `config.json` is missing, copy the last good copy back as `config.json`.
+   Then restart the service.
+2. If `config.json` is not valid, correct it. Then restart the service.
+3. Alternatively, save a setting in the admin panel. The save replaces
+   `config.json` with the settings that the service uses now.
+
+If a different program holds `config.json` open (for example a backup agent or
+an antivirus agent), the service tries again for a short time. It never
+replaces such a file with the copy. If the file stays locked, the service stops
+with "Failed reading config file at …", and Windows starts it again.
+
+**A value that is not usable.** The service gives the key, the value and the
+correction, in the log and in the error when it does not start. Example:
 ``config.json: `web_port` = (text, 6 characters) cannot be read (expected
 u16). Fix: write a value like the default, 8080, or remove `web_port` to use
-the default.`` A wrong number or yes/no is shown as written; text written
-where a number or yes/no belongs is described by its length only (it may be
-a key pasted in the wrong place); the value of a password, secret, key,
-token, cookie or credential is `<removed>`; and a section, a list, a mode or
-a path in the wrong place is named without its value. It refuses to start with a value of the
-wrong kind, a `web_port` of 0 or an empty `watchfolder_path`. A value outside
-the range the service reads it in (concurrent downloads 1–10, concurrent
-encodes 1–8, `mail.poll_interval_secs` 10–3600, `retry.max_age_mins`
-30–360, `pacing.per_host_concurrency` 1–4, `pacing.min_gap_secs` 0–120) is
-logged at start with the value actually used. A key no setting reads (a typo
-such as `watchfoldr_path`) is ignored, and logged at start with the closest
-known key (`watchfolder_path`); both turn the `config` health line amber.
+the default.``
+
+- The message shows a wrong number or yes/no value as you wrote it.
+- For text where a number or yes/no belongs, the message gives only the
+  length. The text can be a key that you pasted in the wrong location.
+- The message shows the value of a password, secret, key, token, cookie or
+  credential as `<removed>`.
+- For a section, a list, a mode or a path in the wrong location, the message
+  gives the name, without the value.
+
+The service does not use a `config.json` with a value of the wrong type, a
+`web_port` of 0 or an empty `watchfolder_path`. It starts with the last good
+copy when that copy exists, and tells you this. It refuses to start only when
+there is no copy.
+
+The service reads some values only in a range. It logs a value outside its
+range at start, with the value that it uses. The ranges are:
+
+| Setting | Range |
+|---|---|
+| Concurrent downloads (`max_concurrent_downloads`) | 1–10 |
+| Concurrent encodes (`max_concurrent_transcodes`) | 1–8 |
+| `mail.poll_interval_secs` | 10–3600 |
+| `retry.max_age_mins` | 30–360 |
+| `pacing.per_host_concurrency` | 1–4 |
+| `pacing.min_gap_secs` | 0–120 |
+
+The service ignores a key that no setting reads (for example the wrong
+spelling `watchfoldr_path`). It logs the key at start with the nearest known
+key (`watchfolder_path`). A value outside its range and an unknown key both
+make the `config` health line amber.
 
 ### 5.1 Network and sign-in (`security`)
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mcr_open_networks` | `["127.0.0.1/32", "::1/128"]` | networks whose PCs open `/mcr` **without** signing in, e.g. `["10.20.0.0/16"]`. Empty: everyone signs in. |
-| `trust_proxy_header`, `trusted_proxies` | off | only behind a reverse proxy. The client address is then read from `X-Forwarded-For` **from the right**: entries added by a peer in `trusted_proxies` are skipped and the first other address is the client, so a forged left-hand entry is never believed. An entry that is not an address (or a header line that is not plain ASCII) leaves the client **unknown**: it is then on no allowlist, and is never taken to be the proxy itself. A trusted proxy's `X-Forwarded-Host`, if any, must also name an allowed host (see `allowed_hosts`). |
-| `allowed_hosts` | `[]` | extra names the panel is reached by, e.g. a DNS alias or the reverse-proxy name (syntax example only: `["mcr.example.net"]`). The daemon always answers to `localhost`, `127.0.0.1`, `::1`, this PC's NetBIOS name, DNS host name and FQDN, every address of its network interfaces and `web_host`; any other `Host` header, or none, gets **421 Misdirected Request** (DNS-rebinding defence). Needed when users type an alias that is not one of those; restart the service after changing it. Names are read at start-up; interface addresses are read at start-up and again, at most once a minute, when a request names an IP address that is not known (a new DHCP lease or VPN needs no restart). The `Host` the daemon receives must always be allowed. Behind a trusted proxy every entry of `X-Forwarded-Host` must be allowed too, so the proxy must either keep the client's `Host` or pass a name listed here. A request with both an absolute URI and a `Host` header needs them to agree. |
-| `egress_allow_networks` | `[]` | networks the job path may request although they are internal (loopback, private, link-local, reserved). Empty: a link to an internal address is never downloaded. Addresses inside pass the internal-address rule; syntax example only: `["10.0.0.0/8"]`. yt-dlp and ffprobe still follow redirects on their own after the check. |
-| `session_hours_admin` / `session_hours_user` / `session_days_mcr` | 8 / 12 / 30 | session lengths |
-| `session_idle_hours` | 12 | sign out after this long idle |
-| `login_rate_limit_per_5min`, `login_rate_limit_per_account_hour` | 5, 10 | login lockout |
+| `mcr_open_networks` | `["127.0.0.1/32", "::1/128"]` | Networks whose PCs open `/mcr` **without** a sign-in, for example `["10.20.0.0/16"]`. If the list is empty, all persons sign in. |
+| `trust_proxy_header`, `trusted_proxies` | off | Use only behind a reverse proxy. The service then reads the client address from `X-Forwarded-For`, **from the right**. It skips the entries from a peer in `trusted_proxies`. The first different address is the client. Thus the service never believes a forged entry on the left. If an entry is not an address (or a header line is not plain ASCII), the client is **unknown**. An unknown client is on no allowlist, and the service never thinks that it is the proxy. If a trusted proxy sends `X-Forwarded-Host`, that header must also name an allowed host (see `allowed_hosts`). |
+| `allowed_hosts` | `[]` | More names for the panel, for example a DNS alias or the name of the reverse proxy (syntax example only: `["mcr.example.net"]`). See the text below the table. |
+| `egress_allow_networks` | `[]` | Internal networks (loopback, private, link-local, reserved) that jobs can connect to. If the list is empty, the service never downloads a link to an internal address. Addresses in these networks pass the internal-address rule. Syntax example only: `["10.0.0.0/8"]`. After the check, yt-dlp and ffprobe still follow redirects by themselves. |
+| `session_hours_admin` / `session_hours_user` / `session_days_mcr` | 8 / 12 / 30 | The length of a session. |
+| `session_idle_hours` | 12 | The service signs a person out after this idle time. |
+| `login_rate_limit_per_5min`, `login_rate_limit_per_account_hour` | 5, 10 | The sign-in lockout. |
 
-For HTTPS set `tls.cert_path` to a `.pfx`; store its passphrase with
+**`allowed_hosts` in detail.**
+
+- The service always answers to `localhost`, `127.0.0.1`, `::1`, the NetBIOS
+  name of this PC, its DNS host name and FQDN, each address of its network
+  interfaces, and `web_host`.
+- For each different `Host` header, or no `Host` header, the answer is **421
+  Misdirected Request**. This is a defence against DNS rebinding.
+- Add a name when users type an alias that is not in that list. Then restart
+  the service.
+- The service reads the names at start-up. It reads the interface addresses at
+  start-up. It reads them again, a maximum of one time each minute, when a
+  request names an unknown IP address. Thus a new DHCP lease or VPN needs no
+  restart.
+- The `Host` that the service receives must always be allowed. Behind a
+  trusted proxy, each entry of `X-Forwarded-Host` must also be allowed. Thus
+  the proxy must keep the client's `Host`, or send a name from this list.
+- If a request has an absolute URI and a `Host` header, the two must agree.
+
+**The database does not answer.** If the database does not answer during a
+sign-in check (for example during a long compaction), the service does not sign
+the person out. The answer is HTTP 503 with the code `DATABASE_UNAVAILABLE` and
+the text «Η βάση δεδομένων δεν απαντά αυτή τη στιγμή· δοκιμάστε ξανά σε λίγο. Η
+σύνδεσή σας δεν έληξε.» A wrong or expired session token is refused as usual.
+
+**HTTPS.** Set `tls.cert_path` to a `.pfx` file. Keep its passphrase with
 `omni-ingest secrets set web.tls_password`.
 
 ### 5.2 Mailbox (`graph`)
 
 | Key | Meaning |
 |---|---|
-| `tenant_id`, `client_id` | the Entra ID app registration |
-| `mailbox` | the ingest mailbox address |
-| `write_access` | `false` (default): the mailbox is never changed. `true` (needs `Mail.ReadWrite`): processed mail is marked read and moved to `processed_folder`, failed mail to `failed_folder` |
-| `client_secret_expires` | the day the client secret expires, `YYYY-MM-DD` (absent: not entered). The `mail` health line turns amber 30 days before and red 7 days before and after. Not a secret, and not in the answer file |
+| `tenant_id`, `client_id` | The Entra ID app registration. |
+| `mailbox` | The address of the ingest mailbox. |
+| `write_access` | `false` (default): the service never changes the mailbox. `true` (needs `Mail.ReadWrite`): the service marks processed mail as read and moves it to `processed_folder`. It moves failed mail to `failed_folder`. You can read a mail again after such a move (**Reprocess**, «Να διαβαστεί ξανά»): the service asks Graph for ids that do not change when a mail moves. This is not possible for a mail that an earlier version moved. |
+| `client_secret_expires` | The expiry date of the client secret, `YYYY-MM-DD`. If it is absent, nobody entered it. The `mail` health line becomes amber 30 days before the date. It becomes red 7 days before the date and after it. This is not a secret, and it is not in the answer file. |
 
-The client secret goes into the secret store, never into `config.json`:
-**Admin → Settings → Mailbox** (with its expiry date), **Credentials →
-Microsoft Graph client secret**, or `omni-ingest secrets set graph.client_secret`.
-The **Mailbox** card tests access (**Test mailbox**) and saves the settings
-(**Save**); the daemon uses them
-from the next mail check, without a restart. Mail is polled every
-`mail.poll_interval_secs` seconds (default 20, at least 10).
+**The client secret.** The client secret goes into the secret store, never into
+`config.json`. Use one of these:
 
-The deterministic parser handles every mail on its own. Mail from an address
-that matches nobody in the roster still gets processed; the files are named
+- **Admin → Settings → Mailbox**, with its expiry date.
+- **Credentials → Microsoft Graph client secret**.
+- `omni-ingest secrets set graph.client_secret`.
+
+The **Mailbox** card tests the access (**Test mailbox**) and saves the settings
+(**Save**). The service uses them from the next mail check, without a restart.
+The service reads the mailbox every `mail.poll_interval_secs` seconds (default
+20, minimum 10).
+
+The deterministic parser processes each mail by itself. The service also
+processes mail from an address that is not in the roster. It names the files
 with a placeholder until you add the person (§6.3).
 
-**A mail that could not be read.** The watcher tries a mail three times, then
-records it as failed and leaves it for a person (the desk's «Εισερχόμενα» tab,
-filter «Θέλουν προσοχή»). Once, automatically, it reads such a mail again: after the
-first good mail check that follows a restart of the service or a tool update
-(yt-dlp or Deno kept after the nightly check, or a tool installed or updated
-from the Admin page). Only mail received within `retry.max_age_mins` (2 hours)
-gets this chance, never a mail that made any video before it failed, and a
-link already delivered in the last 24 hours, under any journalist, is not
-queued again by it. Nor is it given to a mail a person already asked to read again
-(**Reprocess** here, or «Να διαβαστεί ξανά» on the desk). If it fails again it
-stays failed, marked **needs a person** in **Recent mail**, and is not tried
-again on its own.
+**A mail that the service cannot read.**
+
+- The service tries a mail three times. Then it records the mail as failed and
+  leaves it for a person (the desk tab «Εισερχόμενα», filter «Θέλουν
+  προσοχή»).
+- A temporary answer from the mailbox (busy, throttled, unreachable, HTTP 408,
+  429 or 5xx, a timeout) does not count as one of the three tries. The service
+  tries the mail again after a wait. The wait starts at 1 minute and doubles to
+  a maximum of 10 minutes. It is never shorter than the wait that the mailbox
+  asks for (Retry-After).
+- The service does this for a maximum of `retry.max_age_mins` (2 hours by
+  default). After this time, each such failure counts as one of the three
+  tries.
+- While the service holds a mail for a temporary failure, the desk does not
+  show it. After 15 minutes, the `mail` health line becomes amber. It gives the
+  number of held mails and the minutes since the oldest one. An expiring
+  client secret has priority on this line.
+
+**One automatic second reading.** The service reads a failed mail again one
+time, by itself. This occurs after the first good mail check that follows one
+of these events:
+
+- A restart of the service.
+- A tool update: yt-dlp or Deno kept after the nightly check, or a tool
+  installed or updated from the Admin page.
+
+These limits apply:
+
+- Only a mail received in the last `retry.max_age_mins` (2 hours) gets this
+  chance.
+- A mail that made a video before it failed never gets it.
+- A mail that a person already asked to read again (**Reprocess** here, or «Να
+  διαβαστεί ξανά» on the desk) never gets it.
+- The second reading does not queue a link again if it was delivered in the
+  last 24 hours, under any journalist.
+- The second reading does not queue a second job for a link that already has a
+  job from that mail, in any status. A **Reprocess** by a person queues as
+  usual.
+
+If the mail fails again, it stays failed. **Recent mail** marks it **needs a
+person**. The service does not try it again by itself.
 
 ### 5.3 Processing
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_concurrent_downloads` | 2 | jobs downloading at once |
-| `max_concurrent_transcodes` | 2 | encodes at once (about CPU cores / 6) |
-| `retention_days` | 7 | how long working files of finished jobs are kept |
-| `mail_text_retention_days` | 30 | how long mail text is kept for the desk (in effect at most 90: the handled-mail records themselves are removed after 90 days) |
-| `archive.enabled`, `archive.retention_days` | true, 14 | archive of downloaded sources |
-| `retry.max_age_mins` | 120 | no automatic retry for a job older than this, counted from when it was queued or from MCR's last «Δοκιμή ξανά» (read as 30 to 360); see §10 |
-| `retry.late_after_mins`, `retry.late_after_urgent_mins` | 10, 5 | minutes after which a job that is waiting or running (not yet delivered) counts as late, ordinary and urgent, counted like `retry.max_age_mins` (read as 1 to 120). A late job is listed in the desk's «Καθυστερούν» strip with its reason, and the desk sounds once; a live stream waiting for its next check is listed whatever its age. See the User Guide, §4.9 |
-| `retry.second_chance_window_mins` | 120 | a job waiting in review goes back to the queue on its own when what it failed on is fixed: a new yt-dlp or Deno kept after the nightly self-check (jobs that failed to find or read the video), a cookie jar uploaded, signed in or tested good (that site's jobs that needed a login or were rate-limited), a news site that works again (that site's jobs that failed to find the video). Once per cause, at most once for a site and three times in all, never a job a person acted on («Δοκιμή ξανά», cancel, «Το έβαλα στο Dalet», reject, wrong video, an offered video queued…), never a job whose link is already queued or was delivered again meanwhile, and only while the job is younger than this, counted like `retry.max_age_mins` (read as 30 to 360, and never longer than `retry.max_age_mins`). The job's history says «Αυτόματη επανάληψη» and why |
-| `locker.max_file_gb` | 20 | the largest file a one-file share on Dropbox, Google Drive, OneDrive or SharePoint may bring when it downloads by itself (read as at least 1). A bigger one is not downloaded: the job waits for MCR (`MANUAL_DOWNLOAD`) and its card names the limit |
-| `locker.direct_shares` | true | a one-file share on Dropbox, Google Drive, OneDrive or SharePoint downloads by itself through its direct address. `false`: every such link waits for MCR (`MANUAL_DOWNLOAD`) and its card says direct downloads are switched off |
-| `locker.browser_capture` | false | `true`: a file-locker page that needs a person (WeTransfer and similar, or a share without a direct address) is opened once in the headless browser, which presses its «Download» / «I agree» buttons and keeps the one file it downloads (at most 15 minutes and `locker.max_file_gb`; every connection the browser opens, from the page, a popup, a worker or a WebSocket, passes the outbound rule of `security.egress_allow_networks` first and goes only to the address the rule checked, on port 80 or 443 (or the link's own), and a name that does not resolve is refused; WebRTC sends nothing; the file is kept in `temp\captures\{job}` until the job ends, so a retry uses it again). If that fails for any reason the job waits for MCR (`MANUAL_DOWNLOAD`) once, its card naming the service and why; it is never tried again by itself. `false`: such links wait for MCR straight away, as before |
-| `pacing.per_host_concurrency` | 1 | yt-dlp runs starting at one video platform (YouTube, X, Facebook, Instagram, TikTok, Vimeo, Dailymotion, Streamable) at a time, so a mail with many links does not trip the platform's bot check (read as 1 to 4). A download gives its turn back as soon as the video starts transferring, so downloads still overlap; a probe keeps it until it ends. A job waiting for its turn keeps its download slot; a wait over 2 s is written to its history |
-| `pacing.min_gap_secs` | 8 | seconds between two starts on one platform, plus up to 4 s at random (read as 0 to 120; 0 switches the gap off). After a platform refuses a run as a rate limit (`RATE_LIMITED`), nothing new starts there for 2 minutes |
-| `parser.urgent_keywords` | ΕΚΤΑΚΤΟ, BREAKING, URGENT | mail that jumps the queue |
-| `parser.max_attachment_mb` | 2048 | largest attachment taken |
-| `adblock_*` | on | blocklists for the page reader, updated nightly |
-| `alerts.waiting_for_person_mins` | 15 | a video waiting for a person (in review, for a manual download, or held for approval) longer than this is written to the Windows Event Log once (read as 1 to 1440) |
+| `max_concurrent_downloads` | 3 | Jobs that download at the same time. This number also sets how many headless browsers can run at the same time: minimum 3, maximum 4. The service reads it at start. A job that gets no free browser in time is tried again later with `NETWORK`. |
+| `max_concurrent_transcodes` | 2 | Encodes at the same time (approximately CPU cores / 6). |
+| `retention_days` | 7 | How long the service keeps the working files of finished jobs. |
+| `mail_text_retention_days` | 30 | How long the service keeps mail text for the desk. The real maximum is 90, because the service removes the handled-mail records after 90 days. |
+| `archive.enabled`, `archive.retention_days` | true, 14 | The archive of downloaded sources. |
+| `log.retention_days`, `log.max_total_mb` | 30, 2048 | The number of daily log files to keep, and the maximum size (MB) of the older files together. `0` = no size limit. The service reads them at start. An environment variable `RUST_LOG` on the service replaces `log.filter`. The log then tells you this at each start. |
+| `retry.max_age_mins` | 120 | No automatic retry for a job older than this. The age starts when the job was queued, or at the last «Δοκιμή ξανά» of MCR. Range 30 to 360. See §10. |
+| `retry.late_after_mins`, `retry.late_after_urgent_mins` | 10, 5 | After this number of minutes, a job that waits or runs (not yet delivered) is late: ordinary and urgent jobs. The age is counted as for `retry.max_age_mins`. Range 1 to 120. The desk shows a late job in the «Καθυστερούν» strip with its reason, and plays a sound one time. A live stream that waits for its next check is in the strip at all ages. See the User Guide, §4.9. |
+| `retry.second_chance_window_mins` | 120 | See *The second chance* below. Range 30 to 360, and never longer than `retry.max_age_mins`. |
+| `locker.max_file_gb` | 20 | The largest file that a one-file share on Dropbox, Google Drive, OneDrive or SharePoint can bring when it downloads by itself (minimum 1). The service does not download a larger file. The job waits for MCR (`MANUAL_DOWNLOAD`), and its card gives the limit. |
+| `locker.direct_shares` | true | A one-file share on Dropbox, Google Drive, OneDrive or SharePoint downloads by itself through its direct address. `false`: each such link waits for MCR (`MANUAL_DOWNLOAD`). Its card tells you that direct downloads are off. |
+| `locker.browser_capture` | false | See *Browser capture* below. `false`: such links wait for MCR immediately. |
+| `pacing.per_host_concurrency` | 1 | The number of yt-dlp runs that start at the same time on one video platform (YouTube, X, Facebook, Instagram, TikTok, Vimeo, Dailymotion, Streamable). Thus a mail with many links does not start the bot check of the platform. Range 1 to 4. A download gives back its turn when the video transfer starts. Thus downloads still overlap. A probe keeps its turn until it ends. A job that waits for its turn keeps its download slot. A wait of more than 2 s goes into the job history. |
+| `pacing.min_gap_secs` | 8 | Seconds between two starts on one platform, plus up to 4 s at random. Range 0 to 120. `0` stops the gap. After a platform refuses a run as a rate limit (`RATE_LIMITED`), no new run starts there for 2 minutes. |
+| `parser.urgent_keywords` | ΕΚΤΑΚΤΟ, BREAKING, URGENT | Mail with these words goes to the front of the queue. |
+| `parser.max_attachment_mb` | 2048 | The largest attachment that the service takes. Graph must start to send it in 60 s. The full download can take 60 s plus 1 s for each MB. The download fails if no data arrives for 60 s. The service leaves no partial file. |
+| `adblock_*` | on | Blocklists for the page reader. The service updates them each night. |
+| `alerts.waiting_for_person_mins` | 15 | The service writes a video that waits for a person (in review, for a manual download, or held for approval) to the Windows Event Log one time after this time. Range 1 to 1440. |
 
-The service writes to the Windows **Application** log (source `OmniIngestService`)
-when nobody has the panel open, once when a condition starts and once when it
-ends, never repeatedly: a health line turning red (Error, event id 3000; back
-to normal: Information, 1000), videos waiting for a person past
-`alerts.waiting_for_person_mins` (Warning, 2000; one entry naming them), and
-the mailbox not answering for 10 minutes (Error, 3000; answering again:
-Information, 1000). A health line's change is written once it has held for 3
-minutes, so a line flapping at a threshold writes nothing. E-mail addresses and
-known secrets are masked in these entries. After a restart a condition that
-still holds is written once more. A console run (`omni-ingest.exe run`) writes these lines to its log
-file only.
+**The second chance** (`retry.second_chance_window_mins`). A job in review goes
+back to the queue by itself when the cause of its failure is corrected:
+
+- A new yt-dlp or Deno is kept after the nightly self-check: for jobs that did
+  not find or read the video.
+- A cookie jar is uploaded, signed in or tested good: for the jobs of that site
+  that needed a login or were rate-limited.
+- A news site works again: for the jobs of that site that did not find the
+  video.
+
+These limits apply:
+
+- One time for each cause, a maximum of one time for a site, and three times
+  in total.
+- Never for a job that a person acted on («Δοκιμή ξανά», cancel, «Το έβαλα στο
+  Dalet», reject, wrong video, a queued offered video…).
+- Never for a job whose link is already in the queue, or was delivered again
+  in the meantime.
+- Only while the job is younger than this window. The age is counted as for
+  `retry.max_age_mins`.
+
+The job history shows «Αυτόματη επανάληψη» and the reason.
+
+**Browser capture** (`locker.browser_capture` = `true`). Some file-locker pages
+need a person: WeTransfer and similar services, or a share without a direct
+address. With this setting, the service opens such a page one time in the
+headless browser.
+
+- The browser clicks the «Download» and «I agree» buttons. It keeps the one
+  file that it downloads.
+- The limits are 15 minutes and `locker.max_file_gb`.
+- Each connection of the browser (from the page, a popup, a worker or a
+  WebSocket) first passes the outbound rule of
+  `security.egress_allow_networks`. It goes only to the address that the rule
+  checked, on port 80 or 443 (or the port of the link). The service refuses a
+  name that does not resolve.
+- WebRTC sends nothing.
+- The service keeps the file in `temp\captures\{job}` until the job ends. Thus
+  a retry uses the same file.
+- If the capture fails for any reason, the job waits for MCR
+  (`MANUAL_DOWNLOAD`) one time. Its card gives the service and the reason. The
+  service never tries the capture again by itself.
+
+**Event Log entries.** The service writes to the Windows **Application** log
+(source `OmniIngestService`) when nobody has the panel open. It writes one
+entry when a condition starts and one entry when it ends. It does not repeat
+an entry.
+
+| Condition | Start | End |
+|---|---|---|
+| A health line becomes red | Error, event id 3000 | Information, 1000 |
+| Videos wait for a person longer than `alerts.waiting_for_person_mins` | Warning, 2000 (one entry that names them) | No entry |
+| The mailbox does not answer for 10 minutes | Error, 3000 | Information, 1000 |
+
+- The service writes the change of a health line only after it stays for 3
+  minutes. Thus a line that changes again and again at a limit writes nothing.
+- The entries do not show email addresses and known secrets.
+- After a restart, the service writes a condition that is still true one more
+  time.
+- A program fault (panic) goes into the log with its location. Under the
+  service, it also goes to the Event Log, a maximum of one line each 10
+  minutes.
+- A console run (`omni-ingest.exe run`) writes these lines only to its log
+  file.
 
 ### 5.4 LLM assist (optional)
 
-**Admin → Settings → LLM assist.** The parser decides every job; the model is only
-asked where the parser is unsure (who the mail is for, a keyword). Pick a
-provider (LM Studio, Ollama, OpenAI, Azure OpenAI, Gemini, Anthropic,
-OpenRouter, Mistral, Groq or any OpenAI-compatible server), **Load models**,
-**Test**, then **Save and apply**. Keys are stored encrypted. Online
-providers require https and never receive email addresses or phone numbers.
-With the LLM off or down the jobs are the same.
+Use **Admin → Settings → LLM assist**. The parser makes the decision for each
+job. The service asks the model only where the parser is not sure: who the mail
+is for, or a keyword.
+
+1. Select a provider: LM Studio, Ollama, OpenAI, Azure OpenAI, Gemini,
+   Anthropic, OpenRouter, Mistral, Groq or an OpenAI-compatible server.
+2. Click **Load models**.
+3. Click **Test**.
+4. Click **Save and apply**.
+
+The service keeps the keys encrypted. Online providers need https. They never
+receive email addresses or phone numbers. When the LLM is off or does not
+answer, the jobs are the same.
+
+After a call fails (no answer in the time limit, or an error), the service does
+not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
+the queue behind it. The service marks each mail in that time
+`LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail.
 
 ### 5.5 Self-healing extraction (`repair`)
 
-When a news page fails the normal route, the repair route can collect page
-evidence and try saved recipes, a live page load and (optionally) a model.
+When a news page fails on the usual route, the repair route can collect page
+evidence. It can then try saved recipes, a live page load and (optionally) a
+model.
 
 | `repair.mode` | Effect |
 |---|---|
-| `off` | behaves exactly as without repair (the value of a config.json written before this version that names no mode) |
-| `shadow` (default of a new installation) | records what repair *would* do; **Admin → Sites → Repair report (30 days)** shows it. Run this for a week or two first. Once it would have fixed at least 3 jobs in the last 14 days, the **Repair in shadow** card on the **Overview** offers **Switch repair to hold**, one click (saved to config.json, used from the next job, no restart; written to the audit log) |
-| `hold` | repair runs; a video it finds waits for MCR approval and is deleted if not approved within `hold_hours` (24) of an MCR desk being open (time with no desk open, or the service stopped, does not count; the desk reminds every 30 minutes while a video waits); the one exception is a trusted recipe (below) |
+| `off` | The service operates as without repair. A `config.json` from before this version with no mode has this value. |
+| `shadow` (default of a new installation) | The service records what repair *can* do. **Admin → Sites → Repair report (30 days)** shows it. Use this mode for one or two weeks first. When repair can have fixed 3 or more jobs in the last 14 days, the **Repair in shadow** card on the **Overview** shows **Switch repair to hold**. One click saves it to `config.json`. It applies from the next job, without a restart. The audit log records it. |
+| `hold` | Repair runs. A video that it finds waits for MCR approval. The service deletes the video if MCR does not approve it in `hold_hours` (24) of open MCR desk time. Time with no desk open, or with the service stopped, does not count. The desk shows a reminder every 30 minutes while a video waits. The only exception is a trusted recipe (below). |
 
-Optional model rung: `repair.llm_enabled = true` with an explicit
-`repair.llm_model`; at most `llm_max_calls_per_day` (15) calls. Make one
-call by hand first with **Admin → Sites → Test URL** and **Use the model**.
+**Optional model step.** Set `repair.llm_enabled = true` with an explicit
+`repair.llm_model`. The maximum is `llm_max_calls_per_day` (15) calls. First,
+make one call manually with **Admin → Sites → Test URL** and **Use the model**.
 
-**Trusted recipes deliver on their own.** `repair.auto_deliver_after_approvals`
-(default **5**, `0` = never) lets a recipe that MCR approved that many times
-on a site, with **no** rejection there, deliver its video straight to the
-watchfolder instead of waiting for approval. The recipe must still be active
-on that site and unchanged; a recipe the model wrote counts the same way (it
-needs 5 real MCR approvals first), and a video the model found itself is always
-held. **Any** MCR rejection of that recipe's video on that site ends the trust at once
-(«Λάθος βίντεο», «Δεν είναι αξιοποιήσιμο» or «Άλλο»); «Λάθος βίντεο» also
-suspends the recipe there, and its videos wait for MCR again. A rejection is
-remembered permanently per recipe steps and site: it survives deleting the job,
-the 90-day retention purge, and the recipe's promotion to a player recipe. MCR's «Επόμενη
-επιλογή» is always held, whatever the trust. The delivery is the
-normal atomic one; the job log says «Παραδόθηκε χωρίς έγκριση» and the **Repair report (30 days)** counts them per site (column *Auto-delivered*). Trust is checked when
-the repair starts: a job of the same recipe that is already downloading when
-MCR rejects another one still goes to Dalet, so check the next few minutes of
-deliveries from that site after a rejection. Set `0` to go back to
-"nothing repaired reaches Dalet without MCR".
+**Trusted recipes deliver by themselves.** `repair.auto_deliver_after_approvals`
+(default **5**, `0` = never) controls this.
+
+- When MCR approved a recipe this number of times on a site, with **no**
+  rejection there, the recipe delivers its video directly to the watchfolder.
+  It does not wait for approval.
+- The recipe must still be active on that site and not changed.
+- A recipe from the model counts in the same way: it needs 5 real MCR
+  approvals first.
+- A video that the model found itself always waits for approval.
+- MCR's «Επόμενη επιλογή» always waits for approval, also from a trusted
+  recipe.
+- The delivery is the usual atomic delivery. The job log shows «Παραδόθηκε
+  χωρίς έγκριση». The **Repair report (30 days)** counts these deliveries for
+  each site (column *Auto-delivered*).
+
+**How trust ends.**
+
+- **Each** MCR rejection of a video from that recipe on that site ends the
+  trust immediately («Λάθος βίντεο», «Δεν είναι αξιοποιήσιμο» or «Άλλο»).
+- «Λάθος βίντεο» also suspends the recipe on that site. Its videos then wait
+  for MCR again.
+- The service remembers a rejection permanently for the recipe steps and the
+  site. The rejection stays after you delete the job, after the 90-day
+  retention purge, and after the recipe becomes a player recipe.
+
+CAUTION: The service checks the trust when the repair starts. A job of the same
+recipe that already downloads when MCR rejects a different job still goes to
+Dalet. After a rejection, check the deliveries from that site for the next few
+minutes.
+
+To go back to "nothing repaired gets to Dalet without MCR", set `0`.
 
 ### 5.6 Secrets
 
-Secrets live only in `data\secrets.bin` (DPAPI). Manage them in
-**Admin → Settings → Credentials** or with the CLI:
+The service keeps secrets only in `data\secrets.bin` (DPAPI). Manage them in
+**Admin → Settings → Credentials**, or with the CLI:
 
-| Key | What |
+| Key | Content |
 |---|---|
-| `graph.client_secret` | Microsoft Graph app secret |
-| `llm.api_key` | LLM provider key |
-| `teams.webhook_url` | Teams webhook |
-| `web.tls_password` | `.pfx` passphrase |
+| `graph.client_secret` | The Microsoft Graph app secret. |
+| `llm.api_key` | The LLM provider key. |
+| `teams.webhook_url` | The Teams webhook. |
+| `web.tls_password` | The `.pfx` passphrase. |
 
-They are never written to `config.json` or the logs. Keys only work on the
-PC they were saved on.
+The service never writes them to `config.json` or to the logs. The keys work
+only on the PC where you saved them.
+
+**A secret store that does not open.** A store can be copied from a different
+PC, or damaged. The service never writes over such a store. It refuses a save
+with the code `SECRET_STORE_UNREADABLE` and a message that gives the reason.
+Thus the other secrets in the store are not lost. The health line `secrets`
+(«Αποθήκη κωδικών») is red while the store does not open.
+
+1. Stop the service.
+2. Run `omni-ingest secrets reset`. The command renames the file that does not
+   open to `secrets.bin.unreadable-<date-time>`, in the same folder. It does
+   not delete the file.
+3. Start the service.
+4. Type the secrets again.
 
 ### 5.7 Metrics for a monitoring system (`metrics`)
 
-Optional, **off by default**. Off, `GET /metrics` is a 404 like any unknown
-address and nothing is measured. Switch it on in `config.json` and restart:
+Metrics are optional and **off by default**. When they are off, `GET /metrics`
+is a 404, as for each unknown address, and the service measures nothing. To
+switch them on, set the keys in `config.json` and restart the service:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `metrics.enabled` | `false` | serve `GET /metrics` in the Prometheus text format |
-| `metrics.allow_networks` | `["127.0.0.1/32", "::1/128"]` | clients that may scrape without signing in, e.g. `["10.20.5.10/32"]`; an invalid entry is logged and skipped |
+| `metrics.enabled` | `false` | Serve `GET /metrics` in the Prometheus text format. |
+| `metrics.allow_networks` | `["127.0.0.1/32", "::1/128"]` | Clients that can scrape without a sign-in, for example `["10.20.5.10/32"]`. The service logs and skips an entry that is not valid. |
 
-Who may scrape: a client in `metrics.allow_networks`, or an **Admin** session.
-Being on `security.mcr_open_networks`, or signed in as MCR or an ordinary user,
-does **not** allow it; those get 403. Behind a reverse proxy the same
-`trust_proxy_header` rules as everywhere else decide the client address.
+These clients can scrape: a client in `metrics.allow_networks`, or an **Admin**
+session. A client in `security.mcr_open_networks`, or a person signed in as MCR
+or as an ordinary user, cannot scrape. These get 403. Behind a reverse proxy,
+the same `trust_proxy_header` rules give the client address.
 
-The text holds numbers only: no addresses, file names, paths, people or
-credentials. Example Prometheus job:
+The text contains only numbers. It contains no addresses, file names, paths,
+persons or credentials. Example Prometheus job:
 
 ```yaml
 scrape_configs:
@@ -764,337 +1286,474 @@ scrape_configs:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `omni_jobs` | gauge | `status` | jobs now in each status (every status, 0 when none) |
-| `omni_jobs_finished_total` | counter | `status` | jobs that reached a final status since the service started |
-| `omni_stage_duration_seconds` | histogram | `stage` | time a job spent in a stage (buckets 1 s to 30 min), since the service started |
-| `omni_mail_last_poll_age_seconds` | gauge | none | seconds since the last successful mail poll; absent until one has succeeded |
-| `omni_disk_free_bytes` | gauge | `volume` = `temp`, `watchfolder`, `archive` | free space on each volume |
-| `omni_workers_busy`, `omni_workers_max` | gauge | none | job runs in progress, and how many may run (downloads + encodes) |
-| `omni_health` | gauge | `check` | 0 ok, 1 degraded, 2 down, for each check on the Admin page |
+| `omni_jobs` | gauge | `status` | The jobs in each status now (all statuses, 0 when there are none). |
+| `omni_jobs_finished_total` | counter | `status` | The jobs that got to a final status since the service started. |
+| `omni_stage_duration_seconds` | histogram | `stage` | The time that a job used in a stage (buckets 1 s to 30 min), since the service started. |
+| `omni_mail_last_poll_age_seconds` | gauge | none | Seconds since the last successful mail check. It is absent until one check is successful. |
+| `omni_disk_free_bytes` | gauge | `volume` = `temp`, `watchfolder`, `archive` | The free space on each volume, as last read (every 15 s). A volume that did not answer for one minute is not included. |
+| `omni_workers_busy`, `omni_workers_max` | gauge | none | The job runs now, and the maximum number of runs (downloads + encodes). |
+| `omni_health` | gauge | `check` | 0 ok, 1 degraded, 2 down, for each check on the Admin page. |
 
-The counter and the histogram start from zero at each service start, which
-Prometheus handles as a counter reset.
+The counter and the histogram start at zero at each start of the service.
+Prometheus handles this as a counter reset.
 
 ---
 
 ## 6. The Admin page
 
-The page has five sections in a sidebar on the left; the address ends in the
-section's name (`/admin#settings`), so a bookmark opens it directly, and each
-section loads only when it is first opened. The search box at the top of the
-sidebar finds a setting by name (accents and case do not matter) and shows
-only the cards that match, in every section.
+The page has five sections in a sidebar on the left. The address ends in the
+name of the section (`/admin#settings`), so a bookmark opens the section
+directly. Each section loads only when you open it the first time. The search
+box at the top of the sidebar finds a setting by its name. Accents and
+upper/lower case have no effect. The page then shows only the cards that
+agree, in all sections.
 
-**Language.** The page and the setup wizard are in Greek. The **English** button
-at the top switches them to English, and **Ελληνικά** switches back; the choice is
-kept in that browser only (the MCR desk stays in Greek). The panel reloads on a
-switch; the wizard redraws the step that is open, so a value typed on it and not
-yet saved is filled again from the saved settings. Terms such as CIDR, the proxy
-header, recipes and canaries have a one-line explanation where they appear. What a
-tool or the server reports in its own words (an error detail, a task's
-description, an audit message) is shown as it comes. This guide quotes the
-panel's English labels, with the Greek name of each section beside it; the
-Greek guide quotes the Greek labels.
+**Language.** The page and the setup wizard are in Greek. The **English**
+button at the top changes them to English. **Ελληνικά** changes them back to
+Greek.
 
-- **Overview** (Επισκόπηση): Needs the administrator, Health, Autonomy, Repair in shadow.
-- **Settings** (Ρυθμίσεις): Setup, Watchfolder, Mailbox, Credentials, LLM assist, Network, TLS and archive, Operation.
-- **People** (Άνθρωποι): User accounts, Newsroom taxonomy (groups, people and backups).
-- **Sites** (Ιστότοποι): Sites, Cookies, Recipes, Repair report (30 days), Test URL, Self-heal, Self-check.
-- **Maintenance** (Συντήρηση): Toolchain, Download engine, Database maintenance, Diagnostic bundle, Scheduled maintenance, Benchmarks, Audit log, Recent mail.
+- The browser keeps the selection, only for that browser. The MCR desk stays
+  in Greek.
+- The panel loads again after a change. The wizard draws the open step again.
+  A value that you typed and did not save comes back from the saved settings.
+- Terms such as CIDR, the proxy header, recipes and canaries have a one-line
+  explanation where they show.
+- A text from a tool or from the server (an error detail, a task description,
+  an audit message) shows as it comes.
+- This guide quotes the English labels of the panel, with the Greek name of
+  each section. The Greek guide quotes the Greek labels.
 
-Every action that removes or replaces something asks in the page first; the
-action button names what it does.
+The sections and their cards:
+
+- **Overview** (Επισκόπηση): Needs the administrator, Health, Autonomy, Repair
+  in shadow.
+- **Settings** (Ρυθμίσεις): Setup, Watchfolder, Mailbox, Credentials, LLM
+  assist, Network, TLS and archive, Operation.
+- **People** (Άνθρωποι): User accounts, Newsroom taxonomy (groups, people and
+  backups).
+- **Sites** (Ιστότοποι): Sites, Cookies, Recipes, Repair report (30 days), Test
+  URL, Self-heal, Self-check.
+- **Maintenance** (Συντήρηση): Toolchain, Download engine, Database
+  maintenance, Diagnostic bundle, Scheduled maintenance, Benchmarks, Audit log,
+  Recent mail.
+
+Each action that removes or replaces something asks you first, on the page.
+The action button tells you what it does.
 
 | Card | Use |
 |---|---|
-| **Needs the administrator** | what needs the administrator now: unfinished setup (with **Continue the setup wizard**), a pending watchfolder, every amber or red health line, each with a button to the section that fixes it |
-| **Health** | every health line (§8) with its detail |
-| **Repair in shadow** | what the repair ladder would have done while `repair.mode` is `shadow`: runs and jobs it would have fixed, by site, and the latest such jobs; **Switch repair to hold** once it is offered (§5.5) |
-| **Watchfolder** | test and save the watchfolder (the same rules as the wizard); used between jobs |
-| **Network, TLS and archive** | web port, MCR open networks, TLS certificate and passphrase, trusted proxies, allowed host names, archive on/off and days |
-| **Operation** | repair mode, downloads and encodes at once, how often the mailbox is read, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows. A value outside its range is refused with its name and range. The late strip and the Graph settings apply at once; the rest after **Restart the service** |
-| **Setup** | whether the setup wizard was finished; **Run setup wizard again** (§2.1b); a pending watchfolder; **Restart the service** |
-| **Download engine** | yt-dlp version, update now, roll back |
-| **Toolchain** | install or repair ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno |
-| **Credentials** | set or clear the secrets above |
-| **Database maintenance** | purge completed jobs older than 7–90 days; vacuum |
-| **Diagnostic bundle** | **Download the diagnostic bundle**: one zip for support: the service log of the last 7 days (at most 8 MB per day and 40 MB in all, the newest first), `config.json`, the health checks, the tool versions and the last 50 failed jobs with their history. Known secret values are written as `***`; web addresses lose user name, password and query (`?…`); cookie and authorization headers and `omni_session` are `<removed>`; secret-named settings are `<removed>`. Tokens that look like plain words (only letters, or under 8 characters) after a `…token` name or `Bearer` may remain. The encrypted secret store, cookie jars, the database and sessions are never in it. The zip is also kept in `temp\diagnostics` (the newest three); making one is in the audit log. One is made at a time: a second click meanwhile, or any error, shows a short page saying so with a link back |
-| **Autonomy** | how often a video reached air with nobody touching it, and why a person was needed (below) |
-| **Self-heal** | the last 30 days of overnight retries on news sites that stopped giving video (nothing is downloaded) |
-| **Self-check** | the daily check links ("a link that has a video" per site); **Add link**, remove, **Run the check now** |
-| **Sites** | per-site health (healthy, degraded, broken): recent success, last error, canary checks, **Run now** |
-| **Recipes** | learned extraction recipes: **Export recipes.json** / import, **Suspend**, **Retire for good** |
-| **Repair report (30 days)** | what the repair route did or would have done |
-| **Test URL** | run a page through extraction and the repair ladder without queueing anything (**Run**) |
-| **Cookies** | per-site login cookies (§6.1) |
-| **Benchmarks** | run the 65-link corpus, "Extraction only" or "Full" |
-| **User accounts** | **Create user**, set role, link to a journalist, **Reset password**, **Deactivate** |
-| **Recent mail** | handled mail, **Reprocess** one; **needs a person** on a failed mail already read again automatically (§5.2) |
-| **LLM assist** | §5.4 |
-| **Newsroom taxonomy** | groups and people (roster), import/export, backups (§6.3) |
-| **Audit log** | who did what |
-| **Scheduled maintenance** | the nightly tasks (§7), run one now with **Run now** |
-| **Mailbox** | check Graph access with given or stored credentials; save the mailbox, a new client secret and its expiry date (used from the next mail check) |
+| **Needs the administrator** | The items that need the administrator now: incomplete setup (with **Continue the setup wizard**), a pending watchfolder, each amber or red health line. Each item has a button to the section that corrects it. |
+| **Health** | Each health line (§8) with its detail. |
+| **Repair in shadow** | What the repair route can have done while `repair.mode` is `shadow`: the runs and the jobs that it can have fixed, for each site, and the latest such jobs. It shows **Switch repair to hold** when the condition is met (§5.5). |
+| **Watchfolder** | Test and save the watchfolder (the same rules as the wizard). The service applies it between jobs. |
+| **Network, TLS and archive** | Web port, MCR open networks, TLS certificate and passphrase, trusted proxies, allowed host names, archive on/off and days. |
+| **Operation** | Repair mode, downloads and encodes at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows. The card refuses a value outside its range, and gives the name and the range. The late strip and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
+| **Setup** | If the setup wizard is complete. **Run setup wizard again** (§2.1b). A pending watchfolder. **Restart the service**. |
+| **Download engine** | yt-dlp version, update now, rollback. |
+| **Toolchain** | Install or repair ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno. |
+| **Credentials** | Set or clear the secrets of §5.6. |
+| **Database maintenance** | See *Database maintenance* below. |
+| **Diagnostic bundle** | See *The diagnostic bundle* below. |
+| **Autonomy** | How often a video got on air with no person, and why a person was necessary (below). |
+| **Self-heal** | The overnight retries of the last 30 days on news sites that stopped to give video. The service downloads nothing. |
+| **Self-check** | The daily check links ("a link that has a video" for each site). **Add link**, remove, **Run the check now**. |
+| **Sites** | The health of each site (healthy, degraded, broken): recent success, last error, canary checks, **Run now**. |
+| **Recipes** | Learned extraction recipes: **Export recipes.json** / import, **Suspend**, **Retire for good**. |
+| **Repair report (30 days)** | What the repair route did, or can have done. |
+| **Test URL** | Send a page through extraction and the repair ladder. The service queues nothing (**Run**). |
+| **Cookies** | Login cookies for each site (§6.1). |
+| **Benchmarks** | Run the 65-link corpus, "Extraction only" or "Full". |
+| **User accounts** | **Create user**, set the role, link to a journalist, **Reset password**, **Deactivate**. |
+| **Recent mail** | Handled mail. **Reprocess** one mail. **needs a person** shows on a failed mail that the service already read again by itself (§5.2). |
+| **LLM assist** | §5.4. |
+| **Newsroom taxonomy** | Groups and persons (roster), import/export, backups (§6.3). |
+| **Audit log** | Who did what. |
+| **Scheduled maintenance** | The nightly tasks (§7). **Run now** runs one task now. |
+| **Mailbox** | Check the Graph access with new or stored credentials. Save the mailbox, a new client secret and its expiry date (from the next mail check). |
 
-**Autonomy report.** On the **Overview**. *Delivered untouched* is the
-share of the videos that reached air (delivered to the watchfolder, or put into
-Dalet by hand) that nobody touched: no retry, rename, approval or rejection,
-next choice, cancel, re-download, "wrong video", "run now", discard or manual
-completion. A video MCR queued by hand from an offered video or a skipped mail
-link starts touched (*Queued by MCR from an offer or a skipped link*); a link
-added on the desk or the journalist panel does not. Automatic retries and
-waiting for the watchfolder do not count as a touch. A video later marked as
-wrong counts as touched. This is the figure the 14-day soak test is judged on
-(95 % or more). The smaller *Strict* figure divides by every finished job, cancelled and discarded
-ones included. The tables show the first error code of the jobs that needed a
-person (*Why a person was needed*), the first thing the operator did (*What the
-operator did*) and the sites; *Waiting for a person now* counts the jobs in
-review, manual download or waiting for approval. Choose 7, 14 or 30 days. The
-same figures on the server, safe while the service runs:
+**Database maintenance.**
+
+- The card purges completed jobs older than 7–90 days. It also purges their
+  timeline, their evidence and their decided held records.
+- It keeps a job whose held video still waits.
+- It deletes in batches. Each batch is a separate transaction. If a batch
+  fails, the card still reports what it removed, and the audit log records it.
+- **Vacuum** compacts the database. See `vacuum` in §7. While jobs run, the
+  card refuses the vacuum with «Τρέχουν εργασίες· η συμπίεση της βάσης γίνεται
+  μόνο όταν δεν τρέχει καμία. Δοκιμάστε ξανά αργότερα.» (`JOBS_RUNNING`).
+
+**The diagnostic bundle.** **Download the diagnostic bundle** gives one zip for
+support.
+
+- It contains the service log of the last 7 days (maximum 8 MB for each day
+  and 40 MB in total, the newest first), `config.json`, the health checks, the
+  tool versions, and the last 50 failed jobs with their history.
+- Known secret values show as `***`. Web addresses lose the user name, the
+  password and the query (`?…`). Cookie and authorization headers and
+  `omni_session` show as `<removed>`. Settings with secret names show as
+  `<removed>`.
+- Tokens that look like plain words (only letters, or less than 8 characters)
+  after a `…token` name or `Bearer` can stay in the bundle.
+- The bundle never contains the encrypted secret store, cookie jars, the
+  database or sessions.
+- The service also keeps the zip in `temp\diagnostics` (the newest three). The
+  audit log records each bundle.
+- The service makes one bundle at a time. A second click during that time, or
+  an error, shows a short page that tells you this, with a link back.
+
+**Autonomy report.** This card is on the **Overview**.
+
+- *Delivered untouched* is the percentage of the videos that got on air
+  (delivered to the watchfolder, or put into Dalet manually) that nobody
+  touched.
+- A touch is: a retry, rename, approval or rejection, next choice, cancel,
+  new download, "wrong video", "run now", discard or manual completion.
+- A video that MCR queued manually from an offered video, or from a skipped
+  mail link, starts as touched (*Queued by MCR from an offer or a skipped
+  link*). A link added on the desk or on the journalist page does not start as
+  touched.
+- Automatic retries and a wait for the watchfolder are not a touch.
+- A video that a person later marks as wrong counts as touched.
+- The 14-day soak test uses this figure. The target is 95 % or more.
+- The smaller *Strict* figure divides by all finished jobs, which includes
+  cancelled and discarded jobs.
+- The tables show the first error code of the jobs that needed a person (*Why a
+  person was needed*), the first action of the operator (*What the operator
+  did*), and the sites.
+- *Waiting for a person now* counts the jobs in review, manual download or
+  waiting for approval.
+- Select 7, 14 or 30 days.
+
+The same figures are available on the server. The command only reads, so it is
+safe while the service runs:
 
 ```powershell
 .\omni-ingest.exe report autonomy --days 14
 ```
 
-The report keeps one small row per finished job for 400 days, with the site's
-domain only: never a link, file name or journalist.
+The report keeps one small row for each finished job for 400 days. It keeps
+only the domain of the site. It never keeps a link, a file name or a
+journalist.
 
 ### 6.1 Cookies for sites that need a login
 
-Some sites only serve video to a signed-in account (X, Instagram, Facebook,
-and YouTube when it shows "confirm you're not a bot"). Use a **dedicated
-station account**, never a personal one.
+Some sites give video only to an account that is signed in: X, Instagram,
+Facebook, and YouTube when it shows "confirm you're not a bot".
+
+CAUTION: Use a **dedicated station account**. Never use a personal account.
 
 **From the Admin page:**
 
 1. Sign in to the site in a private browser window.
 2. Export `cookies.txt` with a cookies.txt browser extension.
-3. Close the private window **without signing out** (signing out cancels the
-   cookies).
-4. **Admin → Sites → Cookies**: type the site (`x.com`, `youtube.com`, …),
-   **Choose cookies.txt…**, **Upload**, then **Test** with a known link.
+3. Close the private window. Do **not** sign out first: a sign-out cancels the
+   cookies.
+4. Open **Admin → Sites → Cookies**.
+5. Type the site (`x.com`, `youtube.com`, …).
+6. Click **Choose cookies.txt…** and select the file.
+7. Click **Upload**.
+8. Click **Test** with a known link.
 
-**From the command line** (no file to handle): on the server's desktop, in an
-Administrator prompt,
+**From the command line** (you handle no file):
 
-```powershell
-omni-ingest cookies sign-in youtube.com
-```
+1. On the desktop of the server, open an Administrator prompt.
+2. Run this command:
 
-opens Edge on its own profile; sign in, close the window, and the cookies are
-stored. The Cookies card shows this command ready to copy.
+   ```powershell
+   omni-ingest cookies sign-in youtube.com
+   ```
 
-**From the Start menu** (no prompt at all): Setup adds **Start → «OmniIngest –
-Σύνδεση σε ιστότοπο»** for all users. It asks for administrator rights, lists
-the sites (1 youtube.com, 2 x.com, 3 facebook.com, 4 instagram.com, or type
-another site's domain; Enter alone stops) and then runs the same sign-in; the
-window stays open until you press Enter, so the result can be read. Uninstall
-removes the entry. An entry that runs another installation, or one that cannot be read, is never replaced or removed; setup.log says so.
+3. Edge opens with its own profile. Sign in.
+4. Close the window. The service keeps the cookies.
 
-`youtu.be` uses the `youtube.com` jar; `twitter.com` is stored as `x.com`.
-Every jar is re-tested nightly; the `cookies` health line is computed again
-every day and warns 7 days before they expire. While jobs in review wait for a
-site's login (no jar, an expired one, or one that failed its test), the MCR
-desk counts them per site.
+The Cookies card shows this command, ready to copy.
 
-YouTube cookies are optional: most YouTube links work without them. Add them
-only if LOGIN_REQUIRED keeps coming back.
+**From the Start menu** (no prompt):
+
+1. Open **Start → «OmniIngest – Σύνδεση σε ιστότοπο»**. Setup adds this entry
+   for all users.
+2. Give administrator rights when Windows asks.
+3. Select a site from the list (1 youtube.com, 2 x.com, 3 facebook.com,
+   4 instagram.com), or type the domain of a different site. Enter alone
+   stops.
+4. Do the sign-in as above.
+5. Read the result. Then press Enter. The window stays open until you press
+   Enter.
+
+The uninstall removes the entry. Setup never replaces or removes an entry that
+runs a different installation, or an entry that it cannot read. `setup.log`
+tells you this.
+
+- `youtu.be` uses the `youtube.com` jar. The service keeps `twitter.com` as
+  `x.com`.
+- The service tests each jar again each night. It calculates the `cookies`
+  health line again each day. The line shows a warning 7 days before the
+  cookies expire.
+- While jobs in review wait for a login to a site (no jar, an expired jar, or a
+  jar that failed its test), the MCR desk counts them for each site.
+
+YouTube cookies are optional. Most YouTube links work without them. Add them
+only if LOGIN_REQUIRED occurs again and again.
 
 ### 6.2 User roles
 
-| Role | Can |
+| Role | Access |
 |---|---|
 | Journalist — submits links (`user`) | `/user` only |
 | MCR operator — runs the queue (`open_mcr`) | `/mcr` |
-| Administrator — full access (`admin`) | everything |
+| Administrator — full access (`admin`) | all pages |
 
 ### 6.3 The roster («Newsroom taxonomy»)
 
-Each person has a Latin surname (used in file names), full name, email
+Each person has a Latin surname (for file names), a full name, email
 addresses, aliases (Greek spellings, nicknames, cases) and groups. The parser
-matches the sender's address and names in the mail against this list. Export
-it as `taxonomy.json` for backup; **the file contains staff names and
-addresses: keep it out of shared folders and out of git.** A backup is taken
-before every delete or import.
+compares the address of the sender and the names in the mail with this list.
+
+Export the list as `taxonomy.json` for a backup. The service makes a backup
+before each delete or import.
+
+CAUTION: `taxonomy.json` contains names and addresses of the staff. Keep it out
+of shared folders and out of git.
 
 ---
 
 ## 7. Scheduled maintenance
 
-| Task | When (local time) | What |
+| Task | When (local time) | What it does |
 |---|---|---|
-| `db_backup` | daily 02:30 | back up the database while the service runs into `data\backups\omni-YYYY-MM-DD.db`; the copy is checked before it counts; the 7 newest and one for each of the 4 weeks before them are kept |
-| `db_check` | every 7 days, 02:45 | integrity check of the database (`PRAGMA quick_check`) |
-| `ytdl_update` | daily 03:00 | check, verify and stage a new yt-dlp; also run early when a platform starts failing, noted `early: …` (§3) |
-| `adblock_update` | daily 03:30 | refresh blocklists |
-| `retention` | daily 04:00 | delete expired archive copies, orphaned temp, old login records, old mail text, and the old database records below |
-| `selfcheck` | daily 05:15 | browser check and per-site check links |
-| `cookie_test` | daily 05:30 | test each cookie jar |
-| `vacuum` | every 30 days, 04:30 | compact the database |
+| `db_backup` | each day 02:30 | Backs up the database into `data\backups\omni-YYYY-MM-DD.db` while the service runs. The service checks the copy before it counts. It keeps the 7 newest copies, and one for each of the 4 weeks before them. |
+| `db_check` | every 7 days, 02:45 | Integrity check of the database (`PRAGMA quick_check`). |
+| `ytdl_update` | each day 03:00 | Checks, verifies and prepares a new yt-dlp. It also runs early when a platform starts to fail, with the note `early: …` (§3). |
+| `adblock_update` | each day 03:30 | Updates the blocklists. |
+| `retention` | each day 04:00 | Deletes expired archive copies, orphaned temp files, old login records, old mail text, old log files above `log.max_total_mb`, and the old database records below. |
+| `selfcheck` | each day 05:15 | Browser check and the check links of each site. |
+| `cookie_test` | each day 05:30 | Tests each cookie jar. |
+| `vacuum` | every 30 days, 04:30 | Compacts the database. See *The vacuum* below. |
 
-A task that fails on its last run turns the **maintenance** health line amber
-and names it; its next good run clears it. The **database** line shows the
-last integrity check and the last backup; it turns red if the check finds the
-database damaged. Then stop the service, move `data\omni.db` together with
-`omni.db-wal` and `omni.db-shm` (if present) to another folder, copy the newest
-`omni-YYYY-MM-DD.db` from `data\backups\` (never a `.tmp`: that is a copy that
-was not finished or failed its check) to `data\omni.db`, and start the service
-again. The backups hold the whole database, accounts and sessions included:
-they stay in `data\`, which only the service and administrators can read.
+**The vacuum.**
 
-What the `retention` task keeps in the database, and for how long (fixed, not configurable):
+- The vacuum stops new downloads before it starts.
+- It waits a maximum of 5 seconds for the current jobs to end.
+- If jobs still run, it does nothing. The nightly task then tries again the
+  next night at 04:30.
+- While the vacuum runs, no new job starts. This continues until the vacuum
+  ends, also if the person who started it closes the page.
+- After the vacuum, the service writes a checkpoint. Each database connection
+  limits the size of the write-ahead log (WAL).
+
+**A task that fails or does not run.** If a task fails on its last run, the
+**maintenance** health line becomes amber and gives the task. This also occurs
+when a task did not run for more than two times its interval (for example a
+daily task that did not run for two days). The next good run clears the line.
+
+**A run that a stop cut short.** The service runs the task again after it
+starts, when all of these conditions are true:
+
+- The scheduled time of the run is more than 2 hours in the past. (A younger
+  run can still continue in a different service on the same database.)
+- The scheduled time was less than 6 hours ago, or the next regular run is
+  more than 24 hours away (the compaction, the integrity check).
+
+If not, the task waits for its next time. The scheduler starts only after the
+start-up recovery of the jobs.
+
+**A damaged database.** The **database** line shows the last integrity check
+and the last backup. It becomes red if the check finds damage.
+
+CAUTION: The backups contain the full database, which includes accounts and
+sessions. They stay in `data\`, which only the service and administrators can
+read. Do not copy them to a shared folder.
+
+To restore the newest backup:
+
+1. Stop the service.
+2. Move `data\omni.db`, and `omni.db-wal` and `omni.db-shm` if they exist, to a
+   different folder.
+3. Copy the newest `omni-YYYY-MM-DD.db` from `data\backups\` to
+   `data\omni.db`. Do not use a `.tmp` file: it is a copy that is not complete,
+   or that failed its check.
+4. Start the service.
+
+**Database records.** The `retention` task keeps these records for these
+times. The times are fixed. You cannot change them.
 
 | Records | Kept |
 |---|---|
-| Finished jobs (completed, failed, needs review, manual download, cancelled) with their timeline | 90 days after they finished; a job waiting, running or awaiting approval is never removed, and a job that ever had a held output is kept, with its timeline |
-| Handled-mail records | 90 days after the mail was received |
-| Audit log | 365 days |
-| Expired sessions | removed daily |
+| Finished jobs (completed, failed, needs review, manual download, cancelled), with their timeline | 90 days after they finished. The service never removes a job that waits, runs or waits for approval. It also keeps a job whose held video still waits, or is approved and not yet delivered. After the decision, the job goes as all other jobs, with its held record. |
+| Handled-mail records | 90 days after the mail was received. |
+| Audit log | 365 days. |
+| Expired sessions | Removed each day. |
 
-Each run that removes anything adds one `retention` line to the audit log with the counts. The newest audit entry is never removed. To keep a purged mail record from letting an old mail back in, the mail watcher also never ingests a mail received more than 83 days ago, whatever the checkpoint says.
+- Each run that removes records adds one `retention` line to the audit log,
+  with the numbers.
+- The service never removes the newest audit entry.
+- A purged mail record must not let an old mail in again. Thus the mail
+  watcher never ingests a mail received more than 83 days ago, whatever the
+  checkpoint says.
 
 ---
 
 ## 8. Health
 
-`http://<pc>:8080/api/health`, and the health lines on the panels.
+The health lines are at `http://<pc>:8080/api/health` and on the panels.
 Green = ok, amber = degraded, red = down.
 
 | Line | Amber / red means |
 |---|---|
-| `mail` | the mailbox cannot be read; or the client secret expires within 30 days (amber) or 7 days, or has expired (red): make a new one in Entra and enter it with its date under **Admin → Settings → Mailbox** |
-| `llm` | the LLM endpoint does not answer (amber; jobs are unaffected) |
-| `tools` | a tool is missing (red) |
-| `pinned_tools` | a tool is missing or not the pinned build: **Admin → Maintenance → Toolchain → Install / Repair**, then restart the service if it was missing |
-| `encoder` | the encoder self-test failed |
-| `watchfolder` | the watchfolder is not writable (red) |
-| `browser` | Edge/Chrome failed its test page (amber); **red "sandboxed launch failed"**: the browser does not start at all. It always runs with Chromium's sandbox, which is never turned off: check the service account and the browser install |
-| `disk` | low space (amber); almost full, no new job starts (red) |
-| `queue` | jobs are waiting or running unusually long |
-| `selfcheck` | a daily check link failed |
-| `deno` | Deno missing |
-| `accounts` | `Admin` / `Admin` still works: change it |
-| `sites` | a site's recent success dropped |
-| `cookies` | a jar failed its test or expires within 7 days |
-| `lockdown` | the `data` and `temp` folders are not restricted to SYSTEM, Administrators and the service account |
-| `archive` | the archive disk is low |
-| `config` | `config.json` has a key no setting reads (amber; usually a typo, named with the closest known key, e.g. `watchfoldr_path` → `watchfolder_path`), or a value outside the range the service reads it in (§5). Correct the file and restart the service |
-| `maintenance` | a scheduled task failed on its last run (amber), named in the line; its next good run clears it (§7) |
-| `database` | shown once the weekly integrity check has run, with the last backup; amber when the check could not run, red when it finds the database damaged: restore the newest backup (§7) |
-| `workers` | a job run hit an internal error in the last 24 hours (amber). Before delivery the job goes back to the queue once (after 30 s), then to review; during delivery it is never queued again: it is finished as delivered when its file is in the watchfolder, otherwise it goes to review with `DELIVERY_UNCONFIRMED`. If it repeats, send `logs\` to support |
+| `mail` | The service cannot read the mailbox. Or mails wait for 15 minutes or more for a temporary mailbox error (amber, with the number of mails and the minutes, §5.2). Or the client secret expires in 30 days (amber), in 7 days or has expired (red). For the secret: make a new secret in Entra. Type it with its date in **Admin → Settings → Mailbox**. |
+| `llm` | The LLM endpoint does not answer (amber). Jobs are not affected. |
+| `tools` | A tool is missing (red). |
+| `pinned_tools` | A tool is missing, or it is not the pinned build. Use **Admin → Maintenance → Toolchain → Install / Repair**. If the tool was missing, restart the service. |
+| `encoder` | The encoder self-test failed. |
+| `watchfolder` | The service cannot write to the watchfolder (red), or the watchfolder did not answer in 15 seconds. |
+| `browser` | Amber: Edge/Chrome failed its test page. Red "sandboxed launch failed": the browser does not start. The browser always runs with the Chromium sandbox, which the service never switches off. Check the service account and the browser installation. Amber "no browser was free": all browsers were busy for 3 minutes. The test runs again later. |
+| `disk` | Low space (amber). Almost full: no new job starts (red). The service reads the figures every 15 seconds. A volume that does not answer for one minute (a share that hangs) shows as unknown, and does not stop jobs. |
+| `queue` | Jobs wait or run for an unusually long time. |
+| `selfcheck` | A daily check link failed. |
+| `deno` | Deno is missing. |
+| `accounts` | `Admin` / `Admin` still works. Change it. |
+| `sites` | The recent success of a site decreased. |
+| `cookies` | A jar failed its test, or expires in 7 days. |
+| `lockdown` | The `data` and `temp` folders are not restricted to SYSTEM, Administrators and the service account. |
+| `archive` | The archive disk is low. |
+| `config` | Amber: `config.json` has a key that no setting reads (usually a wrong spelling; the line gives the nearest known key, for example `watchfoldr_path` → `watchfolder_path`). Or a value is outside the range that the service reads (§5). Or the service started on the last good copy, or could not write that copy (§5). Correct the file and restart the service. |
+| `maintenance` | Amber: a scheduled task failed on its last run, or did not run for more than two times its interval. The line gives the task. The next good run clears it (§7). |
+| `database` | Shows after the first weekly integrity check, with the last backup. Amber: the check could not run. Red: the check found damage. Restore the newest backup (§7). |
+| `workers` | Amber: a job run had an internal error in the last 24 hours. Before delivery, the job goes back to the queue one time (after 30 s), then to review. During delivery, the job never goes back to the queue: it ends as delivered when its file is in the watchfolder, or it goes to review with `DELIVERY_UNCONFIRMED`. If this occurs again, send `logs\` to support. Red: the queue worker loop stopped. The service stops with an error, Windows starts it again, and the start-up recovery examines the jobs that were running. |
+| `tasks` | Amber: a background task had an internal error in the last 24 hours. The line gives the task and the time. The task continues. Red: one task had 3 errors in 10 minutes. The tasks are mail polling, the scheduler, the lease reaper, the share watch, the alerts, the model check, the metrics upkeep, and the Deno and browser checks at start-up. The log has the details. If this occurs again, restart the service and send `logs\` to support. |
+| `secrets` | Red: `data\secrets.bin` does not open. It was copied from a different PC, or it is damaged. The service writes no secret over it. Do the procedure in §5.6. The line becomes green at the next save in the panel, when you open the secrets card, or at a restart. |
 
 ---
 
 ## 9. Command line
 
-Run from the install folder (elevated on an installed service).
+Run the commands from the installation folder. On an installed service, use an
+elevated prompt.
 
-| Command | What |
+Two options apply to each command: `--config <file>` (default `config.json`)
+and `--root <folder>` (the installation folder; default: the folder of
+`omni-ingest.exe`, or `$OMNI_ROOT`).
+
+| Command | What it does |
 |---|---|
-| `omni-ingest run [--config <file>]` | run in a console window instead of as a service |
-| `omni-ingest install …` / `uninstall` | what `Install.cmd` / `Uninstall.cmd` call (§2.5) |
-| `omni-ingest service install\|start\|stop\|status\|uninstall` | the Windows service |
-| `omni-ingest setup --answer <file> [--force]` | apply an answer file (§2.1b) to this installation's `config.json`, by Setup's and the panel's rules (a watchfolder the service cannot use and an online `http://` LLM endpoint are refused; another LLM provider removes the stored LLM key); the old file is kept as `config.json.prev`. Refused while the service runs, unless `--force` (then restart it at once). No secrets; restart the service afterwards. The interactive setup is the wizard on `/admin` |
-| `omni-ingest admin list-users` | list accounts |
-| `omni-ingest admin reset-password <email>` | new password (prompted), signs the user out |
-| `omni-ingest admin activate\|deactivate <email>` | enable / disable an account |
-| `omni-ingest admin create-admin <username> [--force]` | create an administrator when none can sign in (password prompted twice, never shown or logged); refused while an active administrator exists unless `--force` |
-| `omni-ingest secrets list\|set <key>\|clear <key>` | the secret store (values prompted, never shown) |
-| `omni-ingest cookies sign-in [<domain>] [--browser edge\|chrome]` | sign in once and store the site's cookies; without a domain, a list of sites to choose from (what the Start-menu entry runs) |
-| `omni-ingest cookies list` | the cookie jars (no contents) |
-| `omni-ingest mail-preview [--last 10] [--hours 72] [--eml <file>] [--llm]` | what the parser would do; changes nothing |
-| `omni-ingest mail-ingest --eml <file>…` | queue saved `.eml` files as if they had arrived |
-| `omni-ingest mail-history [--last 20]` | handled mail, newest first |
-| `omni-ingest mail-reprocess --message-id <id> \| --subject <part>` | read a mail again on the next poll |
-| `omni-ingest report autonomy [--days 14]` | the Autonomy card's figures as text, for the last N days (1 to 365); reads only, safe while the service runs (§6) |
-| `omni-ingest browser-test <url>` | show what the page reader finds on a URL |
-| `omni-ingest selfcheck` | run the check links now (downloads nothing) |
-| `omni-ingest benchmark run [--mode extract\|full] [--targets 1-65] [--parallel 2]` | the benchmark corpus; `benchmark list`, `benchmark report <id>` |
-| `omni-ingest adblock status\|update` | blocklists |
+| `omni-ingest run [--config <file>]` | Runs in a console window, not as a service. |
+| `omni-ingest install …` / `uninstall` | The commands that `Install.cmd` / `Uninstall.cmd` use (§2.5). |
+| `omni-ingest service install\|start\|stop\|status\|uninstall` | Controls the Windows service. |
+| `omni-ingest setup --answer <file> [--force]` | Applies an answer file (§2.1b) to the `config.json` of this installation, with the rules of Setup and of the panel. It refuses a watchfolder that the service cannot use, and an online `http://` LLM endpoint. A different LLM provider removes the stored LLM key. The old file stays as `config.json.prev`. The command refuses while the service runs, unless you give `--force`; then restart the service immediately. It applies no secrets. Restart the service after it. The interactive setup is the wizard on `/admin`. |
+| `omni-ingest admin list-users` | Lists the accounts. |
+| `omni-ingest admin reset-password <email>` | Sets a new password (it asks for it) and signs the user out. |
+| `omni-ingest admin activate\|deactivate <email>` | Enables or disables an account. |
+| `omni-ingest admin create-admin <username> [--force]` | Makes an administrator when nobody can sign in. It asks for the password two times. It never shows or logs the password. It refuses while an active administrator exists, unless you give `--force`. |
+| `omni-ingest secrets list\|set <key>\|clear <key>` | Manages the secret store. It asks for values and never shows them. |
+| `omni-ingest secrets reset` | Renames a secret store that does not open, so that you can type the secrets again. It never deletes the store. It does not touch a store that opens (§5.6). |
+| `omni-ingest cookies sign-in [<domain>] [--browser edge\|chrome]` | Signs in one time and keeps the cookies of the site. Without a domain, it shows a list of sites (the Start-menu entry runs this). |
+| `omni-ingest cookies list` | Lists the cookie jars (not their content). |
+| `omni-ingest mail-preview [--last 10] [--hours 72] [--eml <file>] [--llm]` | Shows what the parser does with mail. It changes nothing. |
+| `omni-ingest mail-ingest --eml <file>…` | Queues saved `.eml` files as if they arrived in the mailbox. |
+| `omni-ingest mail-history [--last 20]` | Lists handled mail, the newest first. |
+| `omni-ingest mail-reprocess --message-id <id> \| --subject <part>` | Reads a mail again at the next mail check. |
+| `omni-ingest report autonomy [--days 14]` | Gives the figures of the Autonomy card as text, for the last N days (1 to 365). It only reads, so it is safe while the service runs (§6). |
+| `omni-ingest browser-test <url>` | Shows what the page reader finds on a URL. |
+| `omni-ingest selfcheck` | Runs the check links now. It downloads nothing. |
+| `omni-ingest benchmark run [--mode extract\|full] [--targets 1-65] [--parallel 2]` | Runs the benchmark corpus. Also `benchmark list` and `benchmark report <id>`. |
+| `omni-ingest adblock status\|update` | Shows or updates the blocklists. |
 
-**Setup** (`OmniIngest-Setup.exe`, §2). Switches may be written `/x`, `-x` or
-`--x`, in any case. Without `/quiet` Setup shows its pages and asks for
-administrator rights itself; `OmniIngest-Setup.exe /?` prints this list.
+**Setup** (`OmniIngest-Setup.exe`, §2). You can write a switch as `/x`, `-x` or
+`--x`, in upper or lower case. Without `/quiet`, Setup shows its pages and asks
+for administrator rights itself. `OmniIngest-Setup.exe /?` prints this list.
 
-| Command | What |
+| Command | What it does |
 |---|---|
-| `OmniIngest-Setup.exe [/dir <folder>] [/account <name>] [/no-firewall] [/answer <file>] [/quiet]` | install, or upgrade the installation that is there (§2.1, §2.2, §2.4) |
-| `OmniIngest-Setup.exe /change-account [/account <name>] [/quiet]` | run the service under another account (`default` = the virtual account); with `/quiet`, `/account` is required (§2.2a) |
-| `OmniIngest-Setup.exe /uninstall [/remove-data] [/dir <folder>] [/quiet]` | remove the service and the program files; `/remove-data` also the configuration and data inside the installation folder; never the watchfolder (§2.3) |
-| `OmniIngest-Setup.exe --pack <release folder> --out <file>` | build a Setup that carries a release folder (`scripts\package.ps1` does this); refuses an existing `--out` |
-| `/lang el\|en` | the language of the pages (default: the Windows display language) |
+| `OmniIngest-Setup.exe [/dir <folder>] [/account <name>] [/no-firewall] [/answer <file>] [/quiet]` | Installs, or upgrades the installation in the folder (§2.1, §2.2, §2.4). |
+| `OmniIngest-Setup.exe /change-account [/account <name>] [/quiet]` | Runs the service under a different account (`default` = the virtual account). With `/quiet`, `/account` is necessary (§2.2a). |
+| `OmniIngest-Setup.exe /uninstall [/remove-data] [/dir <folder>] [/quiet]` | Removes the service and the program files. `/remove-data` also removes the configuration and the data in the installation folder. It never removes the watchfolder (§2.3). |
+| `OmniIngest-Setup.exe --pack <release folder> --out <file>` | Builds a Setup that contains a release folder (`scripts\package.ps1` does this). It refuses an `--out` file that exists. |
+| `/lang el\|en` | The language of the pages (default: the Windows display language). |
 
-There is no password switch: a password is only ever typed in the Windows
-credential prompt. Exit codes: §2.4.
+There is no password switch. You type a password only in the Windows credential
+prompt. For the exit codes, see §2.4.
 
 ---
 
 ## 10. Error codes
 
-A stopped job carries one of these codes; the desk shows a Greek hint.
-"Auto" means the job retries by itself: after 30 s, 2 min, 5 min and
-10 min, then it goes to review (five tries in all, about 17 minutes);
-`HTTP_403` only after 30 s and 2 min (three tries), then the page's own
-checks and the repair route (§5.5) or review take over. A job
-older than `retry.max_age_mins` (2 hours), counted from when it was queued
-or from MCR's last «Δοκιμή ξανά», is not retried. `LOW_DISK` retries after
-10 minutes three times (four tries), then goes to review: the clip may need
-more room than the temp or watchfolder volume has. While the disk check is
-red, no job is started at all; they wait in the queue. `RATE_LIMITED`
-retries after 2, 5, 10 and 15 minutes (five tries, about half an hour),
-within the same age limit. While a job waits out one of these waits, the desk
-lists it as late once it is past `retry.late_after_mins`, and MCR's «Τώρα» runs
-it at once (that counts as a person acting on the job). A job in review with
-`LOGIN_REQUIRED` or `RATE_LIMITED` (a cookie jar for its site saved or tested
-good), or with `NO_STREAM_FOUND`, `VIDEO_UNRESOLVED`, `HTTP_403` or
-`UNSUPPORTED_URL` (a new yt-dlp or Deno kept, or its news site working again),
-may go back to the queue on its own: the second chance of §5.3
-(`retry.second_chance_window_mins`).
+A stopped job has one of these codes. The desk shows a hint in Greek.
 
-A job that fails with `PROBE_FAILED`, `TRANSCODE_FAILED`, `REWRAP_FAILED` or
-`COMPLIANCE_FAILED` first takes a second route, once per job and without anyone
-acting: a link is downloaded again with other formats (another video codec, or
-a file the site serves already merged as MP4, either at least 720 lines high),
-an attached file is taken as it is, and the file is copied into a clean
-container (fresh timestamps) before the usual encode, wrap and compliance
-check. The job's history says «second route», the new source's size, and how
-it ended. If it does not help, the job goes to review with its first code. A
-file is never shortened to fit: one whose own index lists more frames than it
-holds (a download cut part way), or whose copy is shorter than the file says
-(a clock that jumps), goes to review. A daemon that is stopping does not take
-the second route.
+**Automatic retries.** "Auto" means that the job tries again by itself.
+
+| Code | Retries |
+|---|---|
+| Most "Auto" codes | After 30 s, 2 min, 5 min and 10 min, then review. Five tries in total, approximately 17 minutes. |
+| `HTTP_403` | After 30 s and 2 min (three tries). Then the checks of the page and the repair route (§5.5), or review. |
+| `LOW_DISK` | After 10 minutes, three times (four tries), then review. The clip can need more space than the temp or watchfolder volume has. |
+| `RATE_LIMITED` | After 2, 5, 10 and 15 minutes (five tries, approximately half an hour). |
+| `LIVE_STREAM` | See the table below. |
+
+- The service does not retry a job older than `retry.max_age_mins` (2 hours).
+  The age starts when the job was queued, or at the last «Δοκιμή ξανά» of MCR.
+  This limit applies to all automatic retries.
+- While the disk check is red, no job starts. Jobs wait in the queue.
+- While a job waits for its next try, the desk shows it as late after
+  `retry.late_after_mins`. MCR's «Τώρα» runs it immediately. This counts as a
+  person action on the job.
+- Some jobs in review can go back to the queue by themselves: the second
+  chance of §5.3 (`retry.second_chance_window_mins`). This applies to
+  `LOGIN_REQUIRED` and `RATE_LIMITED` (after a cookie jar for the site is saved
+  or tested good), and to `NO_STREAM_FOUND`, `VIDEO_UNRESOLVED`, `HTTP_403` and
+  `UNSUPPORTED_URL` (after a new yt-dlp or Deno is kept, or the news site works
+  again).
+
+**The second route.** A job that fails with `PROBE_FAILED`, `TRANSCODE_FAILED`,
+`REWRAP_FAILED` or `COMPLIANCE_FAILED` first tries a second route. This occurs
+one time for each job, with no person.
+
+- A link is downloaded again with different formats: a different video codec,
+  or a file that the site gives already merged as MP4. Each has a minimum of
+  720 lines.
+- An attached file is used as it is.
+- The service copies the file into a clean container (new timestamps). Then it
+  does the usual encode, wrap and compliance check.
+- The job history shows «second route», the size of the new source, and the
+  result.
+- If the second route does not help, the job goes to review with its first
+  code.
+- The service never shortens a file to make it fit. A file goes to review when
+  its index gives more frames than it contains (a download that stopped
+  before the end). It also goes to review when its copy is shorter than the
+  file says (a clock that jumps).
+- A service that stops does not use the second route.
 
 | Code | Auto | Meaning / action |
 |---|---|---|
-| `NETWORK` | yes | network problem |
-| `RATE_LIMITED` | yes | the platform is refusing downloads for now (YouTube's bot check, HTTP 429, "try again later"); nothing new starts there for 2 minutes (§5.3 `pacing`). When the retries run out, the card adds the site's cookie advice (§6.1). The same bot check on X, Facebook or Instagram is `LOGIN_REQUIRED` |
-| `HTTP_403` | yes | the source refused; try later or another link |
-| `EXTRACT_TIMEOUT`, `DOWNLOAD_TIMEOUT` | yes | download timed out |
-| `DELIVERY_FAILED`, `DELIVER_TIMEOUT` | yes | could not write to the watchfolder: check the share and the service account's rights |
-| `LOW_DISK` | yes | free disk space |
-| `LIVE_STREAM` | yes | still live, or a premiere not yet started: checked again 10, 30, 60 and 120 minutes after the first try found it live (the checks stop at the age limit, `retry.max_age_mins`, counted from when it was queued), then review. While it waits it is in the late strip as «Ζωντανή μετάδοση· επόμενος έλεγχος HH:MM» |
-| `LOGIN_REQUIRED` | no | the site wants a login: add cookies (§6.1) |
-| `GEO_BLOCKED` | no | not available from Greece |
-| `PRIVATE_OR_REMOVED` | no | ask for another link |
-| `PAGE_NOT_FOUND` | no | 404; check the link |
-| `UNSUPPORTED_URL` | no | not recognised; try a direct video link |
-| `NO_STREAM_FOUND`, `NO_VIDEO_ON_PAGE` | no | no video found on the page |
-| `VIDEO_UNRESOLVED` | no | a video is there but was not fetched; download by hand |
-| `DRM_PROTECTED` | no | copy-protected; get the file from the source |
-| `SOURCE_TOO_LONG` | no | over the duration limit |
-| `MANUAL_DOWNLOAD` | no | file-transfer link a person must fetch (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder): download by hand, mark done. One-file shares on Dropbox, Google Drive, OneDrive and SharePoint are downloaded directly, no account needed |
-| `PROBE_FAILED` | no | the downloaded file is unreadable, or is not an accepted video container. Accepted: MP4/MOV/3GP, MKV/WebM, MPEG-TS, MPEG-PS, AVI, WMV, FLV, MXF, DV, GXF, Ogg, raw H.264/HEVC/MPEG video and still images. Playlists (HLS, DASH, concat) and scripts (AviSynth, VapourSynth) are always refused |
-| `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | encoding failed; report if it repeats |
-| `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | MXF wrapping failed; report if it repeats |
-| `COMPLIANCE_FAILED` | no | the result is not to broadcast spec: **not delivered** |
-| `LEASE_EXPIRED` | no | interrupted repeatedly (crash or restart) |
-| `REJECTED_BY_MCR` | no | MCR rejected a repaired video |
-| `APPROVAL_EXPIRED` | no | not approved within 24 h of an MCR desk being open; the held file was deleted |
-| `HELD_FILE_CHANGED` | no | the held file changed: not delivered |
-| `REPAIR_EXHAUSTED` | no | repair ran out of time or attempts |
-| `NON_PUBLIC_ADDRESS` | no | the link, or a stream behind it, is an internal address: not downloaded (see `egress_allow_networks`) |
-| `DELIVERY_UNCONFIRMED` | no | a delivery was interrupted; check Dalet for the file before retrying |
-| `PIPELINE_FAILED` | no | unexpected error; see the job's history |
+| `NETWORK` | yes | A network problem. Also used when no browser is free in time for a job. |
+| `RATE_LIMITED` | yes | The platform refuses downloads for some time (the YouTube bot check, HTTP 429, "try again later"). No new run starts there for 2 minutes (§5.3, `pacing`). After the last retry, the card adds the cookie advice for the site (§6.1). The same bot check on X, Facebook or Instagram is `LOGIN_REQUIRED`. |
+| `HTTP_403` | yes | The source refused. Try later, or use a different link. |
+| `EXTRACT_TIMEOUT`, `DOWNLOAD_TIMEOUT` | yes | The download timed out. No data arrived for 10 minutes (no progress and no growth of the download files), or the download still ran after 4 hours. |
+| `DELIVERY_FAILED`, `DELIVER_TIMEOUT` | yes | The service could not write to the watchfolder. Check the share and the rights of the service account. |
+| `LOW_DISK` | yes | The disk was full during the download, the encode or the wrap (or the space is not sufficient for the clip). Make disk space free. |
+| `LIVE_STREAM` | yes | The stream is still live, or a premiere has not started. The service checks it again 10, 30, 60 and 120 minutes after the first try found it live. The checks stop at the age limit (`retry.max_age_mins`, from when the job was queued). Then the job goes to review. While it waits, the late strip shows it as «Ζωντανή μετάδοση· επόμενος έλεγχος HH:MM». |
+| `LOGIN_REQUIRED` | no | The site wants a login. Add cookies (§6.1). |
+| `GEO_BLOCKED` | no | Not available from Greece. |
+| `PRIVATE_OR_REMOVED` | no | Ask for a different link. |
+| `PAGE_NOT_FOUND` | no | 404. Check the link. |
+| `UNSUPPORTED_URL` | no | Not recognised. Try a direct video link. |
+| `NO_STREAM_FOUND`, `NO_VIDEO_ON_PAGE` | no | No video on the page. |
+| `VIDEO_UNRESOLVED` | no | A video is on the page, but the service could not get it. Download it manually. |
+| `DRM_PROTECTED` | no | Copy-protected. Get the file from the source. |
+| `SOURCE_TOO_LONG` | no | Longer than the duration limit. |
+| `MANUAL_DOWNLOAD` | no | A file-transfer link that a person must get (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder). Download it manually and mark it done. The service downloads one-file shares on Dropbox, Google Drive, OneDrive and SharePoint directly, with no account. |
+| `PROBE_FAILED` | no | The downloaded file is not readable, or is not an accepted video container. Accepted: MP4/MOV/3GP, MKV/WebM, MPEG-TS, MPEG-PS, AVI, WMV, FLV, MXF, DV, GXF, Ogg, raw H.264/HEVC/MPEG video and still images. The service always refuses playlists (HLS, DASH, concat) and scripts (AviSynth, VapourSynth). |
+| `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | The encode failed, or took longer than six times the length of the clip (minimum 10 minutes, maximum 3 hours). If the service cannot read the length, it calculates the length from the size at 1 MB for each second. Report it if it occurs again. |
+| `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | The MXF wrap failed, or took longer than the file size allows (2 minutes plus 1 second for each 20 MB, minimum 10 minutes). Report it if it occurs again. |
+| `COMPLIANCE_FAILED` | no | The result is not to broadcast specification. The service did **not deliver** it. |
+| `LEASE_EXPIRED` | no | Interrupted again and again (crash or restart). |
+| `REJECTED_BY_MCR` | no | MCR rejected a repaired video. |
+| `APPROVAL_EXPIRED` | no | Not approved in 24 h of open MCR desk time. The service deleted the held file. |
+| `HELD_FILE_CHANGED` | no | The held file changed. The service did not deliver it. |
+| `REPAIR_EXHAUSTED` | no | Repair used all its time or tries. |
+| `NON_PUBLIC_ADDRESS` | no | The link, or a stream behind it, is an internal address. The service did not download it (see `egress_allow_networks`). |
+| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end. Check Dalet for the file before you try again. |
+| `PIPELINE_FAILED` | no | An unexpected error. See the job history. |
 
 ---
 
@@ -1102,46 +1761,165 @@ the second route.
 
 | Symptom | Check |
 |---|---|
-| Panel does not open | service running (`omni-ingest service status`), firewall, port |
-| No administrator can sign in | on the server, in an elevated terminal: `omni-ingest admin list-users`, then `admin reset-password` or `admin activate`; if there is no administrator account at all, `omni-ingest admin create-admin <username>` |
-| Nothing arrives from mail | `mail` health line; **Admin → Settings → Mailbox → Test mailbox**; the client secret has not expired in Entra ID |
-| YouTube LOGIN_REQUIRED | update yt-dlp (**Download engine**); if it persists, add `youtube.com` cookies |
-| X / Instagram posts fail | upload that site's cookies and **Test** |
-| Wrong video from a news site | **Test URL** on the article; report the article link |
-| Files not appearing in Dalet | `watchfolder` health line; for a share, the service must run as an account with write rights on it (§2.2a), or the computer account must be granted on the share |
-| Everything waits | `disk` health line (no new jobs below 5 GB) |
-| The desk lists videos under «Καθυστερούν» | the reason on each row: «Περιμένει τον φάκελο παράδοσης» is a watchfolder outage (§11.1, `watchfolder` health line); «Νέα προσπάθεια στις …» is an automatic retry, with the code's hint (§10); «Ζωντανή μετάδοση· επόμενος έλεγχος …» is a stream still live (`LIVE_STREAM`). Many YouTube rows at once with «Ο ιστότοπος περιορίζει προσωρινά τις λήψεις»: `RATE_LIMITED`, see `pacing` (§5.3) and cookies (§6.1) |
-| Windows says *Windows protected your PC* when Setup starts | the file is not code-signed: check its `.sha256`, then **More info** → **Run anyway** (§2.1) |
-| Setup says **Setup cannot continue** | a refusal; nothing was changed. Find the message in §2.1c |
-| Setup says **The account was not accepted:** | the reason follows (§2.1c); correct the account or password on the same page |
-| Setup says **Setup could not finish** | the page names `setup.log` in the installation folder; the service's own log is in `logs\` |
-| Setup says **Setup put the previous state back** | the new version or account did not come up; the previous state runs (exit code 7). `setup.log` and `logs\` say why |
-| Setup says **Setup could not put everything back** | the message lists what is in place now; act on it, then run Setup again |
-| Setup says the file is damaged (exit code 4) | copy it again and check its `.sha256` |
-| Setup ends with *Could not remove Setup's work folder … delete it by hand.* | delete the folder it names under `C:\ProgramData` |
+| The panel does not open | The service runs (`omni-ingest service status`). The firewall. The port. See also *The panels do not open* below. |
+| No administrator can sign in | On the server, in an elevated terminal: run `omni-ingest admin list-users`, then `admin reset-password` or `admin activate`. If there is no administrator account, run `omni-ingest admin create-admin <username>`. |
+| No mail arrives | The `mail` health line. **Admin → Settings → Mailbox → Test mailbox**. The client secret has not expired in Entra ID. |
+| YouTube LOGIN_REQUIRED | Update yt-dlp (**Download engine**). If it continues, add `youtube.com` cookies. |
+| X / Instagram posts fail | Upload the cookies of that site and click **Test**. |
+| Wrong video from a news site | Use **Test URL** on the article. Report the article link. |
+| Files do not show in Dalet | The `watchfolder` health line. For a share, the service must run as an account with write rights on the share (§2.2a), or the computer account must have access to the share. |
+| All jobs wait | The `disk` health line. No new jobs start below 5 GB. |
+| The desk shows videos under «Καθυστερούν» | Read the reason on each row. «Περιμένει τον φάκελο παράδοσης»: the watchfolder does not answer (§11.1, `watchfolder` health line). «Νέα προσπάθεια στις …»: an automatic retry, with the hint of the code (§10). «Ζωντανή μετάδοση· επόμενος έλεγχος …»: a stream that is still live (`LIVE_STREAM`). Many YouTube rows with «Ο ιστότοπος περιορίζει προσωρινά τις λήψεις»: `RATE_LIMITED`; see `pacing` (§5.3) and cookies (§6.1). |
+| Windows shows *Windows protected your PC* when Setup starts | The file has no code signature. Check its `.sha256`. Then click **More info** → **Run anyway** (§2.1). |
+| Setup shows **Setup cannot continue** | A refusal. Setup changed nothing. Find the message in §2.1c. |
+| Setup shows **Setup cannot use this account:** | The reason follows (§2.1c). Correct the account or the password on the same page. |
+| Setup shows **Setup could not complete the work** | The page gives `setup.log` in the installation folder. The service log is in `logs\`. |
+| Setup shows `Another Setup is working on this installation. Wait for it to finish.` | A different Setup works on the same installation. Wait until it ends. Then run Setup again. |
+| Setup shows **Setup put the previous state back** | The new version or the new account did not start. The previous state runs (exit code 7). `setup.log` and `logs\` give the reason. |
+| Setup shows **Setup could not put back all of the previous state** | The message gives the current state. Do the actions that it gives. Then run Setup again. |
+| Setup says that the file is damaged (exit code 4) | Copy it again and check its `.sha256`. |
+| Setup ends with *Could not remove Setup's work folder … delete it by hand.* | Delete the folder that it names under `C:\ProgramData`. |
 
-**Logs:** `logs\omni-ingest.YYYY-MM-DD.log`. Setup writes to `setup.log` in the
-installation folder (a refusal or a cancel, which change nothing, write
-nothing; after an uninstall with the data, there is none). Each job's step-by-step history
-is also on its card under «Τεχνικές λεπτομέρειες».
+**Logs.** The service log is `logs\omni-ingest.YYYY-MM-DD.log`. Setup writes
+to `setup.log` in the installation folder. A refusal or a cancel changes
+nothing and writes nothing. After an uninstall with the data, there is no
+`setup.log`. The step-by-step history of each job is also on its card, under
+«Τεχνικές λεπτομέρειες».
 
-**Rollback:** the installer keeps the previous release, and the
-pre-migration database backup is in `data\backups\`. A restored backup needs
-the matching older program (the database schema only moves forward).
+**The service does not start, or stops by itself.**
+
+1. Open Event Viewer → Windows Logs → Application.
+2. Find an Error from **OmniIngestService**. It gives the reason, for example a
+   `config.json` that the service cannot read, or a `temp` or `bin` folder that
+   it cannot make (the entry names the folder).
+3. Read the full detail in `logs\`.
+4. Correct the cause.
+
+Windows starts the service again by itself: after 1 minute, again after 1
+minute, then every 5 minutes, until the cause is corrected. Windows resets this
+count after 24 hours without a failure. A Stop by an administrator, an upgrade
+or the restart from the panel never causes such an automatic start.
+
+A watchfolder share that does not answer at start does not stop the service
+(§11.1).
+
+You can run Setup while the service is in that restart cycle. While Setup
+works, the service does not start (an Information event tells you this).
+Windows continues to try, and Setup starts the service when it is done.
+
+**Windows restarts and shutdowns.** A Windows restart or shutdown (also from
+Windows Update) stops the service with the same graceful stop as a Stop.
+Windows waits up to 60 seconds for the service. Thus videos that the service
+copies into the watchfolder finish first. During a copy, a restart can take up
+to one minute longer.
+
+**A Stop during start-up.** The start-up checks can take one or two minutes when
+the watchfolder share does not answer. Each check of the share has a limit of
+15 seconds. A Stop that arrives during start-up applies immediately. The
+service recovers the jobs that ran at the last stop when it starts again.
+
+**Programs that the service starts end with it.** When the service process
+ends, Windows ends the headless Edge/Chrome, yt-dlp and ffmpeg. This also
+occurs after a crash or a forced stop. Thus no browser stays open in the
+background. The only exception is the helper of the panel restart, which starts
+the service again.
+
+**The panels do not open but the service runs.** The port of the panels can be
+in use by a different program, or the HTTPS certificate can be not readable.
+
+- The service continues to receive mail and to deliver videos.
+- It tries to start the panels again by itself: after 5 seconds first, then a
+  maximum of every 5 minutes. It never uses plain HTTP when the certificate
+  does not open.
+- After one minute without panels, it writes an Error from
+  **OmniIngestService** to the Event Log. The Error gives the cause.
+- When the panels are available again, it writes an Information entry.
+- Videos that wait for approval continue to wait until the panels open.
+
+**Rollback.** The installer keeps the previous release. The pre-migration
+database backup is in `data\backups\`. A restored backup needs the older
+program that agrees with it, because the database schema only moves forward.
 
 ### 11.1 When the watchfolder share is down
 
-- A finished video that cannot be written to the watchfolder waits on this
-  computer and is delivered when the share answers again, however long that
-  takes. It is not downloaded or encoded again, with two exceptions: a
-  waiting video whose saved file changed or disappeared, and a job recovered
-  after a restart that still has to deliver, are downloaded and encoded again
-  from their link.
-- A waiting video whose saved file cannot be read for 2 hours goes to review
-  with `PIPELINE_FAILED`.
-- The `watchfolder` health line turns red while the share does not answer.
-- A video whose delivery was interrupted (a restart or an error during the
-  copy) and whose arrival cannot be confirmed goes to review with
-  `DELIVERY_UNCONFIRMED`. Check in Dalet whether it is already there: if it
-  is, press «Το έβαλα στο Dalet»; if not, press «Δοκιμή ξανά».
-- A waiting video cannot be renamed.
+- A finished video that the service cannot write to the watchfolder waits on
+  this computer. The service delivers it when the share answers again,
+  however long that takes.
+- The service does not download or encode it again, with two exceptions. A
+  waiting video whose saved file changed or is missing is downloaded and
+  encoded again from its link. A job that the service recovered after a
+  restart and that must still deliver is also downloaded and encoded again.
+- If the service cannot read the saved file of a waiting video for 2 hours,
+  the video goes to review with `PIPELINE_FAILED`.
+- The `watchfolder` health line is red while the share does not answer.
+- A watchfolder name check that does not answer in 15 seconds counts as a
+  share that does not answer. The video then waits. The service never selects
+  a file name that it could not check.
+- A share that is down when the service starts does not stop the service. The
+  service starts, the `watchfolder` health line is red, and finished videos
+  wait as above.
+- A video whose delivery stopped (a restart or an error during the copy), and
+  whose arrival the service cannot confirm, goes to review with
+  `DELIVERY_UNCONFIRMED`.
+
+CAUTION: Before you act on a `DELIVERY_UNCONFIRMED` video, check in Dalet if
+the file is already there. A retry of a delivered video puts a second copy on
+air.
+
+1. Look for the file in Dalet.
+2. If the file is there, click «Το έβαλα στο Dalet».
+3. If the file is not there, click «Δοκιμή ξανά».
+
+You cannot rename a waiting video.
+
+---
+
+## Glossary (EN ↔ EL)
+
+This guide uses these terms with one meaning each.
+
+| English | Ελληνικά | Meaning |
+|---|---|---|
+| job | εργασία | One link or file that the service processes into one MXF file. |
+| video | βίντεο | The clip that a job downloads, encodes and delivers. |
+| mail | μήνυμα (email) | One email in the ingest mailbox. |
+| mailbox | γραμματοκιβώτιο | The Microsoft 365 mailbox that the service reads. |
+| mail check | έλεγχος αλληλογραφίας | One read of the mailbox. |
+| watchfolder | watchfolder | The Dalet folder that receives the MXF files. |
+| share | κοινόχρηστος φάκελος | A network folder (`\\server\share`). |
+| deliver, delivery | παραδίδω, παράδοση | The atomic copy of the MXF file into the watchfolder. |
+| desk (MCR desk) | πάγκος MCR | The page `/mcr` that MCR uses. |
+| MCR | MCR | The operators of the master control room. |
+| queue | ουρά | The jobs that wait to start. |
+| review | έλεγχος («Χρειάζεται έλεγχο») | The status of a job that waits for a person to decide. |
+| held, held video | σε αναμονή έγκρισης («Για έγκριση») | A repaired video that waits for MCR approval. |
+| approval | έγκριση | The MCR decision that lets a held video go to Dalet. |
+| manual download | χειροκίνητη λήψη | A job that a person must download (`MANUAL_DOWNLOAD`). |
+| locker (file locker) | υπηρεσία μεταφοράς αρχείων | A file-transfer site (WeTransfer and similar). |
+| late strip | λωρίδα «Καθυστερούν» | The desk area for late jobs. |
+| second chance | δεύτερη ευκαιρία | The automatic return of a job in review to the queue. |
+| second route | δεύτερη διαδρομή | The automatic second try after a probe, encode, wrap or compliance failure. |
+| repair route | διαδρομή επιδιόρθωσης | The self-healing extraction of §5.5. |
+| recipe | συνταγή | A learned extraction method for a site. |
+| service | υπηρεσία | The Windows service **OmniIngestService** (`omni-ingest.exe`). |
+| service account | λογαριασμός της υπηρεσίας | The Windows account that the service runs as. |
+| Setup | Setup (πρόγραμμα εγκατάστασης) | `OmniIngest-Setup.exe`. |
+| setup wizard | οδηγός ρύθμισης | The first-setup screens on `/admin`. |
+| installation folder | φάκελος εγκατάστασης | The folder of `omni-ingest.exe` (default `C:\OmniIngest`). |
+| answer file | αρχείο απαντήσεων | `omni-answers.json`. |
+| health line | γραμμή υγείας | One line of the health check (green, amber, red). |
+| amber | πορτοκαλί | Degraded. |
+| graceful stop | ομαλή διακοπή | A stop that lets deliveries finish first. |
+| restart | επανεκκίνηση | A stop and a new start of the service. |
+| secret store | αποθήκη μυστικών | `data\secrets.bin`. |
+| last good copy | τελευταίο καλό αντίγραφο | `data\backups\config\config.json.last-good`. |
+| log | αρχείο καταγραφής | The files in `logs\`. |
+| audit log | ημερολόγιο ελέγχου | The record of who did what. |
+| Event Log | Event Log | The Windows Application log. |
+| archive | αρχείο πηγών | The downloaded sources in `archive\`. |
+| roster | κατάλογος | The list of journalists («Newsroom taxonomy»). |
+| browser | φυλλομετρητής | Edge or Chrome. |
+| pinned build | κλειδωμένη έκδοση | The exact tool build, checked by SHA-256. |
+| cookie jar | cookie jar | The stored cookies of one site. |
+| vacuum | συμπίεση (vacuum) | The compaction of the database. |
+| scheduled task | εργασία συντήρησης | One nightly task of §7 (not a download job). |

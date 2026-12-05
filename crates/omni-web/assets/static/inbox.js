@@ -16,21 +16,21 @@
  * half-typed link is never lost.
  */
 
-import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=6';
-import { toast } from '/static/toast.js?v=11';
+import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=7';
+import { toast } from '/static/toast.js?v=13';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, discardJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode,
-} from '/static/desk.js?v=28';
-import { visible } from '/static/undo.js?v=12';
+} from '/static/desk.js?v=30';
+import { visible } from '/static/undo.js?v=14';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, statusBadge, statusTag, legendNode, markNode,
-} from '/static/status.js?v=11';
-import { whyText } from '/static/worklist.js?v=11';
-import { t, tn } from '/static/text.js?v=10';
-import { navCard } from '/static/keys.js?v=9';
-import { confirmDialog } from '/static/dialog.js?v=11';
+} from '/static/status.js?v=13';
+import { whyText } from '/static/worklist.js?v=13';
+import { t, tn } from '/static/text.js?v=12';
+import { navCard } from '/static/keys.js?v=11';
+import { confirmDialog } from '/static/dialog.js?v=13';
 
 /* ------------------------------------------------------------------ *
  * State

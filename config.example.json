@@ -88,6 +88,12 @@
     "min_gap_secs": 8
   },
 
+  "log": {
+    "_comment": "Daily log files in logs\\ (secrets removed). retention_days: how many daily files are kept. max_total_mb: the old files together stay under this size, the oldest removed first by the nightly retention, never the file being written (0 = no size cap). The environment variable RUST_LOG, when set, replaces the filter; the service logs a warning at start when it does.",
+    "retention_days": 30,
+    "max_total_mb": 2048
+  },
+
   "ytdl_channel": "stable",
   "ytdl_auto_update_nightly": true,
 

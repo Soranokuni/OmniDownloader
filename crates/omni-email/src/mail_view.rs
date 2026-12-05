@@ -381,7 +381,7 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
     }
 
     MailView {
-        notes: notes(mail, summary.as_ref()),
+        notes: notes(mail, summary.as_ref(), !queued.is_empty()),
         next_index: next_index(&queued, jobs.iter().filter(|j| own(j))),
         text,
         links,
@@ -453,17 +453,22 @@ fn skip_for(url: &str, role: LineRole, removed: bool, notice: bool, outsider: bo
     }
 }
 
-/// What the parser noticed, for a person.
-fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>) -> Vec<Note> {
+/// What the parser noticed, for a person. `has_jobs`: the mail's record
+/// lists at least one job (a mail given up on lists those its readings made, P17.7).
+fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>, has_jobs: bool) -> Vec<Note> {
     let info = |text: String| Note { level: NoteLevel::Info, text };
     let warn = |text: String| Note { level: NoteLevel::Warn, text };
     let mut out = Vec::new();
     if mail.outcome == "FAILED" {
-        out.push(warn(
+        out.push(warn(if has_jobs {
+            "Το σύστημα δεν μπόρεσε να διαβάσει ολόκληρο αυτό το email μετά από επανειλημμένες προσπάθειες. \
+             Τα βίντεο που πρόλαβαν να μπουν στην ουρά φαίνονται εδώ· ελέγξτε αν λείπει κάποιο."
+                .into()
+        } else {
             "Το σύστημα δεν μπόρεσε να διαβάσει αυτό το email μετά από επανειλημμένες προσπάθειες. \
              Δεν μπήκε κανένα βίντεο στην ουρά."
-                .into(),
-        ));
+                .into()
+        }));
         return out;
     }
     let Some(s) = summary else {

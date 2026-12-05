@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::auth::{hash_password, verify_password};
 use crate::migrations;
@@ -100,12 +100,28 @@ fn clean_aliases(aliases: &[String]) -> Vec<String> {
     aliases.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect()
 }
 
-/// The finished jobs retention may delete: terminal, past the cutoff (?1), not held (?2 = batch).
+/// The finished jobs retention may delete: terminal, past the cutoff (?1), with
+/// no held video waiting or approved (?2 = batch).
 pub const PURGE_JOB_IDS_SQL: &str = "SELECT id FROM queue
      WHERE status IN ('COMPLETED','COMPLETED_MANUAL','FAILED','REQUIRES_REVIEW','MANUAL_DOWNLOAD','CANCELLED')
        AND COALESCE(completed_at, updated_at) < ?1
-       AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id)
+       AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id
+                       AND (h.decision IS NULL OR h.decision = 'approved'))
      LIMIT ?2";
+/// The admin purge's pick: [`PURGE_JOB_IDS_SQL`] for completed jobs only.
+pub const PURGE_COMPLETED_IDS_SQL: &str = "SELECT id FROM queue
+     WHERE status IN ('COMPLETED','COMPLETED_MANUAL')
+       AND COALESCE(completed_at, updated_at) < ?1
+       AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id
+                       AND (h.decision IS NULL OR h.decision = 'approved'))
+     LIMIT ?2";
+/// One batch (?1) of decided held-video records whose job is gone. A waiting or
+/// approved record whose job is gone stays the held sweep's (`Forget`).
+pub const PURGE_ORPHAN_HELD_SQL: &str = "DELETE FROM held_outputs WHERE job_id IN
+     (SELECT h.job_id FROM held_outputs h
+      WHERE h.decision IS NOT NULL AND h.decision <> 'approved'
+        AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.id = h.job_id)
+      LIMIT ?1)";
 /// One batch of old audit entries (?1 = cutoff, ?2 = batch). Never the newest entry:
 /// an empty audit table would let `ensure_default_admin` create Admin / Admin again.
 pub const PURGE_AUDIT_SQL: &str = "DELETE FROM audit_logs WHERE id IN
@@ -126,6 +142,58 @@ pub const INBOX_JOB_SQL: &str =
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
+/// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
+/// `job_counts_since`. ?1 is the start of today, stored format.
+pub const JOB_COUNTS_SQL: &str =
+    "SELECT status, cleared_at IS NULL, COUNT(*), COALESCE(SUM(completed_at >= ?1), 0) FROM queue GROUP BY 1, 2";
+
+/// The late badge (P17.31): the late rule of `late_clause`, four bound values.
+pub fn late_count_sql() -> String {
+    format!("SELECT COUNT(*) FROM queue WHERE {}", Repository::late_clause_sql())
+}
+
+/// Debug builds only (`dev-seed-load`, P17.30): how one seeded job is aged and settled.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct SeedRow {
+    pub id: i64,
+    pub status: JobStatus,
+    pub stage: JobStage,
+    pub progress: f64,
+    pub error_code: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub cleared_at: Option<DateTime<Utc>>,
+    /// `delivered_at` is `completed_at` when this is set.
+    pub file_path: Option<String>,
+    pub stage_timings_json: Option<String>,
+    pub compliance_json: Option<String>,
+    pub candidates_json: Option<String>,
+    pub submitted_by_user_id: Option<i64>,
+    pub not_before: Option<DateTime<Utc>>,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Debug builds only (`dev-seed-load`, P17.30): one `held_outputs` row.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct SeedHeld {
+    pub job_id: i64,
+    pub path: String,
+    pub bytes: i64,
+    pub sha256: String,
+    pub duration: Option<f64>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// `None`: waiting for MCR.
+    pub decision: Option<String>,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
+    pub delivered_path: Option<String>,
+}
 
 /// What one `purge_old_records` run removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,9 +201,11 @@ pub struct RetentionCounts {
     /// One line per part that failed; the other parts still ran.
     pub errors: Vec<String>,
     pub jobs: usize,
-    /// Timeline rows that went with those jobs (and any orphan found).
+    /// Timeline rows that went with those jobs.
     pub job_events: usize,
     pub evidence: usize,
+    /// Held-video records of purged jobs, and decided ones whose job was already gone.
+    pub held: usize,
     pub audit: usize,
     pub mail: usize,
     pub sessions: usize,
@@ -145,7 +215,7 @@ pub struct RetentionCounts {
 
 impl RetentionCounts {
     pub fn total(&self) -> usize {
-        self.jobs + self.job_events + self.evidence + self.audit + self.mail + self.sessions + self.outcomes
+        self.jobs + self.job_events + self.evidence + self.held + self.audit + self.mail + self.sessions + self.outcomes
     }
 }
 
@@ -637,10 +707,46 @@ pub enum MarkerCheck {
 /// What ended the run [`Repository::recover_if_delivered`] finishes; words its events.
 #[derive(Debug, Clone, Copy)]
 enum RecoveryCause {
-    /// The daemon restarted (or the reaper found the lease expired).
+    /// The daemon restarted (start-up recovery).
     Restart,
     /// The run holding the lease hit an internal error (a panic, P11.8).
     InternalError,
+    /// The lease reaper found the lease expired (P17.6).
+    LeaseExpired,
+}
+
+/// What start-up recovery did (P17.6): each row is recovered on its own, so one
+/// row that cannot be written leaves the others recovered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// This host's RUNNING rows found.
+    pub found: usize,
+    /// Rows put back in the queue (from scratch, or to wait for the watchfolder).
+    pub requeued: usize,
+    /// Rows finished as delivered.
+    pub finished: usize,
+    /// Rows that changed while the watchfolder was asked (cancelled by MCR, or
+    /// another marker written): nothing written, nothing to try again.
+    pub skipped: usize,
+    /// Rows that could not be recovered: job id and the reason; they stay RUNNING.
+    pub failed: Vec<(i64, String)>,
+}
+
+/// What start-up recovery did with one row.
+enum Recovered {
+    Requeued,
+    Finished,
+    /// The row changed while the watchfolder was asked: nothing written.
+    Skipped,
+}
+
+/// What the reaper did with one expired row.
+enum Reaped {
+    Requeued,
+    Review,
+    Finished,
+    /// The row changed while the watchfolder was asked: nothing written this tick.
+    Skipped,
 }
 
 /// What [`Repository::settle_after_delivery_panic`] did with the job.
@@ -654,8 +760,8 @@ pub enum DeliverySettled {
     NotOurs,
 }
 
-/// How long start-up recovery waits for the watchfolder to say what is at a job's
-/// `delivering_to` path.
+/// How long start-up recovery (and the lease reaper) waits for the watchfolder to
+/// say what is at a job's `delivering_to` path.
 const MARKER_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Run `f` on a thread and wait up to `timeout`; `None` when it has not finished
@@ -691,6 +797,15 @@ fn inspect_marker_file(path: String, expected: u64) -> MarkerCheck {
                 MarkerCheck::Unknown { path, reason: e.to_string() }
             }
         }
+    }
+}
+
+/// A marker from its columns (`delivering_to`, `delivering_bytes`,
+/// `delivering_recorded`): path, size, and whether that path's delivery was recorded.
+fn marker_from_columns(path: Option<String>, bytes: Option<i64>, recorded: Option<i64>) -> Option<(String, i64, bool)> {
+    match (path, bytes) {
+        (Some(p), Some(b)) if !p.is_empty() => Some((p, b, recorded == Some(1))),
+        _ => None,
     }
 }
 
@@ -856,6 +971,77 @@ impl DeskExtras {
             _ => 0,
         }
     }
+}
+
+/// Copy `conn`'s whole database into a new file `dest` with SQLite's online
+/// backup API: one consistent snapshot (a read transaction), including what is
+/// still in the WAL, written as one self-contained file (journal_mode DELETE).
+/// An existing `dest` is replaced. Leaves `conn` with no open transaction.
+/// Blocking.
+///
+/// Shared by the nightly backup ([`Repository::backup_database_with`]) and the
+/// pre-migration backup (P17.11), which runs on the migration connection: a
+/// read left open there would make the migration's own transaction fail, so
+/// that case is an error here, never a silent success.
+pub(crate) fn copy_database(conn: &rusqlite::Connection, dest: &Path, during_copy: &mut dyn FnMut()) -> Result<()> {
+    match std::fs::remove_file(dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("could not replace {dest:?}")),
+    }
+    let mut copy = rusqlite::Connection::open(dest).with_context(|| format!("could not create {dest:?}"))?;
+    // The snapshot: a read transaction the backup step then uses as its own.
+    // Under WAL it neither blocks another process's writer nor waits for it.
+    conn.execute_batch("BEGIN DEFERRED").context("could not start the backup's read")?;
+    let snapshot = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .context("could not start the backup's read");
+    if let Err(e) = snapshot {
+        let _ = conn.execute_batch("ROLLBACK");
+        ensure_read_ended(conn)?;
+        return Err(e);
+    }
+    during_copy();
+    let copied = copy_pages(conn, &mut copy);
+    let _ = conn.execute_batch("ROLLBACK");
+    ensure_read_ended(conn)?;
+    copied?;
+    // The copy carries the live file's WAL flag: one self-contained file
+    // instead, so no `-wal`/`-shm` is left beside it (restoring it, the
+    // daemon turns WAL on again). Set on the copy only, never on `conn`.
+    copy.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))
+        .context("could not finish the backup file")?;
+    copy.close().map_err(|(_, e)| e).context("could not close the backup file")?;
+    Ok(())
+}
+
+/// After the backup's `ROLLBACK`: `conn` must be back in autocommit.
+fn ensure_read_ended(conn: &rusqlite::Connection) -> Result<()> {
+    anyhow::ensure!(conn.is_autocommit(), "the backup's read could not be ended");
+    Ok(())
+}
+
+/// Every page of `conn`'s database into `copy`, in one backup step.
+fn copy_pages(conn: &rusqlite::Connection, copy: &mut rusqlite::Connection) -> Result<()> {
+    {
+        use rusqlite::backup::StepResult;
+        let backup = rusqlite::backup::Backup::new(conn, copy).context("could not start the backup")?;
+        // -1: every page in one step. Busy or locked (another process holds
+        // the database): try again for up to a minute, then fail.
+        let mut waits = 0;
+        loop {
+            match backup.step(-1).context("the backup did not complete")? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                StepResult::Busy | StepResult::Locked if waits < 240 => {
+                    waits += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                other => anyhow::bail!("the backup could not get the database: {other:?}"),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The SQL functions every pooled connection has (P14.8c):
@@ -1476,7 +1662,8 @@ impl Repository {
             // A photo link (P15.5) is closed quietly: nothing went wrong.
             let photo = status == JobStatus::Cancelled && error_code == Some("IS_PHOTO");
             let level = if photo || matches!(status, JobStatus::Completed | JobStatus::AwaitingApproval) { "INFO" } else { "ERROR" };
-            self.record_event(
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(
                 job_id,
                 level,
                 None,
@@ -1484,7 +1671,9 @@ impl Repository {
                     Some(code) => format!("Finished as {} ({code})", status.as_str()),
                     None => format!("Finished as {}", status.as_str()),
                 },
-            )?;
+            ) {
+                warn!("Job #{job_id}: the finish event could not be recorded: {e:#}");
+            }
             if let Some(bus) = &self.events {
                 let done = delivered;
                 bus.job(job_id, status.as_str(), done.then_some("DONE"), done.then_some(100.0));
@@ -1564,7 +1753,8 @@ impl Repository {
             params![not_before, error_code, error_code, error_message, max_attempts, now, job_id, owner],
         )?;
         if changed == 1 {
-            self.record_event(
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(
                 job_id,
                 "WARN",
                 Some(JobStage::Queued),
@@ -1572,7 +1762,9 @@ impl Repository {
                     "{error_code}: retrying in {} s -- {error_message}",
                     backoff.num_seconds()
                 ),
-            )?;
+            ) {
+                warn!("Job #{job_id}: the requeue event could not be recorded: {e:#}");
+            }
         }
         Ok(changed == 1)
     }
@@ -1638,12 +1830,15 @@ impl Repository {
             params![not_before, error_message, now, job_id, owner],
         )?;
         if changed == 1 && before.as_deref() != Some(error_message) {
-            self.record_event(
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(
                 job_id,
                 "WARN",
                 Some(JobStage::Queued),
                 &format!("DELIVERY_FAILED: waiting for the watchfolder; trying again in {} s", backoff.num_seconds()),
-            )?;
+            ) {
+                warn!("Job #{job_id}: the requeue event could not be recorded: {e:#}");
+            }
         }
         Ok(changed == 1)
     }
@@ -1665,7 +1860,10 @@ impl Repository {
             params![error_message, now, job_id, owner],
         )?;
         if changed == 1 {
-            self.record_event(job_id, "WARN", Some(JobStage::Queued), "Requeued to run again from its link")?;
+            // The row is written: a line that cannot be is no reason to say it was not (P17.5).
+            if let Err(e) = self.record_event(job_id, "WARN", Some(JobStage::Queued), "Requeued to run again from its link") {
+                warn!("Job #{job_id}: the requeue event could not be recorded: {e:#}");
+            }
         }
         Ok(changed == 1)
     }
@@ -1846,13 +2044,17 @@ impl Repository {
     /// Kept whether the job passed or failed: on a failure it is what the MCR
     /// drawer shows the operator, and on a success it is the record of what was
     /// verified about a file that is now on air.
-    pub fn set_compliance_report(&self, job_id: i64, report_json: &str) -> Result<()> {
+    ///
+    /// Only for the run that holds the lease: an older run's report must not
+    /// replace the one for the file actually delivered. False when nothing was written.
+    pub fn set_compliance_report(&self, job_id: i64, owner: &str, report_json: &str) -> Result<bool> {
         let conn = self.pool.get()?;
-        conn.execute(
-            "UPDATE queue SET compliance_json = ?, updated_at = ? WHERE id = ?",
-            params![report_json, timestamps::now_string(), job_id],
+        let n = conn.execute(
+            "UPDATE queue SET compliance_json = ?, updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![report_json, timestamps::now_string(), job_id, owner],
         )?;
-        Ok(())
+        Ok(n == 1)
     }
 
     /// Jobs currently leased by this host, for the status endpoint and the
@@ -2737,68 +2939,173 @@ impl Repository {
     /// the rest go to REQUIRES_REVIEW so a human sees them rather than the
     /// daemon retrying the same failure forever.
     ///
+    /// A row whose delivery marker the watchfolder cannot answer about is not
+    /// requeued from scratch but waits for the watchfolder, whatever its attempts,
+    /// and one whose marker proves the delivery is finished (P17.6): the rule
+    /// start-up recovery applies. Blocking: the watchfolder is asked for up to
+    /// 15 s per marker, outside any transaction. Each row is handled on its own:
+    /// one that cannot be written is logged and left for the next tick.
+    ///
     /// Returns `(requeued, sent_to_review)`.
     pub fn reap_expired_leases(&self) -> Result<(usize, usize)> {
+        self.reap_expired_leases_with(MARKER_CHECK_TIMEOUT, inspect_marker_file)
+    }
+
+    /// [`Self::reap_expired_leases`] with the marker look and its time limit passed in.
+    fn reap_expired_leases_with(
+        &self,
+        timeout: std::time::Duration,
+        inspect: fn(String, u64) -> MarkerCheck,
+    ) -> Result<(usize, usize)> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = timestamps::now_string();
 
-        let expired: Vec<(i64, i32, i32)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, attempts, max_attempts FROM queue
+        // Read without a write transaction: the share is asked per row before any is opened.
+        type MarkerColumns = (Option<String>, Option<i64>, Option<i64>);
+        let expired: Vec<(i64, MarkerColumns)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, delivering_to, delivering_bytes, delivering_recorded FROM queue
                  WHERE status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
             )?;
-            let rows = stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = stmt.query_map(params![now], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let (mut requeued, mut review) = (0usize, 0usize);
-        // Counted once the transaction has committed.
-        let mut finished: Vec<JobStatus> = Vec::new();
-        for (id, attempts, max_attempts) in expired {
-            // Already in the watchfolder: finishing it is the only safe
-            // recovery, a requeue would put a second copy on air.
-            if Self::recover_if_delivered(&tx, id, &now, None, RecoveryCause::Restart, false)? {
-                finished.push(JobStatus::Completed);
-                continue;
-            }
-            if attempts < max_attempts {
-                tx.execute(
-                    "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                     lease_expires_at=NULL, progress=0.0, updated_at=? WHERE id=?",
-                    params![now, id],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![
-                        id,
-                        now,
-                        format!("Lease expired; requeued (attempt {attempts}/{max_attempts})")
-                    ],
-                )?;
-                requeued += 1;
-            } else {
-                tx.execute(
-                    "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
-                     error_code='LEASE_EXPIRED', first_error_code = COALESCE(first_error_code, 'LEASE_EXPIRED'),
-                     error_message=?, updated_at=? WHERE id=?",
-                    params![
-                        format!("Lease expired after {attempts} attempts without completing"),
-                        now,
-                        id
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'ERROR', ?)",
-                    params![id, now, "Lease expired; attempts exhausted, sent to review"],
-                )?;
-                review += 1;
-                finished.push(JobStatus::RequiresReview);
+        for (id, (to, bytes, recorded)) in expired {
+            let marker = marker_from_columns(to, bytes, recorded);
+            match Self::reap_one_expired(&mut conn, id, marker, &now, timeout, inspect) {
+                Ok(Reaped::Requeued) => requeued += 1,
+                Ok(Reaped::Review) => review += 1,
+                Ok(Reaped::Finished | Reaped::Skipped) => {}
+                Err(e) => error!("Lease reaper: job #{id} could not be handled: {e:#}"),
             }
         }
-        tx.commit()?;
-        finished.into_iter().for_each(count_finished);
         Ok((requeued, review))
+    }
+
+    /// One expired row of the reaper: the marker is looked at first, outside any
+    /// transaction; then, in one IMMEDIATE transaction, the row is checked to be
+    /// still expired with that marker before anything is written.
+    fn reap_one_expired(
+        conn: &mut rusqlite::Connection,
+        id: i64,
+        marker: Option<(String, i64, bool)>,
+        now: &str,
+        timeout: std::time::Duration,
+        inspect: fn(String, u64) -> MarkerCheck,
+    ) -> Result<Reaped> {
+        // The watchfolder is asked before the transaction opens: a UNC path can block.
+        let check = Self::look_at_marker(marker.clone(), timeout, inspect);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // While the share was asked, the run may have renewed its lease, finished, been
+        // cancelled or written another marker: then the look is stale and nothing is written.
+        let row: Option<(i32, i32, bool, Option<String>, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempts, max_attempts, delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded
+                 FROM queue
+                 WHERE id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                params![id, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((attempts, max_attempts, waiting, to, bytes, recorded)) = row else {
+            return Ok(Reaped::Skipped);
+        };
+        if marker_from_columns(to, bytes, recorded) != marker {
+            return Ok(Reaped::Skipped);
+        }
+        // Already in the watchfolder: finishing it is the only safe
+        // recovery, a requeue would put a second copy on air.
+        let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
+        if Self::recover_if_delivered(&tx, id, now, check.as_ref(), RecoveryCause::LeaseExpired, unknown)? {
+            tx.commit()?;
+            count_finished(JobStatus::Completed);
+            return Ok(Reaped::Finished);
+        }
+        if !waiting {
+            if let Some(MarkerCheck::Unknown { path, reason }) = &check {
+                // The rename may have happened and the share cannot say: the row waits for
+                // the watchfolder (P11.2b), never requeued from scratch nor sent to review.
+                Self::wait_for_the_watchfolder(&tx, id, now, path, reason, "The lease expired", "the lease expired")?;
+                tx.commit()?;
+                return Ok(Reaped::Requeued);
+            }
+        }
+        if attempts < max_attempts {
+            tx.execute(
+                "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
+                 lease_expires_at=NULL, progress=0.0, updated_at=? WHERE id=?",
+                params![now, id],
+            )?;
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+                params![
+                    id,
+                    now,
+                    format!("Lease expired; requeued (attempt {attempts}/{max_attempts})")
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Reaped::Requeued)
+        } else {
+            tx.execute(
+                "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
+                 error_code='LEASE_EXPIRED', first_error_code = COALESCE(first_error_code, 'LEASE_EXPIRED'),
+                 error_message=?, updated_at=? WHERE id=?",
+                params![
+                    format!("Lease expired after {attempts} attempts without completing"),
+                    now,
+                    id
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'ERROR', ?)",
+                params![id, now, "Lease expired; attempts exhausted, sent to review"],
+            )?;
+            tx.commit()?;
+            count_finished(JobStatus::RequiresReview);
+            Ok(Reaped::Review)
+        }
+    }
+
+    /// A RUNNING row whose marker the share cannot answer about (P11.2b) waits for
+    /// the watchfolder: the rename may have happened, so a requeue could put a second
+    /// copy on air. Marker kept; the delivery after the wait asks the marker first.
+    /// The run's workspace is not trusted, so nothing is `ready_*`: a job that must
+    /// still deliver runs again from its link. Not leased again for 30 s; the attempt
+    /// the lost lease spent is not given back. `opening` starts the event's sentence
+    /// ("The daemon restarted"), `before` ends the log line ("the restart").
+    fn wait_for_the_watchfolder(
+        tx: &rusqlite::Connection,
+        id: i64,
+        now: &str,
+        path: &str,
+        reason: &str,
+        opening: &str,
+        before: &str,
+    ) -> Result<()> {
+        let name = marker_file_name(path);
+        let line = format!("{opening} while delivering {name}; waiting for the watchfolder to answer");
+        warn!("Job #{id}: cannot tell whether {name} was delivered before {before}: {reason}");
+        tx.execute(
+            "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL, lease_expires_at=NULL,
+             not_before=?, progress=0.0, speed='0 Mbps', eta='--:--', delivery_wait=1,
+             ready_path=NULL, ready_bytes=NULL, ready_sha256=NULL, ready_at=NULL,
+             error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
+             error_message=?, updated_at=?
+             WHERE id=?",
+            params![timestamps::format(Utc::now() + Duration::seconds(30)), line, now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+            params![id, now, line],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'DELIVERY', ?, ?)",
+            params![format!("Job {id}: {line}"), now],
+        )?;
+        Ok(())
     }
 
     /// Requeue jobs this host was running when it died (plan P1.1, defect D-02).
@@ -2810,127 +3117,159 @@ impl Repository {
     ///
     /// Only this host's jobs are touched, so two daemons sharing a database
     /// never steal each other's work.
+    ///
+    /// The count of rows put back in the queue; `Err` when any row could not be
+    /// recovered ([`Self::recover_on_startup_report`] says which).
     pub fn recover_on_startup(&self, hostname: &str) -> Result<usize> {
+        let report = self.recover_on_startup_report(hostname)?;
+        match report.failed.first() {
+            None => Ok(report.requeued),
+            Some((id, reason)) => Err(anyhow::anyhow!(
+                "{} job(s) could not be recovered after the restart; the first, #{id}: {reason}",
+                report.failed.len()
+            )),
+        }
+    }
+
+    /// [`Self::recover_on_startup`], row by row (P17.6): a row that cannot be
+    /// recovered is rolled back, named in [`Recovery::failed`] and stays RUNNING,
+    /// and the rows after it are still recovered. `Err` only when the rows
+    /// cannot be listed at all.
+    pub fn recover_on_startup_report(&self, hostname: &str) -> Result<Recovery> {
         self.recover_on_startup_with(hostname, MARKER_CHECK_TIMEOUT, inspect_marker_file)
     }
 
-    /// [`Self::recover_on_startup`] with the marker look and its time limit passed in.
+    /// [`Self::recover_on_startup_report`] with the marker look and its time limit passed in.
     fn recover_on_startup_with(
         &self,
         hostname: &str,
         timeout: std::time::Duration,
         inspect: fn(String, u64) -> MarkerCheck,
-    ) -> Result<usize> {
+    ) -> Result<Recovery> {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let prefix = format!("{hostname}:%");
 
-        let ids: Vec<(i64, bool)> = {
-            let mut stmt =
-                conn.prepare("SELECT id, delivery_wait FROM queue WHERE status = 'RUNNING' AND lease_owner LIKE ?")?;
-            let rows = stmt.query_map(params![prefix], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare("SELECT id FROM queue WHERE status = 'RUNNING' AND lease_owner LIKE ?")?;
+            let rows = stmt.query_map(params![prefix], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
-        let mut requeued = 0usize;
-        for (id, waiting) in &ids {
-            // The watchfolder is asked before the transaction opens: a UNC path can block.
-            let check = Self::check_delivery_marker_with(&conn, *id, timeout, inspect)?;
-            // Each job's change and its event land together or not at all.
-            let tx = conn.transaction()?;
-            // A marker the share cannot answer about makes the row wait below (P11.2b): it is
-            // recovered as a waiting row, so a trusted recipe's marker survives until the wait ends.
-            let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
-            if Self::recover_if_delivered(&tx, *id, &now, check.as_ref(), RecoveryCause::Restart, *waiting || unknown)? {
-                tx.commit()?;
-                count_finished(JobStatus::Completed);
-                continue;
+        let mut report = Recovery { found: ids.len(), ..Recovery::default() };
+        for &id in &ids {
+            // A row that fails is rolled back (its transaction is dropped) and stays RUNNING.
+            match Self::recover_one_on_startup(&mut conn, id, &prefix, &now, timeout, inspect) {
+                Ok(Recovered::Finished) => report.finished += 1,
+                Ok(Recovered::Requeued) => report.requeued += 1,
+                Ok(Recovered::Skipped) => report.skipped += 1,
+                Err(e) => {
+                    let reason = format!("{e:#}");
+                    warn!("Job #{id}: could not be recovered after the restart: {reason}");
+                    report.failed.push((id, reason));
+                }
             }
-            if *waiting {
-                // Its finished video waits for the watchfolder (P11.2a): the daemon stopped
-                // between parking it and the requeue, or while delivering it after the wait.
-                // It waits again, marker and file kept; the delivery after the wait asks the
-                // marker first, so neither an unreadable share nor a rename that landed sends
-                // it to review or delivers it twice. The attempt was given back when it parked.
-                requeued += 1;
-                tx.execute(
-                    "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                     lease_expires_at=NULL, not_before=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
-                     error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
-                     updated_at=?
-                     WHERE id=?",
-                    params![now, id],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![id, now, "Recovered after daemon restart; the finished video still waits for the watchfolder"],
-                )?;
-                tx.commit()?;
-                continue;
+        }
+        if !ids.is_empty() {
+            let line = format!("Recovered {} orphaned job(s) after restart ({} requeued)", ids.len(), report.requeued);
+            if let Err(e) = self.log_audit("WARN", "QUEUE", &line) {
+                warn!("Could not write the recovery audit line ({line}): {e:#}");
             }
-            if let Some(MarkerCheck::Unknown { path, reason }) = &check {
-                // The rename may have happened and the share cannot say (it did not answer, or
-                // not in time): a requeue could put a second copy on air. The job waits for the
-                // watchfolder instead, marker kept, and the delivery after the wait asks the
-                // marker first (P11.2b). The crashed run's workspace is not trusted, so nothing
-                // is `ready_*`: a job that must still deliver runs again from its link. Not
-                // leased again for 30 s; the attempt the crashed lease spent is not given back.
-                let name = marker_file_name(path);
-                let line = format!("The daemon restarted while delivering {name}; waiting for the watchfolder to answer");
-                warn!("Job #{id}: cannot tell whether {name} was delivered before the restart: {reason}");
-                requeued += 1;
-                tx.execute(
-                    "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL, lease_expires_at=NULL,
-                     not_before=?, progress=0.0, speed='0 Mbps', eta='--:--', delivery_wait=1,
-                     ready_path=NULL, ready_bytes=NULL, ready_sha256=NULL, ready_at=NULL,
-                     error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
-                     error_message=?, updated_at=?
-                     WHERE id=?",
-                    params![timestamps::format(Utc::now() + Duration::seconds(30)), line, now, id],
-                )?;
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![id, now, line],
-                )?;
-                tx.execute(
-                    "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'DELIVERY', ?, ?)",
-                    params![format!("Job {id}: {line}"), now],
-                )?;
-                tx.commit()?;
-                continue;
-            }
-            requeued += 1;
+        }
+        Ok(report)
+    }
+
+    /// One of this host's RUNNING rows at start-up (`prefix` is the host's
+    /// `lease_owner` pattern): finished as delivered, put back in the queue, or
+    /// skipped when it changed while the watchfolder was asked.
+    fn recover_one_on_startup(
+        conn: &mut rusqlite::Connection,
+        id: i64,
+        prefix: &str,
+        now: &str,
+        timeout: std::time::Duration,
+        inspect: fn(String, u64) -> MarkerCheck,
+    ) -> Result<Recovered> {
+        // The watchfolder is asked before the transaction opens: a UNC path can block.
+        let marker = Self::read_delivery_marker(conn, id)?;
+        let check = Self::look_at_marker(marker.clone(), timeout, inspect);
+        // Each job's change and its event land together or not at all.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The panels are up during recovery: MCR may have cancelled the job, or the marker
+        // changed, while the share was asked. Then the look is stale and nothing is written.
+        let row: Option<(bool, Option<String>, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded FROM queue
+                 WHERE id = ? AND status = 'RUNNING' AND lease_owner LIKE ?",
+                params![id, prefix],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((waiting, to, bytes, recorded)) = row else {
+            return Ok(Recovered::Skipped);
+        };
+        if marker_from_columns(to, bytes, recorded) != marker {
+            return Ok(Recovered::Skipped);
+        }
+        // A marker the share cannot answer about makes the row wait below (P11.2b): it is
+        // recovered as a waiting row, so a trusted recipe's marker survives until the wait ends.
+        let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
+        if Self::recover_if_delivered(&tx, id, now, check.as_ref(), RecoveryCause::Restart, waiting || unknown)? {
+            tx.commit()?;
+            count_finished(JobStatus::Completed);
+            return Ok(Recovered::Finished);
+        }
+        if waiting {
+            // Its finished video waits for the watchfolder (P11.2a): the daemon stopped
+            // between parking it and the requeue, or while delivering it after the wait.
+            // It waits again, marker and file kept; the delivery after the wait asks the
+            // marker first, so neither an unreadable share nor a rename that landed sends
+            // it to review or delivers it twice. The attempt was given back when it parked.
             tx.execute(
                 "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                 lease_expires_at=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
-                 delivering_to=NULL, delivering_bytes=NULL, updated_at=?
+                 lease_expires_at=NULL, not_before=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
+                 error_code='DELIVERY_FAILED', first_error_code = COALESCE(first_error_code, 'DELIVERY_FAILED'),
+                 updated_at=?
                  WHERE id=?",
                 params![now, id],
             )?;
             tx.execute(
                 "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                params![id, now, "Recovered after daemon restart; requeued"],
+                params![id, now, "Recovered after daemon restart; the finished video still waits for the watchfolder"],
             )?;
-            if let Some(MarkerCheck::WrongSize { path, found, expected }) = &check {
-                tx.execute(
-                    "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                    params![
-                        id,
-                        now,
-                        format!("{} is in the watchfolder with {found} bytes, not the {expected} this job was delivering; it is not treated as this job's video, so the job was requeued. Check Dalet for a duplicate", marker_file_name(path))
-                    ],
-                )?;
-            }
             tx.commit()?;
+            return Ok(Recovered::Requeued);
         }
-        if !ids.is_empty() {
-            self.log_audit(
-                "WARN",
-                "QUEUE",
-                &format!("Recovered {} orphaned job(s) after restart ({requeued} requeued)", ids.len()),
+        if let Some(MarkerCheck::Unknown { path, reason }) = &check {
+            // The rename may have happened and the share cannot say (it did not answer, or
+            // not in time): the job waits for the watchfolder instead of a requeue.
+            Self::wait_for_the_watchfolder(&tx, id, now, path, reason, "The daemon restarted", "the restart")?;
+            tx.commit()?;
+            return Ok(Recovered::Requeued);
+        }
+        tx.execute(
+            "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
+             lease_expires_at=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
+             delivering_to=NULL, delivering_bytes=NULL, updated_at=?
+             WHERE id=?",
+            params![now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+            params![id, now, "Recovered after daemon restart; requeued"],
+        )?;
+        if let Some(MarkerCheck::WrongSize { path, found, expected }) = &check {
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+                params![
+                    id,
+                    now,
+                    format!("{} is in the watchfolder with {found} bytes, not the {expected} this job was delivering; it is not treated as this job's video, so the job was requeued. Check Dalet for a duplicate", marker_file_name(path))
+                ],
             )?;
         }
-        Ok(requeued)
+        tx.commit()?;
+        Ok(Recovered::Requeued)
     }
 
     /// A RUNNING job whose video is provably in the watchfolder is finished as
@@ -2945,18 +3284,20 @@ impl Repository {
     /// as it is: the moment of delivery is not known. The update and its event
     /// are one transaction when `conn` is one.
     ///
-    /// The other proof is the `delivering_to` marker (P1.22): at start-up
-    /// (`check` is `Some`) a marker whose file is at that path with that size
-    /// means the rename happened, at any stage and for a held delivery too, so
-    /// the job is finished with that file recorded (and its held row delivered).
-    /// The reaper passes `None`: a live daemon's expired lease is not a crash.
+    /// The other proof is the `delivering_to` marker (P1.22): when the caller
+    /// looked at it (`check` is `Some`: start-up recovery, the lease reaper
+    /// (P17.6), a run's internal error) a marker whose file is at that path with
+    /// that size means the rename happened, at any stage and for a held delivery
+    /// too, so the job is finished with that file recorded (and its held row
+    /// delivered). A marker is written only by the run that holds the lease (a new
+    /// lease clears it unless the job waits), so it is this run's.
     ///
-    /// `cause` only words the events of the marker case: a restart, or a run's
-    /// internal error at a delivering stage (P11.8).
+    /// `cause` only words the events of the marker case: a restart, a run's
+    /// internal error at a delivering stage (P11.8), or an expired lease.
     ///
     /// `will_wait`: the caller makes the row wait for the watchfolder when it is
-    /// not finished here (start-up recovery of a marker the share cannot answer
-    /// about, P11.2b). Such a row is treated as one that already waits: its
+    /// not finished here (start-up recovery or the reaper, of a marker the share
+    /// cannot answer about, P11.2b). Such a row is treated as one that already waits: its
     /// automatic-delivery marker stays and no "check Dalet" warning is written,
     /// since nothing has been judged yet.
     fn recover_if_delivered(
@@ -3006,6 +3347,7 @@ impl Repository {
                 let (after, what) = match cause {
                     RecoveryCause::Restart => ("a restart", "restart"),
                     RecoveryCause::InternalError => ("an internal error", "internal error"),
+                    RecoveryCause::LeaseExpired => ("an expired lease", "lease expired"),
                 };
                 let (event, audit) = if recorded {
                     (
@@ -3227,7 +3569,7 @@ impl Repository {
     }
 
     /// What the watchfolder says about a job's `delivering_to` marker. Does file
-    /// I/O (a UNC path may block), so start-up only, never inside a transaction.
+    /// I/O (a UNC path may block), so never inside a transaction.
     fn check_delivery_marker_with(
         conn: &rusqlite::Connection,
         id: i64,
@@ -3247,10 +3589,7 @@ impl Repository {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        Ok(match marker {
-            Some((Some(p), Some(b), rec)) if !p.is_empty() => Some((p, b, rec == Some(1))),
-            _ => None,
-        })
+        Ok(marker.and_then(|(p, b, rec)| marker_from_columns(p, b, rec)))
     }
 
     /// What the watchfolder says about `marker` (file I/O, no database).
@@ -3276,12 +3615,18 @@ impl Repository {
         }))
     }
 
-    pub fn update_job_progress(&self, id: i64, progress: f64, speed: &str, eta: &str) -> Result<()> {
+    /// Progress of the run that holds the lease; a run that lost it writes
+    /// nothing and sends no event. False when nothing was written.
+    pub fn update_job_progress(&self, id: i64, owner: &str, progress: f64, speed: &str, eta: &str) -> Result<bool> {
         let conn = self.pool.get()?;
-        conn.execute(
-            "UPDATE queue SET progress = ?, speed = ?, eta = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-            params![progress, speed, eta, id],
+        let n = conn.execute(
+            "UPDATE queue SET progress = ?, speed = ?, eta = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![progress, speed, eta, id, owner],
         )?;
+        if n != 1 {
+            return Ok(false);
+        }
         if let Some(bus) = &self.events {
             // The status and stage are looked up only when the throttle lets an event through.
             bus.job_progress(id, progress, speed, eta, || {
@@ -3293,7 +3638,7 @@ impl Repository {
                 row.ok().flatten()
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn get_job(&self, id: i64) -> Result<Option<Job>> {
@@ -3400,17 +3745,6 @@ impl Repository {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
-    pub fn get_jobs_by_journalist(&self, journalist: &str) -> Result<Vec<Job>> {
-        let conn = self.pool.get()?;
-        let mut stmt = conn.prepare("SELECT * FROM queue WHERE journalist = ? ORDER BY created_at DESC")?;
-        let rows = stmt.query_map(params![journalist.to_uppercase()], Self::map_job_row)?;
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r?);
-        }
-        Ok(list)
-    }
-
     pub fn get_user_jobs(&self, user_id: i64) -> Result<Vec<Job>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(USER_JOBS_SQL)?;
@@ -3496,19 +3830,46 @@ impl Repository {
         }
         let where_sql = clauses.join(" AND ");
 
-        let conn = self.pool.get()?;
-        let total: i64 = conn.query_row(
+        // Two phases in one read snapshot (P17.33): the sort carries ids only,
+        // then the page's rows are fetched by id. Phase 1 alone decides the
+        // order and the page; the transaction is never written, so dropping it
+        // ends it.
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let total: i64 = tx.query_row(
             &format!("SELECT COUNT(*) FROM queue WHERE {where_sql}"),
             rusqlite::params_from_iter(values.iter()),
             |r| r.get(0),
         )?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT * FROM queue WHERE {where_sql} ORDER BY {order} LIMIT {per_page} OFFSET {}",
-            (page - 1) * per_page
-        ))?;
-        let jobs = stmt
-            .query_map(rusqlite::params_from_iter(values.iter()), Self::map_job_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let page_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id FROM queue WHERE {where_sql} ORDER BY {order} LIMIT {per_page} OFFSET {}",
+                (page - 1) * per_page
+            ))?;
+            let ids = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids
+        };
+        if page_ids.is_empty() {
+            return Ok(crate::models::JobPage { jobs: Vec::new(), total, page, per_page });
+        }
+        let mut by_id: HashMap<i64, Job> = {
+            let mut stmt = tx.prepare("SELECT * FROM queue WHERE id IN (SELECT value FROM json_each(?))")?;
+            let rows = stmt
+                .query_map(params![serde_json::to_string(&page_ids)?], Self::map_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().map(|j| (j.id, j)).collect()
+        };
+        drop(tx);
+        let mut jobs = Vec::with_capacity(page_ids.len());
+        for id in page_ids {
+            match by_id.remove(&id) {
+                Some(job) => jobs.push(job),
+                // Cannot happen inside one snapshot; never panic on it.
+                None => tracing::debug!(job_id = id, "list_jobs_page: a phase-1 id had no row in phase 2"),
+            }
+        }
         Ok(crate::models::JobPage { jobs, total, page, per_page })
     }
 
@@ -3535,15 +3896,19 @@ impl Repository {
     /// (PENDING, LIVE_STREAM, `not_before` ahead) whatever its age.
     fn late_clause(late: crate::models::LateAfter) -> (String, [String; 4]) {
         let (urgent_cutoff, normal_cutoff) = Self::late_cutoffs(late);
+        let values = [urgent_cutoff, normal_cutoff, crate::models::LIVE_STREAM_CODE.to_string(), timestamps::now_string()];
+        (Self::late_clause_sql(), values)
+    }
+
+    /// The SQL text of `late_clause`; its four values are bound in that order.
+    fn late_clause_sql() -> String {
         // The integer is a compile-time constant, not input; every value is bound.
-        let sql = format!(
+        format!(
             "((status IN ('PENDING','RUNNING') AND COALESCE(retry_from, created_at) <= \
              CASE WHEN priority >= {} THEN ? ELSE ? END) \
              OR (status = 'PENDING' AND error_code = ? AND not_before > ?))",
             crate::models::URGENT_PRIORITY_BOOST
-        );
-        let values = [urgent_cutoff, normal_cutoff, crate::models::LIVE_STREAM_CODE.to_string(), timestamps::now_string()];
-        (sql, values)
+        )
     }
 
     /// Jobs per status, every status present (0 when none), for `/metrics`.
@@ -3570,38 +3935,46 @@ impl Repository {
         late: crate::models::LateAfter,
     ) -> Result<crate::models::JobCounts> {
         let today_start = timestamps::format(day_start_utc);
-        let (late_sql, late_values) = Self::late_clause(late);
-        let values: Vec<String> = std::iter::once(today_start).chain(late_values).collect();
-        let conn = self.pool.get()?;
-        Ok(conn.query_row(
-            &format!(
-                r#"
-            SELECT
-              COALESCE(SUM(status IN ('PENDING','RUNNING')), 0),
-              COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND cleared_at IS NULL), 0),
-              COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NULL), 0),
-              COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL')), 0),
-              COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NOT NULL), 0),
-              COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND completed_at >= ?), 0),
-              COALESCE(SUM(status = 'AWAITING_APPROVAL'), 0),
-              COALESCE(SUM({late_sql}), 0)
-            FROM queue
-            "#
-            ),
-            rusqlite::params_from_iter(values.iter()),
-            |r| {
-                Ok(crate::models::JobCounts {
-                    active: r.get(0)?,
-                    finished: r.get(1)?,
-                    review: r.get(2)?,
-                    completed: r.get(3)?,
-                    review_hidden: r.get(4)?,
-                    completed_today: r.get(5)?,
-                    approval: r.get(6)?,
-                    late: r.get(7)?,
-                })
-            },
-        )?)
+        let (_, late_values) = Self::late_clause(late);
+        let mut conn = self.pool.get()?;
+        // One deferred read transaction: both statements see the same snapshot.
+        let tx = conn.transaction()?;
+        let groups = {
+            let mut stmt = tx.prepare(JOB_COUNTS_SQL)?;
+            let rows = stmt
+                .query_map(params![today_start], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let late: i64 =
+            tx.query_row(&late_count_sql(), rusqlite::params_from_iter(late_values.iter()), |r| r.get(0))?;
+        tx.commit()?;
+
+        let mut c = crate::models::JobCounts { late, ..Default::default() };
+        for (status, uncleared, n, today) in groups {
+            match status.as_str() {
+                "PENDING" | "RUNNING" => c.active += n,
+                "COMPLETED" | "COMPLETED_MANUAL" => {
+                    c.completed += n;
+                    c.completed_today += today;
+                    if uncleared {
+                        c.finished += n;
+                    }
+                }
+                "REQUIRES_REVIEW" | "MANUAL_DOWNLOAD" | "FAILED" => {
+                    if uncleared {
+                        c.review += n;
+                    } else {
+                        c.review_hidden += n;
+                    }
+                }
+                "AWAITING_APPROVAL" => c.approval += n,
+                _ => {}
+            }
+        }
+        Ok(c)
     }
 
     /// Tidy the review tab (plan P7.21): review-status jobs untouched for
@@ -4069,15 +4442,19 @@ impl Repository {
         Ok(())
     }
 
-    pub fn purge_completed_jobs(&self, older_than_days: i64) -> Result<usize> {
-        let conn = self.pool.get()?;
-        let threshold = Utc::now() - Duration::days(older_than_days);
-        let count = conn.execute(
-            "DELETE FROM queue WHERE status IN ('COMPLETED','COMPLETED_MANUAL') AND updated_at < ?",
-            params![threshold.to_rfc3339()],
-        )?;
-        self.log_audit("INFO", "ADMIN", &format!("Purged {} completed jobs older than {} days", count, older_than_days))?;
-        Ok(count)
+    /// The admin page's purge: retention's batched path with the admin's
+    /// cutoff; the route writes the one audit row. Each batch commits on its
+    /// own, so a later batch's error comes with the jobs already purged.
+    pub fn purge_completed_jobs(&self, older_than_days: i64) -> (usize, Option<anyhow::Error>) {
+        let (counts, error) = self.purge_completed_jobs_with(older_than_days, RETENTION_BATCH);
+        (counts.jobs, error)
+    }
+
+    /// [`Self::purge_completed_jobs`] with the batch size a test can make small.
+    fn purge_completed_jobs_with(&self, older_than_days: i64, batch: i64) -> (RetentionCounts, Option<anyhow::Error>) {
+        let mut counts = RetentionCounts::default();
+        let cutoff = timestamps::format(Utc::now() - Duration::days(older_than_days));
+        let error = self.purge_jobs_in_batches(PURGE_COMPLETED_IDS_SQL, &cutoff, batch, &mut counts).err();        (counts, error)
     }
 
     /// Discard every failed and review job; each gets its `discarded` outcome
@@ -4103,10 +4480,22 @@ impl Repository {
         Ok(count)
     }
 
+    /// Compact the database, then truncate the WAL the VACUUM filled (P17.21).
+    /// Blocking; callers go through `maintenance::vacuum_when_idle`. The
+    /// checkpoint is best effort: it never turns a done VACUUM into an error.
     pub fn vacuum_database(&self) -> Result<()> {
         let conn = self.pool.get()?;
         conn.execute_batch("VACUUM;")?;
         self.log_audit("INFO", "ADMIN", "SQLite database vacuum executed.")?;
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            Ok((0, _, _)) => info!("WAL truncated after VACUUM"),
+            Ok((busy, log, checkpointed)) => {
+                warn!(busy, log, checkpointed, "WAL not truncated after VACUUM: readers still held it")
+            }
+            Err(e) => warn!("WAL checkpoint after VACUUM failed: {e}"),
+        }
         Ok(())
     }
 
@@ -4123,54 +4512,7 @@ impl Repository {
     /// whatever commits meanwhile is not in the copy, and is not held up.
     pub fn backup_database_with(&self, dest: &Path, during_copy: &mut dyn FnMut()) -> Result<()> {
         let conn = self.pool.get()?;
-        match std::fs::remove_file(dest) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("could not replace {dest:?}")),
-        }
-        let mut copy = rusqlite::Connection::open(dest).with_context(|| format!("could not create {dest:?}"))?;
-        // The snapshot: a read transaction the backup step then uses as its own.
-        conn.execute_batch("BEGIN DEFERRED").context("could not start the backup's read")?;
-        let snapshot = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-            .context("could not start the backup's read");
-        if let Err(e) = snapshot {
-            let _ = conn.execute_batch("ROLLBACK");
-            return Err(e);
-        }
-        during_copy();
-        let copied = Self::copy_pages(&conn, &mut copy);
-        let _ = conn.execute_batch("ROLLBACK");
-        copied?;
-        // The copy carries the live file's WAL flag: one self-contained file
-        // instead, so no `-wal`/`-shm` is left beside it (restoring it, the
-        // daemon turns WAL on again).
-        copy.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))
-            .context("could not finish the backup file")?;
-        copy.close().map_err(|(_, e)| e).context("could not close the backup file")?;
-        Ok(())
-    }
-
-    /// Every page of `conn`'s database into `copy`, in one backup step.
-    fn copy_pages(conn: &rusqlite::Connection, copy: &mut rusqlite::Connection) -> Result<()> {
-        {
-            use rusqlite::backup::StepResult;
-            let backup = rusqlite::backup::Backup::new(conn, copy).context("could not start the backup")?;
-            // -1: every page in one step. Busy or locked: try again for up to a minute.
-            let mut waits = 0;
-            loop {
-                match backup.step(-1).context("the backup did not complete")? {
-                    StepResult::Done => break,
-                    StepResult::More => {}
-                    StepResult::Busy | StepResult::Locked if waits < 240 => {
-                        waits += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    other => anyhow::bail!("the backup could not get the database: {other:?}"),
-                }
-            }
-        }
-        Ok(())
+        copy_database(&conn, dest, during_copy)
     }
 
     /// Jobs waiting for a person (P11.14): in review, for a manual download, or
@@ -4697,6 +5039,34 @@ impl Repository {
         Ok(out)
     }
 
+    /// Make a run that a stop cut short due again, when that is still useful
+    /// ([`crate::scheduler::lost_run`], P17.21): its claim moved `next_run`
+    /// forward but no run was recorded. Returns the names re-armed.
+    pub fn rearm_lost_runs(
+        &self,
+        specs: &[crate::scheduler::TaskSpec],
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let mut rearmed = Vec::new();
+        for task in self.list_scheduled_tasks(specs)? {
+            let Some(spec) = specs.iter().find(|s| s.name == task.name) else {
+                continue;
+            };
+            if !crate::scheduler::lost_run(spec.cadence, task.enabled, task.next_run, task.last_run, now) {
+                continue;
+            }
+            let conn = self.pool.get()?;
+            let changed = conn.execute(
+                "UPDATE scheduled_tasks SET next_run = ? WHERE name = ? AND enabled = 1",
+                params![timestamps::format(now - Duration::seconds(1)), task.name],
+            )?;
+            if changed == 1 {
+                rearmed.push(task.name);
+            }
+        }
+        Ok(rearmed)
+    }
+
     /// Claim a task for this process.
     ///
     /// Pushes `next_run` forward *before* the work starts, so a task that
@@ -4751,6 +5121,17 @@ impl Repository {
         let changed = conn.execute(
             "UPDATE scheduled_tasks SET next_run = ?, enabled = 1 WHERE name = ?",
             params![timestamps::format(Utc::now() - Duration::seconds(1)), name],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Move a task's next run to `at` (P17.21: a VACUUM skipped for running
+    /// jobs is tried again the next night, not a cadence later).
+    pub fn set_task_next_run(&self, name: &str, at: DateTime<Utc>) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE scheduled_tasks SET next_run = ? WHERE name = ?",
+            params![timestamps::format(at), name],
         )?;
         Ok(changed == 1)
     }
@@ -6072,6 +6453,56 @@ impl Repository {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The job mail `email_message_id` already made for `url`, in any status and
+    /// under any journalist (P17.7): the oldest, with its status; `None` when
+    /// there is none. When the system reads a mail again by itself, a link of
+    /// that mail that already has a job gets no second one: the watcher asks
+    /// this before [`Self::enqueue`], whose duplicate rule only sees active jobs.
+    ///
+    /// An `attachment://` link is compared exactly (the column's default BINARY
+    /// collation): a provider's attachment id may differ only in letter case,
+    /// and [`crate::urlnorm::normalize`] lower-cases it. Any other link is
+    /// compared by its normalised form, as `enqueue` stores it.
+    pub fn job_of_mail(&self, email_message_id: &str, url: &str) -> Result<Option<(i64, JobStatus)>> {
+        let conn = self.pool.get()?;
+        let map = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+        let found = if url.starts_with("attachment://") {
+            conn.query_row(
+                "SELECT id, status FROM queue WHERE email_message_id = ? AND url = ? ORDER BY id ASC LIMIT 1",
+                params![email_message_id, url],
+                map,
+            )
+        } else {
+            conn.query_row(
+                "SELECT id, status FROM queue WHERE email_message_id = ? AND url_normalized = ? ORDER BY id ASC LIMIT 1",
+                params![email_message_id, crate::urlnorm::normalize(url)],
+                map,
+            )
+        }
+        .optional()?;
+        Ok(found.map(|(id, status)| {
+            // As `map_job_row` reads it: one odd row must not fail the mail.
+            let parsed = JobStatus::parse(&status).unwrap_or_else(|| {
+                warn!(job_id = id, status = %status, "Unrecognised job status in database; treating as REQUIRES_REVIEW");
+                JobStatus::RequiresReview
+            });
+            (id, parsed)
+        }))
+    }
+
+    /// The jobs mail `email_message_id` made itself, oldest first (P17.7): the
+    /// videos found in an article (`parent_job_id` set) are not among them.
+    pub fn jobs_of_mail(&self, email_message_id: &str) -> Result<Vec<Job>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM queue
+             WHERE email_message_id = ? AND (parent_job_id IS NULL OR parent_job_id = id)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![email_message_id], Self::map_job_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// A job added by hand and the videos found in its article.
     pub fn jobs_with_children(&self, id: i64) -> Result<Vec<Job>> {
         let conn = self.pool.get()?;
@@ -6757,9 +7188,11 @@ impl Repository {
     ///
     /// Jobs are removed in batches of `RETENTION_BATCH`, one immediate
     /// transaction each. Their events and repair attempts go by CASCADE; the
-    /// evidence row (no FK) goes in the same transaction, and the evidence sweep
-    /// removes the file once its job is gone. A job that ever had a `held_outputs`
-    /// row is never touched. The parts are independent: one failing is recorded
+    /// evidence row (no FK) and the held-video record go in the same transaction,
+    /// and the evidence sweep removes the file once its job is gone. A job whose
+    /// held video still waits or is approved is never touched; a decided
+    /// held record whose job is already gone is removed by the `held` part. The
+    /// parts are independent: one failing is recorded
     /// in `errors` and the others still run. When anything was removed one audit
     /// row says so, written last. The audit purge never deletes the newest entry,
     /// so the table is never left empty (`ensure_default_admin` reads it) even if
@@ -6774,14 +7207,7 @@ impl Repository {
             }
         };
         note("jobs", self.purge_old_jobs(&job_cutoff, &mut counts));
-        note(
-            "timeline",
-            self.pool.get().map_err(anyhow::Error::from).and_then(|conn| {
-                // Belt for the cascade: a timeline row whose job is gone.
-                counts.job_events += conn.execute("DELETE FROM job_events WHERE job_id NOT IN (SELECT id FROM queue)", [])?;
-                Ok(())
-            }),
-        );
+        note("held", self.delete_batches_of(PURGE_ORPHAN_HELD_SQL, &mut counts.held));
         note(
             "audit",
             self.delete_in_batches(PURGE_AUDIT_SQL, &timestamps::format(now - Duration::days(AUDIT_KEEP_DAYS)), &mut counts.audit),
@@ -6807,8 +7233,8 @@ impl Repository {
                 "INFO",
                 "retention",
                 &format!(
-                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s){}",
-                    counts.jobs, counts.job_events, counts.evidence, counts.audit, counts.mail, counts.sessions, counts.outcomes,
+                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s){}",
+                    counts.jobs, counts.job_events, counts.evidence, counts.held, counts.audit, counts.mail, counts.sessions, counts.outcomes,
                     if counts.errors.is_empty() { String::new() } else { format!("; {} part(s) failed", counts.errors.len()) }
                 ),
             ) {
@@ -6820,14 +7246,21 @@ impl Repository {
 
     /// The jobs part of `purge_old_records`; adds to `counts` batch by batch.
     fn purge_old_jobs(&self, cutoff: &str, counts: &mut RetentionCounts) -> Result<()> {
+        self.purge_jobs_in_batches(PURGE_JOB_IDS_SQL, cutoff, RETENTION_BATCH, counts)
+    }
+
+    /// Delete the jobs `select_sql` (?1 = cutoff, ?2 = batch) picks, with their
+    /// evidence and held rows, one immediate transaction per batch, until a
+    /// batch comes up short; adds to `counts` after each batch.
+    fn purge_jobs_in_batches(&self, select_sql: &str, cutoff: &str, batch: i64, counts: &mut RetentionCounts) -> Result<()> {
         loop {
             let mut conn = self.pool.get()?;
             // Immediate: a heartbeat committing between the select and the delete
             // would otherwise fail a deferred transaction with SQLITE_BUSY_SNAPSHOT.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let ids: Vec<i64> = {
-                let mut stmt = tx.prepare(PURGE_JOB_IDS_SQL)?;
-                let rows = stmt.query_map(params![cutoff, RETENTION_BATCH], |r| r.get(0))?;
+                let mut stmt = tx.prepare(select_sql)?;
+                let rows = stmt.query_map(params![cutoff, batch], |r| r.get(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             if ids.is_empty() {
@@ -6843,6 +7276,10 @@ impl Repository {
                 "DELETE FROM job_evidence WHERE job_id IN (SELECT value FROM json_each(?))",
                 params![json],
             )?;
+            let held = tx.execute(
+                "DELETE FROM held_outputs WHERE job_id IN (SELECT value FROM json_each(?))",
+                params![json],
+            )?;
             let jobs = tx.execute(
                 "DELETE FROM queue WHERE id IN (SELECT value FROM json_each(?))",
                 params![json],
@@ -6850,8 +7287,9 @@ impl Repository {
             tx.commit()?;
             counts.job_events += events;
             counts.evidence += evidence;
+            counts.held += held;
             counts.jobs += jobs;
-            if (ids.len() as i64) < RETENTION_BATCH {
+            if (ids.len() as i64) < batch {
                 return Ok(());
             }
         }
@@ -6870,6 +7308,19 @@ impl Repository {
         }
     }
 
+    /// Run a `?1 = batch` delete until a batch comes up short, adding to
+    /// `total` after each batch so a later failure keeps the count.
+    fn delete_batches_of(&self, sql: &str, total: &mut usize) -> Result<()> {
+        let conn = self.pool.get()?;
+        loop {
+            let n = conn.execute(sql, params![RETENTION_BATCH])?;
+            *total += n;
+            if (n as i64) < RETENTION_BATCH {
+                return Ok(());
+            }
+        }
+    }
+
     /// Debug builds only, for `dev-seed-repair`: what MCR decided about an
     /// attempt and the article-picture distance the card measured.
     #[cfg(debug_assertions)]
@@ -6880,6 +7331,107 @@ impl Repository {
             params![decision, image_distance, attempt_id],
         )?;
         Ok(())
+    }
+
+    /// Debug builds only, for `dev-seed-load` (P17.30): age and settle jobs that
+    /// `enqueue` already made ("Jobs are created only via `Repository::enqueue`";
+    /// this creates none). One transaction per 500 rows.
+    #[cfg(debug_assertions)]
+    pub fn dev_settle_seeded(&self, rows: &[SeedRow]) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        for chunk in rows.chunks(500) {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE queue SET status = ?, stage = ?, progress = ?, error_code = ?,
+                        created_at = ?, updated_at = ?, completed_at = ?, delivered_at = ?, cleared_at = ?,
+                        file_path = ?, stage_timings_json = ?, compliance_json = ?, candidates_json = ?,
+                        submitted_by_user_id = ?, not_before = ?, lease_owner = ?, lease_expires_at = ?
+                     WHERE id = ?",
+                )?;
+                for r in chunk {
+                    let delivered_at = r.file_path.as_ref().and(r.completed_at);
+                    stmt.execute(params![
+                        r.status.as_str(),
+                        r.stage.as_str(),
+                        r.progress,
+                        r.error_code,
+                        timestamps::format(r.created_at),
+                        timestamps::format(r.updated_at),
+                        r.completed_at.map(timestamps::format),
+                        delivered_at.map(timestamps::format),
+                        r.cleared_at.map(timestamps::format),
+                        r.file_path,
+                        r.stage_timings_json,
+                        r.compliance_json,
+                        r.candidates_json,
+                        r.submitted_by_user_id,
+                        r.not_before.map(timestamps::format),
+                        r.lease_owner,
+                        r.lease_expires_at.map(timestamps::format),
+                        r.id,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Debug builds only, for `dev-seed-load` (P17.30): held-video records of
+    /// seeded jobs, with the columns migration 18 defines.
+    #[cfg(debug_assertions)]
+    pub fn dev_seed_held(&self, rows: &[SeedHeld]) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO held_outputs
+                   (job_id, path, bytes, sha256, duration, created_at, expires_at, decision, decided_by, decided_at, reason, delivered_path)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for h in rows {
+                stmt.execute(params![
+                    h.job_id,
+                    h.path,
+                    h.bytes,
+                    h.sha256,
+                    h.duration,
+                    timestamps::format(h.created_at),
+                    timestamps::format(h.expires_at),
+                    h.decision,
+                    h.decided_by,
+                    h.decided_at.map(timestamps::format),
+                    h.reason,
+                    h.delivered_path,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Debug builds only, for `dev-seed-load`'s report (P17.30): SQLite's plan
+    /// of `sql`, one line per step. `sql` is a constant of this crate, never input.
+    #[cfg(debug_assertions)]
+    pub fn dev_explain(&self, sql: &str, params: &[String]) -> Result<Vec<String>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Debug builds only, for `dev-seed-load`'s report (P17.30): how many ids
+    /// `sql` returns and how long that took. `sql` is a constant, never input.
+    #[cfg(debug_assertions)]
+    pub fn dev_time_ids(&self, sql: &str) -> Result<(usize, std::time::Duration)> {
+        let conn = self.pool.get()?;
+        let start = std::time::Instant::now();
+        let mut stmt = conn.prepare(sql)?;
+        let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((ids.len(), start.elapsed()))
     }
 
     /// Every site the daemon keeps health for, the broken first, with its
@@ -8821,6 +9373,311 @@ mod tests {
         Ok(())
     }
 
+    // ------------------------------------------------ P17.6: row by row, and the reaper asks the marker
+
+    const P176_OWNER: &str = "host:1:0";
+    const P176_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A job `n` leased by `P176_OWNER` at DELIVER, with a marker at `marker` of 100 bytes
+    /// when given; its lease expired when `expired`, with `attempts` of `max` spent.
+    fn p176_job(repo: &Repository, n: u32, marker: Option<&str>, expired: bool, attempts: i32, max: i32) -> Result<i64> {
+        let id = repo
+            .enqueue(&NewJob::new(&format!("https://example.invalid/v/{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        assert_eq!(repo.lease_job(P176_OWNER, 3600)?.map(|j| j.id), Some(id));
+        assert!(repo.set_stage(id, P176_OWNER, JobStage::Deliver)?);
+        if let Some(path) = marker {
+            assert!(repo.mark_delivering(id, P176_OWNER, path, 100)?);
+        }
+        if expired {
+            repo.pool.get()?.execute(
+                "UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z', attempts = ?, max_attempts = ? WHERE id = ?",
+                params![attempts, max, id],
+            )?;
+        }
+        Ok(id)
+    }
+
+    fn p176_events(repo: &Repository, id: i64) -> Vec<String> {
+        repo.get_job_events(id, 100).unwrap().into_iter().map(|e| e.message).collect()
+    }
+
+    /// P17.6 test 1: one row whose write fails ended start-up recovery and left
+    /// every later row RUNNING; each row is recovered on its own now.
+    #[test]
+    fn one_row_that_cannot_be_recovered_does_not_stop_the_others() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let path = |n: u32| dir.path().join(format!("{n}_ANNA_TEST.mxf")).to_string_lossy().into_owned();
+        let first = p176_job(&repo, 41, Some(&path(41)), false, 1, 3)?;
+        let second = p176_job(&repo, 42, Some(&path(42)), false, 1, 3)?;
+        for n in [41, 42] {
+            std::fs::write(path(n), vec![0u8; 100])?;
+        }
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER p176_stuck BEFORE UPDATE ON queue WHEN OLD.url = 'https://example.invalid/v/41'
+             BEGIN SELECT RAISE(ABORT, 'row 41 is stuck'); END;",
+        )?;
+
+        let report = repo.recover_on_startup_with("host", P176_LOOK, inspect_marker_file)?;
+        assert_eq!((report.found, report.finished, report.requeued), (2, 1, 0), "{report:?}");
+        assert_eq!(report.failed.iter().map(|f| f.0).collect::<Vec<_>>(), [first], "{report:?}");
+        assert!(report.failed[0].1.contains("row 41 is stuck"), "{report:?}");
+        assert_eq!(repo.get_job(second)?.unwrap().status, JobStatus::Completed, "a later row was left RUNNING");
+        let job = repo.get_job(first)?.unwrap();
+        assert_eq!((job.status, job.lease_owner.as_deref()), (JobStatus::Running, Some(P176_OWNER)), "the failed row was half written");
+        // The old signature says so.
+        let err = repo.recover_on_startup("host").expect_err("a row that could not be recovered reads as success");
+        assert!(format!("{err:#}").contains("1 job(s) could not be recovered"), "{err:#}");
+
+        // Tried again once the row can be written: recovered, nothing failed.
+        repo.pool.get()?.execute_batch("DROP TRIGGER p176_stuck;")?;
+        let report = repo.recover_on_startup_with("host", P176_LOOK, inspect_marker_file)?;
+        assert_eq!((report.found, report.finished, report.requeued, report.failed.len()), (1, 1, 0, 0), "{report:?}");
+        let job = repo.get_job(first)?.unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.file_path.as_deref(), Some(path(41).as_str()));
+        Ok(())
+    }
+
+    /// P17.6 test 2: the reaper requeued an expired job at DELIVER without looking
+    /// at the watchfolder, so a video already delivered ran again and went on air twice.
+    #[test]
+    fn the_reaper_finishes_a_video_its_marker_proves_delivered() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let delivered = p176_job(&repo, 51, Some("X:/share/51_ANNA_TEST.mxf"), true, 1, 3)?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (0, 0));
+        let job = repo.get_job(delivered)?.unwrap();
+        assert_eq!((job.status, job.stage), (JobStatus::Completed, JobStage::Done), "a delivered video was requeued");
+        assert_eq!(job.file_path.as_deref(), Some("X:/share/51_ANNA_TEST.mxf"));
+        assert_eq!((job.lease_owner, job.lease_expires_at), (None, None));
+        assert!(
+            p176_events(&repo, delivered)
+                .iter()
+                .any(|m| m.starts_with("Recovered after an expired lease: already delivered to the watchfolder as 51_ANNA_TEST.mxf")),
+            "{:?}",
+            p176_events(&repo, delivered)
+        );
+        assert!(repo.lease_job("host:1:1", 60)?.is_none(), "the finished job can be leased again");
+
+        // A recorded delivery: finished without a look at the folder (a look would say Missing).
+        let recorded = p176_job(&repo, 52, Some("X:/share/52_ANNA_TEST.mxf"), false, 1, 3)?;
+        assert!(repo.set_delivered_file(recorded, P176_OWNER, "X:/share/52_ANNA_TEST.mxf", 3.0)?);
+        repo.pool.get()?.execute(
+            "UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+            params![recorded],
+        )?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (0, 0));
+        let job = repo.get_job(recorded)?.unwrap();
+        assert_eq!(job.status, JobStatus::Completed, "a recorded delivery was requeued");
+        assert_eq!(job.file_path.as_deref(), Some("X:/share/52_ANNA_TEST.mxf"));
+        assert!(
+            p176_events(&repo, recorded).iter().any(|m| m.starts_with("Recovered after an expired lease: already delivered as 52_ANNA_TEST.mxf")),
+            "{:?}",
+            p176_events(&repo, recorded)
+        );
+        assert!(repo.lease_job("host:1:1", 60)?.is_none());
+        Ok(())
+    }
+
+    /// P17.6 test 3: a share that cannot answer makes an expired row wait for the
+    /// watchfolder, whatever its attempts: never a run from scratch, never review.
+    #[test]
+    fn the_reaper_makes_a_row_wait_when_the_share_cannot_answer() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let unknown: fn(String, u64) -> MarkerCheck =
+            |path, _| MarkerCheck::Unknown { path, reason: "the test share is down".to_string() };
+        for (n, attempts) in [(61u32, 1), (62, 3)] {
+            let path = format!("X:/share/{n}_ANNA_TEST.mxf");
+            let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
+            let before = Utc::now();
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, unknown)?, (1, 0), "job {n}");
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.stage), (JobStatus::Pending, JobStage::Queued), "job {n}");
+            assert!(job.delivery_wait, "job {n}: requeued from scratch, the video could go on air twice");
+            assert_eq!(job.lease_owner, None);
+            assert_eq!(job.error_code.as_deref(), Some("DELIVERY_FAILED"));
+            let nb = job.not_before.expect("not before");
+            assert!(nb >= before + chrono::Duration::seconds(29) && nb <= Utc::now() + chrono::Duration::seconds(31), "{nb}");
+            assert_eq!(repo.delivery_marker(id)?, Some((path.clone(), 100, false)), "job {n}: the marker was cleared");
+            let line = format!("The lease expired while delivering {n}_ANNA_TEST.mxf; waiting for the watchfolder to answer");
+            assert!(p176_events(&repo, id).contains(&line), "{:?}", p176_events(&repo, id));
+            assert_eq!(job.error_message.as_deref(), Some(line.as_str()));
+        }
+        Ok(())
+    }
+
+    /// P17.6 test 4: a marker the folder answers about without the file keeps the
+    /// reaper's old outcome; a row without a marker is never looked at.
+    #[test]
+    fn the_reaper_keeps_its_old_outcome_for_a_missing_or_foreign_file_and_no_marker() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let missing: fn(String, u64) -> MarkerCheck = |_, _| MarkerCheck::Missing;
+        let foreign: fn(String, u64) -> MarkerCheck = |path, _| MarkerCheck::WrongSize { path, found: 7, expected: 100 };
+        // A requeued row is set aside, so the next `p176_job` leases its own job.
+        let aside = |id: i64| repo.pool.get().unwrap().execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![id]).unwrap();
+        for (n, inspect) in [(71u32, missing), (72, foreign)] {
+            let id = p176_job(&repo, n, Some(&format!("X:/share/{n}_ANNA_TEST.mxf")), true, 1, 3)?;
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, inspect)?, (1, 0), "job {n}");
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false), "job {n}");
+            assert!(p176_events(&repo, id).iter().any(|m| m == "Lease expired; requeued (attempt 1/3)"), "{:?}", p176_events(&repo, id));
+            aside(id);
+
+            let id = p176_job(&repo, n + 10, Some(&format!("X:/share/{}_ANNA_TEST.mxf", n + 10)), true, 3, 3)?;
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, inspect)?, (0, 1), "job {}", n + 10);
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")));
+        }
+
+        // No marker: not looked at (a look would say delivered and finish it).
+        let id = p176_job(&repo, 79, None, true, 1, 3)?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
+        Ok(())
+    }
+
+    /// What the test's marker look does while the reaper waits on it (P17.6 test 5).
+    static P176_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+    fn p176_look_with_hook(path: String, _: u64) -> MarkerCheck {
+        if let Some(hook) = P176_HOOK.lock().unwrap().as_ref() {
+            hook();
+        }
+        if path.ends_with("_DELIVERED.mxf") {
+            MarkerCheck::Delivered { path }
+        } else {
+            MarkerCheck::Missing
+        }
+    }
+
+    /// P17.6 test 5: the reaper no longer holds one transaction from its SELECT to
+    /// its UPDATEs; a run that renewed its lease, finished or wrote another marker
+    /// while the share was asked is left exactly as that run left it.
+    #[test]
+    fn a_row_that_changed_while_the_share_was_asked_is_not_reaped() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let reaper_wrote = |id: i64| {
+            p176_events(&repo, id).iter().any(|m| m.contains("Lease expired") || m.contains("expired lease"))
+        };
+
+        // The run's heartbeat renews the lease.
+        let renewed = p176_job(&repo, 81, Some("X:/share/81_ANNA_TEST.mxf"), true, 1, 3)?;
+        let r = repo.clone();
+        *P176_HOOK.lock().unwrap() = Some(Box::new(move || assert!(r.heartbeat(renewed, P176_OWNER, 3600).unwrap())));
+        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        *P176_HOOK.lock().unwrap() = None;
+        assert_eq!(reaped?, (0, 0));
+        let job = repo.get_job(renewed)?.unwrap();
+        assert_eq!((job.status, job.lease_owner.as_deref()), (JobStatus::Running, Some(P176_OWNER)), "a renewed lease was reaped");
+        assert!(job.lease_expires_at.is_some_and(|t| t > Utc::now()));
+        assert!(!reaper_wrote(renewed));
+        repo.pool.get()?.execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![renewed])?;
+
+        // The run finishes on its own.
+        let finished = p176_job(&repo, 82, Some("X:/share/82_DELIVERED.mxf"), true, 1, 3)?;
+        let r = repo.clone();
+        *P176_HOOK.lock().unwrap() = Some(Box::new(move || {
+            assert!(r.finish(finished, P176_OWNER, JobStatus::Completed, None, None, Some("X:/share/82_DELIVERED.mxf")).unwrap())
+        }));
+        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        *P176_HOOK.lock().unwrap() = None;
+        assert_eq!(reaped?, (0, 0));
+        let job = repo.get_job(finished)?.unwrap();
+        assert_eq!((job.status, job.lease_owner), (JobStatus::Completed, None), "the run's own finish was overwritten");
+        assert!(!reaper_wrote(finished), "{:?}", p176_events(&repo, finished));
+
+        // The run writes another marker (its lease still expired).
+        let remarked = p176_job(&repo, 83, Some("X:/share/83_ANNA_TEST.mxf"), true, 1, 3)?;
+        let r = repo.clone();
+        *P176_HOOK.lock().unwrap() =
+            Some(Box::new(move || assert!(r.mark_delivering(remarked, P176_OWNER, "X:/share/83_ANNA_TEST_1.mxf", 100).unwrap())));
+        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        *P176_HOOK.lock().unwrap() = None;
+        assert_eq!(reaped?, (0, 0));
+        let job = repo.get_job(remarked)?.unwrap();
+        assert_eq!(job.status, JobStatus::Running, "a row judged on a stale marker");
+        assert_eq!(repo.delivery_marker(remarked)?, Some(("X:/share/83_ANNA_TEST_1.mxf".to_string(), 100, false)));
+        assert!(!reaper_wrote(remarked));
+        Ok(())
+    }
+
+    /// What the test's marker look does while start-up recovery waits on it (its own
+    /// hook, so this test and the reaper's never share one when run in parallel).
+    static P176_RECOVERY_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+    fn p176_recovery_look(_: String, _: u64) -> MarkerCheck {
+        if let Some(hook) = P176_RECOVERY_HOOK.lock().unwrap().as_ref() {
+            hook();
+        }
+        MarkerCheck::Missing
+    }
+
+    /// P17.6 round 2: the panels are up during start-up recovery, and a marker look
+    /// can take 15 s. A job MCR cancelled meanwhile was turned back into PENDING by
+    /// recovery's plain UPDATE; a row whose marker changed was judged on the old one.
+    #[test]
+    fn a_row_that_changed_while_recovery_asked_the_share_is_left_alone() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+
+        // (a) MCR cancels the job (it is before DELIVER) while the share is asked.
+        let cancelled = p176_job(&repo, 101, Some("X:/share/101_ANNA_TEST.mxf"), false, 1, 3)?;
+        assert!(repo.set_stage(cancelled, P176_OWNER, JobStage::Transcode)?);
+        let r = repo.clone();
+        *P176_RECOVERY_HOOK.lock().unwrap() =
+            Some(Box::new(move || assert_eq!(r.cancel_job(cancelled).unwrap(), CancelOutcome::Cancelled)));
+        let report = repo.recover_on_startup_with("host", P176_LOOK, p176_recovery_look);
+        *P176_RECOVERY_HOOK.lock().unwrap() = None;
+        let report = report?;
+        assert_eq!((report.found, report.skipped, report.requeued, report.finished), (1, 1, 0, 0), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(repo.get_job(cancelled)?.unwrap().status, JobStatus::Cancelled, "recovery undid MCR's cancel");
+        assert!(
+            p176_events(&repo, cancelled).iter().all(|m| !m.starts_with("Recovered after")),
+            "{:?}",
+            p176_events(&repo, cancelled)
+        );
+
+        // (b) The run's marker changes while the share is asked.
+        let remarked = p176_job(&repo, 102, Some("X:/share/102_ANNA_TEST.mxf"), false, 1, 3)?;
+        let r = repo.clone();
+        *P176_RECOVERY_HOOK.lock().unwrap() =
+            Some(Box::new(move || assert!(r.mark_delivering(remarked, P176_OWNER, "X:/share/102_ANNA_TEST_1.mxf", 100).unwrap())));
+        let report = repo.recover_on_startup_with("host", P176_LOOK, p176_recovery_look);
+        *P176_RECOVERY_HOOK.lock().unwrap() = None;
+        let report = report?;
+        assert_eq!((report.found, report.skipped, report.requeued, report.failed.len()), (1, 1, 0, 0), "{report:?}");
+        assert_eq!(repo.get_job(remarked)?.unwrap().status, JobStatus::Running, "judged on a stale marker");
+        assert_eq!(repo.delivery_marker(remarked)?, Some(("X:/share/102_ANNA_TEST_1.mxf".to_string(), 100, false)));
+        Ok(())
+    }
+
+    /// P17.6 test 6: one expired row that cannot be written ended the whole reaper
+    /// tick; the others are still reaped.
+    #[test]
+    fn one_row_that_cannot_be_reaped_does_not_stop_the_others() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let first = p176_job(&repo, 91, None, true, 1, 3)?;
+        let second = p176_job(&repo, 92, None, true, 1, 3)?;
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER p176_stuck BEFORE UPDATE ON queue WHEN OLD.url = 'https://example.invalid/v/91'
+             BEGIN SELECT RAISE(ABORT, 'row 91 is stuck'); END;",
+        )?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (1, 0));
+        assert_eq!(repo.get_job(second)?.unwrap().status, JobStatus::Pending, "a later row was not reaped");
+        assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Running);
+        assert!(p176_events(&repo, first).iter().all(|m| !m.contains("Lease expired")), "the failed row was half written");
+        Ok(())
+    }
+
     /// P11.8: settling a delivery cut short by a panic is the lease holder's
     /// alone, and a file of another size is not taken as this job's video.
     #[test]
@@ -8855,6 +9712,60 @@ mod tests {
         assert!(events.iter().any(|e| e.message.contains("has a file of 50 bytes there, not the 100")), "{events:?}");
         // Settled once: a second call writes nothing.
         assert_eq!(repo.settle_after_delivery_panic(id, "host:1:0")?, DeliverySettled::NotOurs);
+        Ok(())
+    }
+
+    /// P17.5: a finish or a requeue whose history line cannot be written did
+    /// happen all the same; an `Err` sent a delivered job to review.
+    #[test]
+    fn a_finish_or_requeue_whose_event_cannot_be_written_still_happened() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let finished = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/31", "31_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        let requeued = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/32", "32_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        let waiting = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/33", "33_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        let rerun = repo
+            .enqueue(&NewJob::new("https://example.invalid/v/34", "34_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        for id in [finished, requeued, waiting, rerun] {
+            assert_eq!(repo.lease_job("host:1:0", 3600)?.map(|j| j.id), Some(id));
+        }
+        assert!(repo.park_for_delivery(waiting, "host:1:0", "C:/temp/jobs/33/out.mxf", 100, "ab", 12.0)?);
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER p175_no_events BEFORE INSERT ON job_events BEGIN SELECT RAISE(ABORT, 'no events'); END;",
+        )?;
+        assert!(repo.record_event(finished, "INFO", None, "probe").is_err(), "the trigger does not stop events");
+
+        assert!(repo.finish(finished, "host:1:0", JobStatus::Completed, None, None, None)?);
+        let job = repo.get_job(finished)?.unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!((job.lease_owner, job.lease_expires_at), (None, None));
+
+        assert!(repo.requeue_after(requeued, "host:1:0", Duration::seconds(30), "PIPELINE_FAILED", "database is locked")?);
+        let job = repo.get_job(requeued)?.unwrap();
+        assert_eq!(job.status, JobStatus::Pending);
+        assert_eq!(job.lease_owner, None);
+        assert_eq!(job.error_code.as_deref(), Some("PIPELINE_FAILED"));
+
+        // The video waits for the watchfolder: back in the queue, still waiting.
+        assert!(repo.requeue_waiting_delivery(waiting, "host:1:0", Duration::seconds(30), "Watchfolder not reachable")?);
+        let job = repo.get_job(waiting)?.unwrap();
+        assert_eq!((job.status, job.lease_owner), (JobStatus::Pending, None));
+        assert!(job.delivery_wait);
+        assert_eq!(job.error_code.as_deref(), Some("DELIVERY_FAILED"));
+
+        // The waiting video is gone: back in the queue to run again from its link.
+        assert!(repo.requeue_for_rerun(rerun, "host:1:0", "The parked video is missing")?);
+        let job = repo.get_job(rerun)?.unwrap();
+        assert_eq!((job.status, job.lease_owner), (JobStatus::Pending, None));
+        assert!(!job.delivery_wait);
+        assert_eq!(job.error_message.as_deref(), Some("The parked video is missing"));
         Ok(())
     }
 
@@ -8912,7 +9823,75 @@ mod tests {
             assert_eq!(pragma("foreign_keys"), 1, "connection {i}: foreign_keys");
             assert_eq!(pragma("busy_timeout"), 30000, "connection {i}: busy_timeout");
             assert_eq!(pragma("synchronous"), 2, "connection {i}: synchronous (2 = FULL)");
+            assert_eq!(pragma("journal_size_limit"), 67108864, "connection {i}: journal_size_limit (64 MiB)");
         }
+        Ok(())
+    }
+
+    /// P17.21: a VACUUM rewrites the whole database through the WAL; the
+    /// checkpoint after it leaves no WAL of that size behind.
+    #[test]
+    fn the_wal_is_truncated_after_a_vacuum_while_the_repository_lives() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        {
+            let conn = repo.pool.get()?;
+            conn.execute_batch("CREATE TABLE filler (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")?;
+            for _ in 0..20 {
+                conn.execute_batch(
+                    "INSERT INTO filler (data) SELECT randomblob(10000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) SELECT i FROM n)",
+                )?;
+            }
+            conn.execute_batch("DELETE FROM filler WHERE id % 2 = 0; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        repo.vacuum_database()?;
+
+        let db_len = std::fs::metadata(temp_db.path())?.len();
+        assert!(db_len > 8 * 1024 * 1024, "the filler made a database of {db_len} bytes");
+        let wal = std::path::PathBuf::from(format!("{}-wal", temp_db.path().display()));
+        let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_len <= 1024 * 1024, "the WAL is {wal_len} bytes after the VACUUM (database {db_len})");
+        Ok(())
+    }
+
+    /// P17.21: a claim moved `next_run` a day forward and the service stopped
+    /// before the run recorded; it is made due again once the claim is old
+    /// enough not to be a run still going on in another daemon (P17.21d).
+    #[test]
+    fn a_claimed_run_that_never_recorded_is_due_again_after_a_restart() -> Result<()> {
+        use chrono::Timelike;
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let now = Utc::now();
+        // Daily at the local hour:minute `ago` before now (yesterday's if that wraps midnight).
+        let daily_since = |ago: Duration| {
+            let slot = (now - ago).with_timezone(&chrono::Local);
+            crate::scheduler::Cadence::DailyAt { hour: slot.hour(), minute: slot.minute() }
+        };
+        let spec = |name: &'static str, cadence| crate::scheduler::TaskSpec {
+            name,
+            description: "test",
+            cadence,
+            jitter: std::time::Duration::ZERO,
+        };
+        let specs = vec![
+            spec("lost_probe", daily_since(Duration::hours(3))),
+            spec("young_probe", daily_since(Duration::minutes(10))),
+        ];
+        repo.ensure_scheduled_tasks(&specs)?;
+        for s in &specs {
+            assert!(repo.run_task_now(s.name)?);
+            assert!(repo.claim_task(s.name, s.cadence.next_after(now))?);
+            repo.pool.get()?.execute(
+                "UPDATE scheduled_tasks SET last_run = ? WHERE name = ?",
+                params![timestamps::format(now - Duration::days(2)), s.name],
+            )?;
+        }
+        assert!(repo.due_tasks()?.is_empty(), "the claims moved next_run forward");
+
+        // The 3-hour-old claim is lost; the 10-minute-old one may still be running elsewhere.
+        assert_eq!(repo.rearm_lost_runs(&specs, now)?, vec!["lost_probe".to_string()]);
+        assert_eq!(repo.due_tasks()?, vec!["lost_probe".to_string()]);
         Ok(())
     }
 
@@ -8935,7 +9914,7 @@ mod tests {
             )?;
             assert!(!repo.get_job_events(id, 50)?.is_empty());
             let held: Vec<_> = (0..held_count).map(|_| repo.pool.get()).collect::<std::result::Result<_, _>>()?;
-            assert_eq!(repo.purge_completed_jobs(30)?, 1);
+            assert!(matches!(repo.purge_completed_jobs(30), (1, None)));
             drop(held);
             let left: i64 = repo
                 .pool
@@ -9239,11 +10218,126 @@ mod tests {
         repo.update_job_status(id, JobStatus::RequiresReview, None, None, None)?;
         assert!(repo.mark_completed_manually(id)?);
         repo.pool.get()?.execute(
-            "UPDATE queue SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+            // When it finished decides (P17.26b), so both go back.
+            "UPDATE queue SET completed_at = '2020-01-01T00:00:00.000Z', updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
             params![id],
         )?;
-        assert_eq!(repo.purge_completed_jobs(30)?, 1);
+        assert!(matches!(repo.purge_completed_jobs(30), (1, None)));
         assert!(repo.get_job(id)?.is_none());
+        Ok(())
+    }
+
+    /// A job made by `enqueue`, then set to `status` with the given timestamps.
+    fn purge_job(repo: &Repository, n: usize, status: &str, completed_at: Option<String>, updated_at: String) -> Result<i64> {
+        let id = repo
+            .enqueue(&NewJob::new(&format!("https://purge{n}.example/v"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .job_id();
+        repo.pool.get()?.execute(
+            "UPDATE queue SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+            params![status, completed_at, updated_at, id],
+        )?;
+        Ok(id)
+    }
+
+    fn rows_of(repo: &Repository, table: &str, id: i64) -> Result<i64> {
+        Ok(repo.pool.get()?.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE job_id = ?"), params![id], |r| r.get(0))?)
+    }
+
+    fn hold(repo: &Repository, id: i64, decision: Option<&str>) -> Result<()> {
+        repo.pool.get()?.execute(
+            "INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at, decision)
+             VALUES (?, 'h.mxf', 1, 'ab', 'x', 'y', ?)",
+            params![id, decision],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_admin_purge_takes_children_and_decided_held_rows_in_batches() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let old = timestamps::format(Utc::now() - Duration::days(40));
+        let mut doomed = vec![];
+        for n in 0..5 {
+            let id = purge_job(&repo, n, "COMPLETED", Some(old.clone()), old.clone())?;
+            repo.record_event(id, "INFO", None, "one")?;
+            repo.record_event(id, "INFO", None, "two")?;
+            repo.record_evidence(id, &format!("e{n}.json"), 1)?;
+            doomed.push(id);
+        }
+        hold(&repo, doomed[0], Some("delivered"))?;
+        let waiting = purge_job(&repo, 10, "COMPLETED", Some(old.clone()), old.clone())?;
+        hold(&repo, waiting, None)?;
+        let review = purge_job(&repo, 11, "REQUIRES_REVIEW", Some(old.clone()), old.clone())?;
+
+        let (c, error) = repo.purge_completed_jobs_with(30, 2);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!((c.jobs, c.held, c.evidence), (5, 1, 5));
+        assert!(c.job_events >= 10, "{}", c.job_events);
+        assert!(repo.get_job(waiting)?.is_some(), "a held video still waiting keeps its job");
+        assert_eq!(rows_of(&repo, "held_outputs", waiting)?, 1);
+        assert!(repo.get_job(review)?.is_some(), "only completed jobs are purged");
+        for id in doomed {
+            assert!(repo.get_job(id)?.is_none());
+            for t in ["job_events", "job_evidence", "held_outputs"] {
+                assert_eq!(rows_of(&repo, t, id)?, 0, "{t} rows of purged job {id}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_later_purge_batch_keeps_the_count_already_committed() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let old = timestamps::format(Utc::now() - Duration::days(40));
+        for n in 0..5 {
+            purge_job(&repo, n, "COMPLETED", Some(old.clone()), old.clone())?;
+        }
+        // Batch 1 takes two jobs (5 -> 3 left); the first delete of batch 2 fails,
+        // whichever jobs the select picks.
+        repo.pool.get()?.execute_batch(
+            "CREATE TRIGGER fail_second_batch BEFORE DELETE ON queue
+             WHEN (SELECT COUNT(*) FROM queue WHERE status = 'COMPLETED') <= 3
+             BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+        )?;
+        let (c, error) = repo.purge_completed_jobs_with(30, 2);
+        assert!(error.is_some(), "the second batch failed");
+        assert_eq!(c.jobs, 2, "the committed batch is still reported");
+        let left: i64 = repo.pool.get()?.query_row("SELECT COUNT(*) FROM queue", [], |r| r.get(0))?;
+        assert_eq!(left, 3, "batch 1 committed, batch 2 rolled back");
+        Ok(())
+    }
+
+    #[test]
+    fn the_admin_purge_writes_no_audit_row_of_its_own() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let old = timestamps::format(Utc::now() - Duration::days(40));
+        purge_job(&repo, 0, "COMPLETED", Some(old.clone()), old)?;
+        let audit = |repo: &Repository| -> Result<i64> {
+            Ok(repo.pool.get()?.query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?)
+        };
+        let before = audit(&repo)?;
+        assert!(matches!(repo.purge_completed_jobs(30), (1, None)));
+        assert_eq!(audit(&repo)?, before, "the route writes the one audit row");
+        Ok(())
+    }
+
+    #[test]
+    fn the_admin_purge_goes_by_when_the_job_finished() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let now = Utc::now();
+        let at = |d: Duration| timestamps::format(now - d);
+        let recent = purge_job(&repo, 0, "COMPLETED", Some(at(Duration::days(29) + Duration::hours(23))), at(Duration::days(29) + Duration::hours(23)))?;
+        let old = purge_job(&repo, 1, "COMPLETED", Some(at(Duration::days(30) + Duration::hours(1))), at(Duration::days(30) + Duration::hours(1)))?;
+        // Finished 40 days ago, renamed yesterday: when it finished decides.
+        let touched = purge_job(&repo, 2, "COMPLETED", Some(at(Duration::days(40))), at(Duration::days(1)))?;
+        assert!(matches!(repo.purge_completed_jobs(30), (2, None)));
+        assert!(repo.get_job(recent)?.is_some());
+        assert!(repo.get_job(old)?.is_none());
+        assert!(repo.get_job(touched)?.is_none());
         Ok(())
     }
 
@@ -9571,8 +10665,8 @@ mod tests {
         let v = next(&mut rx);
         assert_eq!((v["type"].as_str(), v["id"].as_i64(), v["stage"].as_str()), (Some("job"), Some(id), Some("PROBE")));
         assert_eq!(v["status"], "RUNNING");
-        repo.update_job_progress(id, 10.0, "x", "--")?;
-        repo.update_job_progress(id, 11.0, "x", "--")?;
+        assert!(repo.update_job_progress(id, owner, 10.0, "x", "--")?);
+        assert!(repo.update_job_progress(id, owner, 11.0, "x", "--")?);
         let v = next(&mut rx);
         assert_eq!(v["progress"], 10.0);
         assert_eq!(v["speed"], "x");
@@ -9585,6 +10679,53 @@ mod tests {
         repo.finish(id, owner, JobStatus::Completed, None, None, None)?;
         let v = next(&mut rx);
         assert_eq!((v["status"].as_str(), v["stage"].as_str(), v["progress"].as_f64()), (Some("COMPLETED"), Some("DONE"), Some(100.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_and_the_report_need_the_lease() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let id = repo.enqueue(&NewJob::new("https://example.gr/lease/1", "1_ARGYRI_LEASE", "ARGYRI"), DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+        assert_eq!(repo.lease_job("w1", 60)?.map(|j| j.id), Some(id));
+        let row = |repo: &Repository| -> Result<(f64, String, Option<String>)> {
+            Ok(repo.pool.get()?.query_row(
+                "SELECT progress, updated_at, compliance_json FROM queue WHERE id = ?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        assert!(repo.update_job_progress(id, "w1", 40.0, "1x", "00:10")?);
+        assert_eq!(row(&repo)?.0, 40.0);
+        assert!(repo.set_compliance_report(id, "w1", r#"{"pass":true}"#)?);
+        assert!(!repo.update_job_progress(id, "w2", 60.0, "1x", "00:05")?, "another run's write");
+        assert_eq!(row(&repo)?.0, 40.0);
+
+        assert_eq!(repo.cancel_job(id)?, CancelOutcome::Cancelled);
+        let after_cancel = row(&repo)?;
+        assert!(!repo.update_job_progress(id, "w1", 70.0, "1x", "00:01")?, "a cancelled run's write");
+        assert!(!repo.set_compliance_report(id, "w1", r#"{"pass":false}"#)?);
+        let now = row(&repo)?;
+        assert_eq!(now.0, 40.0);
+        assert_eq!(now.1, after_cancel.1, "updated_at must not move");
+        assert_eq!(now.2.as_deref(), Some(r#"{"pass":true}"#));
+        Ok(())
+    }
+
+    #[test]
+    fn a_progress_write_without_the_lease_sends_no_event() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let id = repo.enqueue(&NewJob::new("https://example.gr/lease/2", "1_ARGYRI_EVENT", "ARGYRI"), DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+        assert_eq!(repo.lease_job("w1", 60)?.map(|j| j.id), Some(id));
+        let bus = crate::events::EventBus::new();
+        let mut rx = bus.subscribe();
+        let repo = repo.with_events(bus);
+        assert!(!repo.update_job_progress(id, "w2", 60.0, "1x", "00:05")?);
+        assert!(
+            matches!(rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+            "a run without the lease must not move the desk's bar"
+        );
         Ok(())
     }
 
@@ -9653,7 +10794,7 @@ mod tests {
         assert_eq!(leased.stage, JobStage::Extract);
 
         // 4. Progress and Stage Updates
-        repo.update_job_progress(job_id, 45.5, "12.4MB/s", "00:15")?;
+        assert!(repo.update_job_progress(job_id, owner, 45.5, "12.4MB/s", "00:15")?);
         repo.set_stage(job_id, owner, JobStage::Transcode)?;
 
         let current_job = repo.get_job(job_id)?.expect("Job must exist");
@@ -10040,6 +11181,109 @@ mod own_job_tests {
             "SELECT notify_on_completion FROM users WHERE email='old@example.test'", [], |r| r.get(0))?;
         assert_eq!(n, 0);
         assert_eq!(migrations::current_version(&conn)?, migrations::target_version());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mail_job_tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    const MAIL: &str = "<p177@news.example>";
+
+    /// A job of mail `key` for `url` under `journalist`, then put in `status`.
+    fn job_of(repo: &Repository, key: &str, url: &str, journalist: &str, status: JobStatus) -> Result<i64> {
+        let mut new = NewJob::new(url, "1_TEST_P177", journalist);
+        new.email_message_id = Some(key.to_string());
+        let id = repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+        repo.pool.get()?.execute("UPDATE queue SET status = ? WHERE id = ?", params![status.as_str(), id])?;
+        Ok(id)
+    }
+
+    /// P17.7: a mail's job is found in every status and under any journalist,
+    /// the oldest first; the same link in another mail is not this mail's job.
+    #[test]
+    fn job_of_mail_finds_the_mails_own_job_in_any_status() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let statuses = [
+            JobStatus::Pending,
+            JobStatus::ManualDownload,
+            JobStatus::RequiresReview,
+            JobStatus::Completed,
+            JobStatus::Cancelled,
+        ];
+        for (i, status) in statuses.into_iter().enumerate() {
+            let url = format!("https://www.youtube.com/watch?v=p177mail{i:03}");
+            let id = job_of(&repo, MAIL, &url, "KOSTAKI", status)?;
+            assert_eq!(repo.job_of_mail(MAIL, &url)?, Some((id, status)), "{status:?}");
+        }
+
+        // The link as written another way is the same link.
+        let first = repo.job_of_mail(MAIL, "https://www.youtube.com/watch?v=p177mail000")?;
+        assert_eq!(repo.job_of_mail(MAIL, "https://youtu.be/p177mail000?si=abc")?, first);
+
+        // Another mail's job with the same link: not found.
+        let url = "https://www.youtube.com/watch?v=p177other";
+        job_of(&repo, "<other@news.example>", url, "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, url)?, None);
+
+        // Under another journalist (a second reading named someone else): the same job.
+        let theirs = job_of(&repo, MAIL, "https://we.tl/t-p177", "MAVRAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, "https://we.tl/t-p177")?, Some((theirs, JobStatus::ManualDownload)));
+
+        // Two jobs of the mail for one link: the oldest.
+        job_of(&repo, MAIL, "https://we.tl/t-p177", "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, "https://we.tl/t-p177")?, Some((theirs, JobStatus::ManualDownload)));
+        Ok(())
+    }
+
+    /// P17.7: an attachment id may differ only in letter case; those are two
+    /// attachments, and each link finds only its own job.
+    #[test]
+    fn job_of_mail_compares_attachment_links_exactly() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let upper = "attachment://p177@news.example/AAMkAtt+Q=";
+        let lower = "attachment://p177@news.example/aamkatt+q=";
+        let a = job_of(&repo, MAIL, upper, "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_eq!(repo.job_of_mail(MAIL, lower)?, None, "another attachment found this one's job");
+        let b = job_of(&repo, MAIL, lower, "KOSTAKI", JobStatus::ManualDownload)?;
+        assert_ne!(a, b);
+        assert_eq!(repo.job_of_mail(MAIL, upper)?.map(|f| f.0), Some(a));
+        assert_eq!(repo.job_of_mail(MAIL, lower)?.map(|f| f.0), Some(b));
+        Ok(())
+    }
+
+    /// P17.7: a status this build does not know reads as REQUIRES_REVIEW, as
+    /// `map_job_row` reads it; one odd row must not fail the mail.
+    #[test]
+    fn job_of_mail_reads_an_unknown_status_as_requires_review() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let url = "https://www.youtube.com/watch?v=p177bad";
+        let id = job_of(&repo, MAIL, url, "KOSTAKI", JobStatus::Pending)?;
+        repo.pool.get()?.execute("UPDATE queue SET status = 'FROM_THE_FUTURE' WHERE id = ?", params![id])?;
+        assert_eq!(repo.job_of_mail(MAIL, url)?, Some((id, JobStatus::RequiresReview)));
+        Ok(())
+    }
+
+    /// P17.7: what a mail made itself, oldest first; not another mail's jobs,
+    /// not the videos found in its article.
+    #[test]
+    fn jobs_of_mail_lists_the_mails_own_jobs_oldest_first() -> Result<()> {
+        let db = NamedTempFile::new()?;
+        let repo = Repository::new(db.path())?;
+        let a = job_of(&repo, MAIL, "https://www.youtube.com/watch?v=p177list1", "KOSTAKI", JobStatus::Pending)?;
+        let b = job_of(&repo, MAIL, "https://we.tl/t-p177list2", "KOSTAKI", JobStatus::ManualDownload)?;
+        job_of(&repo, "<other@news.example>", "https://www.youtube.com/watch?v=p177list3", "KOSTAKI", JobStatus::Pending)?;
+        let child = job_of(&repo, MAIL, "https://www.youtube.com/watch?v=p177list4", "KOSTAKI", JobStatus::Pending)?;
+        repo.pool.get()?.execute("UPDATE queue SET parent_job_id = ? WHERE id = ?", params![a, child])?;
+
+        let ids: Vec<i64> = repo.jobs_of_mail(MAIL)?.iter().map(|j| j.id).collect();
+        assert_eq!(ids, vec![a, b]);
+        assert!(repo.jobs_of_mail("<nobody@news.example>")?.is_empty());
         Ok(())
     }
 }

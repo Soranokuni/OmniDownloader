@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
 use axum::routing::{get, post};
 use axum::Router;
+use omni_core::task_faults::caught;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::TryRecvError;
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::admin_bench;
 use crate::admin_cookies;
@@ -195,12 +199,19 @@ impl WebServer {
         state.with_allowed_hosts(crate::middleware::AllowedHosts::discover(web_host, &configured))
     }
 
+    /// Start once and serve until `shutdown_rx` fires.
     pub async fn run(
         state: AppState,
         host: &str,
         port: u16,
-        shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
+        Self::bind(state, host, port).await?.serve(shutdown_rx).await
+    }
+
+    /// Everything that can fail before serving (P17.4): the address, the TLS
+    /// certificate, the listening socket. Nothing is served yet.
+    pub async fn bind(state: AppState, host: &str, port: u16) -> Result<Bound> {
         let addr: SocketAddr = format!("{}:{}", host, port)
             .parse()
             .with_context(|| format!("Invalid socket address {}:{}", host, port))?;
@@ -208,14 +219,14 @@ impl WebServer {
         let state = Self::with_host_allowlist(state, host).await;
 
         // Resolved before the router is built, because the answer decides
-        // whether the session cookie is marked `Secure`.
+        // whether the session cookie is marked `Secure`. Against the daemon's
+        // own install (its `--root`/`--config`), never beside whatever binary runs.
         let tls_cert = {
             let cfg = state.config.read().await;
-            let paths = omni_core::paths::AppPaths::discover("config.json");
-            cfg.tls.resolve(&paths)?
+            cfg.tls.resolve(&state.install())?
         };
 
-        match tls_cert {
+        let (state, acceptor) = match tls_cert {
             Some(cert) => {
                 // An empty passphrase is legitimate for a `.pfx` exported
                 // without one, so "not set" is not an error here.
@@ -223,22 +234,123 @@ impl WebServer {
                     .secrets
                     .get_lossy(omni_core::secrets::keys::TLS_PASSWORD)
                     .unwrap_or_default();
-                Self::run_tls(state.with_tls(true), addr, cert, password, shutdown_rx).await
+                let acceptor = Self::tls_acceptor(&cert, &password).await?;
+                (state.with_tls(true), Some(acceptor))
             }
-            None => Self::run_plain(state.with_tls(false), addr, shutdown_rx).await,
+            None => (state.with_tls(false), None),
+        };
+
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("Could not listen on {addr}"))?;
+        let local = listener
+            .local_addr()
+            .with_context(|| format!("Could not read the address listened on for {addr}"))?;
+        let scheme = if acceptor.is_some() { "https" } else { "http" };
+        let url = format!("{scheme}://{local}");
+        let app = Self::build_router(state);
+        info!("OmniDownloader Web Server listening on {url}");
+
+        Ok(Bound { listener, app, acceptor, url, local })
+    }
+
+    /// Serve until `stop` fires; when it cannot start, or stops by itself, try
+    /// again after `retry`'s wait (P17.4). `report` hears every failed attempt
+    /// and every start. Returns only when `stop` fires (or its sender is gone).
+    ///
+    /// `host`/`port` are fixed for the life of the process; the state is cloned
+    /// per attempt, so every attempt reads the TLS setting and certificate anew
+    /// and never falls back to plain HTTP.
+    pub async fn run_until_stopped(
+        state: AppState,
+        host: &str,
+        port: u16,
+        mut stop: broadcast::Receiver<()>,
+        retry: Retry,
+        mut report: impl FnMut(ServeEvent),
+    ) {
+        let mut delay = retry.first;
+        let mut failing_since: Option<Instant> = None;
+        let mut attempt: u32 = 0;
+        loop {
+            // Subscribed BEFORE the look at `stop`: a stop sent at any moment
+            // is seen by one of the two receivers.
+            let attempt_stop = stop.resubscribe();
+            if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
+                return;
+            }
+            let started = Instant::now();
+            let mut listened = false;
+            let outcome = caught(async {
+                let bound = Self::bind(state.clone(), host, port).await?;
+                listened = true;
+                report(ServeEvent::Listening { url: bound.url().to_string() });
+                bound.serve(attempt_stop).await
+            })
+            .await;
+            // How long this attempt ran (it may have served for hours), not counting the wait below.
+            let attempt_ran = started.elapsed();
+            if listened {
+                failing_since = None;
+                attempt = 0;
+            }
+            let reason = match outcome {
+                Ok(Ok(())) => {
+                    if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
+                        return;
+                    }
+                    "the web server stopped without being asked".to_string()
+                }
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(panic) => format!("internal error: {panic}"),
+            };
+            let since = *failing_since.get_or_insert_with(Instant::now);
+            attempt += 1;
+            let addr = format!("{host}:{port}");
+            report(ServeEvent::Failing {
+                addr: addr.clone(),
+                reason: reason.clone(),
+                attempt,
+                failing_for: since.elapsed(),
+                retry_in: delay,
+            });
+            let one_line = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            warn!(
+                "The web server is not serving on {addr} (attempt {attempt}): {one_line}; next try in {:.1} s",
+                delay.as_secs_f64()
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = stop.recv() => return,
+            }
+            delay = retry.next(delay, attempt_ran);
         }
     }
 
+    /// The SChannel acceptor for the `.pfx` at `cert_path`.
+    async fn tls_acceptor(cert_path: &std::path::Path, password: &str) -> Result<tokio_native_tls::TlsAcceptor> {
+        let pkcs12 = tokio::fs::read(cert_path)
+            .await
+            .with_context(|| format!("Failed reading the TLS certificate {cert_path:?}"))?;
+
+        let identity = native_tls::Identity::from_pkcs12(&pkcs12, password).with_context(|| {
+            format!(
+                "Failed opening {cert_path:?} as a PKCS#12 certificate. It must be a .pfx/.p12 \
+                 containing the certificate and its private key; the passphrase comes from the \
+                 secret store (`omni-ingest secrets set web.tls_password`)."
+            )
+        })?;
+
+        Ok(tokio_native_tls::TlsAcceptor::from(
+            native_tls::TlsAcceptor::new(identity).context("Failed building the TLS acceptor")?,
+        ))
+    }
+
     async fn run_plain(
-        state: AppState,
-        addr: SocketAddr,
-        mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        listener: tokio::net::TcpListener,
+        app: Router,
+        mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
-        let app = Self::build_router(state);
-        info!("OmniDownloader Web Server listening on http://{}", addr);
-
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-
         // `into_make_service_with_connect_info` is what puts the peer address
         // in the request extensions. Without it every request looks like it has
         // no origin, and the MCR allowlist would never match — losing the
@@ -273,36 +385,14 @@ impl WebServer {
     /// not an option. SChannel is already on every Windows box, and a `.pfx`
     /// is what Windows IT issues anyway.
     async fn run_tls(
-        state: AppState,
-        addr: SocketAddr,
-        cert_path: std::path::PathBuf,
-        password: String,
-        mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        listener: tokio::net::TcpListener,
+        app: Router,
+        acceptor: tokio_native_tls::TlsAcceptor,
+        mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use hyper_util::server::conn::auto::Builder as ConnBuilder;
         use tower::Service;
-
-        let pkcs12 = tokio::fs::read(&cert_path)
-            .await
-            .with_context(|| format!("Failed reading the TLS certificate {cert_path:?}"))?;
-
-        let identity = native_tls::Identity::from_pkcs12(&pkcs12, &password).with_context(|| {
-            format!(
-                "Failed opening {cert_path:?} as a PKCS#12 certificate. It must be a .pfx/.p12 \
-                 containing the certificate and its private key; the passphrase comes from the \
-                 secret store (`omni-ingest secrets set web.tls_password`)."
-            )
-        })?;
-
-        let acceptor = tokio_native_tls::TlsAcceptor::from(
-            native_tls::TlsAcceptor::new(identity).context("Failed building the TLS acceptor")?,
-        );
-
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-        info!("OmniDownloader Web Server listening on https://{}", addr);
-
-        let app = Self::build_router(state);
 
         loop {
             let (stream, peer) = tokio::select! {
@@ -357,6 +447,66 @@ impl WebServer {
     }
 }
 
+/// A listener that is bound and ready, with its router (P17.4).
+pub struct Bound {
+    listener: tokio::net::TcpListener,
+    app: Router,
+    /// `Some` when serving HTTPS.
+    acceptor: Option<tokio_native_tls::TlsAcceptor>,
+    url: String,
+    local: SocketAddr,
+}
+
+impl Bound {
+    /// `http://…` or `https://…` with the address actually listened on.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// Serve until `shutdown_rx` fires.
+    pub async fn serve(self, shutdown_rx: broadcast::Receiver<()>) -> Result<()> {
+        match self.acceptor {
+            Some(acceptor) => WebServer::run_tls(self.listener, self.app, acceptor, shutdown_rx).await,
+            None => WebServer::run_plain(self.listener, self.app, shutdown_rx).await,
+        }
+    }
+}
+
+/// How the daemon waits between attempts.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub first: Duration,
+    pub max: Duration,
+}
+
+impl Retry {
+    /// 5 s after the first failure, then doubling, at most every 5 minutes.
+    pub fn daemon() -> Self {
+        Self { first: Duration::from_secs(5), max: Duration::from_secs(300) }
+    }
+
+    /// The wait after a failed attempt: `first` when the attempt had run for `max` or longer
+    /// (it was serving for a while), otherwise the double of `last`, at most `max`.
+    pub fn next(&self, last: Duration, attempt_ran: Duration) -> Duration {
+        if attempt_ran >= self.max {
+            return self.first;
+        }
+        last.saturating_mul(2).min(self.max)
+    }
+}
+
+/// What [`WebServer::run_until_stopped`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServeEvent {
+    /// One failed attempt. `failing_for` counts from the first failure since the server last listened (0 on that first failure).
+    Failing { addr: String, reason: String, attempt: u32, failing_for: Duration, retry_in: Duration },
+    Listening { url: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +542,168 @@ mod tests {
         let hosts = state.allowed_hosts.as_ref().unwrap();
         assert!(hosts.allows("only.test"));
         assert!(!hosts.allows("localhost"));
+    }
+
+    // ---- P17.4: the server is retried until it listens ----
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ServeEvent>) -> ServeEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an event within 5 s")
+            .expect("the loop is still running")
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_is_retried_until_it_is_free() {
+        let (state, _dir) = state_with(|_| {});
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = broadcast::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(WebServer::run_until_stopped(
+            state,
+            "127.0.0.1",
+            port,
+            stop_rx,
+            // `max` far above any attempt on a loaded machine: the doubling is exact.
+            Retry { first: ms(50), max: Duration::from_secs(5) },
+            move |e| {
+                let _ = tx.send(e);
+            },
+        ));
+
+        let mut last_for = Duration::ZERO;
+        for (i, wait) in [50, 100, 200, 400].into_iter().enumerate() {
+            match next_event(&mut rx).await {
+                ServeEvent::Failing { addr, reason, attempt, failing_for, retry_in } => {
+                    assert_eq!(attempt, i as u32 + 1);
+                    assert_eq!(retry_in, ms(wait), "attempt {attempt}");
+                    assert_eq!(addr, format!("127.0.0.1:{port}"));
+                    assert!(reason.contains(&format!("Could not listen on 127.0.0.1:{port}")), "{reason}");
+                    if i == 0 {
+                        assert!(failing_for < ms(50), "the first failure counts from itself: {failing_for:?}");
+                    }
+                    assert!(failing_for >= last_for, "failing_for went down: {failing_for:?} < {last_for:?}");
+                    last_for = failing_for;
+                }
+                other => panic!("the port is still held, yet: {other:?}"),
+            }
+        }
+
+        drop(holder);
+        let mut url = None;
+        for _ in 0..20 {
+            match next_event(&mut rx).await {
+                ServeEvent::Listening { url: u } => {
+                    url = Some(u);
+                    break;
+                }
+                ServeEvent::Failing { .. } => continue,
+            }
+        }
+        assert_eq!(url.as_deref(), Some(format!("http://127.0.0.1:{port}").as_str()), "no Listening after the port was freed");
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port)))
+            .await
+            .expect("connect in time")
+            .expect("the server accepts a connection");
+
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("the loop ends on the stop").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_wait_ends_it_at_once() {
+        let (state, _dir) = state_with(|_| {});
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = broadcast::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(WebServer::run_until_stopped(
+            state,
+            "127.0.0.1",
+            port,
+            stop_rx,
+            Retry { first: Duration::from_secs(30), max: Duration::from_secs(30) },
+            move |e| {
+                let _ = tx.send(e);
+            },
+        ));
+        assert!(matches!(next_event(&mut rx).await, ServeEvent::Failing { attempt: 1, .. }));
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.expect("the stop ends the 30 s wait at once").unwrap();
+        drop(holder);
+    }
+
+    #[tokio::test]
+    async fn a_stop_sent_before_the_loop_looks_is_not_lost() {
+        let (state, _dir) = state_with(|_| {});
+        let (stop_tx, stop_rx) = broadcast::channel(1);
+        stop_tx.send(()).unwrap();
+        let mut events = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            WebServer::run_until_stopped(state, "127.0.0.1", 0, stop_rx, Retry { first: ms(50), max: ms(200) }, |e| events.push(e)),
+        )
+        .await
+        .expect("a stop sent before the start ends it");
+        assert!(!events.iter().any(|e| matches!(e, ServeEvent::Listening { .. })), "{events:?}");
+        drop(stop_tx);
+    }
+
+    /// The wait between attempts is not time the attempt ran: otherwise every
+    /// wait of `max` would start the back-off over at `first` (5, 10, …, 300,
+    /// 5, …). Checked in the source, where it is exact; a timed test of it
+    /// fails on a loaded machine, and std's `Instant` ignores a paused clock.
+    #[test]
+    fn the_wait_is_not_counted_as_time_the_attempt_ran() {
+        let src = include_str!("server.rs");
+        let src = &src[..src.find("#[cfg(test)]").expect("the test module")];
+        let start = src.find("pub async fn run_until_stopped(").expect("run_until_stopped");
+        let end = start + src[start..].find("async fn tls_acceptor(").expect("the next fn");
+        let body = &src[start..end];
+        let measured = body.find("let attempt_ran = started.elapsed();").expect("attempt_ran is measured from `started`");
+        let wait = body.find("tokio::select!").expect("the wait");
+        let next = body.find("delay = retry.next(delay, attempt_ran);").expect("the next delay is computed from attempt_ran");
+        assert!(measured < wait && wait < next, "attempt_ran must be measured before the wait and used after it");
+        assert_eq!(body.matches("started.elapsed()").count(), 1, "`started` is read once, before the wait");
+    }
+
+    #[test]
+    fn retry_doubles_stops_at_max_and_starts_over_after_a_long_run() {
+        let r = Retry { first: Duration::from_secs(5), max: Duration::from_secs(300) };
+        let s = Duration::from_secs;
+        assert_eq!(r.next(s(5), Duration::ZERO), s(10));
+        assert_eq!(r.next(s(10), s(1)), s(20));
+        assert_eq!(r.next(s(160), s(1)), s(300));
+        assert_eq!(r.next(s(300), s(1)), s(300));
+        assert_eq!(r.next(s(300), s(299)), s(300));
+        assert_eq!(r.next(s(300), s(300)), s(5), "an attempt that served for `max` starts over");
+        assert_eq!(r.next(s(160), s(3600)), s(5));
+        let d = Retry::daemon();
+        assert_eq!((d.first, d.max), (s(5), s(300)));
+    }
+
+    /// The `.pfx` is looked for in the daemon's install (`--root`/`--config`),
+    /// not beside the test binary or the working directory.
+    #[tokio::test]
+    async fn the_certificate_is_looked_for_in_the_daemons_install() {
+        let (state, dir) = state_with(|c| c.tls.cert_path = Some("certs/panel.pfx".into()));
+        let root = dir.path().join("install");
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::write(root.join("certs").join("panel.pfx"), b"not a certificate").unwrap();
+        let live = crate::admin_delivery::LiveDelivery::new(
+            omni_broadcast::pipeline::DeliveryPaths::new(dir.path().join("watch"), None),
+            omni_core::paths::AppPaths::with_root(&root, "sub/config.json"),
+        );
+        let err = match WebServer::bind(state.with_delivery(live), "127.0.0.1", 0).await {
+            Ok(bound) => panic!("a garbage certificate was accepted on {}", bound.url()),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("PKCS#12"), "{err}");
+        assert!(!err.contains("does not exist"), "{err}");
     }
 }

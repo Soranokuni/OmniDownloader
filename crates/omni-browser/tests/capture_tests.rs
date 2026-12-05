@@ -237,6 +237,8 @@ async fn capture(path: &str, budget_secs: u64, max_bytes: u64) -> (Result<std::p
 }
 
 async fn capture_url(url: &str, budget_secs: u64, max_bytes: u64, hits: Arc<AtomicUsize>) -> (Result<std::path::PathBuf, String>, Vec<String>, usize, tempfile::TempDir) {
+    // P17.18: the capture runs under the daemon's job, sandbox on.
+    let _ = omni_core::process::contain_children();
     let job = tempfile::tempdir().unwrap();
     let dir = job.path().join("capture");
     // P15.7: a capture that stalls fails here in about a minute rather than

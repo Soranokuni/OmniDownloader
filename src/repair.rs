@@ -416,15 +416,17 @@ impl RealEnv {
         ytdl: std::path::PathBuf,
         ffmpeg: std::path::PathBuf,
     ) -> Self {
-        // Every yt-dlp run of the ladder waits for its turn in the engine's pacer (P11.4).
+        // Every yt-dlp run of the ladder waits for its turn in the engine's pacer (P11.4),
+        // and takes the live build when the engine's jobs do (P17.20c).
         let pacer = engine.pacer();
+        let live = engine.ytdl_live_bin().map(std::path::Path::to_path_buf);
         Self {
             engine,
             fetcher: HttpFetcher::new(),
             images: HttpImages(HttpFetcher::new()),
             ytdl: ytdl.clone(),
-            prober: ToolProber::new(ffprobe.clone(), Some(ytdl.clone()), Some(&ffmpeg), &pacer),
-            job_prober: ToolProber::new(ffprobe, Some(ytdl), Some(&ffmpeg), &pacer).for_a_job(),
+            prober: ToolProber::new(ffprobe.clone(), Some(ytdl.clone()), Some(&ffmpeg), &pacer).resolving_live_in(live.as_deref()),
+            job_prober: ToolProber::new(ffprobe, Some(ytdl), Some(&ffmpeg), &pacer).for_a_job().resolving_live_in(live.as_deref()),
             ffmpeg,
             resolver: repair_gate::SystemResolver,
             model: None,
@@ -435,6 +437,12 @@ impl RealEnv {
     pub fn with_model(mut self, model: LlmModel) -> Self {
         self.model = Some(model);
         self
+    }
+
+    /// A downloader for one probe or page scan of the ladder: the live yt-dlp
+    /// when the engine's jobs take it (P17.20c).
+    fn downloader(&self) -> Downloader {
+        Downloader::new(&self.ytdl, Some(&self.ffmpeg), &self.engine.pacer()).resolving_live_in(self.engine.ytdl_live_bin())
     }
 }
 
@@ -482,17 +490,19 @@ impl Env for RealEnv {
         }
     }
     async fn ytdl_probe(&self, url: &str, timeout: Duration) -> std::result::Result<LinkInfo, String> {
-        Downloader::new(&self.ytdl, Some(&self.ffmpeg), &self.engine.pacer()).probe_info(url, timeout).await
+        self.downloader().probe_info(url, timeout).await
     }
     async fn page_scan(&self, url: &str, timeout: Duration) -> omni_broadcast::downloader::PageScan {
-        Downloader::new(&self.ytdl, Some(&self.ffmpeg), &self.engine.pacer()).page_videos(url, timeout).await
+        self.downloader().page_videos(url, timeout).await
     }
     async fn final_url(&self, url: &str) -> Option<String> {
         final_page_url(url).await
     }
     async fn sniff(&self, url: &str, secs: u64) -> SniffSeen {
         let url = url.to_string();
-        let Some(s) = detached(async move { StreamSniffer::extract_with_evidence(&url, secs).await }).await else {
+        // The wait for a free browser is within `secs` (P17.18): the run never
+        // outlasts the caller that stopped waiting by more than one budget.
+        let Some(s) = detached(async move { StreamSniffer::extract_within(&url, secs).await }).await else {
             return SniffSeen { error: Some("the browser run ended abnormally".into()), ..Default::default() };
         };
         match s.media {

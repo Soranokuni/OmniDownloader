@@ -10,6 +10,7 @@ pub mod admin_tools;
 pub mod admin_wizard;
 pub mod assets;
 pub mod auth;
+pub mod inbox_cache;
 pub mod middleware;
 pub mod ratelimit;
 pub mod repair_card;

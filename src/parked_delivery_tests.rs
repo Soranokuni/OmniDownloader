@@ -392,7 +392,7 @@ async fn the_sweeps_keep_the_workspace_of_a_waiting_video() {
         .unwrap()
         .execute("UPDATE queue SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1", rusqlite::params![id])
         .unwrap();
-    assert_eq!(crate::sweep_orphan_job_dirs(&repo, &jobs, 1).await, 0);
+    assert_eq!(crate::sweep_orphan_job_dirs(&repo, &jobs, 1), 0);
     assert!(jobs.join(id.to_string()).exists(), "the nightly sweep took a waiting video");
 
     // Control: once the wait is cancelled, the start-up sweep takes it.

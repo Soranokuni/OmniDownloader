@@ -3011,3 +3011,35 @@ async fn the_ladders_probes_report_a_cool_down_at_once_and_a_jobs_ladder_waits_i
     assert_eq!(tokio::time::Instant::now() - t0, omni_broadcast::pacing::RATE_LIMIT_COOL_DOWN, "a job's probe did not wait");
     assert!(e.contains("could not run yt-dlp"), "{e}");
 }
+
+/// P17.20c: the ladder's yt-dlp runs (its probe, page scan and both gate
+/// probers) take the live build of `bin\` when the engine's jobs do: once the
+/// folder build is installed, the next run starts it. Neither file runs here,
+/// so the spawn error names the one started.
+#[tokio::test]
+async fn the_ladders_yt_dlp_runs_start_the_live_build() {
+    let dir = Scratch::new();
+    let repo = Repository::new(dir.0.join("omni.db")).unwrap();
+    let p = |n: &str| dir.0.join(n);
+    let bin = p("bin");
+    std::fs::create_dir_all(bin.join("yt-dlp")).unwrap();
+    let legacy = bin.join("yt-dlp.exe");
+    let folder = bin.join("yt-dlp").join("yt-dlp.exe");
+    std::fs::write(&legacy, b"one-file").unwrap();
+    let engine = Arc::new(
+        BroadcastEngine::new(repo, legacy.clone(), p("f.exe"), p("p.exe"), p("b.exe"), p("temp"), p("watch")).with_live_ytdl(Some(bin.clone())),
+    );
+    let env = RealEnv::new(engine, p("no-ffprobe.exe"), legacy.clone(), p("no-ffmpeg.exe"));
+    let page = "https://news.example.invalid/story/1";
+    let cand = omni_broadcast::repair_gate::Candidate { url: page.into(), referer: None, origin: "recipe:abcd1234".into(), position: None, in_article: None };
+    let e = env.ytdl_probe(page, Duration::from_secs(10)).await.unwrap_err();
+    assert!(e.contains(&format!("{legacy:?}")), "{e}");
+    std::fs::write(&folder, b"folder").unwrap();
+    let e = env.ytdl_probe(page, Duration::from_secs(10)).await.unwrap_err();
+    assert!(e.contains(&format!("{folder:?}")), "the ladder's probe kept the start-up yt-dlp: {e}");
+    assert_eq!(env.downloader().ytdl(), folder, "the page scan keeps the start-up yt-dlp");
+    for (name, prober) in [("prober", env.prober()), ("job prober", env.job_prober())] {
+        let e = prober.probe(&cand).await.unwrap_err();
+        assert!(e.contains(&format!("{folder:?}")), "the {name} kept the start-up yt-dlp: {e}");
+    }
+}

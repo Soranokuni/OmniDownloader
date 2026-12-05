@@ -10,15 +10,28 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use omni_core::process::{run, RunOpts};
+use omni_core::process::{run, RunOpts, RunOutcome};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::errors::{disk_full_text, ErrorCode};
 
-/// Rewrapping copies essence rather than re-encoding, so it runs at disk speed.
-/// Ten minutes is generous for anything the queue accepts and still bounded.
-const DEFAULT_REWRAP_TIMEOUT: Duration = Duration::from_secs(600);
+/// The shortest limit a rewrap gets, whatever the file's size.
+const REWRAP_MIN: Duration = Duration::from_secs(600);
+/// Disk speed for a copy that reads and writes the same temp volume.
+const REWRAP_BYTES_PER_SEC: u64 = 20_000_000;
+/// Start-up and index writing on top of the copy itself.
+const REWRAP_SLACK: Duration = Duration::from_secs(120);
+
+/// How long bmxtranswrap may run on an intermediate of `intermediate_bytes`
+/// (P17.14). Rewrapping copies essence rather than re-encoding, so it runs at
+/// disk speed for a copy that reads and writes the same temp volume; 27 GB
+/// (a 60-minute programme at 50 Mbps) → about 26 min. A flat ten minutes
+/// killed such a programme every time. No upper bound: the plan sets none.
+pub fn rewrap_timeout(intermediate_bytes: u64) -> Duration {
+    let by_size = Duration::from_secs(intermediate_bytes / REWRAP_BYTES_PER_SEC) + REWRAP_SLACK;
+    by_size.max(REWRAP_MIN)
+}
 
 /// Build the bmxtranswrap argument vector.
 ///
@@ -104,7 +117,13 @@ impl Rewrapper {
 
         info!("Job #{job_id}: bmxtranswrap RDD9 OP1a re-wrap");
 
-        let mut opts = RunOpts::new(DEFAULT_REWRAP_TIMEOUT);
+        // A missing file gives the floor; bmxtranswrap then fails on its own.
+        let bytes = tokio::fs::metadata(intermediate_mxf)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let limit = rewrap_timeout(bytes);
+        let mut opts = RunOpts::new(limit);
         if let Some(token) = cancel {
             opts = opts.with_cancel(token);
         }
@@ -116,10 +135,7 @@ impl Rewrapper {
             })?;
 
         if outcome.timed_out {
-            return Err(anyhow!(
-                "REWRAP_TIMEOUT: bmxtranswrap exceeded {} s for job #{job_id}",
-                DEFAULT_REWRAP_TIMEOUT.as_secs()
-            ));
+            return Err(timed_out(outcome, limit, job_id, bytes));
         }
         outcome.ok_or_err("bmxtranswrap").map_err(|e| {
             let code = rewrap_failure_code(&format!("{e:#}"));
@@ -133,6 +149,22 @@ impl Rewrapper {
         }
 
         Ok(final_temp_mxf)
+    }
+}
+
+/// The error for a bmxtranswrap run that hit its limit: the stderr tail
+/// (how far it got) under a `REWRAP_TIMEOUT:` context, which stays outermost
+/// so the chain reads as that code.
+fn timed_out(outcome: RunOutcome, limit: Duration, job_id: i64, bytes: u64) -> anyhow::Error {
+    let what = format!(
+        "REWRAP_TIMEOUT: bmxtranswrap exceeded {} s for job #{job_id} ({:.1} GB intermediate)",
+        limit.as_secs(),
+        bytes as f64 / 1e9
+    );
+    match outcome.ok_or_err("bmxtranswrap") {
+        Err(e) => e.context(what),
+        // Cannot happen: a timed-out run is never a success.
+        Ok(_) => anyhow!("{what}"),
     }
 }
 
@@ -161,6 +193,55 @@ mod tests {
             ErrorCode::RewrapFailed
         );
         assert_eq!(rewrap_failure_code("bmxtranswrap was cancelled"), ErrorCode::RewrapFailed);
+    }
+
+    #[test]
+    fn the_rewrap_limit_grows_with_the_intermediate() {
+        // A 60-minute programme at 50 Mbps is about 27 GB; ten minutes was
+        // not enough to copy it.
+        let big = rewrap_timeout(27 << 30);
+        assert!(big > Duration::from_secs(600), "27 GB got only {big:?}");
+        assert_eq!(big, Duration::from_secs(28_991_029_248 / 20_000_000 + 120));
+        assert_eq!(big, Duration::from_secs(1_569));
+        assert_eq!(rewrap_timeout(0), Duration::from_secs(600));
+        assert_eq!(rewrap_timeout(1_000_000_000), Duration::from_secs(600));
+        // Where the floor ends.
+        assert_eq!(rewrap_timeout(9_600_000_000), Duration::from_secs(600));
+        assert_eq!(rewrap_timeout(9_620_000_000), Duration::from_secs(601));
+    }
+
+    #[test]
+    fn a_rewrap_timeout_keeps_the_stderr_tail_and_its_code() {
+        let o = RunOutcome {
+            exit_code: None,
+            success: false,
+            elapsed: Duration::from_secs(1_569),
+            stdout: String::new(),
+            stderr_tail: "Writing frame 41000 of 90000\n".into(),
+            timed_out: true,
+            cancelled: false,
+            stalled: false,
+        };
+        let text = format!("{:#}", timed_out(o, Duration::from_secs(1_569), 7, 27 << 30));
+        assert!(
+            text.starts_with("REWRAP_TIMEOUT: bmxtranswrap exceeded 1569 s for job #7"),
+            "{text}"
+        );
+        assert!(text.contains("Writing frame 41000"), "the stderr tail was lost: {text}");
+        assert_eq!(crate::errors::code_in_text(&text), Some(ErrorCode::RewrapTimeout));
+    }
+
+    #[test]
+    fn the_rewrap_limit_is_taken_from_the_file_size() {
+        // Source pin: the stage asks rewrap_timeout(), not a fixed constant.
+        let src = include_str!("rewrapper.rs");
+        let start = src.find("pub async fn rewrap_with_clip").expect("fn");
+        let rest = &src[start..];
+        let end = rest.find("\nfn ").expect("next fn");
+        let body = &rest[..end];
+        assert!(body.contains("rewrap_timeout("), "{body}");
+        assert!(!body.contains("RunOpts::new(Duration::from_secs"), "{body}");
+        assert!(!body.contains("REWRAP_MIN)"), "{body}");
     }
 
     #[test]

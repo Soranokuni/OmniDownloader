@@ -12,7 +12,6 @@
 //! slug, name, address or path.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 use axum::extract::{Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -44,8 +43,12 @@ pub async fn api_metrics(State(state): State<AppState>, req: Request) -> Respons
     let (parts, _) = req.into_parts();
     let from_allowed_network = client_ip(&parts, &trusted, trust_header).is_some_and(|ip| allow.contains(ip));
     if !from_allowed_network {
+        let principal = match resolve_principal(&parts, &state).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
         let admin = matches!(
-            resolve_principal(&parts, &state).await,
+            principal,
             Some(Principal::User(u)) if u.role == UserRole::Admin && !state.default_admin_locks(&u)
         );
         if !admin {
@@ -57,18 +60,14 @@ pub async fn api_metrics(State(state): State<AppState>, req: Request) -> Respons
         Ok(j) => j,
         Err(e) => return internal_error("metrics")(e).into_response(),
     };
-    // The watchfolder in use now (P13.2: the panel can change it without a restart).
-    let sources = state.metrics_sources.as_deref().map(|s| {
-        let mut s = s.clone();
-        if let Some(live) = &state.delivery {
-            s.watchfolder = live.paths.watchfolder();
-        }
-        std::sync::Arc::new(s)
-    });
-    // Disk space asks the volume (a share can be slow), so not on the async threads.
-    let disks = tokio::task::spawn_blocking(move || disk_free(sources.as_deref()))
-        .await
-        .unwrap_or_default();
+    // The sampler's last figures (P17.12), for the watchfolder in use now: the
+    // scrape never asks a volume. An archive that is not sampled (off, or in
+    // conflict with the watchfolder) and a volume that has not answered for a
+    // minute are left out.
+    let disks: Vec<(&'static str, u64)> = omni_core::disk_watch::Volume::ALL
+        .into_iter()
+        .filter_map(|v| state.disks.free(v).map(|free| (v.as_str(), free)))
+        .collect();
 
     let mut out = handle.render();
     if !out.is_empty() && !out.ends_with('\n') {
@@ -113,17 +112,4 @@ pub async fn api_metrics(State(state): State<AppState>, req: Request) -> Respons
 
 fn gauge_header(out: &mut String, name: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
-}
-
-/// `(volume, free bytes)` for each volume that can be read.
-fn disk_free(sources: Option<&crate::state::MetricsSources>) -> Vec<(&'static str, u64)> {
-    let Some(s) = sources else { return Vec::new() };
-    let mut volumes: Vec<(&'static str, &PathBuf)> = vec![("temp", &s.temp), ("watchfolder", &s.watchfolder)];
-    if let Some(a) = &s.archive {
-        volumes.push(("archive", a));
-    }
-    volumes
-        .into_iter()
-        .filter_map(|(name, path)| omni_core::selftest::disk_space(path).map(|(free, _)| (name, free)))
-        .collect()
 }

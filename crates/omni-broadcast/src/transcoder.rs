@@ -710,7 +710,18 @@ impl Transcoder {
         // probed duration is an honest percentage, unlike scraping "time=" out
         // of the human-readable stderr.
         let total_us = (duration * 1_000_000.0).max(1.0);
-        let timeout = StdDuration::from_secs_f64((duration * 6.0).clamp(600.0, 10_800.0));
+        let size = tokio::fs::metadata(input_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let timeout = transcode_timeout(duration, size);
+        if !(duration.is_finite() && duration > 0.0) {
+            info!(
+                "Job #{job_id}: source length unknown; transcode limit {} s estimated from {} MB",
+                timeout.as_secs(),
+                size / 1_000_000
+            );
+        }
         let opts = self.cancellable(RunOpts::new(timeout))
         .on_stdout_line(move |line| {
             if let Some(v) = line.strip_prefix("out_time_us=") {
@@ -765,6 +776,32 @@ impl Transcoder {
     }
 }
 
+/// The shortest limit an encode gets.
+const TRANSCODE_MIN_SECS: f64 = 600.0;
+/// The longest limit an encode gets: owner question 7: unchanged.
+const TRANSCODE_MAX_SECS: f64 = 10_800.0;
+/// An encode may take this many times the clip's length.
+const TRANSCODE_REALTIME_FACTOR: f64 = 6.0;
+/// For a source whose length ffprobe cannot read (raw elementary streams,
+/// browser or phone WebM without a duration header), its length is estimated
+/// from its size at this rate (8 Mbps).
+const UNKNOWN_LENGTH_BYTES_PER_SEC: f64 = 1_000_000.0;
+
+/// How long ffmpeg may run on a source (P17.14): six times its length, at
+/// least 10 minutes and at most 3 hours. The size is used only when the
+/// length is unknown; before, such a source always got the 10-minute floor
+/// and a long one failed there every time.
+pub fn transcode_timeout(duration_secs: f64, size_bytes: u64) -> StdDuration {
+    let secs = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        size_bytes as f64 / UNKNOWN_LENGTH_BYTES_PER_SEC
+    };
+    StdDuration::from_secs_f64(
+        (secs * TRANSCODE_REALTIME_FACTOR).clamp(TRANSCODE_MIN_SECS, TRANSCODE_MAX_SECS),
+    )
+}
+
 /// The code for an ffmpeg run that did not succeed (P11.1): out of time, out
 /// of disk (retried later, like a refused hold), or a failed encode. Before,
 /// none of these carried a code and the card said "unexpected error".
@@ -793,5 +830,35 @@ mod tests {
         // A run killed at its timeout is a timeout, whatever its tail said last.
         assert_eq!(transcode_failure_code(true, full), ErrorCode::TranscodeTimeout);
         assert_eq!(transcode_failure_code(true, "ffmpeg timed out after 600s; process tree killed. stderr tail: frame=10"), ErrorCode::TranscodeTimeout);
+    }
+
+    #[test]
+    fn the_transcode_limit_follows_the_length_or_else_the_size() {
+        let s = StdDuration::from_secs;
+        // Unknown length, 20 GiB: estimated 21,475 s × 6, capped at 3 h.
+        let unknown_big = transcode_timeout(0.0, 20 << 30);
+        assert!(unknown_big > s(600), "a 20 GiB source of unknown length got {unknown_big:?}");
+        assert_eq!(unknown_big, s(10_800));
+        assert_eq!(transcode_timeout(f64::NAN, 50_000_000), s(600));
+        assert_eq!(transcode_timeout(0.0, 300_000_000), s(1_800));
+        // A known length ignores the size.
+        assert_eq!(transcode_timeout(60.0, 20 << 30), s(600));
+        assert_eq!(transcode_timeout(1000.0, 0), s(6_000));
+        // The ceiling is unchanged (owner question 7).
+        assert_eq!(transcode_timeout(4.0 * 3600.0, 0), s(10_800));
+    }
+
+    #[test]
+    fn the_transcode_limit_is_taken_from_transcode_timeout() {
+        // Source pin: the stage asks transcode_timeout(), not an inline clamp.
+        // The body ends at the close of the impl block: the constants that
+        // follow it legitimately hold 10_800.0.
+        let src = include_str!("transcoder.rs");
+        let start = src.find("pub async fn transcode_with_target").expect("fn");
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").expect("end of impl");
+        let body = &rest[..end];
+        assert!(body.contains("transcode_timeout(duration, "), "{body}");
+        assert!(!body.contains("10_800.0"), "{body}");
     }
 }

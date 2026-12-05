@@ -305,6 +305,27 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// Run blocking file I/O that may touch a share (P17.12) on the blocking pool,
+/// for at most `limit`: "Blocking work … goes through `spawn_blocking`; never
+/// `block_on` inside an async context." `None` when it did not answer in time
+/// or panicked. A blocking task cannot be cancelled: one that ran out of time
+/// keeps running to its end on the blocking pool, and its result is dropped
+/// then (so anything it holds, such as a staging claim, is released only at
+/// that moment).
+pub async fn on_blocking_thread<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(f)).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(join)) => {
+            tracing::warn!("A blocking file check panicked: {join}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Minimum free space before the panel goes amber.
@@ -350,15 +371,57 @@ pub async fn run(
     }
 
     // ---- watchfolder ----
-    match probe_watchfolder(watchfolder) {
-        Ok(()) => health.set(checks::WATCHFOLDER, Check::ok("writable")),
-        Err(detail) => health.set(checks::WATCHFOLDER, Check::down(detail)),
-    }
+    // On the blocking pool, for at most 15 s: the watchfolder is usually a share (P17.20).
+    let answered = record_start_up_watchfolder(health, watchfolder, WATCHFOLDER_PROBE_TIMEOUT, probe_watchfolder).await;
 
     // ---- disk ----
-    check_disks(health, watchfolder, temp_dir);
+    // One call each, bounded the same way; a share that did not answer the probe
+    // is not asked again. `None` is unknown.
+    let temp = temp_dir.to_path_buf();
+    let temp_free = on_blocking_thread(WATCHFOLDER_PROBE_TIMEOUT, move || disk_space(&temp).map(|(free, _)| free))
+        .await
+        .flatten();
+    let watchfolder_free = if answered {
+        let wf = watchfolder.to_path_buf();
+        on_blocking_thread(WATCHFOLDER_PROBE_TIMEOUT, move || disk_space(&wf).map(|(free, _)| free))
+            .await
+            .flatten()
+    } else {
+        None
+    };
+    record_disks(health, temp_free, watchfolder_free);
 
     health.overall()
+}
+
+/// The start-up `watchfolder` line (P17.20): `probe` runs on the blocking pool
+/// for at most `limit`; one that did not answer in time is Down and keeps
+/// running to its end there. Returns whether the probe answered, whatever its
+/// verdict.
+pub async fn record_start_up_watchfolder(
+    health: &HealthState,
+    watchfolder: &Path,
+    limit: Duration,
+    probe: fn(&Path) -> Result<(), String>,
+) -> bool {
+    let wf = watchfolder.to_path_buf();
+    match on_blocking_thread(limit, move || probe(&wf)).await {
+        Some(Ok(())) => {
+            health.set(checks::WATCHFOLDER, Check::ok("writable"));
+            true
+        }
+        Some(Err(detail)) => {
+            health.set(checks::WATCHFOLDER, Check::down(detail));
+            true
+        }
+        None => {
+            health.set(
+                checks::WATCHFOLDER,
+                Check::down(format!("{} did not answer within {} s", watchfolder.display(), limit.as_secs())),
+            );
+            false
+        }
+    }
 }
 
 /// The `accounts` check: amber while the first-run Admin / Admin still logs
@@ -388,15 +451,28 @@ pub fn check_default_admin(repo: &crate::repository::Repository, health: &Health
 /// the logs down with it.
 pub const STOP_DISK_GB: f64 = 5.0;
 
-/// Free space on the temp and watchfolder volumes, recorded as the `disk`
-/// check: amber under [`LOW_DISK_GB`], red under [`STOP_DISK_GB`]. Returns
-/// whether there is room to start a job. Called at start-up and before
-/// every lease; `set_if_changed`, so a steady state does not churn.
+/// Free space on the temp and watchfolder volumes, read now, recorded as the
+/// `disk` check by [`record_disks`]. Not used by the daemon: start-up reads
+/// each figure on the blocking pool under a limit ([`run`], P17.20), and the
+/// running daemon records the [`crate::disk_watch::DiskWatch`] figures (P17.12).
 pub fn check_disks(health: &HealthState, watchfolder: &Path, temp_dir: &Path) -> bool {
+    record_disks(
+        health,
+        disk_space(temp_dir).map(|(free, _)| free),
+        disk_space(watchfolder).map(|(free, _)| free),
+    )
+}
+
+/// Record the free bytes of the temp and watchfolder volumes (`None`:
+/// unknown) as the `disk` check: amber under [`LOW_DISK_GB`], red under
+/// [`STOP_DISK_GB`]. Returns whether there is room to start a job; unknown
+/// never stops one. Called before every lease; `set_if_changed`, so a steady
+/// state does not churn. Reads no disk.
+pub fn record_disks(health: &HealthState, temp_free: Option<u64>, watchfolder_free: Option<u64>) -> bool {
     let mut detail = Vec::new();
     let mut state = Health::Ok;
-    for (label, path) in [("temp", temp_dir), ("watchfolder", watchfolder)] {
-        if let Some((free, _total)) = disk_space(path) {
+    for (label, free) in [("temp", temp_free), ("watchfolder", watchfolder_free)] {
+        if let Some(free) = free {
             let free_gb = free as f64 / BYTES_PER_GB;
             // Whole GB, so the detail (and the check) changes when it matters.
             detail.push(format!("{label}: {free_gb:.0} GB free"));
@@ -501,6 +577,28 @@ mod tests {
         assert!(check_disks(&health, d.path(), d.path()));
         let c = health.get(checks::DISK).expect("recorded");
         assert!(c.detail.unwrap_or_default().contains("temp:"));
+    }
+
+    /// P17.12: the worker loop records the sampler's figures; nothing here asks a volume.
+    #[test]
+    fn record_disks_reads_figures_not_the_disk() {
+        use crate::health::Health;
+        let gb = |n: f64| (n * BYTES_PER_GB) as u64;
+        let health = HealthState::new();
+        assert!(!record_disks(&health, Some(gb(3.0)), Some(gb(100.0))), "under 5 GB no job starts");
+        let c = health.get(checks::DISK).unwrap();
+        assert_eq!(c.state, Health::Down);
+        assert_eq!(c.detail.as_deref(), Some("almost full — temp: 3 GB free, watchfolder: 100 GB free; no new job starts below 5 GB"));
+        assert!(record_disks(&health, Some(gb(10.0)), Some(gb(100.0))));
+        assert_eq!(health.get(checks::DISK).unwrap().state, Health::Degraded);
+        assert!(record_disks(&health, Some(gb(100.0)), Some(gb(10.0))));
+        assert_eq!(health.get(checks::DISK).unwrap().state, Health::Degraded, "the watchfolder counts too");
+        // A share that hangs is unknown, and unknown never stops a job.
+        assert!(record_disks(&health, None, None));
+        let c = health.get(checks::DISK).unwrap();
+        assert_eq!((c.state, c.detail.as_deref()), (Health::Ok, Some("free space unknown")));
+        assert!(record_disks(&health, Some(gb(50.0)), None));
+        assert_eq!(health.get(checks::DISK).unwrap().detail.as_deref(), Some("temp: 50 GB free"));
     }
 
     #[test]
@@ -703,5 +801,66 @@ mod tests {
         assert_eq!(health.get(checks::TOOLS).unwrap().state, Health::Down);
         // The watchfolder was created, so that check passes even here.
         assert_eq!(health.get(checks::WATCHFOLDER).unwrap().state, Health::Ok);
+    }
+
+    /// P17.12b: a share that hangs holds up neither the caller beyond the
+    /// limit nor the async thread it runs on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bounded_blocking_call_leaves_the_async_thread_free() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let set = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            set.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let hung = on_blocking_thread(Duration::from_millis(300), || {
+            std::thread::sleep(Duration::from_secs(2));
+            1
+        })
+        .await;
+        assert_eq!(hung, None, "a call that ran out of time gave an answer");
+        assert!(started.elapsed() < Duration::from_millis(1500), "waited {:?}", started.elapsed());
+        assert!(flag.load(Ordering::SeqCst), "the async thread was blocked while the call ran");
+
+        assert_eq!(on_blocking_thread(Duration::from_secs(1), || 7).await, Some(7));
+    }
+
+    /// P17.20: the start-up watchfolder probe is cut at its limit, and a share
+    /// that hangs is Down with the reason instead of holding start-up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_up_probe_that_hangs_is_cut_at_its_limit() {
+        use crate::health::Health;
+        let wf = Path::new(r"\\fileserver\dalet\watch");
+        let health = HealthState::new();
+
+        fn hangs(_: &Path) -> Result<(), String> {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        }
+        let started = std::time::Instant::now();
+        assert!(!record_start_up_watchfolder(&health, wf, Duration::from_millis(200), hangs).await, "a probe that hung answered");
+        assert!(started.elapsed() < Duration::from_millis(1500), "waited {:?}", started.elapsed());
+        let c = health.get(checks::WATCHFOLDER).unwrap();
+        assert_eq!(c.state, Health::Down);
+        assert!(c.detail.unwrap_or_default().contains("did not answer within"));
+
+        fn refused(_: &Path) -> Result<(), String> {
+            Err("x".into())
+        }
+        assert!(record_start_up_watchfolder(&health, wf, Duration::from_secs(1), refused).await, "an error is an answer");
+        let c = health.get(checks::WATCHFOLDER).unwrap();
+        assert_eq!((c.state, c.detail.as_deref()), (Health::Down, Some("x")));
+
+        fn writable(_: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        assert!(record_start_up_watchfolder(&health, wf, Duration::from_secs(1), writable).await);
+        let c = health.get(checks::WATCHFOLDER).unwrap();
+        assert_eq!((c.state, c.detail.as_deref()), (Health::Ok, Some("writable")));
     }
 }

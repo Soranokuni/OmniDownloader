@@ -14,6 +14,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use omni_core::config::AppConfig;
+use omni_core::disk_watch::Volume;
 use omni_core::health::Check;
 use omni_core::models::{JobStage, JobStatus, UserRole};
 use omni_core::repository::Repository;
@@ -61,16 +62,13 @@ fn harness(configure: impl FnOnce(&mut AppConfig), with_recorder: bool) -> Harne
     let mut state = AppState::new(repo.clone(), config, dir.path().join("config.json"));
     if with_recorder {
         let handle = PrometheusBuilder::new().build_recorder().handle();
-        state = state.with_metrics(
-            handle,
-            MetricsSources {
-                temp: dir.path().to_path_buf(),
-                watchfolder: dir.path().to_path_buf(),
-                archive: Some(dir.path().to_path_buf()),
-                workers_max: 4,
-            },
-        );
+        state = state.with_metrics(handle, MetricsSources { workers_max: 4 });
     }
+    // What the daemon's disk sampler last read (P17.12): the scrape prints these, never the real disk's.
+    let now = std::time::Instant::now();
+    state.disks.record(Volume::Temp, Some((111, 1000)), now);
+    state.disks.record(Volume::Watchfolder, Some((222, 1000)), now);
+    state.disks.record(Volume::Archive, Some((333, 1000)), now);
     Harness { router: WebServer::build_router(state.clone()), admin, mcr, user, dir, state }
 }
 
@@ -134,9 +132,32 @@ async fn an_allowlisted_client_gets_every_status_in_the_text_format() {
     assert!(body.contains("omni_jobs{status=\"COMPLETED\"} 0"), "{body}");
     assert!(body.contains("omni_workers_busy 0"), "{body}");
     assert!(body.contains("omni_workers_max 4"), "{body}");
-    for volume in ["temp", "watchfolder", "archive"] {
-        assert!(body.contains(&format!("omni_disk_free_bytes{{volume=\"{volume}\"}} ")), "{volume}: {body}");
+    for line in [
+        "omni_disk_free_bytes{volume=\"temp\"} 111",
+        "omni_disk_free_bytes{volume=\"watchfolder\"} 222",
+        "omni_disk_free_bytes{volume=\"archive\"} 333",
+    ] {
+        assert!(body.lines().any(|l| l == line), "{line}: {body}");
     }
+}
+
+/// P17.12: an archive the sampler does not read (off, or in conflict with the
+/// watchfolder) has no series, and neither has a volume with no figure.
+#[tokio::test]
+async fn a_volume_with_no_figure_has_no_disk_line() {
+    let h = harness(on, true);
+    h.state.disks.record(Volume::Archive, None, std::time::Instant::now());
+    let (status, _, body) = get(&h, LOOPBACK, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("volume=\"archive\""), "{body}");
+    assert!(body.lines().any(|l| l == "omni_disk_free_bytes{volume=\"temp\"} 111"), "{body}");
+
+    let h = harness(on, true);
+    for v in Volume::ALL {
+        h.state.disks.record(v, None, std::time::Instant::now());
+    }
+    let (_, _, body) = get(&h, LOOPBACK, None).await;
+    assert!(!body.contains("omni_disk_free_bytes"), "no figure, no series: {body}");
 }
 
 #[tokio::test]
@@ -256,7 +277,7 @@ async fn the_scrape_includes_what_the_recorder_holds_for_stages_and_finished_job
     config.metrics.enabled = true;
     let state = AppState::new(repo.clone(), config, dir.path().join("config.json")).with_metrics(
         recorder.handle(),
-        MetricsSources { temp: dir.path().into(), watchfolder: dir.path().into(), archive: None, workers_max: 1 },
+        MetricsSources { workers_max: 1 },
     );
     let router = WebServer::build_router(state);
 

@@ -3,8 +3,8 @@
  * is first opened. Words by key from admin-text.*.js (P13.6).
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=6';
-import { t } from '/static/admin-text.js?v=6';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=7';
+import { t } from '/static/admin-text.js?v=8';
 
 // The autonomy report (P11.0): the soak test's figure and why people were needed.
 // Each touch reason has its words under `admin.touch.<reason>`.
@@ -87,6 +87,8 @@ const FIX_IN = {
   sites: 'sites', cookies: 'sites', selfcheck: 'sites', browser: 'sites',
   tools: 'maintenance', pinned_tools: 'maintenance', encoder: 'maintenance', deno: 'maintenance',
   disk: 'maintenance', queue: 'maintenance', workers: 'maintenance', lockdown: 'maintenance',
+  tasks: 'maintenance',
+  secrets: 'settings',
 };
 const SECTIONS = ['settings', 'people', 'sites', 'maintenance', 'overview'];
 const sectionName = (section) => (SECTIONS.includes(section) ? t(`admin.nav.${section}`) : section);

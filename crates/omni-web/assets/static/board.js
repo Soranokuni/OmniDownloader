@@ -7,20 +7,23 @@
  * fails leaves its part as it was, except that a service that stops
  * answering is said in a banner, and a server without the held route (404)
  * shows no number there rather than an error or a zero it does not know.
+ * A request that does not answer within 15 s counts as not answering (no
+ * abort: api() takes no signal; the browser drops it when the server ends it).
  *
  * Every word is in text.el.js (`board.*`, and the desk's own `health.*`,
  * `stage.*`). Nothing is built from an HTML string: see app.js.
  */
 
-import { api, el, render } from '/static/app.js?v=6';
-import { stageLine, fileName } from '/static/desk.js?v=28';
-import { healthProblems, healthSummary, checkTexts } from '/static/notify.js?v=23';
-import { t, tn, applyText } from '/static/text.js?v=10';
+import { api, el, render } from '/static/app.js?v=7';
+import { stageLine, fileName } from '/static/desk.js?v=30';
+import { healthProblems, healthSummary, checkTexts } from '/static/notify.js?v=25';
+import { t, tn, applyText } from '/static/text.js?v=12';
 
 applyText();
 
 const POLL_MS = 5000;
 const RUNNING_SHOWN = 8;
+const DEADLINE_MS = 15000;
 let polling = false;
 
 /** «14:21», or '' for a missing or unreadable time (never "now"). */
@@ -79,8 +82,11 @@ function paintHeld(held) {
   document.getElementById('board-held-since').textContent = since ? t('board.held.since', { at: since }) : '';
 }
 
-function paintRunning(jobs) {
+/* `runningTotal`: the status poll's running count, when it answered; the page
+ * holds only the first RUNNING_SHOWN + 1 rows (P17.31). */
+function paintRunning(jobs, runningTotal) {
   const running = jobs.filter((j) => j.status === 'RUNNING');
+  const total = typeof runningTotal === 'number' ? Math.max(runningTotal, running.length) : running.length;
   if (!running.length) {
     render('board-jobs', el('div', { class: 'board-idle' }, t('board.idle')));
     return;
@@ -93,8 +99,17 @@ function paintRunning(jobs) {
       el('div', { class: 'progress board-progress' }, el('span', { style: `width:${progress}%` })),
       el('div', { class: 'board-job-pct mono' }, `${progress.toFixed(0)}%`));
   });
-  if (running.length > RUNNING_SHOWN) rows.push(el('div', { class: 'board-more' }, t('late.more', { n: running.length - RUNNING_SHOWN })));
+  if (total > RUNNING_SHOWN) rows.push(el('div', { class: 'board-more' }, t('late.more', { n: total - RUNNING_SHOWN })));
   render('board-jobs', rows);
+}
+
+/** `request`, or a NETWORK failure (as the desk's statusWithDeadline, P7.14) past DEADLINE_MS. */
+function withDeadline(request) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(t('service.down')), { code: 'NETWORK' })), DEADLINE_MS);
+  });
+  return Promise.race([request, late]).finally(() => clearTimeout(timer));
 }
 
 async function poll() {
@@ -102,14 +117,17 @@ async function poll() {
   polling = true;
   try {
     const [status, live, held] = await Promise.allSettled([
-      api('/api/system/status'),
-      api('/api/jobs?view=live&page=1&per_page=50'),
-      heldWaiting(),
+      withDeadline(api('/api/system/status')),
+      withDeadline(api(`/api/jobs?view=live&page=1&per_page=${RUNNING_SHOWN + 1}&counts=0`)),
+      withDeadline(heldWaiting()),
     ]);
     const down = status.status === 'rejected' && (status.reason.code === 'NETWORK' || status.reason.status >= 500);
     document.getElementById('board-offline').hidden = !down;
     if (status.status === 'fulfilled') paintStatus(status.value);
-    if (live.status === 'fulfilled') paintRunning(live.value.jobs || []);
+    if (live.status === 'fulfilled') {
+      const queue = status.status === 'fulfilled' ? status.value.queue : null;
+      paintRunning(live.value.jobs || [], queue ? queue.running : undefined);
+    }
     if (held.status === 'fulfilled') paintHeld(held.value);
     if (status.status === 'fulfilled') {
       document.getElementById('board-updated').textContent = t('board.updated', { at: hhmm(new Date()) });

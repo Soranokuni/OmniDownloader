@@ -82,14 +82,10 @@ pub trait BenchmarkStarter: Send + Sync {
     fn start(&self, request: BenchRequest) -> Result<i64, BenchStartError>;
 }
 
-/// Where `/metrics` reads its scrape-time numbers from (P6.5). The daemon
-/// anchors the paths to the install dir; none of them is ever printed.
+/// What `/metrics` reads at scrape time besides the state (P6.5). The disk
+/// figures come from [`AppState::disks`] (P17.12).
 #[derive(Debug, Clone)]
 pub struct MetricsSources {
-    pub temp: PathBuf,
-    pub watchfolder: PathBuf,
-    /// `None` when the archive is off: the series is left out.
-    pub archive: Option<PathBuf>,
     /// The configured number of workers.
     pub workers_max: usize,
 }
@@ -179,7 +175,7 @@ pub struct AppState {
     /// The Prometheus recorder's handle behind `GET /metrics` (P6.5); `None` when
     /// `metrics.enabled` is off, and the route is then a 404.
     pub metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
-    /// The paths and worker count the scrape reads; `None` in tests that have none.
+    /// The worker count the scrape reads; `None` in tests that have none.
     pub metrics_sources: Option<Arc<MetricsSources>>,
     /// True while the first-run `admin` / `Admin` account still logs in with that
     /// password (P2.14). A session of that account is then limited to changing
@@ -202,6 +198,13 @@ pub struct AppState {
     /// The MCR desks connected to `/api/events?desk=1` (P11.10): a held video's approval
     /// clock runs only while one has been connected. Shared with the reaper.
     pub desks: omni_core::held::DeskPresence,
+    /// The free space of temp, the watchfolder and the archive as the daemon's
+    /// sampler last read it (P17.12): the status route and `/metrics` never ask
+    /// a volume themselves. Empty in tests that record none.
+    pub disks: omni_core::disk_watch::DiskWatch,
+    /// The Email tab's entries, built at most once every few seconds and
+    /// shared by every desk and by the settlement poll (P17.32).
+    pub inbox: crate::inbox_cache::InboxCache,
 }
 
 /// Concurrent Argon2 hash/verify jobs the panel allows.
@@ -264,7 +267,15 @@ impl AppState {
             password_checks: Arc::new(AtomicUsize::new(0)),
             repair_mode,
             desks: omni_core::held::DeskPresence::new(),
+            disks: omni_core::disk_watch::DiskWatch::new(),
+            inbox: crate::inbox_cache::InboxCache::new(),
         }
+    }
+
+    /// Share the daemon's disk sampler figures (P17.12).
+    pub fn with_disk_watch(mut self, disks: omni_core::disk_watch::DiskWatch) -> Self {
+        self.disks = disks;
+        self
     }
 
     /// Share the reaper's count of connected desks (P11.10).
@@ -492,6 +503,18 @@ impl AppState {
         self
     }
 
+    /// The install the daemon runs from (never the working directory).
+    pub fn install(&self) -> omni_core::paths::AppPaths {
+        match &self.delivery {
+            Some(live) => live.install.clone(),
+            None => {
+                let root = self.config_path.parent().map(PathBuf::from).unwrap_or_default();
+                let name = self.config_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.json".into());
+                omni_core::paths::AppPaths::with_root(root, &name)
+            }
+        }
+    }
+
     /// The service restart behind «Επανεκκίνηση υπηρεσίας» (P13.2).
     pub fn with_restarter(mut self, restarter: Arc<dyn crate::admin_delivery::ServiceRestarter>) -> Self {
         self.restarter = Some(restarter);
@@ -570,5 +593,30 @@ mod tests {
         let b: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(a, serde_json::json!({"type": "x"}));
         assert_eq!(b, serde_json::json!({"type": "job_updated", "id": 12}));
+    }
+
+    /// P17.4: the daemon's install (its delivery's), else the config's folder; never the CWD.
+    #[test]
+    fn install_is_the_deliverys_install_else_the_configs_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let state = AppState::new(repo, AppConfig::default(), dir.path().join("site").join("dev.json"));
+
+        let fallback = state.install();
+        let expected = omni_core::paths::AppPaths::with_root(dir.path().join("site"), "dev.json");
+        assert_eq!(fallback.root, expected.root);
+        assert_eq!(fallback.config, expected.config);
+        assert!(fallback.config.ends_with("site/dev.json"), "{:?}", fallback.config);
+
+        let other = dir.path().join("install");
+        let install = omni_core::paths::AppPaths::with_root(&other, "sub/config.json");
+        let live = crate::admin_delivery::LiveDelivery::new(
+            omni_broadcast::pipeline::DeliveryPaths::new(dir.path().join("watch"), None),
+            install.clone(),
+        );
+        let with = state.with_delivery(live).install();
+        assert_eq!(with.root, install.root);
+        assert_eq!(with.config, install.config);
+        assert_ne!(with.root, expected.root);
     }
 }

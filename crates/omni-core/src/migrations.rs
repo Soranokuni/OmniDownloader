@@ -970,6 +970,8 @@ pub const PER_CONNECTION_PRAGMAS: &str = "
     PRAGMA busy_timeout = 30000;
     PRAGMA foreign_keys = ON;
     PRAGMA synchronous = FULL;
+    -- a WAL grown by a VACUUM or a big purge shrinks back to 64 MiB at its next reset
+    PRAGMA journal_size_limit = 67108864;
 ";
 
 /// Stored in the database file, so it is set once when the schema is opened,
@@ -1009,7 +1011,7 @@ pub fn apply(conn: &mut Connection, db_path: Option<&std::path::Path>) -> Result
     }
 
     if let Some(path) = db_path {
-        backup_before_migration(path, from);
+        backup_before_migration(conn, path, from);
     }
 
     for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > from) {
@@ -1037,25 +1039,63 @@ pub fn apply(conn: &mut Connection, db_path: Option<&std::path::Path>) -> Result
 /// Best effort: a failed backup logs a warning but does not stop the daemon —
 /// refusing to start would take the newsroom off automated ingest over a
 /// housekeeping problem. A failed *migration* does stop it.
-fn backup_before_migration(db_path: &std::path::Path, from_version: u32) {
+///
+/// Taken through `conn` with SQLite's online backup API (P17.11), so the
+/// commits still only in `omni.db-wal` after an unclean stop are in it.
+fn backup_before_migration(conn: &Connection, db_path: &std::path::Path, from_version: u32) {
+    backup_before_migration_with(conn, db_path, from_version, MAX_BACKUP_BYTES, &mut |c, dest| {
+        crate::repository::copy_database(c, dest, &mut || {})
+    });
+}
+
+/// Headroom over the database's size the pre-migration backup needs free.
+const BACKUP_SPACE_HEADROOM: u64 = 64 * 1024 * 1024;
+
+/// The suffixes a cut pre-migration backup leaves: the `.tmp` copy and the
+/// files SQLite keeps beside it while writing.
+const CUT_BACKUP_SUFFIXES: &[&str] = &[".tmp", ".tmp-journal", ".tmp-wal", ".tmp-shm"];
+
+/// [`backup_before_migration`] with the size cap and the copy given, so the
+/// failure, cap and clean-up paths are testable. Every failure is one warning
+/// and a return; nothing here fails `apply`.
+///
+/// What can interleave: another process holding the database (the service
+/// while a newer CLI opens it, or an old daemon not yet stopped) — the read
+/// does not block its writer, `copy_pages` waits up to a minute for a lock
+/// and then fails (warning, the migration goes on); its later commits are not
+/// in the snapshot. A crash or power cut during the copy leaves only
+/// `….tmp`, which never counts as a backup and is removed at the next start
+/// (the migration had not begun, so it is still pending then).
+fn backup_before_migration_with(
+    conn: &Connection,
+    db_path: &std::path::Path,
+    from_version: u32,
+    max_bytes: u64,
+    copy: &mut dyn FnMut(&Connection, &std::path::Path) -> Result<()>,
+) {
     if !db_path.exists() {
         return;
     }
-    match std::fs::metadata(db_path) {
-        Ok(meta) if meta.len() > MAX_BACKUP_BYTES => {
-            warn!(
-                "Skipping pre-migration backup: {:?} is {} MB, above the {} MB limit",
-                db_path,
-                meta.len() / 1_048_576,
-                MAX_BACKUP_BYTES / 1_048_576
-            );
-            return;
-        }
+    // The logical size, from the connection: under WAL the main file alone
+    // misses the pages that are only in `-wal`, and those are copied too.
+    let size = conn
+        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+        .and_then(|pages| conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0)).map(|size| (pages, size)));
+    let size = match size {
+        Ok((pages, page_size)) => (pages.max(0) as u64).saturating_mul(page_size.max(0) as u64),
         Err(e) => {
-            warn!("Could not stat {:?} for pre-migration backup: {e}", db_path);
+            warn!("Could not measure {:?} for pre-migration backup: {e}", db_path);
             return;
         }
-        _ => {}
+    };
+    if size > max_bytes {
+        warn!(
+            "Skipping pre-migration backup: {:?} is {} MB, above the {} MB limit",
+            db_path,
+            size / 1_048_576,
+            max_bytes / 1_048_576
+        );
+        return;
     }
 
     let dir = match db_path.parent() {
@@ -1071,12 +1111,63 @@ fn backup_before_migration(db_path: &std::path::Path, from_version: u32) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "omni.db".into());
+
+    // A cut earlier attempt: only our own `.tmp` leftovers. The folder is
+    // shared with the nightly backup and the config/taxonomy copies, which
+    // remove only their own names.
+    let ours = format!("{name}.v");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+            if is_file && file_name.starts_with(&ours) && CUT_BACKUP_SUFFIXES.iter().any(|s| file_name.ends_with(s)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    if let Some((free, _)) = crate::selftest::disk_space(&dir) {
+        let need = size.saturating_add(BACKUP_SPACE_HEADROOM);
+        if free < need {
+            warn!(
+                "Not enough space for the pre-migration backup in {:?}: {} MB free, {} MB needed",
+                dir,
+                free / 1_048_576,
+                need / 1_048_576
+            );
+            return;
+        }
+    }
+
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let dest = dir.join(format!("{name}.v{from_version}.{stamp}"));
+    let tmp = dir.join(format!("{name}.v{from_version}.{stamp}.tmp"));
 
-    match std::fs::copy(db_path, &dest) {
-        Ok(_) => info!("Pre-migration backup written to {:?}", dest),
-        Err(e) => warn!("Pre-migration backup to {:?} failed: {e}", dest),
+    if let Err(e) = copy(conn, &tmp) {
+        warn!("Pre-migration backup to {:?} failed: {e:#}", dest);
+        remove_cut_backup(&tmp);
+        // A copy that failed with its read still open would make the
+        // migration's own transaction fail: end it here.
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        warn!("Pre-migration backup to {:?} could not be completed: {e}", dest);
+        remove_cut_backup(&tmp);
+        return;
+    }
+    info!("Pre-migration backup written to {:?}", dest);
+}
+
+/// Remove a failed pre-migration copy and the files SQLite keeps beside it.
+fn remove_cut_backup(tmp: &std::path::Path) {
+    let _ = std::fs::remove_file(tmp);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut side = tmp.as_os_str().to_owned();
+        side.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(side));
     }
 }
 
@@ -1837,6 +1928,183 @@ mod tests {
         apply(&mut conn, Some(&db)).unwrap();
         let after = std::fs::read_dir(tmp.path().join("backups")).unwrap().count();
         assert_eq!(after, 1, "a no-op start-up wrote another backup");
+    }
+
+    /// A database one migration behind, whose newest commits (100 rows in
+    /// `wal_probe`) are only in `omni.db-wal`, with a second connection open
+    /// as another process would have it (P17.11).
+    struct WalDb {
+        dir: std::path::PathBuf,
+        db: std::path::PathBuf,
+        a: Connection,
+        _b: Connection,
+        _tmp: tempfile::TempDir,
+    }
+
+    fn wal_db() -> WalDb {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let db = dir.join("omni.db");
+        let a = Connection::open(&db).unwrap();
+        a.execute_batch(PER_CONNECTION_PRAGMAS).unwrap();
+        a.execute_batch(DATABASE_PRAGMAS).unwrap();
+        a.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        a.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+        )
+        .unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < target_version()) {
+            a.execute_batch(sql).unwrap();
+            a.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v])
+                .unwrap();
+        }
+        a.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        a.execute_batch("CREATE TABLE wal_probe(x INTEGER);").unwrap();
+        a.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let b = Connection::open(&db).unwrap();
+        let _: i64 = b.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0)).unwrap();
+        a.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO wal_probe (x) SELECT i FROM n;",
+        )
+        .unwrap();
+        let wal = dir.join("omni.db-wal");
+        assert!(std::fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false), "the rows must be in the WAL");
+        WalDb { dir, db, a, _b: b, _tmp: tmp }
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn probe_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM wal_probe", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn pre_migration_backup_holds_the_commits_still_in_the_wal() {
+        let mut w = wal_db();
+        let before = target_version() - 1;
+
+        // The old way, a file copy, misses the rows: the set-up really leaves
+        // them in the WAL only.
+        let plain = w.dir.join("plain.db");
+        std::fs::copy(&w.db, &plain).unwrap();
+        {
+            let c = Connection::open(&plain).unwrap();
+            assert_eq!(probe_count(&c), 0, "a plain file copy should miss the WAL's rows");
+        }
+
+        assert_eq!(apply(&mut w.a, Some(&w.db)).unwrap(), target_version());
+
+        let names = file_names(&w.dir.join("backups"));
+        assert_eq!(names.len(), 1, "exactly one file in backups, no -wal/-shm/-journal/.tmp: {names:?}");
+        assert!(names[0].starts_with(&format!("omni.db.v{before}.")), "{names:?}");
+        assert!(!names[0].ends_with(".tmp"), "{names:?}");
+        let backup = w.dir.join("backups").join(&names[0]);
+
+        assert_eq!(crate::repository::Repository::quick_check_file(&backup).unwrap(), vec!["ok".to_string()]);
+        {
+            let c = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(probe_count(&c), 100, "the backup must hold the commits that were only in the WAL");
+            let v: u32 = c.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, before, "the backup is taken before migrating");
+            let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "delete");
+        }
+
+        assert_eq!(current_version(&w.a).unwrap(), target_version());
+        assert_eq!(probe_count(&w.a), 100);
+        assert!(w.a.is_autocommit());
+    }
+
+    #[test]
+    fn a_failed_pre_migration_backup_leaves_nothing_and_the_migration_still_runs() {
+        let before = target_version() - 1;
+
+        // A copy that wrote part of its file and failed.
+        let mut w = wal_db();
+        backup_before_migration_with(&w.a, &w.db, before, u64::MAX, &mut |_, tmp| {
+            std::fs::write(tmp, b"half a database").unwrap();
+            anyhow::bail!("disk full")
+        });
+        let names = file_names(&w.dir.join("backups"));
+        assert!(names.is_empty(), "a failed backup must leave nothing behind: {names:?}");
+        assert!(w.a.is_autocommit());
+        assert_eq!(apply(&mut w.a, None).unwrap(), target_version());
+
+        // A copy that failed with its read still open on the connection.
+        let mut w = wal_db();
+        backup_before_migration_with(&w.a, &w.db, before, u64::MAX, &mut |c, _| {
+            c.execute_batch("BEGIN DEFERRED").unwrap();
+            let _: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0)).unwrap();
+            anyhow::bail!("the backup could not get the database")
+        });
+        assert!(w.a.is_autocommit(), "the failed backup's read must be ended");
+        assert_eq!(apply(&mut w.a, None).unwrap(), target_version());
+        assert!(file_names(&w.dir.join("backups")).is_empty());
+    }
+
+    #[test]
+    fn a_cut_pre_migration_backup_is_cleared_and_nothing_else_is_touched() {
+        let mut w = wal_db();
+        let backups = w.dir.join("backups");
+        std::fs::create_dir_all(backups.join("taxonomy")).unwrap();
+        let cut = ["omni.db.v7.20260101T000000Z.tmp", "omni.db.v7.20260101T000000Z.tmp-journal"];
+        let kept = [
+            "omni.db.v7.20260101T000000Z",
+            "omni-2026-11-01.db.tmp",
+            "omni-2026-11-01.db",
+            "notes.txt",
+        ];
+        for name in cut.iter().chain(kept.iter()) {
+            std::fs::write(backups.join(name), b"x").unwrap();
+        }
+        std::fs::write(backups.join("taxonomy").join("taxonomy-manual.json"), b"{}").unwrap();
+
+        apply(&mut w.a, Some(&w.db)).unwrap();
+
+        for name in cut {
+            assert!(!backups.join(name).exists(), "{name} should have been cleared");
+        }
+        for name in kept {
+            assert!(backups.join(name).exists(), "{name} must not be touched");
+        }
+        assert!(backups.join("taxonomy").join("taxonomy-manual.json").exists());
+        let prefix = format!("omni.db.v{}.", target_version() - 1);
+        let new: Vec<_> = file_names(&backups).into_iter().filter(|n| n.starts_with(&prefix)).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(!new[0].ends_with(".tmp"), "{new:?}");
+    }
+
+    #[test]
+    fn a_database_above_the_cap_is_not_backed_up_and_still_migrates() {
+        let before = target_version() - 1;
+        let real = &mut |c: &Connection, dest: &std::path::Path| crate::repository::copy_database(c, dest, &mut || {});
+
+        let mut w = wal_db();
+        backup_before_migration_with(&w.a, &w.db, before, 1, real);
+        assert!(file_names(&w.dir.join("backups")).is_empty());
+        assert_eq!(apply(&mut w.a, None).unwrap(), target_version());
+
+        // The cap is measured from the connection, which counts the pages
+        // that are only in the WAL; the main file alone does not.
+        let w = wal_db();
+        w.a.execute_batch(
+            "CREATE TABLE wal_bulk(b BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+             INSERT INTO wal_bulk (b) SELECT zeroblob(200) FROM n;",
+        )
+        .unwrap();
+        let pages: u64 = w.a.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        let page_size: u64 = w.a.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let file_len = std::fs::metadata(&w.db).unwrap().len();
+        assert!(pages * page_size > file_len, "the set-up must put pages in the WAL only");
+        backup_before_migration_with(&w.a, &w.db, before, file_len, real);
+        assert!(file_names(&w.dir.join("backups")).is_empty(), "a database above the cap was backed up");
     }
 
     /// Article siblings and queued offers from before migration 13 learn

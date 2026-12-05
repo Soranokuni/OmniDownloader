@@ -31,6 +31,8 @@ struct App {
     user_token: String,
     admin_token: String,
     busy: omni_core::busy::BusyJobs,
+    /// The router's disk figures (P17.12): clones share them.
+    disks: omni_core::disk_watch::DiskWatch,
     _dir: TempDir,
 }
 
@@ -82,6 +84,7 @@ impl App {
         let state = AppState::new(repo.clone(), config, dir.path().join("config.json"))
             .with_temp_dir(dir.path().join("temp"));
         let busy = state.busy_jobs.clone();
+        let disks = state.disks.clone();
         let router = WebServer::build_router(state);
 
         Ok(Self {
@@ -91,6 +94,7 @@ impl App {
             user_token,
             admin_token,
             busy,
+            disks,
             _dir: dir,
         })
     }
@@ -143,6 +147,38 @@ async fn system_status_reports_disk_space() -> Result<()> {
     Ok(())
 }
 
+/// P17.12: the status every desk polls reads the sampler's figures and never
+/// asks a volume (a share that hangs would hold a runtime thread).
+#[tokio::test]
+async fn the_status_reads_disk_figures_from_the_watch() -> Result<()> {
+    use omni_core::disk_watch::Volume;
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    // Configured paths that exist (an inline read of them would answer), but nothing
+    // sampled yet: unknown, never the real disk's numbers.
+    let here = std::env::temp_dir().to_string_lossy().into_owned();
+    let app = App::with_config(|c| {
+        c.watchfolder_path = here.clone();
+        c.temp_path = here.clone();
+    })?;
+    let (status, json) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json["disk"]["watchfolder"].is_null(), "{}", json["disk"]);
+    assert!(json["disk"]["temp"].is_null(), "{}", json["disk"]);
+    assert_eq!(json["free_disk_gb"].as_f64(), Some(0.0));
+
+    let now = std::time::Instant::now();
+    app.disks.record(Volume::Watchfolder, Some((50 * GB, 100 * GB)), now);
+    app.disks.record(Volume::Temp, Some((7 * GB + GB / 4, 200 * GB)), now);
+    let (_, json) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    assert_eq!(json["disk"]["watchfolder"]["free_gb"].as_f64(), Some(50.0));
+    assert_eq!(json["disk"]["watchfolder"]["total_gb"].as_f64(), Some(100.0));
+    assert_eq!(json["disk"]["temp"]["free_gb"].as_f64(), Some(7.3), "rounded to 0.1 GB as before");
+    assert_eq!(json["disk"]["temp"]["total_gb"].as_f64(), Some(200.0));
+    assert_eq!(json["free_disk_gb"].as_f64(), Some(50.0));
+    Ok(())
+}
+
 #[tokio::test]
 async fn health_is_public_and_says_nothing_about_the_station() -> Result<()> {
     let app = App::new()?;
@@ -185,6 +221,22 @@ async fn a_photo_job_takes_another_link() -> Result<()> {
     Ok(())
 }
 
+/// P17.34c: no unpaged list of the whole queue; every caller names a view.
+#[tokio::test]
+async fn a_job_list_needs_a_view() -> Result<()> {
+    let app = App::new()?;
+    let (status, _) = app.send("GET", "/api/jobs", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "GET /api/jobs without a view");
+    let (status, _) = app.send("GET", "/api/jobs?my=true", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the old my=true list is gone");
+    let (status, _) = app.send("GET", "/api/jobs?journalist=NOBODY", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the old journalist= list is gone");
+    let (status, json) = app.send("GET", "/api/jobs?view=live", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json["jobs"].is_array());
+    Ok(())
+}
+
 #[tokio::test]
 async fn jobs_api_full_lifecycle() -> Result<()> {
     let app = App::new()?;
@@ -209,8 +261,8 @@ async fn jobs_api_full_lifecycle() -> Result<()> {
     let made = app.repo.get_job(job_id)?.unwrap();
     assert_eq!((made.human_touched, made.touch_reason), (false, None));
 
-    // 2. List
-    let (status, json) = app.send("GET", "/api/jobs", &app.mcr_token, None).await?;
+    // 2. List (the pending job is on the live view)
+    let (status, json) = app.send("GET", "/api/jobs?view=live", &app.mcr_token, None).await?;
     assert_eq!(status, StatusCode::OK);
     let jobs = json.get("jobs").unwrap().as_array().unwrap();
     assert!(jobs
@@ -677,6 +729,35 @@ async fn a_direct_locker_link_from_a_mail_is_queued_for_the_pipeline() -> Result
     }
     assert_eq!((queued[0].status, queued[0].extraction_method.as_deref()), (JobStatus::Pending, Some("locker")));
     assert_eq!((queued[1].status, queued[1].extraction_method.as_deref()), (JobStatus::ManualDownload, Some("locker")));
+    Ok(())
+}
+
+/// P17.7: the watcher's "this mail already made this job" rule is not MCR's.
+/// A link whose job of the same mail is not filed under it in the view (here a
+/// locker job waiting for MCR, missing from the mail's record) is queued again
+/// when MCR asks: a new job, not the old one.
+#[tokio::test]
+async fn mcr_queueing_a_link_of_a_mail_that_has_a_job_for_it_still_makes_a_job() -> Result<()> {
+    let app = App::new()?;
+    let body = "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=api00000017\nΚαι εδώ: https://we.tl/t-desk00017";
+    seed_mail(&app, "<m17@example.gr>", body, "https://www.youtube.com/watch?v=api00000017")?;
+    let mut old = omni_core::models::NewJob::new("https://we.tl/t-desk00017", "2_GEORGIOU_SEISMOS", "GEORGIOU");
+    old.status = JobStatus::ManualDownload;
+    old.email_message_id = Some("<m17@example.gr>".into());
+    let old_id = app.repo.enqueue(&old, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert_eq!(
+        app.repo.job_of_mail("<m17@example.gr>", "https://we.tl/t-desk00017")?,
+        Some((old_id, JobStatus::ManualDownload))
+    );
+
+    let (status, body) = app
+        .send("POST", "/api/mails/queue-link", &app.mcr_token, Some(json!({ "key": "<m17@example.gr>", "url": "https://we.tl/t-desk00017" })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["duplicate"], false, "{body}");
+    let new_id = body["job_id"].as_i64().unwrap();
+    assert_ne!(new_id, old_id, "MCR's queue-link reused the mail's old job");
+    assert_eq!(app.repo.get_job(new_id)?.unwrap().email_message_id.as_deref(), Some("<m17@example.gr>"));
     Ok(())
 }
 
@@ -1961,6 +2042,29 @@ async fn the_late_view_lists_the_late_jobs_oldest_first_and_the_counts_say_how_m
     Ok(())
 }
 
+/// P17.31: a list that does not show the tab badges asks without them, and the
+/// late strip may ask for fewer rows while `total` stays the whole late count.
+#[tokio::test]
+async fn counts_zero_leaves_the_counts_out() -> Result<()> {
+    let app = App::new()?;
+    for n in 0..12 {
+        aged_job(&app, n, 30 + i64::from(n))?;
+    }
+    let (status, page) = app.send("GET", "/api/jobs?view=late&counts=0", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.get("counts").is_none(), "{page}");
+    assert_eq!(page["total"], 12);
+
+    let (_, page) = app.send("GET", "/api/jobs?view=late", &app.mcr_token, None).await?;
+    assert_eq!(page["counts"]["late"], 12, "the default still counts");
+
+    let (_, page) = app.send("GET", "/api/jobs?view=late&per_page=10&counts=0", &app.mcr_token, None).await?;
+    assert_eq!((page["jobs"].as_array().unwrap().len(), page["total"].clone()), (10, json!(12)), "{page}");
+    let (_, page) = app.send("GET", "/api/jobs?view=late&per_page=1", &app.mcr_token, None).await?;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 5, "at least the strip's five rows");
+    Ok(())
+}
+
 #[tokio::test]
 async fn run_now_ends_a_back_off_once_and_leaves_the_audit_trail() -> Result<()> {
     let app = App::new()?;
@@ -2053,5 +2157,69 @@ async fn the_keyword_preview_is_the_keyword_the_rename_stores() -> Result<()> {
     let (status, preview) = app.send("GET", &format!("/api/keyword-preview?text={long}"), &app.mcr_token, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(preview["keyword"].as_str().map(str::len), Some(20));
+    Ok(())
+}
+
+/// P17.33: the desk lists leave out the columns no page reads (the lease
+/// holder, the compliance report, ...), keep what the cards read, and the job
+/// drawer still has the whole row.
+#[tokio::test]
+async fn a_desk_row_carries_no_server_only_fields() -> Result<()> {
+    const SERVER_ONLY: [&str; 9] = [
+        "compliance_json",
+        "stage_timings_json",
+        "lease_owner",
+        "lease_expires_at",
+        "source_path",
+        "ready_path",
+        "ready_sha256",
+        "url_normalized",
+        "email_source",
+    ];
+    let app = App::new()?;
+    // A running job of a mail, with offers and a hint.
+    let running = seed_mail(&app, "<slim1@example.gr>", "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=slim0000001", "https://www.youtube.com/watch?v=slim0000001")?;
+    assert_eq!(app.repo.lease_job("host:1:0", 180)?.map(|j| j.id), Some(running));
+    app.repo.set_candidates(running, Some(&json!([{ "url": "https://cdn.portal.example/v.m3u8", "index_str": "1B", "queued_job_id": null }]).to_string()))?;
+    sql(
+        &app,
+        "UPDATE queue SET compliance_json = '{}', stage_timings_json = '{}', source_path = 'C:/src.mp4',
+                          email_source = 'x@example.gr', error_code = 'NETWORK' WHERE id = ?",
+        rusqlite::params![running],
+    );
+    // A delivered job, still on the live view.
+    let done = app.repo.enqueue(&omni_core::models::NewJob::new("https://example.gr/slim/2", "2_ANNA_SLIM", "ANNA"), 24)?.job_id();
+    assert_eq!(app.repo.lease_job("host:1:0", 180)?.map(|j| j.id), Some(done));
+    assert!(app.repo.finish(done, "host:1:0", JobStatus::Completed, None, None, Some("W:/watch/2_ANNA_SLIM.mxf"))?);
+
+    let has_none = |row: &Value| {
+        for key in SERVER_ONLY {
+            assert!(row.get(key).is_none(), "{key} is on a desk row: {row}");
+        }
+    };
+    let (status, page) = app.send("GET", "/api/jobs?view=live", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let find = |id: i64| page["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).unwrap().clone();
+    let row = find(running);
+    has_none(&row);
+    assert!(row["candidates_json"].is_string(), "{row}");
+    assert!(row["offer_slugs"].is_object(), "{row}");
+    assert!(row["hint"].is_string(), "{row}");
+    let delivered = find(done);
+    has_none(&delivered);
+    assert_eq!(delivered["file_path"], "W:/watch/2_ANNA_SLIM.mxf");
+
+    let (status, view) =
+        app.send("GET", &format!("/api/mails/view?key={}", q("<slim1@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let row = view["jobs"].as_array().unwrap().iter().find(|j| j["id"] == running).unwrap().clone();
+    has_none(&row);
+    assert!(row["candidates_json"].is_string() && row["offer_slugs"].is_object() && row["hint"].is_string(), "{row}");
+
+    // The drawer keeps the whole row for support.
+    let (status, one) = app.send("GET", &format!("/api/jobs/{running}"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["job"]["lease_owner"], "host:1:0");
+    assert_eq!(one["job"]["compliance_json"], "{}");
     Ok(())
 }

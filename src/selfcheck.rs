@@ -238,6 +238,11 @@ pub(crate) async fn check_link_with(tools: &impl LinkTools, repo: Option<&Reposi
                 }
                 any_unknown |= unknown > 0;
             }
+            // Every browser was busy (P17.18): the page was not read, so nothing
+            // was learnt; a job would be retried later, not judged.
+            Err(e) if e.chain().any(|c| c.downcast_ref::<omni_browser::browser::BrowsersBusy>().is_some()) => {
+                return LinkOutcome { inconclusive: true, ok: false, detail: format!("the page was not read: {e}") };
+            }
             Err(e) => last = format!("no video found on the page ({e})"),
         }
     }
@@ -407,6 +412,11 @@ pub async fn check_browser(health: &HealthState) -> bool {
 fn browser_check(result: anyhow::Result<String>) -> Check {
     match result {
         Ok(version) => Check::ok(format!("{version} works")),
+        // Every browser busy is never "sandboxed launch failed", although
+        // `self_test` wraps every launch error in that context (P17.18).
+        Err(e) if e.chain().any(|c| c.downcast_ref::<omni_browser::browser::BrowsersBusy>().is_some()) => {
+            Check::degraded(format!("{e:#}; the browser test runs again later"))
+        }
         Err(e) if e.chain().any(|c| c.to_string() == omni_browser::sniffer::SANDBOXED_LAUNCH_FAILED) => Check::down(format!(
             "{e:#}; video in news articles cannot be found until the browser starts with its sandbox"
         )),
@@ -677,6 +687,13 @@ mod tests {
         let page: anyhow::Result<String> = Err(anyhow::anyhow!("the browser opened its test page but did not find the video on it"));
         assert_eq!(browser_check(page).state, Health::Degraded);
         assert_eq!(browser_check(Ok("Chrome/141.0.7390.55".into())).state, Health::Ok);
+        // P17.18: every browser busy is amber, never red.
+        let busy: anyhow::Result<String> =
+            Err(anyhow::Error::new(omni_browser::browser::BrowsersBusy { waited_secs: 180, limit: 4 }))
+                .context(omni_browser::sniffer::SANDBOXED_LAUNCH_FAILED);
+        let c = browser_check(busy);
+        assert_eq!(c.state, Health::Degraded, "{c:?}");
+        assert!(c.detail.as_deref().unwrap_or("").contains("no browser was free"), "{c:?}");
     }
 
     fn link(label: &str, ok: Option<bool>) -> SelfcheckLink {
@@ -810,11 +827,13 @@ mod route_tests {
         dead: Vec<&'static str>,
         /// Streams that cannot be read, whatever it is asked with.
         unknown: Vec<&'static str>,
+        /// No browser is free: the sniff fails with `BrowsersBusy` (P17.18).
+        busy: bool,
     }
 
     impl Fake {
         fn new(scan: PageScan, sees: Option<(&'static str, Vec<&'static str>)>) -> Self {
-            Self { scan, sees, asked: Mutex::new(Vec::new()), referers: Mutex::new(Vec::new()), locked_to: None, unreadable: false, dead: Vec::new(), unknown: Vec::new() }
+            Self { scan, sees, asked: Mutex::new(Vec::new()), referers: Mutex::new(Vec::new()), locked_to: None, unreadable: false, dead: Vec::new(), unknown: Vec::new(), busy: false }
         }
         fn asked(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
@@ -853,6 +872,10 @@ mod route_tests {
         async fn sniff(&self, url: &str) -> Sniffed {
             self.asked.lock().unwrap().push("sniff".into());
             let snapshot = PageSnapshot::new(url);
+            if self.busy {
+                let busy = omni_browser::browser::BrowsersBusy { waited_secs: 180, limit: 4 };
+                return Sniffed { media: Err(anyhow::Error::new(busy)), snapshot };
+            }
             let media = match &self.sees {
                 Some((primary, all)) => Ok(DiscoveredMedia {
                     primary_stream: primary.to_string(),
@@ -875,6 +898,19 @@ mod route_tests {
         let out = check_link_with(&tools, None, PAGE).await;
         assert!(out.ok, "{}", out.detail);
         assert_eq!(*tools.referers.lock().unwrap(), [PAGE], "asked with the session the browser had");
+    }
+
+    /// P17.18: a page no browser was free to read says nothing about the link:
+    /// undecided, not "no video", and yt-dlp's own pick is not asked, as a job
+    /// does not ask it either.
+    #[tokio::test]
+    async fn a_page_no_browser_was_free_to_read_is_undecided() {
+        let mut tools = Fake::new(generic(), Some((CLIP, vec![CLIP])));
+        tools.busy = true;
+        let out = check_link_with(&tools, None, PAGE).await;
+        assert!(!out.ok && out.inconclusive, "{}", out.detail);
+        assert!(out.detail.contains("no browser was free"), "{}", out.detail);
+        assert!(!tools.asked().contains(&format!("probe {PAGE}")), "yt-dlp's pick is not asked: {:?}", tools.asked());
     }
 
     #[tokio::test]

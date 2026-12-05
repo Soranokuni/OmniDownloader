@@ -44,7 +44,7 @@ fn rig(archive: Option<ArchiveSettings>) -> Rig {
     let id = repo.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
     let leased = repo.lease_job(OWNER, 180).unwrap().expect("job is leasable");
     assert_eq!(leased.id, id);
-    repo.set_compliance_report(id, r#"{"pass":true,"checks":[]}"#).unwrap();
+    assert!(repo.set_compliance_report(id, OWNER, r#"{"pass":true,"checks":[]}"#).unwrap());
     Rig { _dir: dir, root, repo, engine, id }
 }
 
@@ -167,12 +167,14 @@ async fn an_attachment_is_copied_and_stays_in_the_attachment_store() {
 async fn the_sidecar_holds_no_full_address_and_no_cookie() {
     let archive = tempfile::tempdir().unwrap();
     let r = rig(Some(ArchiveSettings::new(archive.path().to_path_buf(), 14)));
-    r.repo
+    assert!(r
+        .repo
         .set_compliance_report(
             r.id,
+            OWNER,
             r#"{"pass":true,"note":"from https://cdn.example.gr/a.mp4?sig=SECRET123","cookie":"sid=SECRET123"}"#,
         )
-        .unwrap();
+        .unwrap());
     let src = source_in_job_temp(&r);
 
     r.engine.archive_then_clean(r.id, OWNER, Some(&src), &job_temp(&r), "x.mxf").await;

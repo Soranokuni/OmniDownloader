@@ -145,10 +145,35 @@ const LAZY_SCROLL_KEEP_JS: &str = lazy_scroll_js!("if (els.length) { try { els[e
 /// The whole live run is cut here whatever the caller's budget.
 /// A page that has shown nothing decisive this far into the sniff may be visited once at its canonical address.
 const CANONICAL_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// What a sniff may take beyond its polling time before it is cut (P17.16):
+/// opening the page (navigation up to 15 s), consent, the lazy scroll, the
+/// first DOM read, the reads after the loop. One constant; the benchmark is
+/// compared before and after a change to it.
+pub const SNIFF_OVERRUN: Duration = Duration::from_secs(45);
+/// One script run in the page: a page whose main thread is busy never answers.
+const PAGE_CALL_LIMIT: Duration = Duration::from_secs(5);
+/// The lazy scroll script runs up to 5.5 s by itself.
+const LAZY_SCROLL_LIMIT: Duration = Duration::from_secs(8);
+/// All glomex look-ups of one DOM pass together.
+const GLOMEX_PASS_LIMIT: Duration = Duration::from_secs(10);
 /// Frames the consent bypass visits per round.
 const CONSENT_MAX_FRAMES: usize = 20;
+/// One consent round (top document and every frame) may take this long. The
+/// normal sniff's first round and both rounds of the diagnostic run use it.
+const CONSENT_ROUND_LIMIT: Duration = Duration::from_secs(8);
+/// The diagnostic run's second consent round, counted from the end of the
+/// navigation: a dialog that renders late (Sourcepoint, Quantcast). It runs
+/// only while the 15 s settle still has at least `CONSENT_ROUND_MIN` left.
+const DIAG_SECOND_CONSENT_AFTER: Duration = Duration::from_secs(6);
+const CONSENT_ROUND_MIN: Duration = Duration::from_secs(1);
 
 const LIVE_RUN_CAP_SECS: u64 = 40;
+
+/// What is left of `budget_secs` for the sniff after `waited` for a free
+/// browser (P17.18); at least one second, since a slot was got in time.
+fn sniff_secs_after_wait(budget_secs: u64, waited: Duration) -> u64 {
+    Duration::from_secs(budget_secs).saturating_sub(waited).as_secs().max(1)
+}
 /// A recipe has at most this many live steps, and a wait at most this long
 /// (the recipe validator's limits, held again here).
 const LIVE_MAX_ACTIONS: usize = 2;
@@ -406,16 +431,39 @@ impl StreamSniffer {
         result
     }
 
+    /// The same extraction within `budget_secs` that also covers the wait for
+    /// a free browser (P17.18): a caller that stops waiting at its budget (the
+    /// repair ladder, the Test URL dry run) gets no run that waits minutes for
+    /// a slot and then reads the page for nobody. As with `diagnose`, the
+    /// launch itself is not counted.
+    pub async fn extract_within(target_url: &str, budget_secs: u64) -> Sniffed {
+        info!("StreamSniffer: Starting browser extraction for {}", log_addr(target_url));
+        let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+        let mut session = match HeadlessBrowserManager::launch_by(slot_by).await {
+            Ok(s) => s,
+            Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
+        };
+        let secs = sniff_secs_after_wait(budget_secs, session.slot_wait());
+        let result = Self::sniff(&session.browser, target_url, secs).await;
+        session.shutdown().await;
+        result
+    }
+
     /// A second, instrumented look at a page the normal sniff got nothing
     /// from (plan P10.2): the page is opened with recorders for Media Source
     /// and DRM requests in place before its own scripts run, every player is
     /// scrolled into view and started muted, and what the page then shows is
-    /// read. Never used by the normal sniff; the page is only observed.
+    /// read. Never used by the normal sniff. It blocks the same ad patterns as
+    /// the normal sniff and accepts a cookie-consent dialog in any frame
+    /// (twice, inside the settle); beyond that the page is only observed
+    /// (P17.17).
     ///
     /// Bounded by `budget_secs`; on a timeout or a launch failure it returns
     /// what it has (possibly nothing) rather than an error.
     pub async fn diagnose(target_url: &str, budget_secs: u64) -> (PageSnapshot, Diagnostic) {
-        Self::diagnose_with(HeadlessBrowserManager::launch().await, target_url, budget_secs, &[]).await
+        // A wait for a free browser counts against the budget (P17.18).
+        let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+        Self::diagnose_with(HeadlessBrowserManager::launch_by(slot_by).await, target_url, budget_secs, &[]).await
     }
 
     /// `diagnose` that also performs a recipe's live actions (click, wait,
@@ -424,7 +472,8 @@ impl StreamSniffer {
     /// every click and scroll found its element and the page stayed the page
     /// asked for. Cut at `min(budget_secs, 40)` seconds.
     pub async fn diagnose_live(target_url: &str, budget_secs: u64, actions: &[LiveAction]) -> (PageSnapshot, Diagnostic) {
-        Self::diagnose_with(HeadlessBrowserManager::launch().await, target_url, budget_secs, actions).await
+        let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs.min(LIVE_RUN_CAP_SECS));
+        Self::diagnose_with(HeadlessBrowserManager::launch_by(slot_by).await, target_url, budget_secs, actions).await
     }
 
     /// `diagnose` on an already attempted launch (a failed one is a run that
@@ -447,7 +496,9 @@ impl StreamSniffer {
         let state = Arc::new(DiagState::default());
         let budget_secs = if actions.is_empty() { budget_secs } else { budget_secs.min(LIVE_RUN_CAP_SECS) };
         let run = Self::diagnose_page(&session.browser, target_url, &state, actions);
-        if tokio::time::timeout(Duration::from_secs(budget_secs), run).await.is_err() {
+        // The wait for a free browser was part of the budget; the launch is not.
+        let limit = Duration::from_secs(budget_secs).saturating_sub(session.slot_wait());
+        if tokio::time::timeout(limit, run).await.is_err() {
             warn!("StreamSniffer: diagnostic run for {host} hit its {budget_secs} s budget");
         }
         session.shutdown().await;
@@ -481,7 +532,7 @@ impl StreamSniffer {
             Ok(p) => p,
             Err(e) => return warn!("StreamSniffer: diagnostic run could not open a page: {e}"),
         };
-        if let Ok(params) = SetBlockedUrLsParams::builder().urls(UnifiedAdBlocker::global().generate_cdp_blocked_patterns()).build() {
+        if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns_for(target_url)).build() {
             let _ = page.execute(params).await;
         }
 
@@ -578,19 +629,27 @@ impl StreamSniffer {
             }
         }
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let settle = Duration::from_secs(15);
+        let settle_end = started + settle;
         // The load may never finish on a page with a live player; the wait
         // below is what bounds it.
         let _ = tokio::time::timeout(settle, page.goto(target_url)).await;
+        let loaded_at = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let _ = page.evaluate(COOKIE_BYPASS_JS).await;
+        // Consent as the normal sniff gives it: the top document and every frame,
+        // because Sourcepoint and Quantcast dialogs live in an iframe (P17.17).
+        let _ = tokio::time::timeout(CONSENT_ROUND_LIMIT, Self::consent_all_frames(browser, &page)).await;
 
         let _ = page.evaluate(LAZY_SCROLL_KEEP_JS).await;
 
-        if let Some(rest) = settle.checked_sub(started.elapsed()) {
-            tokio::time::sleep(rest).await;
+        // A second round for a dialog that renders late, only inside the settle.
+        let second = tokio::time::Instant::now().max(loaded_at + DIAG_SECOND_CONSENT_AFTER);
+        if second + CONSENT_ROUND_MIN <= settle_end {
+            tokio::time::sleep_until(second).await;
+            let _ = tokio::time::timeout_at(settle_end.min(second + CONSENT_ROUND_LIMIT), Self::consent_all_frames(browser, &page)).await;
         }
+        tokio::time::sleep_until(settle_end).await;
 
         if !actions.is_empty() {
             // A fixed read, no selector involved: is the page still loading?
@@ -688,8 +747,30 @@ impl StreamSniffer {
     }
 
     async fn sniff(browser: &Browser, target_url: &str, timeout_secs: u64) -> Sniffed {
+        Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN).await
+    }
+
+    /// `sniff` cut at `timeout_secs + overrun` whatever the page does (P17.16).
+    /// A cut run returns `BrowserError::Timeout` and keeps what the browser saw
+    /// on the network; what it had found is dropped.
+    async fn sniff_within(browser: &Browser, target_url: &str, timeout_secs: u64, overrun: Duration) -> Sniffed {
         let mut snapshot = PageSnapshot::new(target_url);
-        let media = Self::sniff_page(browser, target_url, timeout_secs, &mut snapshot).await;
+        // Passive record of what the page requested and got back (P10.1); it
+        // lives out here so a cut run still hands it back.
+        let net_log = Arc::new(std::sync::Mutex::new(NetworkLog::default()));
+        let limit = Duration::from_secs(timeout_secs) + overrun;
+        let cut = tokio::time::timeout(limit, Self::sniff_page(browser, target_url, timeout_secs, &mut snapshot, net_log.clone())).await;
+        let media = match cut {
+            Ok(media) => media,
+            Err(_) => {
+                // Never a raw address in the log (HANDOFF §4.11).
+                warn!("StreamSniffer: the sniff of {} was cut at {} s", log_addr(target_url), limit.as_secs());
+                if let Ok(log) = net_log.lock() {
+                    snapshot.network = log.entries();
+                }
+                Err(BrowserError::Timeout(log_addr(target_url)).into())
+            }
+        };
         Sniffed { media, snapshot }
     }
 
@@ -698,6 +779,7 @@ impl StreamSniffer {
         target_url: &str,
         timeout_secs: u64,
         snapshot: &mut PageSnapshot,
+        net_log: Arc<std::sync::Mutex<NetworkLog>>,
     ) -> Result<DiscoveredMedia> {
         // Open blank, install the blocker and every listener, and only then navigate: a
         // player that fetches its playlist the instant the page starts loading is otherwise missed.
@@ -707,9 +789,8 @@ impl StreamSniffer {
             .map_err(|e| anyhow!("Failed opening page: {}", e))?;
 
         // 1. Injected CDP Hardware Ad-Blocking: Instruct Chrome to drop ad sockets immediately
-        let blocker = UnifiedAdBlocker::global();
         // Never a pattern that matches the page itself: a path with "vast" in it is an article.
-        let blocked_patterns = patterns_not_matching(blocker.generate_cdp_blocked_patterns(), target_url);
+        let blocked_patterns = blocked_patterns_for(target_url);
         if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns).build() {
             let _ = page.execute(params).await;
         }
@@ -728,8 +809,7 @@ impl StreamSniffer {
             .await
             .map_err(|e| anyhow!("Failed registering network request listener: {}", e))?;
 
-        // Passive record of what the page requested and got back (P10.1).
-        let net_log = Arc::new(std::sync::Mutex::new(NetworkLog::default()));
+        // Passive record of what the page requested and got back (P10.1): `net_log`, made by the caller.
         let net_log_req = net_log.clone();
         let stop_flag_resp = stop_flag.clone();
         if let Ok(mut response_events) = page.event_listener::<EventResponseReceived>().await {
@@ -798,13 +878,14 @@ impl StreamSniffer {
 
         // 4. Bypass Cookie Consent (OneTrust, Didomi, Quantcast, Sourcepoint, Google Funding Choices,
         // Greek portals) in the top document and in every frame; a second round at ~3 s is in the poll loop.
-        let _ = tokio::time::timeout(Duration::from_secs(8), Self::consent_all_frames(browser, &page)).await;
+        let _ = tokio::time::timeout(CONSENT_ROUND_LIMIT, Self::consent_all_frames(browser, &page)).await;
         let mut second_consent_done = false;
 
         // 5. Programmatic Lazy-Scroll (Operational Protocol from PDF Benchmark)
         // Brings each player-like element into view, which fires IntersectionObserver callbacks
         // (Iefimerida, Gazzetta, News247), then starts every video muted.
-        let _ = page.evaluate(LAZY_SCROLL_JS).await;
+        // Every script run in the page is bounded: a page whose thread is busy never answers (P17.16).
+        let _ = tokio::time::timeout(LAZY_SCROLL_LIMIT, page.evaluate(LAZY_SCROLL_JS)).await;
 
         // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion, TikTok, Inline Script HLS)
         let dom_embed_js = r#"
@@ -1246,15 +1327,18 @@ impl StreamSniffer {
         // player is matched against.
         let mut page_url = Self::current_page_url(&page, target_url).await;
         let mut handled: HashMap<String, Option<String>> = HashMap::new();
-        match page.evaluate(dom_embed_js).await {
-            Ok(eval) => {
+        match tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(dom_embed_js)).await {
+            Ok(Ok(eval)) => {
                 if let Some(arr) = eval.value().and_then(Value::as_array) {
                     info!("StreamSniffer: DOM embed inspection found {} raw elements", arr.len());
                     Self::add_dom_items(arr, &candidates, &dom_meta, &mut handled, &page_url).await;
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("StreamSniffer: DOM embed script evaluation failed: {}", e);
+            }
+            Err(_) => {
+                warn!("StreamSniffer: DOM embed script did not answer within 5 s");
             }
         }
 
@@ -1268,7 +1352,7 @@ impl StreamSniffer {
                 });
             })()
         "#;
-        let _ = page.evaluate(trigger_play_js).await;
+        let _ = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(trigger_play_js)).await;
 
         // 8. Poll candidates until timeout or confident high-priority stream is found
         let start = std::time::Instant::now();
@@ -1311,8 +1395,8 @@ impl StreamSniffer {
                         page_url = Self::current_page_url(&page, &next).await;
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         Self::consent_all_frames(browser, &page).await;
-                        let _ = page.evaluate(LAZY_SCROLL_JS).await;
-                        if let Ok(eval) = page.evaluate(dom_embed_js).await {
+                        let _ = tokio::time::timeout(LAZY_SCROLL_LIMIT, page.evaluate(LAZY_SCROLL_JS)).await;
+                        if let Ok(Ok(eval)) = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(dom_embed_js)).await {
                             if let Some(arr) = eval.value().and_then(Value::as_array) {
                                 Self::add_dom_items(arr, &candidates, &dom_meta, &mut handled, &page_url).await;
                             }
@@ -1330,7 +1414,7 @@ impl StreamSniffer {
             if last_dom_poll.elapsed() >= Duration::from_millis(1500) {
                 last_dom_poll = std::time::Instant::now();
                 page_url = Self::current_page_url(&page, &page_url).await;
-                if let Ok(eval) = page.evaluate(dom_embed_js).await {
+                if let Ok(Ok(eval)) = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(dom_embed_js)).await {
                     if let Some(arr) = eval.value().and_then(Value::as_array) {
                         Self::add_dom_items(arr, &candidates, &dom_meta, &mut handled, &page_url).await;
                     }
@@ -1343,16 +1427,14 @@ impl StreamSniffer {
         stop_flag.store(true, Ordering::Relaxed);
 
         // 9. Extract Browser Session Context (User-Agent, Referer, Cookies)
-        let user_agent = page
-            .evaluate("navigator.userAgent")
-            .await
-            .ok()
+        let user_agent = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate("navigator.userAgent")).await.ok().and_then(Result::ok)
             .and_then(|v| v.into_value::<String>().ok())
             .unwrap_or_else(|| {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string()
             });
 
-        let cookies = page.get_cookies().await.ok().and_then(|c_list| {
+        // A page that did not answer for 5 s gives no cookies.
+        let cookies = tokio::time::timeout(PAGE_CALL_LIMIT, page.get_cookies()).await.ok().and_then(Result::ok).and_then(|c_list| {
             if c_list.is_empty() {
                 None
             } else {
@@ -1518,6 +1600,28 @@ impl StreamSniffer {
         handled: &mut HashMap<String, Option<String>>,
         page_url: &str,
     ) {
+        // All glomex look-ups of this pass share one limit (P17.16).
+        let glomex_until = tokio::time::Instant::now() + GLOMEX_PASS_LIMIT;
+        Self::add_dom_items_until(items, candidates, meta, handled, page_url, glomex_until).await;
+    }
+
+    /// A glomex look-up cut by the pass's shared limit is forgotten, so the
+    /// next DOM pass asks again (P17.16): with its own 10 s it may well answer.
+    /// A look-up that failed or answered "no video" by itself stays handled.
+    fn glomex_out_of_time(handled: &mut HashMap<String, Option<String>>, raw: &str) {
+        handled.remove(raw);
+        warn!("StreamSniffer: no time left to ask glomex which video {} plays; asked again on the next pass", log_addr(raw));
+    }
+
+    /// [`Self::add_dom_items`] with the glomex look-ups' shared deadline given.
+    async fn add_dom_items_until(
+        items: &[Value],
+        candidates: &Mutex<Vec<(u32, String)>>,
+        meta: &Mutex<HashMap<String, StreamMeta>>,
+        handled: &mut HashMap<String, Option<String>>,
+        page_url: &str,
+        glomex_until: tokio::time::Instant,
+    ) {
         for obj in items.iter().filter_map(Value::as_object) {
             let Some(raw) = obj.get("url").and_then(Value::as_str) else {
                 continue;
@@ -1541,14 +1645,23 @@ impl StreamSniffer {
             let mut contextual = false;
             let (score, url) = if let Some(embed) = glomex::parse_embed(raw) {
                 contextual = embed.is_contextual_list();
-                match glomex::resolve(&embed, page_url).await {
-                    Ok(glomex::Resolved::Embed(u)) => (95, u),
-                    Ok(glomex::Resolved::Empty) => {
+                // The pass's glomex time is spent: no request is started at all.
+                if embed.is_contextual() && tokio::time::Instant::now() >= glomex_until {
+                    Self::glomex_out_of_time(handled, raw);
+                    continue;
+                }
+                match tokio::time::timeout_at(glomex_until, glomex::resolve(&embed, page_url)).await {
+                    Ok(Ok(glomex::Resolved::Embed(u))) => (95, u),
+                    Ok(Ok(glomex::Resolved::Empty)) => {
                         info!("StreamSniffer: glomex player {} has no video for this page; ignored", log_addr(raw));
                         continue;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!("StreamSniffer: could not ask glomex which video {} plays: {e:#}", log_addr(raw));
+                        continue;
+                    }
+                    Err(_) => {
+                        Self::glomex_out_of_time(handled, raw);
                         continue;
                     }
                 }
@@ -1662,6 +1775,14 @@ fn glob_matches(pattern: &str, url: &str) -> bool {
 /// The blocked-URL patterns, without any that would block `target_url` itself.
 fn patterns_not_matching(patterns: Vec<String>, target_url: &str) -> Vec<String> {
     patterns.into_iter().filter(|p| !glob_matches(p, target_url)).collect()
+}
+
+/// The ad-block patterns a page load installs: the global list without any
+/// pattern that would block `target_url` itself (an article whose path has
+/// "vast" or "/ads/" in it). The normal sniff and the diagnostic run both use
+/// this, so they block the same requests (P17.17).
+fn blocked_patterns_for(target_url: &str) -> Vec<String> {
+    patterns_not_matching(UnifiedAdBlocker::global().generate_cdp_blocked_patterns(), target_url)
 }
 
 /// What a live run can say about the recipe that asked for it.
@@ -1842,6 +1963,14 @@ mod tests {
         assert!(!is_photo(&net));
     }
 
+    /// P17.18: a budgeted sniff's wait for a browser comes out of its budget.
+    #[test]
+    fn a_budgeted_sniff_runs_for_what_the_slot_wait_left() {
+        assert_eq!(sniff_secs_after_wait(25, Duration::ZERO), 25, "a free slot: the run is as before");
+        assert_eq!(sniff_secs_after_wait(25, Duration::from_millis(10_400)), 14);
+        assert_eq!(sniff_secs_after_wait(25, Duration::from_secs(30)), 1);
+    }
+
     /// A real launch failure cannot be forced here (the browser paths are fixed), so this keeps the
     /// context the self-test's red `browser` line reads (P2.13) on the launch inside `self_test`.
     #[test]
@@ -1975,6 +2104,39 @@ mod tests {
         assert!(glob_matches("*/ads/*", "https://example.gr/ads/a"));
     }
 
+    /// P17.17: both page loads take their patterns from `blocked_patterns_for`,
+    /// which spares the page itself and keeps blocking the ad hosts.
+    #[test]
+    fn blocked_patterns_for_spares_the_page_and_keeps_the_ad_hosts() {
+        init_blocker();
+        for page in ["https://www.example.gr/news/vast-majority-of-voters", "https://www.example.gr/ads/story-about-ads"] {
+            let kept = blocked_patterns_for(page);
+            assert!(kept.iter().all(|p| !glob_matches(p, page)), "a pattern blocks {page}");
+            assert!(kept.iter().any(|p| p.contains("doubleclick")), "no doubleclick pattern for {page}");
+            assert!(kept.iter().any(|p| p == "*/vpaid*"), "no */vpaid* pattern for {page}");
+        }
+    }
+
+    /// P17.17: the diagnostic run installs the same patterns as the sniff and
+    /// gives consent in every frame, each round bounded.
+    #[test]
+    fn the_diagnostic_run_blocks_and_consents_like_the_sniff() {
+        let production = production_source();
+        assert_eq!(production.matches("generate_cdp_blocked_patterns(").count(), 1);
+        let start = production.find("async fn diagnose_page(").unwrap();
+        let end = production.find("async fn run_live_actions").unwrap();
+        let diag = &production[start..end];
+        assert!(diag.contains("blocked_patterns_for(target_url)"));
+        assert!(!diag.contains("evaluate(COOKIE_BYPASS_JS)"));
+        assert_eq!(diag.matches("consent_all_frames(").count(), 2);
+        for line in diag.lines().filter(|l| l.contains("consent_all_frames(")) {
+            assert!(line.contains("timeout"), "an unbounded consent round: {line}");
+        }
+        let start = production.find("async fn sniff_page(").unwrap();
+        let end = production.find("async fn consent_all_frames").unwrap();
+        assert!(production[start..end].contains("blocked_patterns_for(target_url)"));
+    }
+
     #[test]
     fn a_page_address_that_is_not_http_falls_back() {
         assert_eq!(http_url_or(Some("about:blank".into()), "https://a.gr/x"), "https://a.gr/x");
@@ -2062,6 +2224,93 @@ mod tests {
         assert!(snap.network.is_empty() && snap.html.is_none());
         let e = crate::evidence::classify(&snap, &[], Some(&diag), |_| false);
         assert!(!e.diagnosed);
+    }
+
+    fn browser_installed() -> bool {
+        [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+    }
+
+    /// P17.16: a page whose main thread hangs is cut at the sniff's time plus
+    /// its overrun, and the run still hands back what the browser saw.
+    #[tokio::test]
+    async fn a_cut_sniff_returns_timeout_and_keeps_the_network_log() {
+        if !browser_installed() {
+            eprintln!("WARNING: skipping sniff cut test -- no Chrome/Edge installed");
+            return;
+        }
+        init_blocker();
+        const BUSY: &str = "<!doctype html><title>busy</title><script>setTimeout(() => { for(;;){} }, 800);</script>";
+        let app = axum::Router::new().route("/busy", axum::routing::get(|| async { axum::response::Html(BUSY) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{addr}/busy");
+
+        let mut s = HeadlessBrowserManager::launch().await.expect("the browser starts");
+        let started = std::time::Instant::now();
+        let run = StreamSniffer::sniff_within(&s.browser, &url, 8, Duration::from_secs(3));
+        let sniffed = tokio::time::timeout(Duration::from_secs(120), run).await;
+        let elapsed = started.elapsed();
+        s.shutdown().await;
+        server.abort();
+        let sniffed = sniffed.expect("the sniff stalled");
+        eprintln!("cut sniff returned after {elapsed:?}");
+
+        assert!(elapsed < Duration::from_secs(8 + 3 + 10), "{elapsed:?}");
+        let err = sniffed.media.expect_err("a hung page has no video");
+        assert!(matches!(err.downcast_ref::<BrowserError>(), Some(BrowserError::Timeout(_))), "{err:#}");
+        assert!(
+            sniffed.snapshot.network.iter().any(|n| n.url.ends_with("/busy")),
+            "network: {:?}",
+            sniffed.snapshot.network
+        );
+    }
+
+    /// P17.16 (review): a glomex look-up the pass had no time left for is
+    /// asked again on the next pass, not dropped for the rest of the sniff.
+    /// The deadline is already past, so no request is ever started.
+    #[tokio::test]
+    async fn a_glomex_lookup_cut_by_the_pass_limit_is_asked_again() {
+        let auto = "https://player.glomex.com/integration/1/iframe-player.html?integrationId=i1&playlistId=auto";
+        let items = vec![serde_json::json!({ "type": "glomex", "url": auto })];
+        let candidates = Mutex::new(Vec::new());
+        let meta = Mutex::new(HashMap::new());
+        let mut handled: HashMap<String, Option<String>> = HashMap::new();
+        // A look-up that failed on its own earlier stays handled.
+        handled.insert("https://player.glomex.com/old".into(), None);
+        let spent = tokio::time::Instant::now();
+        StreamSniffer::add_dom_items_until(&items, &candidates, &meta, &mut handled, "https://news.example/a", spent).await;
+        assert!(!handled.contains_key(auto), "the cut look-up must be asked again: {handled:?}");
+        assert!(handled.contains_key("https://player.glomex.com/old"));
+        assert!(candidates.lock().await.is_empty());
+    }
+
+    /// P17.16: no script run in the page and no glomex look-up is awaited
+    /// without a limit of its own.
+    #[test]
+    fn every_page_call_in_the_sniff_is_bounded() {
+        let production = production_source();
+        let start = production.find("async fn sniff_page(").unwrap();
+        let end = production.find("async fn consent_all_frames").unwrap();
+        for line in production[start..end].lines() {
+            if line.contains(".evaluate(") || line.contains("get_cookies(") {
+                assert!(line.contains("timeout("), "an unbounded page call: {line}");
+            }
+        }
+        let start = production.find("async fn add_dom_items").unwrap();
+        let body = &production[start..];
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        assert!(body.contains("glomex::resolve("));
+        for line in body.lines().filter(|l| l.contains("glomex::resolve(")) {
+            assert!(line.contains("timeout_at("), "an unbounded glomex look-up: {line}");
+        }
     }
 
     /// The blocker is process-wide and no longer self-initializes from a

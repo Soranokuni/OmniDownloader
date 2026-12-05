@@ -150,8 +150,8 @@ impl LockerCapture for BrowserCapture {
 /// site at most, never an address. Dropping the future kills the browser.
 /// It returns within the budget plus [`LAUNCH`] plus [`SHUTDOWN_GRACE`],
 /// whatever the browser does (P15.14): the launch is bounded by [`LAUNCH`],
-/// the run ends at the budget plus [`RUN_OVERRUN`] counted from the start,
-/// and the shutdown takes at most [`SHUTDOWN`] + [`KILL`].
+/// the run ends at the budget plus [`RUN_OVERRUN`] counted from the start
+/// (a wait for a free browser counts against the budget), and the shutdown takes at most [`SHUTDOWN`] + [`KILL`].
 ///
 /// [`LAUNCH`]: crate::browser::LAUNCH
 pub async fn capture_with<R, Fut>(url: &str, dir: &Path, options: &CaptureOptions, resolve: R) -> Result<PathBuf, String>
@@ -186,7 +186,7 @@ where
     if let Some(rules) = &options.host_rules {
         extra.push(format!("--host-resolver-rules={rules}"));
     }
-    let mut session = match HeadlessBrowserManager::launch_with(profile.clone(), extra).await {
+    let mut session = match HeadlessBrowserManager::launch_with(profile.clone(), extra, tokio::time::Instant::from_std(deadline)).await {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_dir_all(dir);

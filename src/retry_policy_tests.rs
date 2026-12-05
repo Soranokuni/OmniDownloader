@@ -415,6 +415,22 @@ fn a_full_disk_retries_three_times_then_stops() {
     assert!(!r.decide(old, ErrorCode::LowDisk), "a LOW_DISK job past the age limit was retried");
 }
 
+/// P17.15: a download that filled the disk is LOW_DISK through the worker's own
+/// path, so it waits 10 minutes like any full disk instead of going to review.
+#[test]
+fn a_download_that_filled_the_disk_waits_like_any_full_disk() {
+    let r = rig();
+    let id = r.queue(1);
+    r.lease(id);
+    r.fail_like_run_job(id, &download_failure("ERROR: unable to write data: [Errno 28] No space left on device"));
+    let job = r.row(id);
+    assert_eq!(job.status, JobStatus::Pending, "{:?} {:?}", job.error_code, job.error_message);
+    assert_eq!(job.error_code.as_deref(), Some("LOW_DISK"));
+    assert_eq!((job.attempts, job.max_attempts), (1, 4));
+    let left = waits_secs(&job);
+    assert!((591..=600).contains(&left), "{left} s");
+}
+
 /// The run_job site itself: an emailed video whose length no disk can hold
 /// fails with LOW_DISK before the encode on every run. It is retried three
 /// times, `attempts` counting up, and the fourth failure sends it to review
@@ -1013,7 +1029,7 @@ fn the_retention_pass_sweeps_the_capture_folders() {
     let retention = &src[src.find("\"retention\" => {").unwrap()..];
     let retention = &retention[..retention.find("\n        \"").unwrap_or(retention.len())];
     assert!(
-        retention.contains("sweep_orphan_job_dirs(repo, &ctx.temp_path.join(omni_core::locker::CAPTURES_DIR), ctx.retention_days)"),
+        retention.contains("sweep_orphan_job_dirs(&repo, &temp_path.join(omni_core::locker::CAPTURES_DIR), retention_days)"),
         "the retention pass sweeps temp/captures"
     );
 }

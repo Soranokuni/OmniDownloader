@@ -389,6 +389,184 @@ fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Rewrite the existing `path` in place (P17.9a): for the service account,
+/// which may modify config.json but not create a file beside it. Flushed to
+/// disk before it returns; a shorter content leaves no tail.
+fn write_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Where the last good copy of `config` is kept (P17.9a):
+/// `{config's folder}\data\backups\config\{name}.last-good`. Only in the
+/// installed layout, where `data\` sits beside config.json; a config in any
+/// other folder, or given by a relative path, has none. Derived from the
+/// file's own folder, so two configs never share a copy.
+pub fn last_good_path(config: &Path) -> Option<PathBuf> {
+    if !config.is_absolute() {
+        return None;
+    }
+    let data = config.parent()?.join("data");
+    if !data.is_dir() {
+        return None;
+    }
+    let mut name = config.file_name()?.to_os_string();
+    name.push(".last-good");
+    Some(data.join("backups").join("config").join(name))
+}
+
+/// Write the last good copy of `config` with `replace` (complete and flushed
+/// before it takes its name). `Ok(None)` when there is no place for it.
+fn write_last_good_with(config: &Path, bytes: &[u8], replace: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>) -> std::io::Result<Option<PathBuf>> {
+    let Some(copy) = last_good_path(config) else {
+        return Ok(None);
+    };
+    if let Some(folder) = copy.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    replace(&copy, bytes)?;
+    Ok(Some(copy))
+}
+
+/// Save `bytes` as `path`: whole through `replace`; where the folder refuses a
+/// new file, in place. Only when that succeeded, and `keep_copy`, the last good
+/// copy gets the same bytes (P17.9a): the copy holds the last configuration
+/// fully saved or started on, so a cut in-place write falls back to the
+/// settings in force. `keep_copy` is false for the defaults written for a
+/// missing file, which never replace a good copy, and for a configuration
+/// [`crate::config_v2::fatal`] refuses.
+fn save_bytes_with(
+    path: &Path,
+    bytes: &[u8],
+    keep_copy: bool,
+    replace: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    in_place: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match replace(path, bytes) {
+        Ok(()) => {}
+        // The service account may modify config.json but not create files next
+        // to it (the installer grants the file, not the install folder).
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => in_place(path, bytes)?,
+        Err(e) => return Err(e),
+    }
+    if keep_copy {
+        // A save does not fail because the copy could not be written.
+        if let Err(e) = write_last_good_with(path, bytes, replace) {
+            tracing::warn!("The last good copy of {:?} was not written: {e}", last_good_path(path).unwrap_or_default());
+        }
+    }
+    Ok(())
+}
+
+/// Tries to read config.json at start before its error stands (P17.9a): a
+/// backup or antivirus agent may hold the file for a moment.
+const CONFIG_READ_TRIES: u32 = 5;
+/// The pause between those tries.
+const CONFIG_READ_GAP: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The error for a config.json that does not exist, when the copy is used.
+const CONFIG_MISSING: &str = "config.json is missing";
+
+/// The last good copy the daemon started on, and why (P17.9a).
+#[derive(Debug, Clone)]
+pub struct LastGoodUsed {
+    pub copy: PathBuf,
+    /// Why config.json itself could not be used.
+    pub error: String,
+    /// config.json does not exist (the way out is to copy the copy back).
+    pub missing: bool,
+}
+
+/// What [`load_or_last_good`] read.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: AppConfig,
+    /// `Some` when config.json could not be read and its last good copy was used.
+    pub last_good: Option<LastGoodUsed>,
+}
+
+/// The daemon's start-up read (P17.9a): config.json as [`AppConfig::load_from_file`]
+/// reads it and the daemon can use it. When it is missing, does not parse, or
+/// is fatal by [`crate::config_v2::fatal`]: its last good copy, if that parses
+/// and is not fatal. Otherwise the defaults written for a missing file,
+/// config.json's own error, or its fatal configuration (the daemon's own check
+/// then stops the start with its message).
+///
+/// A file that exists but cannot be read (held by another program, refused by
+/// its permissions) is tried [`CONFIG_READ_TRIES`] times and then its error
+/// stands: it is not wrong, and running on the copy would let the next panel
+/// save overwrite it.
+pub fn load_or_last_good(path: &Path) -> Result<Loaded> {
+    load_or_last_good_with(path, &|p| std::fs::read(p), CONFIG_READ_GAP)
+}
+
+fn load_or_last_good_with(path: &Path, read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>, gap: std::time::Duration) -> Result<Loaded> {
+    // `Path::exists` is false on any error, a refused one included: only "not found" is missing.
+    let missing = matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if missing {
+        return Ok(match usable_last_good(path) {
+            Some((config, copy)) => Loaded { config, last_good: Some(LastGoodUsed { copy, error: CONFIG_MISSING.into(), missing: true }) },
+            None => Loaded { config: AppConfig::load_from_file(path)?, last_good: None },
+        });
+    }
+    // Read as bytes: the tries are for the file system only. Bytes that are
+    // not UTF-8 (a write cut inside a Greek letter) are a file that is wrong.
+    let mut tries = 1;
+    let bytes = loop {
+        match read(path) {
+            Ok(bytes) => break bytes,
+            Err(_) if tries < CONFIG_READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(gap);
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed reading config file at {:?}", path)),
+        }
+    };
+    let parsed = String::from_utf8(bytes)
+        .map_err(|e| anyhow::anyhow!("{} is not valid UTF-8 text ({}): it was cut short or saved in another encoding", path.display(), e.utf8_error()))
+        .and_then(|content| AppConfig::from_text(&content, path));
+    match parsed {
+        Ok(config) => {
+            let fatal = crate::config_v2::fatal(&config);
+            if fatal.is_empty() {
+                return Ok(Loaded { config, last_good: None });
+            }
+            let lines: Vec<String> = fatal.iter().map(|p| p.to_string()).collect();
+            let error = format!("config.json cannot be used: {}", lines.join(" "));
+            Ok(match usable_last_good(path) {
+                Some((copy_config, copy)) => Loaded { config: copy_config, last_good: Some(LastGoodUsed { copy, error, missing: false }) },
+                None => Loaded { config, last_good: None },
+            })
+        }
+        Err(error) => match usable_last_good(path) {
+            Some((config, copy)) => Ok(Loaded { config, last_good: Some(LastGoodUsed { copy, error: format!("{error:#}"), missing: false }) }),
+            None => Err(error),
+        },
+    }
+}
+
+/// The last good copy of `path` and its configuration, when it exists, parses
+/// and is not fatal.
+fn usable_last_good(path: &Path) -> Option<(AppConfig, PathBuf)> {
+    let copy = last_good_path(path).filter(|c| c.exists())?;
+    let used = std::fs::read_to_string(&copy)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| crate::config_v2::parse(&text, &copy))
+        .and_then(|config| match crate::config_v2::fatal(&config).as_slice() {
+            [] => Ok(config),
+            [first, ..] => Err(anyhow::anyhow!("{first}")),
+        });
+    match used {
+        Ok(config) => Some((config, copy)),
+        Err(e) => {
+            tracing::warn!("The last good copy {copy:?} cannot be used either: {e:#}");
+            None
+        }
+    }
+}
+
 /// Days before the Graph client secret expires that the `mail` health line turns amber.
 pub const SECRET_WARN_DAYS: i64 = 30;
 /// Days before it expires that the line turns red.
@@ -1242,7 +1420,7 @@ impl Default for AppConfig {
 /// is deliberate — the old switch was open to the whole LAN — but it must not
 /// be silent.
 fn warn_on_removed_auth_mode(raw: &str, path: &Path) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(crate::config_v2::without_bom(raw)) else {
         return;
     };
     let Some(mode) = value.get("auth_mode").and_then(|v| v.as_str()) else {
@@ -1298,15 +1476,25 @@ impl AppConfig {
         if p.exists() {
             let content = std::fs::read_to_string(p)
                 .with_context(|| format!("Failed reading config file at {:?}", p))?;
-            // v1 keys are read as v2; a bad value names its key, value and fix (P13.7).
-            let config = crate::config_v2::parse(&content, p)?;
-            warn_on_removed_auth_mode(&content, p);
+            Self::from_text(&content, p)
+        } else if let Some((config, copy)) = usable_last_good(p) {
+            // P17.9c: the settings in force; nothing is written.
+            tracing::warn!("{} is missing; its last good copy {} was read instead (nothing was written)", p.display(), copy.display());
             Ok(config)
         } else {
+            // The defaults never replace a good copy (P17.9a).
             let config = AppConfig::default();
-            config.save_to_file(p)?;
+            config.save_with(p, false)?;
             Ok(config)
         }
+    }
+
+    /// config.json's text, read from `file`.
+    fn from_text(content: &str, file: &Path) -> Result<Self> {
+        // v1 keys are read as v2; a bad value names its key, value and fix (P13.7).
+        let config = crate::config_v2::parse(content, file)?;
+        warn_on_removed_auth_mode(content, file);
+        Ok(config)
     }
 
     /// Write config.json.
@@ -1314,23 +1502,38 @@ impl AppConfig {
     /// Secrets are `skip_serializing`, so they cannot reach this file even if
     /// a caller forgets. `secrets_never_reach_config_json` asserts it.
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let p = path.as_ref();
+        // A saved configuration the daemon can start on becomes the last good copy (P17.9a).
+        self.save_with(path.as_ref(), crate::config_v2::fatal(self).is_empty())
+    }
+
+    fn save_with(&self, p: &Path, keep_copy: bool) -> Result<()> {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed creating directory for config {:?}", parent))?;
         }
         let json_str = serde_json::to_string_pretty(self)
             .context("Failed serializing AppConfig to JSON")?;
-        match write_replacing(p, json_str.as_bytes()) {
-            Ok(()) => Ok(()),
-            // The service account may modify config.json but not create files next
-            // to it (the installer grants the file, not the install folder): there
-            // the file is rewritten in place, as before.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::fs::write(p, json_str).with_context(|| format!("Failed writing config file {:?}", p))
+        // Where the folder refuses a new file, config.json is rewritten in
+        // place; then its last good copy (P17.9a).
+        save_bytes_with(p, json_str.as_bytes(), keep_copy, &write_replacing, &write_in_place)
+            .with_context(|| format!("Failed writing config file {:?}", p))
+    }
+
+    /// Write the last good copy of `config` from this configuration (P17.9a),
+    /// serialised as [`AppConfig::save_to_file`] does, so no secret reaches it.
+    /// A copy that already holds exactly these bytes is not rewritten.
+    pub fn refresh_last_good(&self, config: &Path) -> std::io::Result<Option<PathBuf>> {
+        self.refresh_last_good_with(config, &write_replacing)
+    }
+
+    fn refresh_last_good_with(&self, config: &Path, replace: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>) -> std::io::Result<Option<PathBuf>> {
+        let json_str = serde_json::to_string_pretty(self)?;
+        if let Some(copy) = last_good_path(config) {
+            if std::fs::read(&copy).is_ok_and(|held| held == json_str.as_bytes()) {
+                return Ok(Some(copy));
             }
-            Err(e) => Err(e).with_context(|| format!("Failed writing config file {:?}", p)),
         }
+        write_last_good_with(config, json_str.as_bytes(), replace)
     }
 
     /// Move any plaintext secret out of config.json and load the real ones
@@ -1424,6 +1627,389 @@ mod tests {
     use super::*;
     use crate::secrets::{keys, SecretStore};
     use tempfile::TempDir;
+
+    /// An installed layout (P17.9a): config.json with `data\` beside it.
+    fn installed(port: u16) -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        // Saved before `data\` exists: the layout starts with no copy.
+        AppConfig { web_port: port, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        (dir, path)
+    }
+
+    fn json_of(port: u16) -> String {
+        serde_json::to_string_pretty(&AppConfig { web_port: port, ..AppConfig::default() }).unwrap()
+    }
+
+    /// The service account's folder: config.json's own folder refuses a new file.
+    fn refusing(folder: PathBuf) -> impl Fn(&Path, &[u8]) -> std::io::Result<()> {
+        move |p: &Path, b: &[u8]| {
+            if p.parent() == Some(folder.as_path()) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                write_replacing(p, b)
+            }
+        }
+    }
+
+    /// An installed layout whose copy holds `port`, the settings in force.
+    fn installed_with_copy(port: u16) -> (TempDir, PathBuf) {
+        let (dir, path) = installed(port);
+        AppConfig { web_port: port, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(last_good_path(&path).unwrap()).unwrap(), json_of(port));
+        (dir, path)
+    }
+
+    /// P17.9a: a power cut (the process stops in the middle of the write) or a
+    /// full disk during the in-place rewrite leaves half a config.json; the
+    /// start runs on the copy, which holds the settings in force before that
+    /// save, never the ones a failed save was writing.
+    #[test]
+    fn a_cut_in_place_write_falls_back_to_the_settings_in_force() {
+        for power_cut in [false, true] {
+            let (dir, path) = installed_with_copy(8080);
+            let new = json_of(8097);
+            let cut = |p: &Path, b: &[u8]| -> std::io::Result<()> {
+                std::fs::write(p, &b[..b.len() / 2])?;
+                if power_cut {
+                    panic!("the power is cut");
+                }
+                Err(std::io::Error::other("disk full"))
+            };
+            let refuse = refusing(dir.path().to_path_buf());
+            let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_bytes_with(&path, new.as_bytes(), true, &refuse, &cut)));
+            assert!(saved.map_or(true, |s| s.is_err()), "the save is not reported as done");
+
+            assert!(AppConfig::load_from_file(&path).is_err(), "half a file must not parse");
+            let loaded = load_or_last_good(&path).expect("the start runs on the copy");
+            assert_eq!(loaded.config.web_port, 8080, "the settings in force, not the save that failed");
+            let used = loaded.last_good.expect("said to run on the copy");
+            assert_eq!(used.copy, dir.path().join("data").join("backups").join("config").join("config.json.last-good"));
+            assert!(used.error.contains("is not valid JSON"), "{}", used.error);
+        }
+        // A writer that reports success over a short file: the save is done
+        // as far as anyone knows, so the copy holds it.
+        let (dir, path) = installed_with_copy(8080);
+        let short = |p: &Path, b: &[u8]| std::fs::write(p, &b[..b.len() / 2]);
+        save_bytes_with(&path, json_of(8097).as_bytes(), true, &refusing(dir.path().to_path_buf()), &short).unwrap();
+        assert_eq!(load_or_last_good(&path).unwrap().config.web_port, 8097);
+    }
+
+    /// P17.9a: the copy is written after config.json, never before it.
+    #[test]
+    fn the_copy_is_written_after_config_json() {
+        let (dir, path) = installed_with_copy(8080);
+        let new = json_of(8098);
+        let copy = last_good_path(&path).unwrap();
+        let checked = std::cell::Cell::new(false);
+        let in_place = |p: &Path, b: &[u8]| {
+            assert!(std::fs::read_to_string(&copy).unwrap() == json_of(8080), "the copy changed before config.json");
+            checked.set(true);
+            write_in_place(p, b)
+        };
+        save_bytes_with(&path, new.as_bytes(), true, &refusing(dir.path().to_path_buf()), &in_place).unwrap();
+        assert!(checked.get());
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, 8098);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), new, "the copy holds the save once it is done");
+    }
+
+    /// P17.9c: a missing config.json is read from its usable copy (a CLI
+    /// command, `init_logging`) and nothing is written; with no copy, or a
+    /// fatal one, the defaults are written as before and never reach the copy.
+    #[test]
+    fn a_missing_config_json_is_read_from_the_copy_and_nothing_is_written() {
+        let (_dir, path) = installed_with_copy(8085);
+        let copy = last_good_path(&path).unwrap();
+        let before = std::fs::read(&copy).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, 8085, "the settings in force");
+        assert!(!path.exists(), "config.json is not written from the copy");
+        assert_eq!(std::fs::read(&copy).unwrap(), before, "the copy is left as it was");
+
+        // No copy: the defaults are written, and no copy appears.
+        std::fs::remove_file(&copy).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, AppConfig::default().web_port);
+        assert!(path.exists(), "the defaults are written");
+        assert!(!copy.exists(), "the defaults never become the copy");
+
+        // A fatal copy is not used: the defaults are written, the copy is kept.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&copy, r#"{"web_port":0}"#).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, AppConfig::default().web_port);
+        assert!(path.exists(), "the defaults are written");
+        assert_eq!(std::fs::read(&copy).unwrap(), br#"{"web_port":0}"#, "the copy is left as it was");
+    }
+
+    /// P17.9c: the real start order. `init_logging` reads config.json first;
+    /// a missing file must not be written with the defaults there, or the
+    /// start-up read runs on them and the copy is overwritten.
+    #[test]
+    fn a_start_after_a_missing_config_json_runs_on_the_copy() {
+        let (_dir, path) = installed_with_copy(8086);
+        let copy = last_good_path(&path).unwrap();
+        let before = std::fs::read(&copy).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        AppConfig::load_from_file(&path).unwrap(); // init_logging
+        let loaded = load_or_last_good(&path).unwrap();
+        assert_eq!(loaded.config.web_port, 8086);
+        let used = loaded.last_good.expect("said to run on the copy");
+        assert!(used.missing);
+        assert!(!path.exists(), "config.json is not written");
+        assert_eq!(std::fs::read(&copy).unwrap(), before, "the copy is left as it was");
+    }
+
+    /// P17.9c: a brand-new database with config.json missing recreates it from
+    /// the copy with setup pending; the defaults reach neither file.
+    #[test]
+    fn settle_new_installation_with_a_missing_config_json_restores_it_from_the_copy() {
+        let (_dir, path) = installed_with_copy(8087);
+        // An installation that finished setup (the default is pending).
+        AppConfig { web_port: 8087, setup_completed: true, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        let copy = last_good_path(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut config = load_or_last_good(&path).unwrap().config;
+        assert!(config.setup_completed, "the copy says setup was completed");
+        assert!(config.settle_new_installation(&path, true).unwrap());
+        let on_disk = AppConfig::load_from_file(&path).unwrap();
+        assert_eq!((on_disk.web_port, on_disk.setup_completed), (8087, false));
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&path).unwrap(), "the copy holds the same save");
+        let in_copy = crate::config_v2::parse(&std::fs::read_to_string(&copy).unwrap(), &copy).unwrap();
+        assert_eq!(in_copy.web_port, 8087);
+    }
+
+    /// P17.9c: a config.json saved with a UTF-8 BOM (PowerShell 5.1, Notepad)
+    /// is read as it is, not replaced by the copy; only one BOM is stripped.
+    #[test]
+    fn a_config_json_with_a_bom_is_used_and_not_replaced_by_the_copy() {
+        let (_dir, path) = installed_with_copy(8088);
+        std::fs::write(&path, format!("\u{FEFF}{}", json_of(8089))).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, 8089);
+        let loaded = load_or_last_good(&path).unwrap();
+        assert_eq!(loaded.config.web_port, 8089);
+        assert!(loaded.last_good.is_none(), "{:?}", loaded.last_good);
+        assert!(crate::config_v2::parse("\u{FEFF}\u{FEFF}{}", &path).is_err(), "only one BOM is stripped");
+    }
+
+    /// P17.9a: a missing config.json runs on the copy when there is one, and
+    /// is not written; with none, the defaults are written as before.
+    #[test]
+    fn a_missing_config_json_runs_on_the_copy_when_there_is_one() {
+        let (_dir, path) = installed_with_copy(8086);
+        std::fs::remove_file(&path).unwrap();
+        let loaded = load_or_last_good(&path).unwrap();
+        assert_eq!(loaded.config.web_port, 8086);
+        let used = loaded.last_good.expect("said to run on the copy");
+        assert_eq!((used.error.as_str(), used.missing), ("config.json is missing", true));
+        assert!(!path.exists(), "start-up does not write config.json from the copy");
+
+        let (_dir, path) = installed(8080);
+        std::fs::remove_file(&path).unwrap();
+        let loaded = load_or_last_good(&path).unwrap();
+        assert!(loaded.last_good.is_none());
+        assert_eq!(loaded.config.web_port, AppConfig::default().web_port);
+        assert!(path.exists(), "the defaults are written");
+    }
+
+    /// P17.9a: a config.json that exists but cannot be read is not wrong: it
+    /// is tried again, and its error stands; the copy is not used.
+    #[test]
+    fn a_config_json_that_cannot_be_read_is_tried_again_and_never_replaced_by_the_copy() {
+        let (_dir, path) = installed_with_copy(8087);
+        let reads = std::cell::Cell::new(0);
+        let held = |_: &Path| -> std::io::Result<Vec<u8>> {
+            reads.set(reads.get() + 1);
+            Err(std::io::Error::other("The process cannot access the file because it is being used by another process."))
+        };
+        let e = load_or_last_good_with(&path, &held, std::time::Duration::ZERO).err().expect("the copy was used for a file that is only held");
+        assert_eq!(reads.get(), CONFIG_READ_TRIES);
+        assert!(format!("{e:#}").contains("Failed reading config file"), "{e:#}");
+
+        // Held for a moment: the third try reads it.
+        AppConfig { web_port: 8088, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        std::fs::write(last_good_path(&path).unwrap(), json_of(8087)).unwrap();
+        reads.set(0);
+        let briefly = |p: &Path| {
+            reads.set(reads.get() + 1);
+            if reads.get() < 3 { Err(std::io::Error::other("held")) } else { std::fs::read(p) }
+        };
+        let loaded = load_or_last_good_with(&path, &briefly, std::time::Duration::ZERO).unwrap();
+        assert_eq!((loaded.config.web_port, loaded.last_good.is_none(), reads.get()), (8088, true, 3));
+    }
+
+    /// P17.9a: a write cut inside a Greek letter leaves bytes that are not
+    /// UTF-8: a file that is wrong, not one that cannot be read, so the start
+    /// runs on the copy, without trying the read again.
+    #[test]
+    fn a_config_json_cut_inside_a_greek_letter_runs_on_the_copy() {
+        let (_dir, path) = installed_with_copy(8084);
+        let whole = json_of(8099).into_bytes();
+        let greek = whole.windows("ΕΚΤΑΚΤΟ".len()).position(|w| w == "ΕΚΤΑΚΤΟ".as_bytes()).expect("the default config holds Greek text");
+        std::fs::write(&path, &whole[..greek + 1]).unwrap();
+        assert!(std::str::from_utf8(&std::fs::read(&path).unwrap()).is_err(), "cut inside the two-byte letter");
+        assert!(AppConfig::load_from_file(&path).is_err());
+
+        let loaded = load_or_last_good(&path).expect("the start runs on the copy");
+        assert_eq!(loaded.config.web_port, 8084);
+        let used = loaded.last_good.expect("said to run on the copy");
+        assert!(used.error.contains("config.json is not valid UTF-8 text"), "{}", used.error);
+        assert!(!used.missing);
+
+        let reads = std::cell::Cell::new(0);
+        let counted = |p: &Path| {
+            reads.set(reads.get() + 1);
+            std::fs::read(p)
+        };
+        std::fs::remove_file(last_good_path(&path).unwrap()).unwrap();
+        let e = load_or_last_good_with(&path, &counted, std::time::Duration::ZERO).err().expect("no copy: the error stands");
+        assert!(format!("{e:#}").contains("is not valid UTF-8 text"), "{e:#}");
+        assert_eq!(reads.get(), 1, "bytes that are not UTF-8 are not read again");
+    }
+
+    /// The same with a real file held open without sharing, as a backup agent does.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_json_held_open_by_another_program_is_not_replaced_by_the_copy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, path) = installed_with_copy(8089);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let e = load_or_last_good(&path).err().expect("the copy was used for a file that is only held");
+        assert!(format!("{e:#}").contains("Failed reading config file"), "{e:#}");
+        drop(lock);
+        assert_eq!(load_or_last_good(&path).unwrap().config.web_port, 8089);
+    }
+
+    /// P17.9a: a config.json that parses is used, even beside a different copy
+    /// (a crash between the copy and the in-place write: the save did not happen).
+    #[test]
+    fn a_good_config_json_never_falls_back_to_the_copy() {
+        let (_dir, path) = installed(8091);
+        let copy = last_good_path(&path).unwrap();
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, json_of(8092)).unwrap();
+        let loaded = load_or_last_good(&path).unwrap();
+        assert!(loaded.last_good.is_none());
+        assert_eq!(loaded.config.web_port, 8091);
+    }
+
+    /// P17.9a: a save that creates config.json (the service ran on the copy,
+    /// an admin saves a setting) writes the copy too.
+    #[test]
+    fn a_save_that_creates_config_json_writes_the_copy() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig { web_port: 8083, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(last_good_path(&path).unwrap()).unwrap(), json_of(8083));
+    }
+
+    /// P17.9a: every save writes the copy, atomic or in place; a configuration
+    /// the daemon would refuse writes none; with no `data\` there is no copy
+    /// and the save still succeeds.
+    #[test]
+    fn every_save_of_an_existing_config_writes_the_copy() {
+        let (dir, path) = installed(8080);
+        let copy = last_good_path(&path).unwrap();
+        AppConfig { web_port: 8081, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), json_of(8081), "the atomic save writes the copy");
+
+        let refuse = refusing(dir.path().to_path_buf());
+        for port in [8093, 8094] {
+            save_bytes_with(&path, json_of(port).as_bytes(), true, &refuse, &write_in_place).unwrap();
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), json_of(port));
+            assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, port);
+        }
+        AppConfig { web_port: 0, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), json_of(8094), "a fatal configuration never becomes the copy");
+
+        let bare = TempDir::new().unwrap();
+        let path = bare.path().join("config.json");
+        AppConfig::default().save_to_file(&path).unwrap();
+        assert_eq!(last_good_path(&path), None);
+        save_bytes_with(&path, json_of(8095).as_bytes(), true, &refusing(bare.path().to_path_buf()), &write_in_place).unwrap();
+        assert_eq!(AppConfig::load_from_file(&path).unwrap().web_port, 8095);
+        let names: Vec<String> = std::fs::read_dir(bare.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["config.json"], "no copy and no folder made for it");
+        assert_eq!(last_good_path(Path::new("config.json")), None, "a relative path has no copy");
+    }
+
+    /// P17.9a: a copy that does not parse, or would stop the daemon, is not
+    /// used: config.json's own error comes back.
+    #[test]
+    fn a_bad_or_fatal_copy_is_not_used() {
+        for held in ["{ \"web_port\": 80", "{ \"web_port\": 0 }"] {
+            let (_dir, path) = installed(8080);
+            std::fs::write(&path, "{ \"web_port\": 8099,").unwrap();
+            let original = format!("{:#}", AppConfig::load_from_file(&path).unwrap_err());
+            let copy = last_good_path(&path).unwrap();
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(&copy, held).unwrap();
+            let e = load_or_last_good(&path).err().unwrap_or_else(|| panic!("the copy {held} was used"));
+            assert_eq!(format!("{e:#}"), original);
+        }
+    }
+
+    /// P17.9a: a config.json that parses but would stop the daemon (here a
+    /// `web_port` of 0) runs on a usable copy; with none, the fatal
+    /// configuration comes back for the daemon's own check to refuse.
+    #[test]
+    fn a_fatal_config_json_runs_on_the_copy_when_there_is_one() {
+        let (_dir, path) = installed(8080);
+        AppConfig { web_port: 0, ..AppConfig::default() }.save_to_file(&path).unwrap();
+        let loaded = load_or_last_good(&path).unwrap();
+        assert!(loaded.last_good.is_none(), "no copy yet");
+        assert_eq!(loaded.config.web_port, 0);
+        assert!(!crate::config_v2::fatal(&loaded.config).is_empty());
+
+        let copy = last_good_path(&path).unwrap();
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, json_of(8090)).unwrap();
+        let loaded = load_or_last_good(&path).unwrap();
+        assert_eq!(loaded.config.web_port, 8090, "the copy, not the fatal config.json");
+        let used = loaded.last_good.expect("said to run on the copy");
+        assert_eq!(used.copy, copy);
+        assert!(used.error.starts_with("config.json cannot be used: ") && used.error.contains("web_port"), "{}", used.error);
+    }
+
+    /// P17.9a: the start-up refresh writes the copy without a secret, and
+    /// leaves a copy that already holds the same bytes alone.
+    #[test]
+    fn refresh_last_good_writes_no_secret_and_no_identical_bytes() {
+        let (_dir, path) = installed(8080);
+        let mut config = AppConfig::load_from_file(&path).unwrap();
+        config.legacy_email_password = "legacy-secret-value".into();
+        config.graph.client_secret = "plaintext-graph-secret".into();
+        config.llm.api_key = "plaintext-llm-key".into();
+        let writes = std::cell::Cell::new(0);
+        let counting = |p: &Path, b: &[u8]| {
+            writes.set(writes.get() + 1);
+            write_replacing(p, b)
+        };
+        let copy = config.refresh_last_good_with(&path, &counting).unwrap().expect("installed layout");
+        assert_eq!(writes.get(), 1);
+        let text = std::fs::read_to_string(&copy).unwrap();
+        for secret in ["legacy-secret-value", "plaintext-graph-secret", "plaintext-llm-key", "client_secret", "email_password"] {
+            assert!(!text.contains(secret), "`{secret}` reached the copy: {text}");
+        }
+        assert_eq!(config.refresh_last_good_with(&path, &counting).unwrap(), Some(copy.clone()));
+        assert_eq!(writes.get(), 1, "identical bytes are not rewritten");
+        config.web_port = 8096;
+        config.refresh_last_good(&path).unwrap();
+        assert_eq!(AppConfig::load_from_file(&copy).unwrap().web_port, 8096);
+    }
+
+    /// P17.9a: the real in-place writer replaces the content, and a shorter
+    /// content leaves no tail of the old one.
+    #[test]
+    fn the_in_place_writer_leaves_no_tail() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "a much longer old content than the new one").unwrap();
+        write_in_place(&path, b"short").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "short");
+        write_in_place(&path, b"a longer content again").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a longer content again");
+    }
 
     /// P13.3b: config.json is written whole, through a file that takes its place;
     /// nothing is left next to it, and a refused write leaves it as it was.

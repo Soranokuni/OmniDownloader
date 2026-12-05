@@ -18,7 +18,8 @@
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use omni_core::config::{AppConfig, LlmConfig, LlmMode, ParserConfig};
@@ -84,7 +85,14 @@ pub struct Assist {
     cfg: LlmConfig,
     /// Where a low-scored video's own title comes from (P4.34).
     titles: TitleSource,
+    /// After a failed call the model is not asked until then (P17.22): a
+    /// hung model delays one mail, not the queue behind it.
+    paused_until: Mutex<Option<Instant>>,
+    pause: Duration,
 }
+
+/// How long the model is left alone after a failed call (P17.22).
+pub const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(5 * 60);
 
 /// At most this many uncertain videos are looked up and asked about per
 /// mail: a 40-link rundown should not become 40 lookups.
@@ -100,13 +108,31 @@ impl Assist {
             ..cfg
         };
         let client = LlmClient::from_settings(endpoint, model, &cfg);
-        Self { client, cfg, titles: TitleSource::Web }
+        Self { client, cfg, titles: TitleSource::Web, paused_until: Mutex::new(None), pause: PAUSE_AFTER_FAILURE }
     }
 
     /// Titles from somewhere other than the web (tests).
     pub fn with_titles(mut self, titles: TitleSource) -> Self {
         self.titles = titles;
         self
+    }
+
+    /// A shorter pause after a failed call (tests).
+    pub fn with_pause_after_failure(mut self, d: Duration) -> Self {
+        self.pause = d;
+        self
+    }
+
+    fn paused(&self, now: Instant) -> bool {
+        self.paused_until.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|until| now < until)
+    }
+
+    fn note_failure(&self, now: Instant) {
+        *self.paused_until.lock().unwrap_or_else(|p| p.into_inner()) = Some(now + self.pause);
+    }
+
+    fn note_success(&self) {
+        *self.paused_until.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// The assist the configuration describes (plan P4.22).
@@ -187,6 +213,12 @@ impl Assist {
         if !want_journalist && !want_group && sections.is_empty() && uncertain.is_empty() {
             return;
         }
+        if self.paused(Instant::now()) {
+            tracing::debug!("LLM assist paused after a failed call; keeping the parser's result");
+            skipped(parsed, "unavailable");
+            keywords_from_titles(parsed, &uncertain, &titles);
+            return;
+        }
 
         // An online provider gets the prompt with contact details redacted
         // (owner's decision, plan P4.22): addresses and phone numbers out, the
@@ -205,12 +237,15 @@ impl Assist {
         );
         let answer = match self.client.chat_json(SYSTEM_PROMPT, &user, &schema(), self.cfg.max_tokens).await {
             Ok(v) => {
-                // Names and keywords only, never the mail; for tuning.
-                tracing::debug!("LLM assist answer for '{}': {v}", mail.subject);
+                self.note_success();
                 v
             }
             Err(e) => {
-                warn!("LLM assist unavailable, keeping the parser's result: {e:#}");
+                self.note_failure(Instant::now());
+                warn!(
+                    "LLM assist unavailable, keeping the parser's result; the model is not asked again for {} minutes: {e:#}",
+                    self.pause.as_secs().div_ceil(60)
+                );
                 skipped(parsed, "unavailable");
                 // The titles were fetched anyway: still better than TREILER ×4.
                 keywords_from_titles(parsed, &uncertain, &titles);
@@ -573,6 +608,22 @@ pub async fn interpret(
 mod tests {
     use super::*;
 
+    /// P17.27: the model's answer never reaches the log.
+    #[test]
+    fn the_model_answer_is_not_logged() {
+        let src = include_str!("assist.rs");
+        let start = src.find("pub async fn refine(").expect("refine");
+        let rest = &src[start..];
+        let end = ["\n    pub ", "\n    fn ", "\n    async fn ", "\n}\n"]
+            .iter()
+            .filter_map(|n| rest[1..].find(n).map(|i| i + 1))
+            .min()
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(body.contains("chat_json("), "the pin must cover the call to the model");
+        assert!(!body.contains("{v}"), "refine logs the model's answer");
+    }
+
     fn mail() -> InboundMail {
         InboundMail {
             from_name: "Eleni Georgiou".into(),
@@ -595,5 +646,18 @@ mod tests {
 
         let local = build_prompt(&m, &body, &[], true, &[], &[], &[], &HashMap::new(), false);
         assert!(local.contains("<e.georgiou@example.gr>") && local.contains("papas@example.org"), "{local}");
+    }
+
+    #[test]
+    fn the_pause_lasts_five_minutes_and_a_good_answer_ends_it() {
+        let a = Assist::new("http://127.0.0.1:9/v1", "test-model", LlmConfig { mode: LlmMode::Assist, ..Default::default() });
+        let now = Instant::now();
+        assert!(!a.paused(now), "no pause before any call");
+        a.note_failure(now);
+        assert!(a.paused(now + Duration::from_secs(4 * 60 + 59)));
+        assert!(!a.paused(now + Duration::from_secs(5 * 60)));
+        a.note_failure(now);
+        a.note_success();
+        assert!(!a.paused(now), "a good answer ends the pause");
     }
 }

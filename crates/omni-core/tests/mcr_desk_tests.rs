@@ -307,3 +307,244 @@ fn today_starts_at_the_boundary_given_not_at_utc_midnight() {
     assert_eq!(repo.job_counts_since(boundary - chrono::Duration::minutes(2), LateAfter::default()).unwrap().completed_today, 2);
     assert_eq!(repo.job_counts_since(boundary + chrono::Duration::minutes(2), LateAfter::default()).unwrap().completed_today, 0);
 }
+
+/// P17.31: the grouped count and the separate late count give, for every
+/// status, cleared state, delivery time and late edge, what the definitions say.
+#[test]
+fn the_counts_match_their_definitions_for_every_status() {
+    use chrono::{Duration, Utc};
+    use omni_core::models::{LIVE_STREAM_CODE, URGENT_PRIORITY_BOOST};
+    use omni_core::timestamps::format as ts;
+
+    let (d, repo) = repo();
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    let now = Utc::now();
+    let boundary = now - Duration::hours(5);
+    let mut n = 0;
+    let mut add = |status: JobStatus| {
+        n += 1;
+        let id = repo
+            .enqueue(
+                &NewJob::new(format!("https://example.gr/c/{n}"), format!("{n}_PAPADAKI_STORY"), "PAPADAKI"),
+                DEFAULT_DEDUP_WINDOW_HOURS,
+            )
+            .unwrap()
+            .job_id();
+        conn.execute(
+            "UPDATE queue SET status = ?, created_at = ?, priority = 0 WHERE id = ?",
+            rusqlite::params![status.as_str(), ts(now), id],
+        )
+        .unwrap();
+        id
+    };
+    for status in JobStatus::ALL {
+        for cleared in [false, true] {
+            for completed in [Some(now - Duration::hours(1)), Some(now - Duration::hours(30)), None] {
+                let id = add(status);
+                conn.execute(
+                    "UPDATE queue SET cleared_at = ?, completed_at = ? WHERE id = ?",
+                    rusqlite::params![cleared.then(|| ts(now - Duration::hours(2))), completed.map(ts), id],
+                )
+                .unwrap();
+            }
+        }
+    }
+    // One more visible delivery and review row, so cleared and uncleared differ.
+    let extra_done = add(JobStatus::Completed);
+    conn.execute("UPDATE queue SET completed_at = ? WHERE id = ?", rusqlite::params![ts(now), extra_done]).unwrap();
+    add(JobStatus::Failed);
+    // The late edges.
+    let set = |id: i64, sql: &str, v: rusqlite::types::Value| {
+        conn.execute(&format!("UPDATE queue SET {sql} WHERE id = ?2"), rusqlite::params![v, id]).unwrap();
+    };
+    let past_normal = add(JobStatus::Pending);
+    set(past_normal, "created_at = ?1", ts(now - Duration::minutes(30)).into());
+    let urgent = add(JobStatus::Pending);
+    set(urgent, "created_at = ?1", ts(now - Duration::minutes(7)).into());
+    set(urgent, "priority = ?1", (URGENT_PRIORITY_BOOST as i64).into());
+    let normal_not_yet = add(JobStatus::Pending);
+    set(normal_not_yet, "created_at = ?1", ts(now - Duration::minutes(7)).into());
+    let live = add(JobStatus::Pending);
+    set(live, "error_code = ?1", LIVE_STREAM_CODE.to_string().into());
+    set(live, "not_before = ?1", ts(now + Duration::minutes(10)).into());
+    let running_late = add(JobStatus::Running);
+    set(running_late, "created_at = ?1", ts(now - Duration::minutes(30)).into());
+    let restarted = add(JobStatus::Running);
+    set(restarted, "created_at = ?1", ts(now - Duration::minutes(300)).into());
+    set(restarted, "retry_from = ?1", ts(now).into());
+    let hidden_late = add(JobStatus::Pending);
+    set(hidden_late, "created_at = ?1", ts(now - Duration::minutes(30)).into());
+    set(hidden_late, "cleared_at = ?1", ts(now).into());
+
+    let late = LateAfter::default();
+    let c = repo.job_counts_since(boundary, late).unwrap();
+
+    let jobs = repo.get_all_jobs().unwrap();
+    let is = |j: &omni_core::models::Job, s: &[JobStatus]| s.contains(&j.status);
+    let count = |f: &dyn Fn(&omni_core::models::Job) -> bool| jobs.iter().filter(|j| f(j)).count() as i64;
+    let done = [JobStatus::Completed, JobStatus::CompletedManual];
+    let review = [JobStatus::RequiresReview, JobStatus::ManualDownload, JobStatus::Failed];
+    let oracle = (
+        count(&|j| is(j, &[JobStatus::Pending, JobStatus::Running])),
+        count(&|j| is(j, &done) && j.cleared_at.is_none()),
+        count(&|j| is(j, &review) && j.cleared_at.is_none()),
+        count(&|j| is(j, &done)),
+        count(&|j| is(j, &review) && j.cleared_at.is_some()),
+        count(&|j| is(j, &done) && j.completed_at.is_some_and(|t| t >= boundary)),
+        count(&|j| is(j, &[JobStatus::AwaitingApproval])),
+        count(&|j| j.is_late(now, late)),
+    );
+    let got = (c.active, c.finished, c.review, c.completed, c.review_hidden, c.completed_today, c.approval, c.late);
+    assert_eq!(got, oracle);
+    // The fixture reaches every branch: five late rows count, two near-misses do not.
+    assert_eq!(oracle, (19, 7, 10, 13, 9, 5, 6, 5));
+}
+
+/// P17.33 fixture: 48 jobs, six per status, with deliberate ties. Every
+/// timestamp falls in groups of four that share it, and a later id gets an
+/// earlier time, so only the `id` tie-break orders a group. Every fifth
+/// delivered row has no `completed_at`, so the COALESCE matters. Pending and
+/// running rows are days old, so all of them are late.
+fn tied_fixture() -> (tempfile::TempDir, Repository, rusqlite::Connection) {
+    use chrono::{Duration, Utc};
+    use omni_core::models::URGENT_PRIORITY_BOOST;
+    use omni_core::timestamps::format as ts;
+
+    let (d, repo) = repo();
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    let base = Utc::now() - Duration::days(3);
+    let statuses = JobStatus::ALL;
+    for i in 0..48usize {
+        let status = statuses[i % statuses.len()];
+        let (journalist, word) = if i % 4 == 1 { ("MARKAKIS", "STORM") } else { ("PAPADAKI", "STORY") };
+        let id = repo
+            .enqueue(
+                &NewJob::new(format!("https://example.gr/t/{i}"), format!("{i}_{journalist}_{word}"), journalist),
+                DEFAULT_DEDUP_WINDOW_HOURS,
+            )
+            .unwrap()
+            .job_id();
+        let t = |shift: i64| ts(base + Duration::minutes(((48 - i as i64) / 4) * 10 + shift));
+        let completed = (i % 5 != 0).then(|| t(3));
+        let retry_from = (i % 3 == 0).then(|| t(1));
+        let cleared = (i % 3 == 1).then(|| t(4));
+        let priority = if i % 7 == 0 { URGENT_PRIORITY_BOOST as i64 } else { 0 };
+        conn.execute(
+            "UPDATE queue SET status = ?1, created_at = ?2, updated_at = ?3, completed_at = ?4,
+                              retry_from = ?5, cleared_at = ?6, priority = ?7 WHERE id = ?8",
+            rusqlite::params![status.as_str(), t(0), t(2), completed, retry_from, cleared, priority, id],
+        )
+        .unwrap();
+    }
+    (d, repo, conn)
+}
+
+/// The single statement `list_jobs_page` used before P17.33, kept as the oracle:
+/// the same scope, filters and order, `SELECT *`, one page.
+fn old_page(conn: &rusqlite::Connection, view: JobsView, f: &JobsFilter, page: i64, per_page: i64) -> (Vec<(i64, String, String)>, i64) {
+    let (scope, order) = match view {
+        // Every waiting or running row of the fixture is days old, so the late
+        // rule reduces to its status scope here; the totals below prove it.
+        JobsView::Late => ("status IN ('PENDING','RUNNING')", "COALESCE(retry_from, created_at) ASC, id ASC"),
+        JobsView::Live => (
+            "(status IN ('PENDING','RUNNING') OR (status IN ('COMPLETED','COMPLETED_MANUAL') AND cleared_at IS NULL))",
+            "CASE WHEN status = 'RUNNING' THEN 0 WHEN status = 'PENDING' THEN 1 ELSE 2 END, \
+             CASE WHEN status IN ('RUNNING','PENDING') THEN -priority ELSE 0 END, \
+             CASE WHEN status IN ('RUNNING','PENDING') THEN created_at END ASC, \
+             COALESCE(completed_at, updated_at) DESC, id DESC",
+        ),
+        JobsView::Review => (
+            if f.include_hidden {
+                "status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED')"
+            } else {
+                "status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NULL"
+            },
+            "updated_at DESC, id DESC",
+        ),
+        JobsView::Approval => ("status = 'AWAITING_APPROVAL'", "created_at ASC, id ASC"),
+        JobsView::Completed => ("status IN ('COMPLETED','COMPLETED_MANUAL')", "COALESCE(completed_at, updated_at) DESC, id DESC"),
+    };
+    let mut clauses = vec![scope.to_string()];
+    let mut values: Vec<String> = Vec::new();
+    if !f.search.is_empty() {
+        clauses.push("(slug LIKE ? OR url LIKE ? OR keyword LIKE ? OR journalist LIKE ?)".into());
+        values.extend(std::iter::repeat(format!("%{}%", f.search)).take(4));
+    }
+    if !f.journalist.is_empty() {
+        clauses.push("journalist = ?".into());
+        values.push(f.journalist.clone());
+    }
+    let where_sql = clauses.join(" AND ");
+    let total = conn
+        .query_row(&format!("SELECT COUNT(*) FROM queue WHERE {where_sql}"), rusqlite::params_from_iter(values.iter()), |r| r.get(0))
+        .unwrap();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT * FROM queue WHERE {where_sql} ORDER BY {order} LIMIT {per_page} OFFSET {}",
+            (page - 1) * per_page
+        ))
+        .unwrap();
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |r| Ok((r.get("id")?, r.get("slug")?, r.get("status")?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    (rows, total)
+}
+
+/// P17.33: the two-phase read gives, for every view, filter and page, the rows
+/// and the order the old single statement gave.
+#[test]
+fn every_view_pages_in_the_same_order_as_before() {
+    let (_d, repo, conn) = tied_fixture();
+    let filters = [
+        JobsFilter::default(),
+        JobsFilter { search: "STORM".into(), ..Default::default() },
+        JobsFilter { journalist: "PAPADAKI".into(), ..Default::default() },
+    ];
+    let views = [JobsView::Late, JobsView::Live, JobsView::Review, JobsView::Approval, JobsView::Completed];
+    let mut compared = 0;
+    for view in views {
+        let mut cases: Vec<JobsFilter> = filters.to_vec();
+        if view == JobsView::Review {
+            cases.push(JobsFilter { include_hidden: true, ..Default::default() });
+        }
+        for f in &cases {
+            for page in 1..=3 {
+                let got = repo.list_jobs_page(view, f, page, 5).unwrap();
+                let rows: Vec<(i64, String, String)> =
+                    got.jobs.iter().map(|j| (j.id, j.slug.clone(), j.status.as_str().to_string())).collect();
+                let (want, total) = old_page(&conn, view, f, page, 5);
+                assert_eq!(rows, want, "{view:?} {f:?} page {page}");
+                assert_eq!(got.total, total, "{view:?} {f:?}");
+                compared += rows.len();
+            }
+        }
+    }
+    // The pages are not trivially empty: the comparison saw real rows.
+    assert!(compared > 100, "only {compared} rows compared");
+    // The fixture is not in plain id order either way, so an id-ordered
+    // result cannot pass by chance.
+    let all: Vec<i64> = repo.list_jobs_page(JobsView::Live, &JobsFilter::default(), 1, 100).unwrap().jobs.iter().map(|j| j.id).collect();
+    let mut sorted = all.clone();
+    sorted.sort();
+    assert_ne!(all, sorted);
+    sorted.reverse();
+    assert_ne!(all, sorted);
+}
+
+/// P17.33: a page past the end is empty and still carries the total (the
+/// early return when phase 1 finds no id).
+#[test]
+fn a_page_past_the_end_is_empty_and_keeps_the_total() {
+    let (_d, repo, conn) = tied_fixture();
+    for view in [JobsView::Live, JobsView::Completed, JobsView::Review] {
+        let first = repo.list_jobs_page(view, &JobsFilter::default(), 1, 5).unwrap();
+        let past = repo.list_jobs_page(view, &JobsFilter::default(), 99, 5).unwrap();
+        assert!(past.jobs.is_empty(), "{view:?}");
+        assert!(first.total > 0, "{view:?}");
+        assert_eq!(past.total, first.total, "{view:?}");
+        assert_eq!(past.total, old_page(&conn, view, &JobsFilter::default(), 99, 5).1);
+        assert_eq!((past.page, past.per_page), (99, 5));
+    }
+}

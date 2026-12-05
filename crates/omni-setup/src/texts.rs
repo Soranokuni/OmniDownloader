@@ -87,117 +87,119 @@ texts! {
     BtnUpgrade => "Upgrade", "Αναβάθμιση";
     BtnChange => "Change", "Αλλαγή";
     BtnRemove => "Remove", "Κατάργηση";
-    BtnWait => "Please wait…", "Περιμένετε…";
+    BtnWait => "Wait…", "Περιμένετε…";
 
     WelcomeNewMain => "Install OmniIngest {0}", "Εγκατάσταση του OmniIngest {0}";
     WelcomeNewContent =>
-        "OmniIngest will be installed in this folder:\n{0}\n\nThe watchfolder and the mailbox are set up afterwards, in the setup wizard of the admin page.",
-        "Το OmniIngest θα εγκατασταθεί σε αυτόν τον φάκελο:\n{0}\n\nΟ φάκελος παρακολούθησης (watchfolder) και το γραμματοκιβώτιο ρυθμίζονται μετά, στον οδηγό ρύθμισης της σελίδας διαχείρισης.";
-    LinkInstall => "Install\nInstalls OmniIngest and its Windows service in this folder.",
-        "Εγκατάσταση\nΕγκαθιστά το OmniIngest και την υπηρεσία του στα Windows σε αυτόν τον φάκελο.";
+        "Setup installs OmniIngest in this folder:\n{0}\n\nAfter the installation, set the watchfolder and the mailbox in the setup wizard on the admin page.",
+        "Το πρόγραμμα εγκατάστασης εγκαθιστά το OmniIngest σε αυτόν τον φάκελο:\n{0}\n\nΜετά την εγκατάσταση, ορίστε τον φάκελο παρακολούθησης (watchfolder) και το γραμματοκιβώτιο στον οδηγό ρύθμισης της σελίδας διαχείρισης.";
+    LinkInstall => "Install\nInstall OmniIngest and its Windows service in this folder.",
+        "Εγκατάσταση\nΕγκαταστήστε το OmniIngest και την υπηρεσία του στα Windows σε αυτόν τον φάκελο.";
     LinkChangeFolder => "Change folder…\nChoose another folder for the installation.",
         "Αλλαγή φακέλου…\nΕπιλέξτε άλλον φάκελο για την εγκατάσταση.";
     WelcomeFoundMain => "OmniIngest is installed on this computer", "Το OmniIngest είναι εγκατεστημένο σε αυτόν τον υπολογιστή";
     FoundFolder => "Folder: {0}", "Φάκελος: {0}";
     FoundVersion => "Version: {0}", "Έκδοση: {0}";
     FoundAccount => "The service runs as: {0}", "Η υπηρεσία εκτελείται ως: {0}";
-    FoundNoService => "The Windows service is not registered.", "Η υπηρεσία δεν είναι καταχωρημένη στα Windows.";
-    FoundWhat => "What would you like to do?", "Τι θέλετε να κάνετε;";
-    LinkUpgrade => "Upgrade to {0}\nThe settings, the database and the service account are kept.",
-        "Αναβάθμιση στην έκδοση {0}\nΟι ρυθμίσεις, η βάση δεδομένων και ο λογαριασμός της υπηρεσίας διατηρούνται.";
+    FoundNoService => "The OmniIngest service is not registered in Windows.", "Η υπηρεσία OmniIngest δεν είναι καταχωρημένη στα Windows.";
+    FoundWhat => "Select one of these operations:", "Επιλέξτε μία από αυτές τις ενέργειες:";
+    LinkUpgrade => "Upgrade to {0}\nSetup keeps the settings, the database and the service account.",
+        "Αναβάθμιση στην έκδοση {0}\nΤο πρόγραμμα εγκατάστασης κρατά τις ρυθμίσεις, τη βάση δεδομένων και τον λογαριασμό της υπηρεσίας.";
     LinkChangeAccount => "Change the account the service runs as", "Αλλαγή του λογαριασμού με τον οποίο εκτελείται η υπηρεσία";
     LinkRemove => "Remove OmniIngest", "Κατάργηση του OmniIngest";
 
-    AccountMain => "Which account should the OmniIngest service run as?", "Με ποιον λογαριασμό να εκτελείται η υπηρεσία OmniIngest;";
+    AccountMain => "Select the account for the OmniIngest service", "Επιλέξτε τον λογαριασμό της υπηρεσίας OmniIngest";
     AccountContent =>
-        "The built-in service account reaches folders on this computer, and a network share only if the share admits this computer's account.\n\nA Windows account is needed for a NAS or a share that asks for a user name.",
-        "Ο ενσωματωμένος λογαριασμός υπηρεσίας έχει πρόσβαση στους φακέλους αυτού του υπολογιστή, και σε κοινόχρηστο φάκελο δικτύου μόνο αν ο φάκελος αυτός δέχεται τον λογαριασμό του υπολογιστή.\n\nΛογαριασμός των Windows χρειάζεται για NAS ή για κοινόχρηστο φάκελο που ζητά όνομα χρήστη.";
-    AccountNow => "The service runs as {0} now.", "Αυτή τη στιγμή η υπηρεσία εκτελείται ως {0}.";
-    AccountRefused => "The account was not accepted:", "Ο λογαριασμός δεν έγινε δεκτός:";
+        "The built-in service account can use the folders on this computer. It can use a network share only if the share gives access to the account of this computer.\n\nFor a NAS, or for a share that asks for a user name, use a Windows account.",
+        "Ο ενσωματωμένος λογαριασμός υπηρεσίας έχει πρόσβαση στους φακέλους αυτού του υπολογιστή. Έχει πρόσβαση σε κοινόχρηστο φάκελο δικτύου μόνο αν ο φάκελος δίνει πρόσβαση στον λογαριασμό αυτού του υπολογιστή.\n\nΓια NAS, ή για κοινόχρηστο φάκελο που ζητά όνομα χρήστη, χρησιμοποιήστε λογαριασμό των Windows.";
+    AccountNow => "The service runs as {0} now.", "Τώρα η υπηρεσία εκτελείται ως {0}.";
+    AccountRefused => "Setup cannot use this account:", "Το πρόγραμμα εγκατάστασης δεν μπορεί να χρησιμοποιήσει αυτόν τον λογαριασμό:";
     RadioBuiltIn => "The built-in service account (recommended)", "Ο ενσωματωμένος λογαριασμός υπηρεσίας (συνιστάται)";
     RadioWindows => "A Windows account…", "Ένας λογαριασμός των Windows…";
-    RadioGiven => "{0}, as given on the command line", "{0}, όπως δόθηκε στη γραμμή εντολών";
+    RadioGiven => "{0}, from the command line", "{0}, από τη γραμμή εντολών";
     CredCaption => "OmniIngest service account", "Λογαριασμός της υπηρεσίας OmniIngest";
     CredMessage =>
-        "Enter the Windows account the OmniIngest service will run as (DOMAIN\\user, or .\\user for an account of this computer) and its password.",
-        "Πληκτρολογήστε τον λογαριασμό των Windows με τον οποίο θα εκτελείται η υπηρεσία OmniIngest (ΤΟΜΕΑΣ\\χρήστης, ή .\\χρήστης για λογαριασμό αυτού του υπολογιστή) και τον κωδικό πρόσβασής του.";
+        "Type the Windows account for the OmniIngest service and its password. Use the form DOMAIN\\user, or .\\user for an account of this computer.",
+        "Πληκτρολογήστε τον λογαριασμό των Windows για την υπηρεσία OmniIngest και τον κωδικό πρόσβασής του. Χρησιμοποιήστε τη μορφή ΤΟΜΕΑΣ\\χρήστης, ή .\\χρήστης για λογαριασμό αυτού του υπολογιστή.";
     FolderTitle => "Choose the folder for OmniIngest", "Επιλέξτε τον φάκελο του OmniIngest";
 
     SummaryInstallMain => "Ready to install OmniIngest {0}", "Όλα είναι έτοιμα για την εγκατάσταση του OmniIngest {0}";
     SummaryUpgradeMain => "Ready to upgrade OmniIngest to {0}", "Όλα είναι έτοιμα για την αναβάθμιση του OmniIngest στην έκδοση {0}";
     SummaryChangeMain => "Ready to change the service account", "Όλα είναι έτοιμα για την αλλαγή του λογαριασμού της υπηρεσίας";
-    SumFolder => "OmniIngest is installed in {0}.", "Το OmniIngest θα εγκατασταθεί στον φάκελο {0}.";
-    SumUpgradeFolder => "The installation in {0} is upgraded.", "Θα αναβαθμιστεί η εγκατάσταση στον φάκελο {0}.";
+    SumFolder => "Setup will install OmniIngest in {0}.", "Το πρόγραμμα εγκατάστασης θα εγκαταστήσει το OmniIngest στον φάκελο {0}.";
+    SumUpgradeFolder => "Setup will upgrade the installation in {0}.", "Το πρόγραμμα εγκατάστασης θα αναβαθμίσει την εγκατάσταση στον φάκελο {0}.";
     SumChangeFolder => "The installation in {0} keeps its files and settings.", "Η εγκατάσταση στον φάκελο {0} κρατά τα αρχεία και τις ρυθμίσεις της.";
     SumAccount => "The service will run as {0}.", "Η υπηρεσία θα εκτελείται ως {0}.";
-    SumService => "The OmniIngest Windows service is installed and started; from then on it starts by itself with Windows.",
-        "Θα εγκατασταθεί και θα ξεκινήσει η υπηρεσία OmniIngest των Windows. Στο εξής θα ξεκινά αυτόματα μαζί με τα Windows.";
-    SumFirewall => "Windows Firewall gets a rule that opens the web panel's port {0} on domain and private networks.",
-        "Στο Τείχος προστασίας των Windows θα προστεθεί κανόνας που ανοίγει τη θύρα {0} της σελίδας web στα δίκτυα τομέα και στα ιδιωτικά δίκτυα.";
-    SumNoFirewall => "No firewall rule is added.", "Δεν θα προστεθεί κανόνας στο τείχος προστασίας.";
-    SumKeeps => "Kept as they are: the settings, the database and the account the service runs as.",
-        "Μένουν όπως είναι: οι ρυθμίσεις, η βάση δεδομένων και ο λογαριασμός με τον οποίο εκτελείται η υπηρεσία.";
-    SumKeepsData => "Kept as they are: the settings and the database.", "Μένουν όπως είναι: οι ρυθμίσεις και η βάση δεδομένων.";
-    SumUpgradeBack => "If the new version does not start, the previous one is put back.", "Αν η νέα έκδοση δεν ξεκινήσει, επανέρχεται η προηγούμενη.";
-    SumChangeBack => "The service is restarted under the new account; if it does not start, Setup puts the previous state back.",
-        "Η υπηρεσία θα επανεκκινηθεί με τον νέο λογαριασμό. Αν δεν ξεκινήσει, το πρόγραμμα εγκατάστασης επαναφέρει την προηγούμενη κατάσταση.";
-    SumNotes => "Please note:", "Προσοχή:";
+    SumService => "Setup will install and start the OmniIngest Windows service. After that, Windows starts the service automatically a short time after each start of Windows. If the service stops because of an error, Windows starts it again.",
+        "Το πρόγραμμα εγκατάστασης θα εγκαταστήσει και θα ξεκινήσει την υπηρεσία OmniIngest των Windows. Στη συνέχεια, τα Windows ξεκινούν την υπηρεσία αυτόματα λίγο μετά από κάθε εκκίνηση των Windows. Αν η υπηρεσία σταματήσει λόγω σφάλματος, τα Windows την ξεκινούν ξανά.";
+    SumFirewall => "Setup will add a rule to Windows Firewall. The rule opens port {0} of the web pages on domain networks and private networks.",
+        "Το πρόγραμμα εγκατάστασης θα προσθέσει κανόνα στο Τείχος προστασίας των Windows. Ο κανόνας ανοίγει τη θύρα {0} των σελίδων web στα δίκτυα τομέα και στα ιδιωτικά δίκτυα.";
+    SumNoFirewall => "Setup will not add a firewall rule.", "Το πρόγραμμα εγκατάστασης δεν θα προσθέσει κανόνα στο τείχος προστασίας.";
+    SumKeeps => "Setup keeps the settings, the database and the service account.",
+        "Το πρόγραμμα εγκατάστασης κρατά τις ρυθμίσεις, τη βάση δεδομένων και τον λογαριασμό της υπηρεσίας.";
+    SumKeepsData => "Setup keeps the settings and the database.", "Το πρόγραμμα εγκατάστασης κρατά τις ρυθμίσεις και τη βάση δεδομένων.";
+    SumUpgradeBack => "If the new version does not start, Setup puts the previous version back.",
+        "Αν η νέα έκδοση δεν ξεκινήσει, το πρόγραμμα εγκατάστασης επαναφέρει την προηγούμενη έκδοση.";
+    SumChangeBack => "Setup will restart the service with the new account. If the service does not start, Setup puts the previous state back.",
+        "Το πρόγραμμα εγκατάστασης θα επανεκκινήσει την υπηρεσία με τον νέο λογαριασμό. Αν η υπηρεσία δεν ξεκινήσει, το πρόγραμμα εγκατάστασης επαναφέρει την προηγούμενη κατάσταση.";
+    SumNotes => "Read these notes before you continue:", "Διαβάστε αυτές τις σημειώσεις πριν συνεχίσετε:";
     ShareHeading => "The watchfolder is on a network share", "Ο φάκελος παρακολούθησης είναι σε κοινόχρηστο φάκελο δικτύου";
-    ShareAdvice => "With the built-in account the service may not be able to write there. Press Back to choose a Windows account.",
-        "Με τον ενσωματωμένο λογαριασμό η υπηρεσία ίσως να μην μπορεί να γράψει εκεί. Πατήστε «Πίσω» για να ορίσετε λογαριασμό των Windows.";
+    ShareAdvice => "With the built-in service account, the service possibly cannot write to this share. To select a Windows account, click «< Back».",
+        "Με τον ενσωματωμένο λογαριασμό υπηρεσίας, η υπηρεσία πιθανόν δεν μπορεί να γράψει σε αυτόν τον φάκελο. Για να επιλέξετε λογαριασμό των Windows, πατήστε «< Πίσω».";
 
-    ProgInstallMain => "Installing OmniIngest {0}…", "Γίνεται εγκατάσταση του OmniIngest {0}…";
-    ProgUpgradeMain => "Upgrading OmniIngest to {0}…", "Γίνεται αναβάθμιση του OmniIngest στην έκδοση {0}…";
-    ProgChangeMain => "Changing the service account…", "Γίνεται αλλαγή του λογαριασμού της υπηρεσίας…";
-    ProgRemoveMain => "Removing OmniIngest…", "Γίνεται κατάργηση του OmniIngest…";
-    ProgWait => "Setup goes on by itself when it has finished. The first start of the service can take a few minutes.",
-        "Το πρόγραμμα εγκατάστασης θα συνεχίσει μόνο του μόλις τελειώσει. Η πρώτη εκκίνηση της υπηρεσίας μπορεί να διαρκέσει μερικά λεπτά.";
-    ProgNow => "Now: {0}", "Τώρα: {0}";
+    ProgInstallMain => "Setup installs OmniIngest {0}…", "Το πρόγραμμα εγκατάστασης εγκαθιστά το OmniIngest {0}…";
+    ProgUpgradeMain => "Setup upgrades OmniIngest to {0}…", "Το πρόγραμμα εγκατάστασης αναβαθμίζει το OmniIngest στην έκδοση {0}…";
+    ProgChangeMain => "Setup changes the service account…", "Το πρόγραμμα εγκατάστασης αλλάζει τον λογαριασμό της υπηρεσίας…";
+    ProgRemoveMain => "Setup removes OmniIngest…", "Το πρόγραμμα εγκατάστασης καταργεί το OmniIngest…";
+    ProgWait => "Setup continues automatically when the work is complete. The first start of the service can take some minutes.",
+        "Το πρόγραμμα εγκατάστασης συνεχίζει αυτόματα όταν ολοκληρωθεί η εργασία. Η πρώτη εκκίνηση της υπηρεσίας μπορεί να διαρκέσει μερικά λεπτά.";
+    ProgNow => "Current step: {0}", "Τρέχον βήμα: {0}";
     DetailsShow => "Show details", "Εμφάνιση λεπτομερειών";
     DetailsHide => "Hide details", "Απόκρυψη λεπτομερειών";
-    StepPlan => "Preparing", "Προετοιμασία";
-    StepImport => "Bringing over the previous installation", "Μεταφορά της προηγούμενης εγκατάστασης";
-    StepAccount => "Checking the account", "Έλεγχος του λογαριασμού";
-    StepStop => "Stopping the service", "Διακοπή της υπηρεσίας";
-    StepCopy => "Copying the program files", "Αντιγραφή των αρχείων του προγράμματος";
-    StepConfig => "Writing the settings", "Αποθήκευση των ρυθμίσεων";
-    StepRegister => "Registering the Windows service", "Καταχώρηση της υπηρεσίας στα Windows";
-    StepRights => "Setting the folder permissions", "Ρύθμιση των δικαιωμάτων στους φακέλους";
-    StepFirewall => "Adding the firewall rule", "Προσθήκη του κανόνα στο τείχος προστασίας";
-    StepStart => "Starting the service", "Εκκίνηση της υπηρεσίας";
-    StepHealth => "Waiting for the service to answer", "Αναμονή για απόκριση από την υπηρεσία";
-    StepRollback => "Putting the previous state back", "Επαναφορά της προηγούμενης κατάστασης";
-    StepDone => "Finishing", "Ολοκλήρωση";
+    StepPlan => "Setup prepares the work.", "Το πρόγραμμα εγκατάστασης προετοιμάζει την εργασία.";
+    StepImport => "Setup imports the settings and data of the previous installation.",
+        "Το πρόγραμμα εγκατάστασης εισάγει τις ρυθμίσεις και τα δεδομένα της προηγούμενης εγκατάστασης.";
+    StepAccount => "Setup checks the service account.", "Το πρόγραμμα εγκατάστασης ελέγχει τον λογαριασμό της υπηρεσίας.";
+    StepStop => "Setup stops the service.", "Το πρόγραμμα εγκατάστασης σταματά την υπηρεσία.";
+    StepCopy => "Setup copies the program files.", "Το πρόγραμμα εγκατάστασης αντιγράφει τα αρχεία του προγράμματος.";
+    StepConfig => "Setup writes the settings.", "Το πρόγραμμα εγκατάστασης αποθηκεύει τις ρυθμίσεις.";
+    StepRegister => "Setup registers the Windows service.", "Το πρόγραμμα εγκατάστασης καταχωρεί την υπηρεσία στα Windows.";
+    StepRights => "Setup sets the folder permissions.", "Το πρόγραμμα εγκατάστασης ορίζει τα δικαιώματα στους φακέλους.";
+    StepFirewall => "Setup adds the firewall rule.", "Το πρόγραμμα εγκατάστασης προσθέτει τον κανόνα στο τείχος προστασίας.";
+    StepStart => "Setup starts the service.", "Το πρόγραμμα εγκατάστασης ξεκινά την υπηρεσία.";
+    StepHealth => "Setup waits for an answer from the service.", "Το πρόγραμμα εγκατάστασης περιμένει απάντηση από την υπηρεσία.";
+    StepRollback => "Setup puts the previous state back.", "Το πρόγραμμα εγκατάστασης επαναφέρει την προηγούμενη κατάσταση.";
+    StepDone => "Setup completes the work.", "Το πρόγραμμα εγκατάστασης ολοκληρώνει την εργασία.";
 
     FinInstalledMain => "OmniIngest is installed.", "Το OmniIngest εγκαταστάθηκε.";
     FinInstalledContent =>
-        "The admin page opens now in your browser: sign in as Admin / Admin, the first-run account, which works only from this computer; the setup wizard continues there.",
-        "Η σελίδα διαχείρισης ανοίγει τώρα στο πρόγραμμα περιήγησης. Συνδεθείτε ως Admin / Admin, με τον λογαριασμό πρώτης εκκίνησης, που λειτουργεί μόνο από αυτόν τον υπολογιστή. Ο οδηγός ρύθμισης συνεχίζει από εκεί.";
+        "The admin page opens in your browser now. Sign in as Admin / Admin. This first-run account operates only in a browser on this computer. Continue with the setup wizard on the admin page.",
+        "Η σελίδα διαχείρισης ανοίγει τώρα στο πρόγραμμα περιήγησης. Συνδεθείτε ως Admin / Admin. Αυτός ο λογαριασμός πρώτης εκκίνησης λειτουργεί μόνο σε πρόγραμμα περιήγησης αυτού του υπολογιστή. Συνεχίστε με τον οδηγό ρύθμισης στη σελίδα διαχείρισης.";
     FinInstalledKeptContent =>
-        "The admin page opens now in your browser. This folder already held a database, which was kept: sign in with the administrator account of this installation.",
-        "Η σελίδα διαχείρισης ανοίγει τώρα στο πρόγραμμα περιήγησης. Ο φάκελος είχε ήδη βάση δεδομένων, η οποία διατηρήθηκε: συνδεθείτε με τον λογαριασμό διαχειριστή αυτής της εγκατάστασης.";
+        "The admin page opens in your browser now. This folder already had a database, and Setup kept it. Sign in with the administrator account of this installation.",
+        "Η σελίδα διαχείρισης ανοίγει τώρα στο πρόγραμμα περιήγησης. Ο φάκελος είχε ήδη βάση δεδομένων, και το πρόγραμμα εγκατάστασης την κράτησε. Συνδεθείτε με τον λογαριασμό διαχειριστή αυτής της εγκατάστασης.";
     FinAddress => "Admin page: {0}", "Σελίδα διαχείρισης: {0}";
     FinUpgraded => "OmniIngest was upgraded to {0}.", "Το OmniIngest αναβαθμίστηκε στην έκδοση {0}.";
     FinAccount => "The service now runs as {0}.", "Η υπηρεσία εκτελείται πλέον ως {0}.";
-    FinRemovedMain => "Removal finished", "Η κατάργηση ολοκληρώθηκε";
+    FinRemovedMain => "The removal is complete", "Η κατάργηση ολοκληρώθηκε";
     FinRolledBackMain => "Setup put the previous state back", "Το πρόγραμμα εγκατάστασης επανέφερε την προηγούμενη κατάσταση";
-    FinNotBackMain => "Setup could not put everything back", "Το πρόγραμμα εγκατάστασης δεν κατάφερε να επαναφέρει τα πάντα";
-    FinFailedMain => "Setup could not finish", "Το πρόγραμμα εγκατάστασης δεν ολοκληρώθηκε";
+    FinNotBackMain => "Setup could not put back all of the previous state", "Το πρόγραμμα εγκατάστασης δεν επανέφερε όλη την προηγούμενη κατάσταση";
+    FinFailedMain => "Setup could not complete the work", "Το πρόγραμμα εγκατάστασης δεν ολοκλήρωσε την εργασία";
     FinLog => "The details are in {0}.", "Οι λεπτομέρειες είναι στο αρχείο {0}.";
-    WorkerStopped => "Setup stopped unexpectedly while it was working. The OmniIngest service may be stopped: start Setup again.",
-        "Το πρόγραμμα εγκατάστασης σταμάτησε απρόσμενα ενώ εργαζόταν. Η υπηρεσία OmniIngest ίσως έχει σταματήσει: ξεκινήστε ξανά το πρόγραμμα εγκατάστασης.";
-    FinRefusedMain => "Setup cannot continue", "Η εγκατάσταση δεν μπορεί να συνεχιστεί";
-    FinNothingChanged => "Nothing was changed.", "Δεν έγινε καμία αλλαγή.";
+    WorkerStopped => "Setup stopped unexpectedly during the work. The OmniIngest service is possibly stopped. Start Setup again.",
+        "Το πρόγραμμα εγκατάστασης σταμάτησε απρόσμενα κατά την εργασία. Η υπηρεσία OmniIngest πιθανόν είναι σταματημένη. Ξεκινήστε ξανά το πρόγραμμα εγκατάστασης.";
+    FinRefusedMain => "Setup cannot continue", "Το πρόγραμμα εγκατάστασης δεν μπορεί να συνεχίσει";
+    FinNothingChanged => "Setup did not change anything.", "Το πρόγραμμα εγκατάστασης δεν άλλαξε τίποτα.";
 
     RemoveMain => "Remove OmniIngest from this computer?", "Να καταργηθεί το OmniIngest από αυτόν τον υπολογιστή;";
     RemoveData =>
-        "Also remove the database, the saved passwords and keys, the settings, the logs, the temporary files and the archive of delivered videos in the installation folder",
-        "Να καταργηθούν επίσης η βάση δεδομένων, οι αποθηκευμένοι κωδικοί και τα κλειδιά, οι ρυθμίσεις, τα αρχεία καταγραφής, τα προσωρινά αρχεία και το αρχείο των παραδομένων βίντεο στον φάκελο εγκατάστασης";
+        "Also remove the database, the saved passwords and keys, the settings, the backups, the logs, the temporary files and the archive of delivered videos from the installation folder",
+        "Κατάργηση επίσης της βάσης δεδομένων, των αποθηκευμένων κωδικών και κλειδιών, των ρυθμίσεων, των αντιγράφων ασφαλείας, των αρχείων καταγραφής, των προσωρινών αρχείων και του αρχείου των παραδομένων βίντεο από τον φάκελο εγκατάστασης";
 
-    BoxDeclined => "Setup needs administrator rights, and the Windows prompt was declined. Nothing was changed.",
-        "Το πρόγραμμα εγκατάστασης χρειάζεται δικαιώματα διαχειριστή, αλλά η ερώτηση των Windows απορρίφθηκε. Δεν έγινε καμία αλλαγή.";
-    BoxNotElevated => "Setup needs administrator rights. Start it again and answer Yes in the Windows prompt.",
-        "Το πρόγραμμα εγκατάστασης χρειάζεται δικαιώματα διαχειριστή. Ξεκινήστε το ξανά και απαντήστε «Ναι» στην ερώτηση των Windows.";
+    BoxDeclined => "Setup needs administrator rights. The Windows prompt was declined. Setup did not change anything.",
+        "Το πρόγραμμα εγκατάστασης χρειάζεται δικαιώματα διαχειριστή. Η ερώτηση των Windows απορρίφθηκε. Το πρόγραμμα εγκατάστασης δεν άλλαξε τίποτα.";
+    BoxNotElevated => "Setup needs administrator rights. Start Setup again and select «Yes» in the Windows prompt.",
+        "Το πρόγραμμα εγκατάστασης χρειάζεται δικαιώματα διαχειριστή. Ξεκινήστε ξανά το πρόγραμμα εγκατάστασης και επιλέξτε «Ναι» στην ερώτηση των Windows.";
     BoxNoStart => "Setup could not start with administrator rights:", "Το πρόγραμμα εγκατάστασης δεν μπόρεσε να ξεκινήσει με δικαιώματα διαχειριστή:";
 }
 

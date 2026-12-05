@@ -49,6 +49,83 @@ impl Cadence {
             }
         }
     }
+
+    /// One cadence step: a day, or `days` days.
+    pub fn period(&self) -> chrono::Duration {
+        match *self {
+            Cadence::DailyAt { .. } => chrono::Duration::days(1),
+            Cadence::EveryNDaysAt { days, .. } => chrono::Duration::days(days.max(1)),
+        }
+    }
+
+    /// The slot one step before `next`, in local wall time (so a DST change
+    /// does not shift it by an hour).
+    ///
+    /// `next` is a stored `next_run`; the slot returned is at or before the
+    /// claim that wrote it (`next_after(claim)` is the first slot after the
+    /// claim).
+    pub fn prev_before(&self, next: DateTime<Utc>) -> DateTime<Utc> {
+        let period = self.period();
+        let (hour, minute) = match *self {
+            Cadence::DailyAt { hour, minute } | Cadence::EveryNDaysAt { hour, minute, .. } => (hour, minute),
+        };
+        let time = NaiveTime::from_hms_opt(hour.min(23), minute.min(59), 0)
+            .unwrap_or_else(|| NaiveTime::from_hms_opt(3, 0, 0).unwrap());
+        next.with_timezone(&Local)
+            .date_naive()
+            .checked_sub_signed(period)
+            .and_then(|day| day.and_time(time).and_local_timezone(Local).earliest())
+            .map(|t| t.with_timezone(&Utc))
+            // The local time does not exist (the DST gap).
+            .unwrap_or(next - period)
+    }
+}
+
+/// A lost run is re-armed when its slot is at most this far in the past.
+pub const REARM_WITHIN_HOURS: i64 = 6;
+/// ... or whatever its age when the next regular run is further away than this.
+pub const REARM_IF_NEXT_BEYOND_HOURS: i64 = 24;
+/// A claim is taken for lost only once its slot is more than this far in the
+/// past: a run younger than that may still be going on in another daemon.
+pub const REARM_CLAIM_AGE_HOURS: i64 = 2;
+
+/// Whether a task's last claimed run never recorded (a stop during its jitter
+/// or its work) and should run again now (P17.21).
+pub fn lost_run(
+    cadence: Cadence,
+    enabled: bool,
+    next_run: Option<DateTime<Utc>>,
+    last_run: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    // A switched-off task stays off.
+    if !enabled {
+        return false;
+    }
+    // Only a future `next_run`: a due task is already handled by `due_tasks`.
+    let Some(next) = next_run.filter(|n| *n > now) else {
+        return false;
+    };
+    // The slot the claim that wrote `next_run` was for (premise 2: no fixed grid, so from `next_run`).
+    let prev = cadence.prev_before(next);
+    // A claim younger than this may still be running in another daemon on the same database
+    // (P17.21d). `now - prev` is the claim's age when it was made at its slot; a late claim
+    // (after a night switched off, or "Run now") is younger than that.
+    if now - prev <= chrono::Duration::hours(REARM_CLAIM_AGE_HOURS) {
+        return false;
+    }
+    // A run that recorded wrote `last_run` at or after its claim, so after `prev`; a task never
+    // run is a new registration scheduled forward on purpose and is never re-armed (premise 3).
+    let Some(last) = last_run else {
+        return false;
+    };
+    if last >= prev {
+        return false;
+    }
+    // Still useful: the slot is recent, or the next regular run is too far away to wait for
+    // (premise 1: the 30-day VACUUM, the 7-day integrity check).
+    now - prev <= chrono::Duration::hours(REARM_WITHIN_HOURS)
+        || next - now > chrono::Duration::hours(REARM_IF_NEXT_BEYOND_HOURS)
 }
 
 fn next_daily(
@@ -143,6 +220,12 @@ pub struct TaskStatus {
     pub last_ms: Option<i64>,
 }
 
+/// The database compaction's name (`scheduled_tasks`).
+pub const VACUUM_TASK: &str = "vacuum";
+/// Its local time (hour, minute); a run skipped for running jobs is tried
+/// again at this time the next night (P17.21).
+pub const VACUUM_AT: (u32, u32) = (4, 30);
+
 /// The maintenance tasks this build knows about.
 ///
 /// Times are spread rather than stacked: the two that download run twenty
@@ -197,12 +280,12 @@ pub fn default_tasks() -> Vec<TaskSpec> {
             jitter: Duration::ZERO,
         },
         TaskSpec {
-            name: "vacuum",
+            name: VACUUM_TASK,
             description: "Compact the database",
             cadence: Cadence::EveryNDaysAt {
                 days: 30,
-                hour: 4,
-                minute: 30,
+                hour: VACUUM_AT.0,
+                minute: VACUUM_AT.1,
             },
             jitter: Duration::ZERO,
         },
@@ -323,6 +406,43 @@ mod tests {
         for _ in 0..200 {
             assert!(jitter(Duration::from_secs(600)).as_secs() <= 600);
         }
+    }
+
+    #[test]
+    fn the_slot_before_a_stored_next_run_is_one_step_back() {
+        let daily = Cadence::DailyAt { hour: 3, minute: 0 };
+        assert_eq!(daily.prev_before(local(2026, 6, 11, 3, 0)), local(2026, 6, 10, 3, 0));
+        assert_eq!(daily.period(), chrono::Duration::days(1));
+        let monthly = Cadence::EveryNDaysAt { days: 30, hour: 4, minute: 30 };
+        assert_eq!(monthly.prev_before(local(2026, 7, 10, 4, 30)), local(2026, 6, 10, 4, 30));
+        assert_eq!(monthly.period(), chrono::Duration::days(30));
+    }
+
+    #[test]
+    fn a_run_cut_short_is_made_again_only_while_it_is_still_useful() {
+        let daily = Cadence::DailyAt { hour: 3, minute: 0 };
+        let next = Some(local(2026, 6, 11, 3, 0));
+        let last = Some(local(2026, 6, 9, 3, 15));
+        // Two hours and ten minutes after the lost slot.
+        let lost_at = local(2026, 6, 10, 5, 10);
+        assert!(lost_run(daily, true, next, last, lost_at));
+        // Ten minutes after it: the run may still be going on in another daemon (P17.21d).
+        assert!(!lost_run(daily, true, next, last, local(2026, 6, 10, 3, 10)));
+        // Three hours after it: lost.
+        assert!(lost_run(daily, true, next, last, local(2026, 6, 10, 6, 0)));
+        // Seven hours after it, with the next run within a day: wait for it.
+        assert!(!lost_run(daily, true, next, last, local(2026, 6, 10, 10, 0)));
+        // The run finished.
+        assert!(!lost_run(daily, true, next, Some(local(2026, 6, 10, 3, 5)), lost_at));
+        // Never run: a new task scheduled forward.
+        assert!(!lost_run(daily, true, next, None, lost_at));
+        // Switched off.
+        assert!(!lost_run(daily, false, next, last, lost_at));
+        // Already due.
+        assert!(!lost_run(daily, true, Some(local(2026, 6, 10, 2, 0)), last, local(2026, 6, 10, 3, 10)));
+        // A 30-day task lost hours ago still runs: its next run is a month away.
+        let monthly = Cadence::EveryNDaysAt { days: 30, hour: 4, minute: 30 };
+        assert!(lost_run(monthly, true, Some(local(2026, 7, 10, 4, 30)), Some(local(2026, 5, 11, 4, 40)), local(2026, 6, 10, 14, 0)));
     }
 
     #[test]

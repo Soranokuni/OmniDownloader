@@ -7,7 +7,9 @@
 //! * A weekly `PRAGMA quick_check` of the live database, with its own health
 //!   line (`database`).
 //! * One health line (`maintenance`) that turns amber while any scheduled task
-//!   failed on its last run, and names it.
+//!   failed on its last run or has not run for twice its interval, and names
+//!   it.
+//! * The compaction (VACUUM) runs only while no job runs (P17.21).
 //!
 //! Only files named exactly `omni-YYYY-MM-DD.db` (and their `.tmp`) in the
 //! backups folder are ever written or removed here; the taxonomy backups in
@@ -16,13 +18,15 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 
 use crate::health::{checks, Check, HealthState};
 use crate::repository::Repository;
-use crate::scheduler::TaskStatus;
+use crate::scheduler::{TaskSpec, TaskStatus};
+use crate::update_gate::UpdateGate;
 
 /// The daily backup task's name (`scheduled_tasks`).
 pub const BACKUP_TASK: &str = "db_backup";
@@ -192,22 +196,83 @@ pub fn is_damage(e: &anyhow::Error) -> bool {
     })
 }
 
+/// How long a VACUUM waits for running jobs to finish before it gives up. A
+/// worker's pass taken for an empty lease attempt lives milliseconds; a job's
+/// pass lives for the job, and a VACUUM never waits for one.
+pub const VACUUM_IDLE_WAIT: Duration = Duration::from_secs(5);
+
+/// What [`vacuum_when_idle`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Vacuum {
+    Done,
+    /// A job held a gate pass; nothing was compacted.
+    JobsRunning,
+}
+
+/// Compact the database only while no job runs (P17.21).
+pub async fn vacuum_when_idle(repo: &Repository, gate: &UpdateGate) -> Result<Vacuum> {
+    let repo = repo.clone();
+    vacuum_when_idle_with(gate, VACUUM_IDLE_WAIT, move || repo.vacuum_database()).await
+}
+
+/// [`vacuum_when_idle`] with the wait and the work given. The gate is drained
+/// first and held until `vacuum` returns: while it runs no job is leased (so
+/// no heartbeat waits on its write lock), and the swap lock also keeps a tool
+/// swap out. Jobs still running after `wait`: `JobsRunning`, nothing done, the
+/// gate open again.
+pub async fn vacuum_when_idle_with(
+    gate: &UpdateGate,
+    wait: Duration,
+    vacuum: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<Vacuum> {
+    let Some(swap) = gate.begin_swap(wait).await else {
+        return Ok(Vacuum::JobsRunning);
+    };
+    // The guard lives in the blocking task, not in this future: a caller that
+    // goes away (a closed tab, a service stop) must not reopen the gate while
+    // the VACUUM still holds the write lock (P17.21b).
+    tokio::task::spawn_blocking(move || {
+        let _held = swap;
+        vacuum()
+    })
+    .await
+    .context("the VACUUM did not finish")??;
+    Ok(Vacuum::Done)
+}
+
 fn local_time(at: chrono::DateTime<chrono::Utc>) -> String {
     at.with_timezone(&Local).format("%d/%m %H:%M").to_string()
 }
 
 /// The `maintenance` line: amber while an enabled task failed on its last
-/// run, naming every such task; green otherwise.
-pub fn maintenance_check(tasks: &[TaskStatus]) -> Check {
+/// run, or has not run for more than twice its interval (P17.21), naming
+/// every such task; green otherwise. A task that never ran is not overdue.
+pub fn maintenance_check(tasks: &[TaskStatus], specs: &[TaskSpec], now: DateTime<Utc>) -> Check {
     let failed: Vec<&str> = tasks
         .iter()
         .filter(|t| t.enabled && t.last_outcome.as_deref() == Some("failed"))
         .map(|t| t.name.as_str())
         .collect();
-    if failed.is_empty() {
+    let overdue: Vec<String> = tasks
+        .iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| {
+            let spec = specs.iter().find(|s| s.name == t.name)?;
+            let last = t.last_run?;
+            (now - last > spec.cadence.period() * 2).then(|| format!("{} (last run {})", t.name, local_time(last)))
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !failed.is_empty() {
+        parts.push(format!("maintenance task failed on its last run: {}", failed.join(", ")));
+    }
+    if !overdue.is_empty() {
+        parts.push(format!("maintenance task has not run for more than twice its interval: {}", overdue.join(", ")));
+    }
+    if parts.is_empty() {
         Check::ok("every maintenance task worked on its last run")
     } else {
-        Check::degraded(format!("maintenance task failed on its last run: {}; see Administration → Maintenance", failed.join(", ")))
+        Check::degraded(parts.join("; ") + "; see Administration → Maintenance")
     }
 }
 
@@ -239,10 +304,11 @@ pub fn database_check(tasks: &[TaskStatus]) -> Option<Check> {
 /// Set both lines from the task rows. Bookkeeping: an unreadable schedule
 /// leaves the lines as they are.
 pub fn refresh_health(repo: &Repository, health: &HealthState) {
-    let Ok(tasks) = repo.list_scheduled_tasks(&crate::scheduler::default_tasks()) else {
+    let specs = crate::scheduler::default_tasks();
+    let Ok(tasks) = repo.list_scheduled_tasks(&specs) else {
         return;
     };
-    health.set_if_changed(checks::MAINTENANCE, maintenance_check(&tasks));
+    health.set_if_changed(checks::MAINTENANCE, maintenance_check(&tasks, &specs, Utc::now()));
     match database_check(&tasks) {
         Some(c) => health.set_if_changed(checks::DATABASE, c),
         None => health.remove(checks::DATABASE),
@@ -312,11 +378,12 @@ mod tests {
 
     #[test]
     fn a_failed_task_turns_the_maintenance_line_amber_and_names_it() {
+        let (specs, now) = (crate::scheduler::default_tasks(), chrono::Utc::now());
         let mut tasks = vec![task("retention", Some("ok"), None), task("vacuum", None, None), task(BACKUP_TASK, Some("skipped"), None)];
-        assert_eq!(maintenance_check(&tasks).state, Health::Ok);
+        assert_eq!(maintenance_check(&tasks, &specs, now).state, Health::Ok);
         tasks.push(task(BACKUP_TASK, Some("failed"), Some("disk full")));
         tasks.push(task("cookie_test", Some("failed"), Some("x")));
-        let c = maintenance_check(&tasks);
+        let c = maintenance_check(&tasks, &specs, now);
         assert_eq!(c.state, Health::Degraded);
         let detail = c.detail.unwrap();
         assert!(detail.contains("db_backup, cookie_test"), "{detail}");
@@ -324,7 +391,124 @@ mod tests {
         // A switched-off task is not reported.
         let mut off = task("adblock_update", Some("failed"), None);
         off.enabled = false;
-        assert_eq!(maintenance_check(&[off]).state, Health::Ok);
+        assert_eq!(maintenance_check(&[off], &specs, now).state, Health::Ok);
+    }
+
+    /// P17.21: a task that silently stopped running shows on the line.
+    #[test]
+    fn a_task_that_has_not_run_for_twice_its_interval_turns_the_line_amber() {
+        let (specs, now) = (crate::scheduler::default_tasks(), chrono::Utc::now());
+        let ran = |name: &str, days: i64| {
+            let mut t = task(name, Some("ok"), None);
+            t.last_run = Some(now - chrono::Duration::days(days));
+            t
+        };
+        let check = |tasks: &[TaskStatus]| maintenance_check(tasks, &specs, now);
+
+        let late = check(&[ran("retention", 3)]);
+        assert_eq!(late.state, Health::Degraded);
+        let detail = late.detail.unwrap();
+        assert!(detail.contains("more than twice its interval: retention (last run "), "{detail}");
+        assert_eq!(check(&[ran("retention", 1)]).state, Health::Ok);
+        // The 30-day compaction: 40 days is within twice its interval, 61 is not.
+        assert_eq!(check(&[ran("vacuum", 40)]).state, Health::Ok);
+        let vacuum = check(&[ran("vacuum", 61)]);
+        assert_eq!(vacuum.state, Health::Degraded);
+        assert!(vacuum.detail.unwrap().contains("vacuum"));
+        // Switched off, or never run: not overdue.
+        let mut off = ran("retention", 3);
+        off.enabled = false;
+        assert_eq!(check(&[off]).state, Health::Ok);
+        assert_eq!(check(&[task("retention", None, None)]).state, Health::Ok);
+        // A failed task and an overdue one: one line naming both.
+        let both = check(&[task(BACKUP_TASK, Some("failed"), Some("disk full")), ran("retention", 3)]);
+        assert_eq!(both.state, Health::Degraded);
+        let detail = both.detail.unwrap();
+        assert!(detail.contains("failed on its last run: db_backup; maintenance task has not run"), "{detail}");
+        assert!(detail.contains("retention"), "{detail}");
+        assert!(detail.ends_with("; see Administration → Maintenance"), "{detail}");
+    }
+
+    /// P17.21: a VACUUM never starts under a running job, and while it runs
+    /// no new job gets a pass; the gate is open again either way.
+    #[tokio::test]
+    async fn a_vacuum_waits_for_no_job_and_holds_new_ones_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let gate = UpdateGate::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let pass = gate.try_enter().expect("an open gate gives a pass");
+        let r = ran.clone();
+        let started = std::time::Instant::now();
+        let busy = vacuum_when_idle_with(&gate, Duration::from_millis(100), move || {
+            r.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(busy, Vacuum::JobsRunning);
+        assert!(started.elapsed() < Duration::from_secs(1), "gave up within its wait");
+        assert!(!ran.load(Ordering::SeqCst), "no VACUUM under a running job");
+        assert!(!gate.is_paused(), "the gate is open again");
+        drop(pass);
+
+        let (paused, refused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (p, f, g) = (paused.clone(), refused.clone(), gate.clone());
+        let done = vacuum_when_idle_with(&gate, Duration::from_millis(100), move || {
+            p.store(g.is_paused(), Ordering::SeqCst);
+            f.store(g.try_enter().is_none(), Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(done, Vacuum::Done);
+        assert!(paused.load(Ordering::SeqCst), "the gate is paused while the VACUUM runs");
+        assert!(refused.load(Ordering::SeqCst), "no job gets a pass while the VACUUM runs");
+        assert!(!gate.is_paused(), "the gate is open again after it");
+        assert!(gate.try_enter().is_some());
+    }
+
+    /// P17.21b: the caller going away (the admin closes the tab, a service
+    /// stop) must not reopen the gate while the VACUUM still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_vacuum_call_keeps_the_gate_closed_until_the_vacuum_ends() {
+        use std::sync::mpsc;
+
+        let gate = UpdateGate::new();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (finish_tx, finish_rx) = mpsc::channel::<()>();
+        let (ended_tx, ended_rx) = mpsc::channel::<()>();
+        let g = gate.clone();
+        let call = tokio::spawn(async move {
+            vacuum_when_idle_with(&g, Duration::from_millis(100), move || {
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                ended_tx.send(()).unwrap();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the VACUUM started");
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(gate.is_paused(), "the gate stays closed while the VACUUM runs");
+        assert!(gate.try_enter().is_none(), "no job gets a pass while the VACUUM runs");
+
+        finish_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || ended_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the VACUUM ended");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while gate.is_paused() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!gate.is_paused(), "the gate is open again once the VACUUM ends");
+        assert!(gate.try_enter().is_some());
     }
 
     /// SQLite refusing its own file is damage; any other failure is not.

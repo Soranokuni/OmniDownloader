@@ -39,9 +39,27 @@ type JsonResult = ApiResult<Json<serde_json::Value>>;
 // must not be confused, or the panel shows a JSON blob where a login form
 // belongs.
 
+/// A page asked for while the database does not answer (P17.23): a reload
+/// during a long compaction must not look like a sign-out.
+fn unavailable_page() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (axum::http::header::RETRY_AFTER, "10"),
+        ],
+        "Η βάση δεδομένων δεν απαντά αυτή τη στιγμή. Ανανεώστε τη σελίδα σε λίγο· η σύνδεσή σας δεν έληξε.",
+    )
+        .into_response()
+}
+
 pub async fn handle_root(State(state): State<AppState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
-    match resolve_principal(&parts, &state).await {
+    let principal = match resolve_principal(&parts, &state).await {
+        Ok(p) => p,
+        Err(_) => return unavailable_page(),
+    };
+    match principal {
         Some(Principal::User(u)) => match u.role {
             UserRole::Admin => Redirect::temporary("/admin").into_response(),
             UserRole::OpenMcr => Redirect::temporary("/mcr").into_response(),
@@ -56,25 +74,40 @@ pub async fn view_login() -> impl IntoResponse {
     EmbeddedFile("login.html")
 }
 
-pub async fn view_user(principal: Option<RequireUser>) -> Response {
+pub async fn view_user(principal: Result<RequireUser, ApiError>) -> Response {
     match principal {
-        Some(_) => EmbeddedFile("user.html").into_response(),
-        None => Redirect::temporary("/login").into_response(),
+        Ok(_) => EmbeddedFile("user.html").into_response(),
+        Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => unavailable_page(),
+        Err(_) => Redirect::temporary("/login").into_response(),
     }
 }
 
-pub async fn view_mcr(State(state): State<AppState>, principal: MaybePrincipal) -> Response {
+pub async fn view_mcr(
+    State(state): State<AppState>,
+    principal: Result<MaybePrincipal, ApiError>,
+) -> Response {
     desk_page(&state, principal, "mcr.html")
 }
 
 /// The wall board (P12.13): a read-only page in large type for a control-room
 /// monitor. The same access rule as the desk, since it shows the same work.
-pub async fn view_board(State(state): State<AppState>, principal: MaybePrincipal) -> Response {
+pub async fn view_board(
+    State(state): State<AppState>,
+    principal: Result<MaybePrincipal, ApiError>,
+) -> Response {
     desk_page(&state, principal, "board.html")
 }
 
-fn desk_page(state: &AppState, principal: MaybePrincipal, page: &'static str) -> Response {
-    match principal.0 {
+fn desk_page(
+    state: &AppState,
+    principal: Result<MaybePrincipal, ApiError>,
+    page: &'static str,
+) -> Response {
+    let principal = match principal {
+        Ok(p) => p.0,
+        Err(_) => return unavailable_page(),
+    };
+    match principal {
         // The first-run account has only the change-password card, on /admin.
         Some(Principal::User(u)) if state.default_admin_locks(&u) => Redirect::temporary("/admin").into_response(),
         Some(p) if p.is_mcr() => EmbeddedFile(page).into_response(),
@@ -82,10 +115,11 @@ fn desk_page(state: &AppState, principal: MaybePrincipal, page: &'static str) ->
     }
 }
 
-pub async fn view_admin(principal: Option<RequireAdminAllowDefault>) -> Response {
+pub async fn view_admin(principal: Result<RequireAdminAllowDefault, ApiError>) -> Response {
     match principal {
-        Some(_) => EmbeddedFile("admin.html").into_response(),
-        None => Redirect::temporary("/login").into_response(),
+        Ok(_) => EmbeddedFile("admin.html").into_response(),
+        Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => unavailable_page(),
+        Err(_) => Redirect::temporary("/login").into_response(),
     }
 }
 
@@ -429,10 +463,9 @@ pub use omni_core::auth::validate_password;
 
 #[derive(Deserialize)]
 pub struct JobsQuery {
-    my: Option<bool>,
     journalist: Option<String>,
     /// `live`, `review`, `approval`, `completed` or `late`: one page of an MCR
-    /// desk list (plan P7.1). Without it, the old unpaged list.
+    /// desk list (plan P7.1). Required: without it, 400 (P17.34c).
     view: Option<omni_core::models::JobsView>,
     page: Option<i64>,
     per_page: Option<i64>,
@@ -440,6 +473,8 @@ pub struct JobsQuery {
     group: Option<String>,
     /// `1`: the review view also lists the jobs MCR hid (plan P7.21).
     hidden: Option<u8>,
+    /// `0`: leave the tab badge counts out (P17.31). Default: included.
+    counts: Option<u8>,
 }
 
 /// The late limits from the live config, read once per request (P11.3b).
@@ -502,6 +537,28 @@ fn job_for_desk(
         v["hint"] = serde_json::Value::String(hint);
     }
     v
+}
+
+/// No desk page reads these (grep of assets/static/*.js, P17.33); /api/jobs/:id keeps them for support.
+const DESK_SERVER_ONLY: &[&str] = &[
+    "compliance_json",
+    "stage_timings_json",
+    "lease_owner",
+    "lease_expires_at",
+    "source_path",
+    "ready_path",
+    "ready_sha256",
+    "url_normalized",
+    "email_source",
+];
+
+/// Removes [`DESK_SERVER_ONLY`] from a desk list row (P17.33).
+fn strip_server_only(v: &mut serde_json::Value) {
+    if let Some(map) = v.as_object_mut() {
+        for key in DESK_SERVER_ONLY {
+            map.remove(*key);
+        }
+    }
 }
 
 /// What the desk needs to approve a held video: the file's SHA-256 (sent
@@ -649,7 +706,7 @@ pub async fn api_preview_frame(RequireMcr(_p): RequireMcr, AxumPath(id): AxumPat
 }
 
 pub async fn api_get_jobs(
-    RequireMcr(principal): RequireMcr,
+    RequireMcr(_): RequireMcr,
     Query(query): Query<JobsQuery>,
     State(state): State<AppState>,
 ) -> JsonResult {
@@ -662,9 +719,9 @@ pub async fn api_get_jobs(
             include_hidden: query.hidden == Some(1),
             late_after: late,
         };
-        // The late strip is one short list: the first 50, no pager (P11.3b).
+        // The late strip is one short list: at most the first 50, no pager (P11.3b, P17.31).
         let (page_no, per_page) = if view == omni_core::models::JobsView::Late {
-            (1, 50)
+            (1, query.per_page.unwrap_or(50).clamp(5, 50))
         } else {
             (query.page.unwrap_or(1), query.per_page.unwrap_or(20))
         };
@@ -672,7 +729,12 @@ pub async fn api_get_jobs(
             .repo
             .list_jobs_page(view, &filter, page_no, per_page)
             .map_err(internal_error("Could not read the job queue."))?;
-        let counts = state.repo.job_counts(late).map_err(internal_error("Could not count the jobs."))?;
+        // `counts=0`: a list that does not show the tab badges skips them (P17.31).
+        let counts = if query.counts == Some(0) {
+            None
+        } else {
+            Some(state.repo.job_counts(late).map_err(internal_error("Could not count the jobs."))?)
+        };
         // Which mail each came from, so the desk can open it (plan P7.11).
         let keys: Vec<String> = page.jobs.iter().filter_map(|j| j.email_message_id.clone()).collect();
         let subjects = state.repo.mail_subjects(&keys).unwrap_or_default();
@@ -690,6 +752,7 @@ pub async fn api_get_jobs(
             .iter()
             .map(|j| {
                 let mut v = job_for_desk(&state.repo, j, late);
+                strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
@@ -701,27 +764,19 @@ pub async fn api_get_jobs(
                 v
             })
             .collect();
-        return Ok(Json(serde_json::json!({
+        let mut body = serde_json::json!({
             "jobs": jobs,
             "total": page.total,
             "page": page.page,
             "per_page": page.per_page,
-            "counts": counts,
-        })));
+        });
+        if let Some(counts) = counts {
+            body["counts"] = serde_json::json!(counts);
+        }
+        return Ok(Json(body));
     }
-    let jobs = if query.my == Some(true) {
-        let Some(user) = principal.user() else {
-            return Err(ApiError::unauthorized());
-        };
-        state.repo.get_user_jobs(user.id)
-    } else if let Some(ref j) = query.journalist {
-        state.repo.get_jobs_by_journalist(j)
-    } else {
-        state.repo.get_all_jobs()
-    }
-    .map_err(internal_error("Could not read the job queue."))?;
-
-    Ok(Json(serde_json::json!({ "jobs": jobs })))
+    // No unpaged list of the whole queue (P17.34c): every page asks for a view.
+    Err(ApiError::bad_request("A view is required: live, review, approval, completed or late."))
 }
 
 pub async fn api_get_job(
@@ -804,6 +859,7 @@ pub async fn api_create_job(
             ApiError::bad_request("Ο σύνδεσμος δεν μπήκε στην ουρά.")
         })?
         .job_id();
+    state.inbox.invalidate();
 
     state.broadcast_job_event("job_created", job_id);
     Ok(Json(
@@ -1073,6 +1129,7 @@ pub async fn api_queue_offer(
         .repo
         .enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
         .map_err(internal_error("Could not queue that video."))?;
+    state.inbox.invalidate();
     offer.queued_job_id = Some(result.job_id());
     let index = offer.index_str.clone();
 
@@ -1929,18 +1986,31 @@ pub async fn api_admin_purge(
             "Choose a retention window of at least one day.",
         ));
     }
-    let count = state
-        .repo
-        .purge_completed_jobs(payload.older_than_days)
+    // Off the async threads: the batched purge may wait on the busy timeout.
+    let repo = state.repo.clone();
+    let days = payload.older_than_days;
+    let (count, error) = tokio::task::spawn_blocking(move || repo.purge_completed_jobs(days))
+        .await
+        .map_err(anyhow::Error::from)
         .map_err(internal_error("Could not purge the archive."))?;
-    let _ = state.repo.log_audit(
-        "WARN",
-        "ADMIN",
-        &format!(
-            "{} purged {} completed jobs older than {} days",
-            admin.email, count, payload.older_than_days
-        ),
-    );
+    // Each batch commits on its own: the jobs already purged before a failing
+    // batch still get their audit row.
+    if count > 0 || error.is_none() {
+        let _ = state.repo.log_audit(
+            "WARN",
+            "ADMIN",
+            &format!(
+                "{} purged {} completed jobs older than {} days{}",
+                admin.email,
+                count,
+                payload.older_than_days,
+                if error.is_some() { " before the purge failed" } else { "" }
+            ),
+        );
+    }
+    if let Some(e) = error {
+        return Err(internal_error("Could not purge the archive.")(e));
+    }
     Ok(Json(
         serde_json::json!({ "status": "ok", "purged_count": count }),
     ))
@@ -1951,14 +2021,19 @@ pub async fn api_admin_vacuum(
     State(state): State<AppState>,
 ) -> JsonResult {
     // Off the async threads (P11.13): a VACUUM of a large database takes
-    // minutes, and the rest of the panel must keep answering meanwhile.
-    let repo = state.repo.clone();
-    tokio::task::spawn_blocking(move || repo.vacuum_database())
+    // minutes, and the rest of the panel must keep answering meanwhile. Only
+    // while no job runs (P17.21): no heartbeat may wait on its write lock.
+    match omni_core::maintenance::vacuum_when_idle(&state.repo, &state.update_gate)
         .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r)
-        .map_err(internal_error("Could not compact the database."))?;
-    Ok(Json(serde_json::json!({ "status": "ok" })))
+        .map_err(internal_error("Could not compact the database."))?
+    {
+        omni_core::maintenance::Vacuum::Done => Ok(Json(serde_json::json!({ "status": "ok" }))),
+        omni_core::maintenance::Vacuum::JobsRunning => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "JOBS_RUNNING",
+            "Τρέχουν εργασίες· η συμπίεση της βάσης γίνεται μόνο όταν δεν τρέχει καμία. Δοκιμάστε ξανά αργότερα.",
+        )),
+    }
 }
 
 pub async fn api_admin_dependencies(
@@ -1967,14 +2042,13 @@ pub async fn api_admin_dependencies(
 ) -> JsonResult {
     let channel = state.config.read().await.ytdl_channel.clone();
     let dep_mgr = DependencyManager::new(crate::admin_tools::tool_bin_dir(&state).await);
-    let scan = dep_mgr.scan();
-    let (update_avail, remote_ver, local_ver) = dep_mgr
-        .check_ytdl_update(&channel)
-        .await
-        .unwrap_or((false, "Unknown".into(), "Unknown".into()));
+    // The lookup's errors carry no URL (`without_url`), so logging them is safe.
+    let (update_avail, remote_ver, local_ver) = dep_mgr.check_ytdl_update(&channel).await.unwrap_or_else(|e| {
+        tracing::warn!("yt-dlp update check failed: {e:#}");
+        (false, "Unknown".into(), "Unknown".into())
+    });
 
     Ok(Json(serde_json::json!({
-        "dependencies": scan,
         "ytdl_update_available": update_avail,
         "ytdl_remote": remote_ver,
         "ytdl_installed": local_ver
@@ -2207,6 +2281,10 @@ pub async fn api_secrets_status(
     RequireAdmin(_): RequireAdmin,
     State(state): State<AppState>,
 ) -> JsonResult {
+    // The `secrets` line follows the store when the card is opened (P17.9b): a
+    // store held for a moment at start, or reset or set from the command line,
+    // turns green here without a save or a restart.
+    state.health.set_if_changed(omni_core::health::checks::SECRETS, state.secrets.check());
     Ok(Json(serde_json::json!({ "secrets": state.secrets.status() })))
 }
 
@@ -2214,6 +2292,29 @@ pub async fn api_secrets_status(
 pub struct SetSecretPayload {
     key: String,
     value: String,
+}
+
+/// Write a secret (an empty value clears it) and refresh the `secrets` health
+/// line, so a store that was reset and filled again goes green without a
+/// restart (P17.9b). A store that cannot be opened is not written, and the
+/// admin is told why in the store's own words, which name no secret; any
+/// other failure answers `failed`. Every handler that writes a secret uses it.
+pub(crate) fn save_secret(state: &AppState, key: &str, value: &str, failed: &'static str) -> Result<(), ApiError> {
+    match state.secrets.set(key, value) {
+        Ok(()) => {
+            state.health.set_if_changed(omni_core::health::checks::SECRETS, state.secrets.check());
+            Ok(())
+        }
+        Err(e) => match omni_core::secrets::unreadable_store_message(&e) {
+            Some(why) => {
+                tracing::error!(error = ?e, "{}", failed);
+                // Its own code: a Greek page shows its Greek text, not the
+                // generic one it gives every INTERNAL error (app.js `api()`).
+                Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SECRET_STORE_UNREADABLE", why))
+            }
+            None => Err(internal_error(failed)(e)),
+        },
+    }
 }
 
 pub async fn api_secrets_set(
@@ -2230,10 +2331,7 @@ pub async fn api_secrets_set(
         )));
     }
 
-    state
-        .secrets
-        .set(&payload.key, payload.value.trim())
-        .map_err(internal_error("Could not store the secret."))?;
+    save_secret(&state, &payload.key, payload.value.trim(), "Could not store the secret.")?;
 
     // The key is logged; the value is not, and never will be.
     let _ = state.repo.log_audit(
@@ -2363,20 +2461,24 @@ pub async fn api_system_status(
     RequireMcr(_): RequireMcr,
     State(state): State<AppState>,
 ) -> Json<serde_json::Value> {
-    use omni_core::selftest::{disk_space, BYTES_PER_GB};
+    use omni_core::disk_watch::Volume;
+    use omni_core::selftest::BYTES_PER_GB;
 
-    let (watchfolder, temp_path, bin_dir, llm_model) = {
+    let (watchfolder, bin_dir, llm_model) = {
         let cfg = state.config.read().await;
         (
             cfg.watchfolder_path.clone(),
-            cfg.temp_path.clone(),
             cfg.bin_dir.clone(),
             cfg.llm.model.clone(),
         )
     };
 
-    let disk_of = |p: &str| {
-        disk_space(std::path::Path::new(p))
+    // The sampler's last figures (P17.12): every desk polls this every 5 s,
+    // and a share that hangs must not hold a runtime thread. `null` when unknown.
+    let disk_of = |v: Volume| {
+        state
+            .disks
+            .latest(v)
             .map(|(free, total)| {
                 serde_json::json!({
                     "free_gb": (free as f64 / BYTES_PER_GB * 10.0).round() / 10.0,
@@ -2423,8 +2525,8 @@ pub async fn api_system_status(
         "sites": sites,
         "selfheal": selfheal,
         "disk": {
-            "watchfolder": disk_of(&watchfolder),
-            "temp": disk_of(&temp_path),
+            "watchfolder": disk_of(Volume::Watchfolder),
+            "temp": disk_of(Volume::Temp),
         },
         "service": {
             "version": env!("CARGO_PKG_VERSION"),
@@ -2440,8 +2542,10 @@ pub async fn api_system_status(
 
         // Kept so an older cached panel does not break on upgrade. Derived
         // from the real checks now, not hardcoded.
-        "free_disk_gb": disk_space(std::path::Path::new(&watchfolder))
-            .map(|(free, _)| free as f64 / BYTES_PER_GB)
+        "free_disk_gb": state
+            .disks
+            .free(Volume::Watchfolder)
+            .map(|free| free as f64 / BYTES_PER_GB)
             .unwrap_or(0.0),
         "mail_status": legacy_label(&state, omni_core::health::checks::MAIL),
         "llm_status": legacy_label(&state, omni_core::health::checks::LLM),
@@ -2523,37 +2627,35 @@ pub struct MailsQuery {
     focus: Option<String>,
 }
 
-/// One page of the mail view's list: handled mail and links added by hand,
-/// newest first, within the days the mail text is kept.
-/// The Email tab's entries received since `since`.
-fn inbox_entries(state: &AppState, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<omni_email::inbox::Entry>, ApiError> {
-    let mails = state.repo.inbox_mail_rows(since).map_err(internal_error("Could not read the mail list."))?;
-    let extra = omni_email::inbox::referenced_job_ids(&mails);
-    // A day of slack for jobs: a mail's received time is the server's clock.
-    let jobs = state
-        .repo
-        .inbox_job_rows(since - chrono::Duration::days(1), &extra)
-        .map_err(internal_error("Could not read the mail list."))?;
-    Ok(omni_email::inbox::entries(mails, jobs, since))
+/// The days the mail text is kept, and the window of the shared build (P17.32):
+/// at least the two days the settlements need.
+async fn mail_window(state: &AppState) -> (i64, i64) {
+    let days = state.config.read().await.mail_text_retention_days.clamp(1, 3650);
+    (days, days.max(2))
 }
 
 /// Recent emails (and links added by hand) with whether all their videos
 /// have ended (plan P5.4). The desk polls this on every tab and chimes for
 /// an entry that turned settled. Two days back: what is still in play.
+/// Read from the Email tab's shared build (P17.32).
 pub async fn api_get_mail_settlements(RequireMcr(_): RequireMcr, State(state): State<AppState>) -> JsonResult {
+    let (_, window) = mail_window(&state).await;
+    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
     let since = chrono::Utc::now() - chrono::Duration::days(2);
-    let entries = inbox_entries(&state, since)?;
-    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&entries, since) })))
+    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&all, since) })))
 }
 
+/// One page of the mail view's list: handled mail and links added by hand,
+/// newest first, within the days the mail text is kept.
 pub async fn api_get_mails(
     RequireMcr(_): RequireMcr,
     Query(query): Query<MailsQuery>,
     State(state): State<AppState>,
 ) -> JsonResult {
-    let days = state.config.read().await.mail_text_retention_days.clamp(1, 3650);
+    let (days, window) = mail_window(&state).await;
+    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
     let since = chrono::Utc::now() - chrono::Duration::days(days);
-    let entries = inbox_entries(&state, since)?;
+    let entries = crate::inbox_cache::received_since(&all, since);
     let page = omni_email::inbox::page_with_focus(
         entries,
         query.filter,
@@ -2697,6 +2799,7 @@ pub async fn api_get_mail_view(
         .filter_map(|p| {
             by_id.get(&p.job_id).map(|j| {
                 let mut v = job_for_desk(&state.repo, j, late);
+                strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
@@ -2831,19 +2934,19 @@ pub async fn api_mail_queue_link(
         .repo
         .enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
         .map_err(internal_error("Could not queue that link."))?;
-    state
-        .repo
-        .append_mail_job(
-            &mail.internet_message_id,
-            &serde_json::json!({
-                "index_str": index,
-                "slug": slug,
-                "url": link.url,
-                "status": new.status.as_str(),
-                "result": result,
-            }),
-        )
-        .map_err(internal_error("Could not record the link with its email."))?;
+    let appended = state.repo.append_mail_job(
+        &mail.internet_message_id,
+        &serde_json::json!({
+            "index_str": index,
+            "slug": slug,
+            "url": link.url,
+            "status": new.status.as_str(),
+            "result": result,
+        }),
+    );
+    // The job is queued even if its mail's record was not updated.
+    state.inbox.invalidate();
+    appended.map_err(internal_error("Could not record the link with its email."))?;
     let job_id = result.job_id();
     if result.is_new() {
         let _ = state.repo.record_event(
@@ -2891,6 +2994,7 @@ pub async fn api_mail_reprocess(
         .repo
         .request_mail_reprocess(&mail.internet_message_id, &principal.audit_label())
         .map_err(|_| ApiError::bad_request("Αυτό το email δεν μπορεί να διαβαστεί ξανά από το γραμματοκιβώτιο."))?;
+    state.inbox.invalidate();
     audit_action(
         &state,
         &principal,
@@ -2936,6 +3040,7 @@ pub async fn api_mail_remember_sender(
         .repo
         .add_journalist_email(&surname, &address)
         .map_err(internal_error("Could not save the address."))?;
+    state.inbox.invalidate();
     let already = match added {
         AddressAdded::Added => false,
         AddressAdded::AlreadyTheirs => true,
@@ -3133,12 +3238,12 @@ pub async fn api_admin_save_llm(
     // The key first: if it cannot be stored, nothing changes.
     let key_key = omni_core::secrets::keys::LLM_API_KEY;
     if !payload.api_key.trim().is_empty() {
-        state.secrets.set(key_key, payload.api_key.trim()).map_err(internal_error("Could not store the API key."))?;
+        save_secret(&state, key_key, payload.api_key.trim(), "Could not store the API key.")?;
     } else if payload.clear_key {
-        state.secrets.remove(key_key).map_err(internal_error("Could not clear the API key."))?;
+        save_secret(&state, key_key, "", "Could not clear the API key.")?;
     } else if !same_base(&base, &cfg.llm.endpoint) && !cfg.llm.api_key.is_empty() {
         // A new provider does not inherit the old one's key.
-        state.secrets.remove(key_key).map_err(internal_error("Could not clear the API key."))?;
+        save_secret(&state, key_key, "", "Could not clear the API key.")?;
     }
     cfg.llm = llm;
     cfg.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;

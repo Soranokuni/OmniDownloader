@@ -10,8 +10,9 @@ use tempfile::TempDir;
 use omni_core::migrations;
 use omni_core::models::{Enqueued, JobStatus, NewJob};
 use omni_core::repository::{
-    Repository, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_KEEP_DAYS, MAIL_KEEP_DAYS,
-    PURGE_AUDIT_SQL, PURGE_JOB_IDS_SQL, PURGE_MAIL_SQL, PURGE_OUTCOMES_SQL, RETENTION_BATCH, USER_JOBS_SQL,
+    late_count_sql, Repository, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_COUNTS_SQL,
+    JOB_KEEP_DAYS, MAIL_KEEP_DAYS, PURGE_AUDIT_SQL, PURGE_JOB_IDS_SQL, PURGE_MAIL_SQL, PURGE_ORPHAN_HELD_SQL,
+    PURGE_OUTCOMES_SQL, RETENTION_BATCH, USER_JOBS_SQL,
 };
 use omni_core::timestamps;
 
@@ -146,6 +147,75 @@ fn a_held_output_keeps_its_job() -> Result<()> {
     Ok(())
 }
 
+impl Fixture {
+    fn held_row(&self, job_id: i64, decision: Option<&str>) {
+        self.conn
+            .execute(
+                "INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at, decision)
+                 VALUES (?, 'h.mxf', 1, 'ab', 'x', 'y', ?)",
+                params![job_id, decision],
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_decided_held_output_no_longer_keeps_its_job() -> Result<()> {
+    let mut f = fixture();
+    let now = Utc::now();
+    let old = timestamps::format(now - Duration::days(400));
+    let mut ids = vec![];
+    for decision in ["delivered", "rejected", "expired"] {
+        let id = f.job("COMPLETED", Some(old.clone()), old.clone());
+        f.held_row(id, Some(decision));
+        f.children(id);
+        ids.push(id);
+    }
+    let c = f.repo.purge_old_records(now)?;
+    for id in ids {
+        assert!(!f.exists(id), "a decided held job goes after its 90 days");
+        for t in ["job_events", "repair_attempts", "job_evidence", "held_outputs"] {
+            assert_eq!(f.rows_for(t, id), 0, "{t} rows of the purged job");
+        }
+    }
+    assert_eq!(c.held, 3);
+    Ok(())
+}
+
+#[test]
+fn a_waiting_or_approved_held_output_keeps_its_job() -> Result<()> {
+    let mut f = fixture();
+    let now = Utc::now();
+    let old = timestamps::format(now - Duration::days(400));
+    let approved = f.job("COMPLETED", Some(old.clone()), old.clone());
+    f.held_row(approved, Some("approved"));
+    f.children(approved);
+    let c = f.repo.purge_old_records(now)?;
+    assert!(f.exists(approved), "an approved, not yet delivered video keeps its job");
+    assert!(f.rows_for("job_events", approved) >= 2, "and its timeline");
+    assert_eq!(f.rows_for("held_outputs", approved), 1, "and its held row");
+    assert_eq!(c.held, 0);
+    Ok(())
+}
+
+#[test]
+fn a_decided_held_row_whose_job_is_gone_is_removed() -> Result<()> {
+    let f = fixture();
+    f.held_row(987001, Some("rejected"));
+    f.held_row(987002, Some("delivered"));
+    f.held_row(987003, None);
+    f.held_row(987004, Some("approved"));
+    let c = f.repo.purge_old_records(Utc::now())?;
+    let left: Vec<i64> = f
+        .conn
+        .prepare("SELECT job_id FROM held_outputs ORDER BY job_id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(left, [987003, 987004], "waiting and approved rows stay the held sweep's");
+    assert_eq!(c.held, 2);
+    Ok(())
+}
+
 #[test]
 fn a_purged_jobs_children_go_with_it_and_a_kept_jobs_stay() -> Result<()> {
     let mut f = fixture();
@@ -166,14 +236,17 @@ fn a_purged_jobs_children_go_with_it_and_a_kept_jobs_stay() -> Result<()> {
     Ok(())
 }
 
+/// Every pooled connection has `foreign_keys = ON` (`PER_CONNECTION_PRAGMAS`),
+/// so the cascade removes a job's timeline; an orphan can only be made by a raw
+/// connection with FK off, as here.
 #[test]
-fn orphaned_timeline_rows_are_swept() -> Result<()> {
+fn the_retention_pass_no_longer_scans_the_timeline_for_orphans() -> Result<()> {
     let f = fixture();
     f.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     f.conn.execute("INSERT INTO job_events (job_id, at, stage, level, message) VALUES (987654, 'x', 'QUEUED', 'INFO', 'm')", [])?;
     let c = f.repo.purge_old_records(Utc::now())?;
-    assert_eq!(c.job_events, 1);
-    assert_eq!(f.count("job_events"), 0);
+    assert_eq!(c.job_events, 0);
+    assert_eq!(f.rows_for("job_events", 987654), 1, "no full scan of the timeline");
     Ok(())
 }
 
@@ -374,6 +447,9 @@ fn polled() -> Vec<(&'static str, &'static str, usize, &'static [&'static str], 
         ("purge mail", PURGE_MAIL_SQL, 2, &["processed_mail"], "idx_processed_mail_when"),
         ("autonomy report", AUTONOMY_ROWS_SQL, 1, &["job_outcomes"], "idx_job_outcomes_ended_at"),
         ("purge outcomes", PURGE_OUTCOMES_SQL, 2, &["job_outcomes"], "idx_job_outcomes_ended_at"),
+        // held_outputs is small and scanned on purpose; the queue lookup is by key.
+        ("purge orphan held", PURGE_ORPHAN_HELD_SQL, 1, &["queue"], ""),
+        ("job counts", JOB_COUNTS_SQL, 1, &["queue"], "idx_queue_counts"),
     ]
 }
 
@@ -413,6 +489,33 @@ fn negative_control_the_plan_check_fails_without_migration_31_indexes() {
     }
     let problems = plan_problems(&f.conn);
     assert!(problems.len() >= 4, "the check must notice the missing indexes: {problems:#?}");
+}
+
+/// The desk's late badge (P17.31) reads an index, not every queue row.
+#[test]
+fn the_late_count_is_not_a_bare_scan() {
+    let f = fixture();
+    let (bad, lines) = bare_scans(&f.conn, &late_count_sql(), 4, &["queue"]);
+    assert!(bad.is_empty(), "late count: bare scan {bad:?} in {lines:?}");}
+
+#[test]
+fn negative_control_the_plan_check_sees_the_old_eight_sum_count_scan() {
+    // The single SELECT `job_counts_since` used before P17.31.
+    let old = "SELECT
+          COALESCE(SUM(status IN ('PENDING','RUNNING')), 0),
+          COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND cleared_at IS NULL), 0),
+          COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NULL), 0),
+          COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL')), 0),
+          COALESCE(SUM(status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED') AND cleared_at IS NOT NULL), 0),
+          COALESCE(SUM(status IN ('COMPLETED','COMPLETED_MANUAL') AND completed_at >= ?), 0),
+          COALESCE(SUM(status = 'AWAITING_APPROVAL'), 0),
+          COALESCE(SUM((status IN ('PENDING','RUNNING') AND COALESCE(retry_from, created_at) <=
+             CASE WHEN priority >= 10 THEN ? ELSE ? END)
+             OR (status = 'PENDING' AND error_code = ? AND not_before > ?)), 0)
+        FROM queue";
+    let f = fixture();
+    let (bad, lines) = bare_scans(&f.conn, old, 5, &["queue"]);
+    assert_eq!(bad, vec!["SCAN queue".to_string()], "{lines:?}");
 }
 
 #[test]

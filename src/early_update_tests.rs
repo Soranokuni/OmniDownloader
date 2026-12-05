@@ -304,8 +304,9 @@ fn an_update_marks_its_pending_verdict_around_the_swap_and_start_up_recovers_it(
     assert!(!failed_apply.contains("dep_mgr.clear_ytdl_verifying()"), "never the unconditional clear there");
     // A marker that could not be cleared is audited, not only logged (P11.7b2).
     assert!(update[clear..unlock].contains("\n            let _ = repo.log_audit(\n                \"ERROR\","), "the failed clear is audited");
-    let start = main.find("\n    report_unverified(&repo, \"yt-dlp\", dep_mgr.recover_unverified_ytdl());").expect("start-up recovery");
-    assert!(start < main.find("ensure_ytdl_folder_build(&dep_mgr,").unwrap(), "before the tools are resolved");
+    // Inside run_daemon's start-up phase (P17.20).
+    let start = main.find("\n        report_unverified(&repo, \"yt-dlp\", dep_mgr.recover_unverified_ytdl());").expect("start-up recovery");
+    assert!(start < main.find("ensure_ytdl_folder_build(").unwrap(), "before the tools are resolved");
 }
 
 /// P11.7c: the Deno update marks its pending verdict before the swap, clears it
@@ -330,8 +331,9 @@ fn the_deno_update_marks_its_pending_verdict_around_the_swap_and_start_up_recove
     assert!(update[clear..unlock].contains("\n                    let _ = repo.log_audit(\n                        \"ERROR\","), "the failed clear is audited");
     // A re-check is audited as one, not as an update (P11.7d).
     assert!(update.contains("\n                        format!(\"Deno {new_version} verified after an interrupted update\")"), "the re-check's wording");
-    let start = main.find("\n    report_unverified(&repo, \"Deno\", dep_mgr.recover_unverified_deno());").expect("start-up recovery");
-    assert!(start < main.find("\n    // Deno for YouTube (plan P6.8): reported now").unwrap(), "before the background install");
+    // Inside run_daemon's start-up phase (P17.20).
+    let start = main.find("\n        report_unverified(&repo, \"Deno\", dep_mgr.recover_unverified_deno());").expect("start-up recovery");
+    assert!(start < main.find("\n        // Deno for YouTube (plan P6.8): reported now").unwrap(), "before the background install");
 }
 
 /// P11.7c: a live build waits for its verdict only when the marker names it.

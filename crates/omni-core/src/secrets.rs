@@ -53,6 +53,25 @@ pub mod keys {
     pub const RETIRED: &[&str] = &["mail.password"];
 }
 
+/// Why a write to a store that cannot be read was refused (P17.9b). Shown to
+/// the admin as it is: it names no secret, only the way out.
+pub const STORE_UNREADABLE: &str = "The secret store cannot be opened, so nothing was written: writing now \
+would erase every other secret in it. If the file came from another machine or is damaged, \
+stop the service, run \"omni-ingest secrets reset\", start it again and enter the secrets in the admin panel.";
+
+/// [`STORE_UNREADABLE`] when `e` is a write refused for that reason.
+pub fn unreadable_store_message(e: &anyhow::Error) -> Option<&'static str> {
+    e.chain().any(|c| c.to_string() == STORE_UNREADABLE).then_some(STORE_UNREADABLE)
+}
+
+/// The error chain on one line, for a health detail or a log line. The
+/// chain holds paths and the OS, DPAPI or JSON message, never a value: a
+/// store that does not decrypt has no plaintext, and serde_json's error names
+/// a line and column, not the text it read.
+fn short_reason(e: &anyhow::Error) -> String {
+    e.chain().map(|c| c.to_string()).collect::<Vec<_>>().join(": ")
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SecretMap {
     #[serde(default)]
@@ -104,8 +123,12 @@ impl SecretStore {
     }
 
     /// Write a secret. An empty value removes it.
+    ///
+    /// A store that exists but cannot be read is never rewritten (P17.9b):
+    /// starting from an empty map would keep only this key and erase every
+    /// other secret without a word. A missing or empty file is a new store.
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
-        let mut map = self.load().unwrap_or_default();
+        let mut map = self.load().map_err(|e| e.context(STORE_UNREADABLE))?;
         if value.is_empty() {
             map.values.remove(key);
         } else {
@@ -118,10 +141,55 @@ impl SecretStore {
         self.set(key, "")
     }
 
+    /// The `secrets` health line (P17.9b). The detail is the error chain's
+    /// text: paths and the DPAPI or JSON message, never a stored value.
+    pub fn check(&self) -> crate::health::Check {
+        if !self.path.exists() {
+            return crate::health::Check::ok("no secrets are stored yet");
+        }
+        match self.load() {
+            Ok(_) => crate::health::Check::ok("the secret store opens"),
+            Err(e) => crate::health::Check::down(format!(
+                "The secret store cannot be opened ({}). Was the file copied from another machine, or is \
+                 it damaged? Run \"omni-ingest secrets reset\" and enter the secrets again.",
+                short_reason(&e)
+            )),
+        }
+    }
+
+    /// `omni-ingest secrets reset` (P17.9b): a store that exists and cannot be
+    /// read is renamed to `{name}.unreadable-{YYYYMMDD-HHMMSS}` beside it, so
+    /// the secrets can be entered again. Never deletes. A store that opens, or
+    /// none, is left alone (`Ok(None)`).
+    pub fn set_aside_unreadable(&self) -> Result<Option<PathBuf>> {
+        if !self.path.exists() || self.load().is_ok() {
+            return Ok(None);
+        }
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "secrets.bin".to_string());
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let aside = self.path.with_file_name(format!("{name}.unreadable-{stamp}"));
+        if aside.exists() {
+            anyhow::bail!("{} already exists; wait a second and run the command again", aside.display());
+        }
+        std::fs::rename(&self.path, &aside)
+            .with_context(|| format!("Failed setting {:?} aside as {:?}", self.path, aside))?;
+        Ok(Some(aside))
+    }
+
     /// Which secrets are set. Values are never returned — the panel shows
     /// `is_set`, and there is no API that reads one back out.
+    ///
+    /// A store that cannot be read shows every secret as "not set"; the
+    /// `secrets` health line says why.
     pub fn status(&self) -> BTreeMap<String, bool> {
-        let map = self.load().unwrap_or_default();
+        let map = self.load().unwrap_or_else(|e| {
+            warn!(error = %short_reason(&e), "The secret store cannot be opened; every secret shows as not set.");
+            SecretMap::default()
+        });
         keys::ALL
             .iter()
             .map(|k| (k.to_string(), map.values.contains_key(*k)))
@@ -148,8 +216,16 @@ impl SecretStore {
             return Ok(SecretMap::default());
         }
         let plaintext = unprotect(&blob).context("Failed decrypting the secret store")?;
-        let map: SecretMap =
-            serde_json::from_slice(&plaintext).context("Secret store is not valid JSON")?;
+        // serde_json's own message can quote what it read ("invalid type: string
+        // \"…\""), which here would be a secret: only its kind and place are kept.
+        let map: SecretMap = serde_json::from_slice(&plaintext).map_err(|e| {
+            anyhow::anyhow!(
+                "Secret store is not valid JSON ({:?} error at line {} column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            )
+        })?;
         Ok(map)
     }
 
@@ -163,12 +239,22 @@ impl SecretStore {
 
         // Write-and-rename, so an interrupted write cannot leave a truncated
         // store that decrypts to nothing and silently loses every secret.
+        // The temp file is flushed to disk before the rename (P17.9b): a power
+        // cut after an unflushed rename can leave an empty store in its place.
         let tmp = self.path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &blob).with_context(|| format!("Failed writing {:?}", tmp))?;
+        write_flushed(&tmp, &blob).with_context(|| format!("Failed writing {:?}", tmp))?;
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("Failed replacing {:?}", self.path))?;
         Ok(())
     }
+}
+
+/// Create `path`, write `bytes` and flush them to the disk before returning.
+fn write_flushed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Seal `plaintext` with the same machine-scope DPAPI the secret store uses (cookie
@@ -402,6 +488,118 @@ mod tests {
         // A short value is skipped: redacting "abc" would black out ordinary
         // words and make the log useless, which is its own kind of failure.
         assert_eq!(redact("abc appears in abcdef", &secrets), "abc appears in abcdef");
+    }
+
+    /// P17.9b: a store that cannot be read is never rewritten by `set` or
+    /// `remove`; the error says nothing was written and names the way out.
+    #[test]
+    fn a_store_that_cannot_be_read_is_never_rewritten() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("secrets.bin");
+        let garbage = b"this is not an encrypted blob".to_vec();
+        std::fs::write(&path, &garbage).unwrap();
+        let store = SecretStore::new(&path);
+
+        let err = store.set(keys::LLM_API_KEY, "invented-new-key-1").unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("nothing was written") && text.contains("secrets reset"), "{text}");
+        assert_eq!(unreadable_store_message(&err), Some(STORE_UNREADABLE));
+        assert_eq!(std::fs::read(&path).unwrap(), garbage, "set rewrote a store it could not read");
+
+        let err = store.remove(keys::GRAPH_CLIENT_SECRET).unwrap_err();
+        assert!(format!("{err:#}").contains("nothing was written"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), garbage, "remove rewrote a store it could not read");
+        assert!(!dir.path().join("secrets.bin.tmp").exists());
+
+        // A missing file and an empty file are a new store, as before.
+        let missing = SecretStore::new(dir.path().join("missing.bin"));
+        missing.set(keys::LLM_API_KEY, "invented-new-key-2").unwrap();
+        assert_eq!(missing.get(keys::LLM_API_KEY).unwrap().as_deref(), Some("invented-new-key-2"));
+        let empty_path = dir.path().join("empty.bin");
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty = SecretStore::new(&empty_path);
+        empty.set(keys::LLM_API_KEY, "invented-new-key-3").unwrap();
+        assert_eq!(empty.get(keys::LLM_API_KEY).unwrap().as_deref(), Some("invented-new-key-3"));
+        // Any other error (a write failure) is not mistaken for an unreadable store.
+        assert_eq!(unreadable_store_message(&anyhow::anyhow!("disk full")), None);
+    }
+
+    /// P17.9b: the `secrets` health line: green with no store or a good one,
+    /// red for one that cannot be opened, and never a stored value in it.
+    #[test]
+    fn the_health_line_is_red_only_for_a_store_that_cannot_be_opened() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("secrets.bin");
+        let store = SecretStore::new(&path);
+        let none = store.check();
+        assert_eq!((none.state, none.detail.as_deref()), (crate::health::Health::Ok, Some("no secrets are stored yet")));
+
+        store.set(keys::GRAPH_CLIENT_SECRET, "invented-planted-secret-77").unwrap();
+        let good = store.check();
+        assert_eq!((good.state, good.detail.as_deref()), (crate::health::Health::Ok, Some("the secret store opens")));
+
+        // A copy of the good store, damaged.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes.truncate(mid);
+        bytes.extend_from_slice(b"damaged");
+        let bad_path = dir.path().join("damaged.bin");
+        std::fs::write(&bad_path, &bytes).unwrap();
+        let bad = SecretStore::new(&bad_path).check();
+        let detail = bad.detail.clone().unwrap_or_default();
+        assert_eq!(bad.state, crate::health::Health::Down, "{detail}");
+        assert!(detail.starts_with("The secret store cannot be opened (") && detail.contains("omni-ingest secrets reset"), "{detail}");
+        assert!(!detail.contains("invented-planted-secret-77"), "the health line shows a secret: {detail}");
+    }
+
+    /// P17.9b: a store that decrypts but has the wrong shape: serde_json's own
+    /// message would quote the value it read; neither the health line nor a
+    /// refused write may carry it, and the refused write changes nothing.
+    #[test]
+    fn a_store_of_the_wrong_shape_never_quotes_its_value() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("secrets.bin");
+        let sealed = seal_bytes(br#"{"values":"invented-leak-1"}"#).unwrap();
+        std::fs::write(&path, &sealed).unwrap();
+        let store = SecretStore::new(&path);
+
+        let line = store.check();
+        let detail = line.detail.clone().unwrap_or_default();
+        assert_eq!(line.state, crate::health::Health::Down, "{detail}");
+        assert!(!detail.contains("invented-leak-1"), "the health line quotes the value: {detail}");
+        let err = format!("{:#}", store.set("k", "v").unwrap_err());
+        assert!(err.contains("not valid JSON") && !err.contains("invented-leak-1"), "the error quotes the value: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), sealed, "a refused write changed the store");
+    }
+
+    /// P17.9b: `secrets reset` renames an unreadable store (the same bytes,
+    /// beside it) and leaves a good one alone.
+    #[test]
+    fn an_unreadable_store_is_set_aside_and_a_good_one_is_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("secrets.bin");
+        let garbage = b"this is not an encrypted blob".to_vec();
+        std::fs::write(&path, &garbage).unwrap();
+        let store = SecretStore::new(&path);
+
+        let aside = store.set_aside_unreadable().unwrap().expect("set aside");
+        assert!(!path.exists(), "the unreadable store is still in place");
+        assert_eq!(aside.parent(), path.parent());
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("secrets.bin.unreadable-") && name.len() == "secrets.bin.unreadable-YYYYMMDD-HHMMSS".len(), "{name}");
+        assert_eq!(std::fs::read(&aside).unwrap(), garbage, "the set-aside file lost its bytes");
+        store.set(keys::GRAPH_CLIENT_SECRET, "invented-after-reset").unwrap();
+        assert_eq!(store.get(keys::GRAPH_CLIENT_SECRET).unwrap().as_deref(), Some("invented-after-reset"));
+
+        // A good store, and no store: nothing happens.
+        let other = TempDir::new().unwrap();
+        let good = SecretStore::new(other.path().join("secrets.bin"));
+        good.set(keys::GRAPH_CLIENT_SECRET, "invented-good-store").unwrap();
+        let before = std::fs::read(good.path()).unwrap();
+        assert_eq!(good.set_aside_unreadable().unwrap(), None, "a good store was set aside");
+        assert_eq!(std::fs::read(good.path()).unwrap(), before);
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 1, "a good store left a file behind");
+        assert_eq!(SecretStore::new(other.path().join("missing.bin")).set_aside_unreadable().unwrap(), None);
     }
 
     #[test]

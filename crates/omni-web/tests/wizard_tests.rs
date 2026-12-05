@@ -664,6 +664,33 @@ async fn advanced_settings_are_validated_and_say_what_needs_a_restart() -> Resul
     Ok(())
 }
 
+/// P17.4: a relative certificate path is checked in the daemon's install
+/// (`--root`), the folder the web server opens it from at the next start, not
+/// beside the test binary or the working directory.
+#[tokio::test]
+async fn a_relative_certificate_is_checked_in_the_daemons_install() -> Result<()> {
+    let base = app(false)?;
+    // Install root A: neither the config's folder nor the test binary's.
+    let root = base.dir.path().join("install-a");
+    std::fs::create_dir_all(root.join("certs"))?;
+    std::fs::write(root.join("certs").join("panel.pfx"), b"not really a certificate")?;
+    let install = omni_core::paths::AppPaths::with_root(&root, "config.json");
+    let live = omni_web::admin_delivery::LiveDelivery::new(
+        omni_broadcast::pipeline::DeliveryPaths::new(base.dir.path().join("watch"), None),
+        install,
+    );
+    let state = base.state.clone().with_delivery(live);
+    let app = App { router: WebServer::build_router(state.clone()), repo: base.repo.clone(), state, dir: base.dir };
+    let tok = session_for(&app, "it@newsroom.local");
+
+    let r = send(&app, "POST", "/api/admin/settings/advanced", Some(&tok), Some(json!({"tls_cert_path": "certs/panel.pfx"}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("does not open as a PKCS#12 certificate"), "the file in the install was not the one opened: {}", r.body);
+    assert!(!r.body.contains("does not exist"), "{}", r.body);
+    assert!(app.state.config.read().await.tls.cert_path.is_none(), "a refused certificate must not be saved");
+    Ok(())
+}
+
 // ---- P13.4: the test download and the journalists import ----
 
 const WORKER: &str = "wizard-test-worker:1:1";

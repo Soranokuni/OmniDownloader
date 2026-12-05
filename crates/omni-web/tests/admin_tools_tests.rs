@@ -46,6 +46,7 @@ struct App {
     admin: String,
     bin: std::path::PathBuf,
     fetcher: Arc<HeldFetcher>,
+    gate: omni_core::update_gate::UpdateGate,
     _dir: TempDir,
 }
 
@@ -61,7 +62,8 @@ impl App {
         let state = AppState::new(repo, AppConfig::default(), dir.path().join("config.json"))
             .with_tool_dirs(bin.clone(), vec![])
             .with_tool_fetcher(fetcher.clone());
-        Ok(Self { router: WebServer::build_router(state), admin, bin, fetcher, _dir: dir })
+        let gate = state.update_gate.clone();
+        Ok(Self { router: WebServer::build_router(state), admin, bin, fetcher, gate, _dir: dir })
     }
 
     async fn send(&self, method: &str, uri: &str, marker: bool) -> Result<(StatusCode, Value)> {
@@ -169,6 +171,24 @@ async fn a_second_install_is_refused_while_one_runs_and_the_slot_frees_after() -
     assert_eq!(last["ok"], false);
     assert!(last["message"].as_str().unwrap().contains("pinned build is"), "{last}");
     assert!(!app.bin.join("ffmpeg.staged").exists(), "the staged folder is removed");
+    Ok(())
+}
+
+/// P17.21: the admin's compaction never starts under a running job.
+#[tokio::test]
+async fn the_vacuum_button_refuses_while_a_job_runs() -> Result<()> {
+    let app = App::new()?;
+    let pass = app.gate.try_enter().expect("an open gate gives a pass");
+    let (status, body) = app.send("POST", "/api/admin/vacuum", true).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "JOBS_RUNNING", "{body}");
+    assert!(!app.gate.is_paused(), "the refusal reopens the gate");
+    drop(pass);
+
+    let (status, body) = app.send("POST", "/api/admin/vacuum", true).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, serde_json::json!({ "status": "ok" }));
+    assert!(!app.gate.is_paused(), "the gate is open again after the VACUUM");
     Ok(())
 }
 

@@ -424,6 +424,7 @@ mod tests {
             stderr_tail: stderr.to_string(),
             timed_out: false,
             cancelled: false,
+            stalled: false,
         })
     }
 

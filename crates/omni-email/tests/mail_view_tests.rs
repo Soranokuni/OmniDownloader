@@ -566,6 +566,40 @@ fn a_mail_without_kept_text_still_lists_its_jobs() {
     assert_eq!(view.jobs[0].link, None);
 }
 
+/// P17.7: a mail given up on whose readings queued videos does not say that
+/// none was queued; one that queued nothing still does.
+#[test]
+fn a_failed_mail_says_no_video_was_queued_only_when_it_lists_none() {
+    let (_d, repo) = repo();
+    let (mut row, jobs) = ingest(&repo, &mail("ΘΕΜΑΤΑ", "1. ΑΓΩΝΑΣ\nhttps://www.youtube.com/watch?v=failed00001"));
+    row.outcome = "FAILED".into();
+    row.body_text = None;
+    let only_note = |row: &ProcessedMail, jobs: &[Job]| {
+        let view = build(row, jobs, &ParserConfig::default());
+        assert_eq!(view.notes.len(), 1, "{:?}", view.notes);
+        assert_eq!(view.notes[0].level, NoteLevel::Warn);
+        view.notes[0].text.clone()
+    };
+
+    let with_jobs = only_note(&row, &jobs);
+    assert_eq!(
+        with_jobs,
+        "Το σύστημα δεν μπόρεσε να διαβάσει ολόκληρο αυτό το email μετά από επανειλημμένες προσπάθειες. \
+         Τα βίντεο που πρόλαβαν να μπουν στην ουρά φαίνονται εδώ· ελέγξτε αν λείπει κάποιο."
+    );
+    assert!(!with_jobs.contains("Δεν μπήκε κανένα βίντεο"), "{with_jobs}");
+
+    for empty in ["[]", "not json"] {
+        row.jobs_json = empty.into();
+        assert_eq!(
+            only_note(&row, &[]),
+            "Το σύστημα δεν μπόρεσε να διαβάσει αυτό το email μετά από επανειλημμένες προσπάθειες. \
+             Δεν μπήκε κανένα βίντεο στην ουρά.",
+            "jobs_json {empty}"
+        );
+    }
+}
+
 #[test]
 fn the_preview_is_the_text_the_parser_read_with_short_links() {
     let body = "Καλησπέρα,\n1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=prev0000001\n--\nΕλένη Γεωργίου\nΤμήμα Ειδήσεων";

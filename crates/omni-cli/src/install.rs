@@ -41,7 +41,7 @@ use omni_core::paths::{AppPaths, DriveLookup};
 use omni_service::{
     can_install_services, check_service_logon, default_or_given, grant_service_logon_right, install_service,
     installed_service_account, installed_service_exe, needs_network_identity_with, network_share_warning_applies,
-    reconfigure_service, start_service, stop_service_and_wait, uninstall_service, AccountChoice, ServiceAccount,
+    reconfigure_service, refresh_service_registration, start_service_and_settle, stop_service_and_wait, uninstall_service, AccountChoice, ServiceAccount,
     DEFAULT_SERVICE_ACCOUNT,
 };
 
@@ -1133,6 +1133,13 @@ pub(crate) trait Machine {
     /// The install folder, checked again first (T2).
     fn create_dir(&mut self, t: &Target) -> Result<()>;
     fn import(&mut self, old: &Path, new: &AppPaths, progress: &mut dyn Progress) -> Result<()>;
+    /// Hold Setup's mark in `root` (P17.2b): a start Windows fires from the
+    /// restart actions ends at once while it is held. Held already: kept. A
+    /// mark that cannot be created is said, never a failure, unless another
+    /// Setup holds it ([`HoldOutcome::Busy`]).
+    fn hold_service(&mut self, root: &Path) -> HoldOutcome;
+    /// Let the mark go, right before Setup's own start; nothing held: nothing.
+    fn release_service(&mut self);
     fn stop_service(&mut self) -> Result<()>;
     fn copy_executable(&mut self, source: &Path, target: &Path, progress: &mut dyn Progress) -> Result<bool>;
     fn copy_release(&mut self, source_dir: &Path, paths: &AppPaths, progress: &mut dyn Progress) -> Result<()>;
@@ -1147,6 +1154,9 @@ pub(crate) trait Machine {
     fn install_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()>;
     /// Change the existing registration in place (`None` = LocalSystem).
     fn reconfigure_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()>;
+    /// Re-apply the registration's settings (shutdown wait, restart actions)
+    /// on an upgrade that keeps the account (P17.10).
+    fn refresh_registration(&mut self) -> Result<()>;
     /// Let the kept service account start and stop its own service (P13.2), on
     /// an upgrade that does not register again (registering grants it itself).
     fn grant_restart(&mut self, account: Option<&str>);
@@ -1172,7 +1182,48 @@ pub(crate) trait Machine {
     fn computer_name(&self) -> Option<String>;
 }
 
-struct SystemMachine;
+/// What [`Machine::hold_service`] did (P17.2b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldOutcome {
+    /// This Setup holds the mark.
+    Held,
+    /// It could not be created; the run goes on without it.
+    NotHeld,
+    /// Another Setup holds it now: this one refuses.
+    Busy,
+}
+
+/// The refusal of a Setup that finds another one working (P17.2b).
+const ANOTHER_SETUP: &str = "Another Setup is working on this installation. Wait for it to finish.";
+
+#[derive(Default)]
+struct SystemMachine {
+    /// Setup's mark while it is held (P17.2b).
+    mark: Option<omni_core::setup_mark::SetupMark>,
+}
+
+/// How long Setup watches a service it started for stopping again (P17.2b):
+/// an instance that saw the mark leaves well within it.
+const START_SETTLE: Duration = Duration::from_secs(4);
+
+/// How often a replacement of the executable is tried, and the pause between
+/// tries (P17.2b): an instance Windows started while the mark is held maps the
+/// executable for the moment it takes to see the mark and leave.
+const REPLACE_ATTEMPTS: u32 = 10;
+const REPLACE_PAUSE: Duration = Duration::from_millis(500);
+
+/// `op`, tried up to `attempts` times with `pause` between; the last error.
+fn patiently<T>(attempts: u32, pause: Duration, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if tried >= attempts => return Err(e),
+            Err(_) => std::thread::sleep(pause),
+        }
+    }
+}
 
 impl Machine for SystemMachine {
     fn prepare_account(&mut self, account: &ServiceAccount, progress: &mut dyn Progress) -> Result<()> {
@@ -1202,6 +1253,28 @@ impl Machine for SystemMachine {
     }
     fn import(&mut self, old: &Path, new: &AppPaths, progress: &mut dyn Progress) -> Result<()> {
         import_from(old, new, progress).map(|_| ())
+    }
+    fn hold_service(&mut self, root: &Path) -> HoldOutcome {
+        if self.mark.is_some() {
+            return HoldOutcome::Held;
+        }
+        match omni_core::setup_mark::hold(root) {
+            Ok(mark) => {
+                self.mark = Some(mark);
+                HoldOutcome::Held
+            }
+            Err(_) if omni_core::setup_mark::look(root) == omni_core::setup_mark::Mark::Held => HoldOutcome::Busy,
+            Err(e) => {
+                tracing::info!(
+                    "Setup's mark was not created in {} ({e}); a restart Windows fires while Setup works is not held off",
+                    root.display()
+                );
+                HoldOutcome::NotHeld
+            }
+        }
+    }
+    fn release_service(&mut self) {
+        self.mark = None;
     }
     fn stop_service(&mut self) -> Result<()> {
         stop_service_and_wait(Duration::from_secs(120))
@@ -1241,6 +1314,9 @@ impl Machine for SystemMachine {
     fn reconfigure_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()> {
         reconfigure_service(exe, account)
     }
+    fn refresh_registration(&mut self) -> Result<()> {
+        refresh_service_registration()
+    }
     fn grant_restart(&mut self, account: Option<&str>) {
         if let Err(e) = omni_service::self_control::grant_self_control(omni_service::SERVICE_NAME, account) {
             tracing::info!("The service account was not allowed to restart the service ({e:#}); the admin panel's restart will not work");
@@ -1266,13 +1342,14 @@ impl Machine for SystemMachine {
         open_firewall(exe, port, progress).await
     }
     fn start_service(&mut self) -> Result<()> {
-        start_service()
+        start_service_and_settle(START_SETTLE)
     }
     fn wait_for_health(&mut self, addr: SocketAddr, tls: bool, timeout: Duration) -> Option<String> {
         wait_for_health(addr, tls, timeout)
     }
     fn restore_previous(&mut self, target_exe: &Path) -> Result<()> {
-        std::fs::copy(target_exe.with_extension("exe.prev"), target_exe)?;
+        let prev = target_exe.with_extension("exe.prev");
+        patiently(REPLACE_ATTEMPTS, REPLACE_PAUSE, || std::fs::copy(&prev, target_exe))?;
         Ok(())
     }
     fn computer_name(&self) -> Option<String> {
@@ -1291,10 +1368,23 @@ fn config_prev(config: &Path) -> PathBuf {
 /// wait for `/api/health`, and put the previous version back when an upgrade
 /// does not answer (`rolled_back`). Every question of the plan must be answered.
 pub async fn execute(plan: &InstallPlan, answers: &Answers, progress: &mut dyn Progress) -> Result<InstallReport> {
-    execute_with(plan, answers, progress, &mut SystemMachine).await
+    execute_with(plan, answers, progress, &mut SystemMachine::default()).await
 }
 
 pub(crate) async fn execute_with<M: Machine>(
+    plan: &InstallPlan,
+    answers: &Answers,
+    progress: &mut dyn Progress,
+    m: &mut M,
+) -> Result<InstallReport> {
+    let result = execute_held(plan, answers, progress, m).await;
+    // Every way out ends with Setup's mark let go (P17.2b): one left held by a
+    // Setup still on screen would keep the service from starting.
+    m.release_service();
+    result
+}
+
+async fn execute_held<M: Machine>(
     plan: &InstallPlan,
     answers: &Answers,
     progress: &mut dyn Progress,
@@ -1325,6 +1415,13 @@ pub(crate) async fn execute_with<M: Machine>(
         }
     }
     m.create_dir(t).with_context(|| format!("Cannot create {}", t.dir.display()))?;
+    // A restart Windows has queued for a failed service must not start it
+    // while it is being replaced (P17.2b). Taken once the folder exists and
+    // before anything in it changes: another Setup at work is a refusal.
+    let service_existed = t.service_exe.is_some();
+    if service_existed && m.hold_service(&paths.root) == HoldOutcome::Busy {
+        bail!(ANOTHER_SETUP);
+    }
     if let Some(old) = &plan.import {
         m.import(old, paths, progress)?;
     }
@@ -1339,7 +1436,6 @@ pub(crate) async fn execute_with<M: Machine>(
     // ---- stop ---------------------------------------------------------------
     // From here until the health check passes, a service that existed before
     // this run is never left stopped: any error takes the way back (P13.1b2 C).
-    let service_existed = t.service_exe.is_some();
     if service_existed {
         progress.line(Step::Stop, "  Stopping the service…");
         m.stop_service().context("The running service would not stop")?;
@@ -1371,8 +1467,12 @@ pub(crate) async fn execute_with<M: Machine>(
                     Step::Rollback,
                     &format!("✗ The new version did not answer within {} s. Putting the previous one back…", HEALTH_WAIT.as_secs()),
                 );
+                // Busy or not created: the way back goes on regardless.
+                let _ = m.hold_service(&paths.root);
                 let _ = m.stop_service();
                 m.restore_previous(&t.target_exe).context("Rollback failed")?;
+                m.release_service();
+                let _ = m.stop_service();
                 m.start_service().context("The previous version would not start either")?;
                 report.rolled_back = true;
                 report.failure = Some(no.to_string());
@@ -1472,6 +1572,15 @@ async fn forward_steps<M: Machine>(
         }
         m.apply_acls(plan, account, plan.previous_account.as_deref(), &plan.grants, progress).await;
     } else if let AccountDecision::Keep { current } = &plan.account {
+        // The registration's settings again (P17.10): the shutdown wait, and
+        // the restart actions an installation from before P9.1 never got. A
+        // refusal is a line, never a failed upgrade.
+        if let Err(e) = m.refresh_registration() {
+            progress.line(
+                Step::Register,
+                &format!("  The service's shutdown and restart settings were not refreshed ({e:#}); it runs as before."),
+            );
+        }
         // An installation from before P13.2 gets the panel's restart too
         // (LocalSystem already may).
         if omni_service::self_control::needs_self_control(current.as_deref()) {
@@ -1489,6 +1598,11 @@ async fn forward_steps<M: Machine>(
         Step::Start,
         "  Starting the service and waiting for it to answer (first start can take a few minutes)…",
     );
+    m.release_service();
+    // Whatever Windows started meanwhile (a restart of the previous
+    // registration, an instance leaving after it saw the mark) is stopped, so
+    // the one that answers is started after every step (P17.2b).
+    m.stop_service().context("The service Windows had started would not stop")?;
     m.start_service().context("The service would not start")?;
     m.wait_for_health(plan.health, plan.tls, HEALTH_WAIT)
         .ok_or_else(|| NoAnswer { addr: plan.health, secs: HEALTH_WAIT.as_secs() }.into())
@@ -1568,6 +1682,9 @@ async fn way_back<M: Machine>(
         firewall: Restore::NotChanged,
         running: false,
     };
+    // The forward path may have let the mark go before its start (P17.2b).
+    // Busy or not created: the way back goes on regardless.
+    let _ = m.hold_service(&t.paths.root);
     let _ = m.stop_service();
     if changed.exe_replaced {
         back.exe = match m.restore_previous(&t.target_exe) {
@@ -1681,6 +1798,8 @@ async fn way_back<M: Machine>(
     }
     let mut say = |text: &str| progress.line(Step::Rollback, text);
     say("  Starting the service and waiting for it to answer…");
+    m.release_service();
+    let _ = m.stop_service();
     back.running = match m.start_service() {
         Err(e) => {
             say(&format!("! The service would not start ({}).", one_line(&e)));
@@ -1951,9 +2070,22 @@ pub async fn remove_service(progress: &mut dyn Progress) -> Result<()> {
 
 /// Stop and remove the registered service only.
 pub fn remove_service_registration(progress: &mut dyn Progress) -> Result<()> {
-    if installed_service_exe().is_some() {
+    if let Some(exe) = installed_service_exe() {
+        // A restart Windows has queued for a failed service must not start it
+        // between the stop and the removal (P17.2b). Held in the folder of the
+        // registered executable, and let go (the file goes with the handle)
+        // once the registration is removed, before any file is.
+        // Another Setup at work: refused before the stop, nothing changed.
+        let mut machine = SystemMachine::default();
+        if let Some(root) = exe.parent() {
+            if machine.hold_service(root) == HoldOutcome::Busy {
+                bail!(ANOTHER_SETUP);
+            }
+        }
         let _ = stop_service_and_wait(Duration::from_secs(120));
-        uninstall_service()?;
+        let removed = uninstall_service();
+        machine.release_service();
+        removed?;
         progress.line(Step::Register, "✓ Service removed.");
     } else {
         progress.line(Step::Register, "  The service was not installed.");
@@ -1976,7 +2108,8 @@ pub async fn remove_firewall_rule() {
 pub fn program_files(root: &Path) -> Vec<PathBuf> {
     let paths = AppPaths::with_root(root, "config.json");
     let exe = paths.root.join(EXE);
-    let mut files = vec![exe.with_extension("exe.prev"), exe.with_extension("exe.new"), exe];
+    // Setup's mark (P17.2b) goes with its handle; a power cut can leave it.
+    let mut files = vec![exe.with_extension("exe.prev"), exe.with_extension("exe.new"), exe, omni_core::setup_mark::path(&paths.root)];
     files.extend(TOOLS.iter().chain(SELF_UPDATING).map(|t| paths.bin.join(t)));
     if let Ok(entries) = std::fs::read_dir(&paths.bin) {
         // DLLs, and what `replace_file` left half-done (`*.omni-new`).
@@ -2599,7 +2732,8 @@ fn copy_executable(source: &Path, target: &Path, progress: &mut dyn Progress) ->
     }
     let staged = target.with_extension("exe.new");
     std::fs::copy(source, &staged).with_context(|| format!("Cannot copy to {}", staged.display()))?;
-    std::fs::rename(&staged, target).with_context(|| format!("Cannot install {}", target.display()))?;
+    patiently(REPLACE_ATTEMPTS, REPLACE_PAUSE, || std::fs::rename(&staged, target))
+        .with_context(|| format!("Cannot install {}", target.display()))?;
     progress.line(Step::Copy, &format!("  Installed {}.", target.display()));
     Ok(had)
 }
@@ -4062,7 +4196,7 @@ mod tests {
         std::fs::write(root.join("bin").join("avcodec-61.dll"), b"x").unwrap();
         std::fs::write(root.join("bin").join("notes.txt"), b"x").unwrap();
         let files = program_files(&root);
-        for f in ["omni-ingest.exe", "omni-ingest.exe.prev", "omni-ingest.exe.new"] {
+        for f in ["omni-ingest.exe", "omni-ingest.exe.prev", "omni-ingest.exe.new", omni_core::setup_mark::FILE_NAME] {
             assert!(files.contains(&root.join(f)), "{f}");
         }
         for t in TOOLS.iter().chain(SELF_UPDATING).chain(&["avcodec-61.dll"]) {
@@ -4277,6 +4411,10 @@ mod tests {
         config_exists: bool,
         /// This computer's name, for local account spellings.
         computer: Option<String>,
+        /// Setup's mark is held (P17.2b).
+        held: bool,
+        /// Another Setup holds the mark: every hold answers `Busy`.
+        busy: bool,
     }
 
     impl FakeMachine {
@@ -4289,6 +4427,8 @@ mod tests {
                 calls: Default::default(),
                 config_exists: true,
                 computer: None,
+                held: false,
+                busy: false,
             }
         }
 
@@ -4330,6 +4470,24 @@ mod tests {
             self.log.push(format!("#import {}", old.display()));
             Ok(())
         }
+        fn hold_service(&mut self, root: &Path) -> HoldOutcome {
+            if self.busy {
+                self.log.push(format!("#hold_service {} busy", root.display()));
+                return HoldOutcome::Busy;
+            }
+            // Logged when the mark is taken, as the real machine keeps a held one.
+            if !self.held {
+                self.held = true;
+                self.log.push(format!("#hold_service {}", root.display()));
+            }
+            HoldOutcome::Held
+        }
+        fn release_service(&mut self) {
+            if self.held {
+                self.held = false;
+                self.log.push("#release_service");
+            }
+        }
         fn stop_service(&mut self) -> Result<()> {
             self.log.push("#stop_service");
             self.step("stop_service")
@@ -4370,6 +4528,10 @@ mod tests {
         fn reconfigure_service(&mut self, exe: &Path, account: Option<&ServiceAccount>) -> Result<()> {
             self.log.push(format!("#reconfigure_service {} as {} password={}", exe.display(), account_label(account), pw(account)));
             self.step("reconfigure_service")
+        }
+        fn refresh_registration(&mut self) -> Result<()> {
+            self.log.push("#refresh_registration");
+            self.step("refresh_registration")
         }
         fn grant_restart(&mut self, account: Option<&str>) {
             self.log.push(format!("#grant_restart {}", account.unwrap_or("LocalSystem")));
@@ -4445,6 +4607,7 @@ mod tests {
         expected.extend(
             [
                 "  Starting the service and waiting for it to answer (first start can take a few minutes)…",
+                "#stop_service",
                 "#start_service",
                 "#wait_for_health 127.0.0.1:8080 tls=false 240s",
                 "",
@@ -4472,6 +4635,7 @@ mod tests {
         run(&plan, &Answers::default(), &log, machine).unwrap();
         let mut expected: Vec<String> = [
             r"#create_dir C:\OmniTest",
+            r"#hold_service C:\OmniTest",
             r#"  The service runs as LocalSystem (kept). To switch: Install.cmd --account "NT SERVICE\OmniIngestService""#,
             "  Stopping the service…",
             "#stop_service",
@@ -4479,8 +4643,11 @@ mod tests {
             r"#copy_release D:\Release",
             "#ensure_dirs",
             r"#create_watchfolder C:\Dalet\ingest",
+            "#refresh_registration",
             r"#open_firewall C:\OmniTest\omni-ingest.exe 8090",
             "  Starting the service and waiting for it to answer (first start can take a few minutes)…",
+            "#release_service",
+            "#stop_service",
             "#start_service",
             "#wait_for_health 127.0.0.1:8090 tls=false 240s",
             "",
@@ -4515,6 +4682,30 @@ mod tests {
         assert_eq!(lines[at("#grant_restart")], format!("#grant_restart {}", omni_service::DEFAULT_SERVICE_ACCOUNT));
         assert!(at("#create_watchfolder") < at("#grant_restart") && at("#grant_restart") < at("#start_service"));
         assert_eq!(lines.iter().filter(|l| l.starts_with("#grant_restart")).count(), 1);
+        // P17.10: the registration's settings are refreshed once, before the grant.
+        assert_eq!(lines.iter().filter(|l| *l == "#refresh_registration").count(), 1);
+        assert!(at("#refresh_registration") < at("#grant_restart"));
+    }
+
+    /// P17.10: an upgrade whose registration settings Windows refuses to
+    /// refresh still finishes and starts the service; it only says so.
+    #[test]
+    fn an_upgrade_whose_settings_cannot_be_refreshed_still_finishes() {
+        let plan = plan_install(&opts(), &installed("LocalSystem")).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.had_previous = true;
+        machine.fail = vec![("refresh_registration", 1)];
+        let report = run(&plan, &Answers::default(), &log, machine).unwrap();
+        assert!(!report.rolled_back);
+        let lines = log.lines();
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("were not refreshed") && l.contains("refresh_registration failed (test)"))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        let at = |s: &str| lines.iter().position(|l| l == s).unwrap_or_else(|| panic!("{s} missing: {lines:?}"));
+        assert!(at("#refresh_registration") < at("#start_service"));
     }
 
     #[test]
@@ -4530,7 +4721,7 @@ mod tests {
         assert_eq!(report.failure.as_deref(), Some("The service did not answer on 127.0.0.1:8090 within 240 s"));
         assert_eq!(report.logs, root_paths().logs);
         let lines = log.lines();
-        let tail: Vec<&str> = lines[lines.len() - 10..].iter().map(String::as_str).collect();
+        let tail: Vec<&str> = lines[lines.len() - 13..].iter().map(String::as_str).collect();
         assert_eq!(
             tail,
             [
@@ -4538,9 +4729,12 @@ mod tests {
                 "",
                 "✗ The service did not answer on 127.0.0.1:8090 within 240 s",
                 "  Putting the previous state back…",
+                r"#hold_service C:\OmniTest",
                 "#stop_service",
                 r"#restore_previous C:\OmniTest\omni-ingest.exe",
                 "  Starting the service and waiting for it to answer…",
+                "#release_service",
+                "#stop_service",
                 "#start_service",
                 "#wait_for_health 127.0.0.1:8090 tls=false 240s",
                 "✓ The previous state is running.",
@@ -4563,18 +4757,23 @@ mod tests {
         let report = run(&plan, &Answers::default(), &log, machine).unwrap();
         assert!(report.rolled_back && report.restored_running);
         let lines = log.lines();
-        let tail: Vec<&str> = lines[lines.len() - 6..].iter().map(String::as_str).collect();
+        let tail: Vec<&str> = lines[lines.len() - 9..].iter().map(String::as_str).collect();
         assert_eq!(
             tail,
             [
                 "#wait_for_health 127.0.0.1:8090 tls=false 240s",
                 "",
                 "✗ The new version did not answer within 240 s. Putting the previous one back…",
+                r"#hold_service C:\OmniTest",
                 "#stop_service",
                 r"#restore_previous C:\OmniTest\omni-ingest.exe",
+                "#release_service",
+                "#stop_service",
                 "#start_service",
             ]
         );
+        // No service existed when this run began: nothing was held before then.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("#hold_service")).count(), 1);
     }
 
     #[test]
@@ -4817,6 +5016,8 @@ mod tests {
         let s = steps(&log);
         assert!(s.contains(&r"#reconfigure_service C:\OmniTest\omni-ingest.exe as NEWSROOM\svc_test password=given".to_string()), "{s:#?}");
         assert!(!s.iter().any(|l| l.starts_with("#install_service") || l.starts_with("#uninstall_service")), "{s:#?}");
+        // P17.10: registering again applies the settings itself; no separate refresh.
+        assert!(!s.iter().any(|l| l == "#refresh_registration"), "{s:#?}");
         assert!(s.contains(&format!(r"#apply_acls {} grants for NEWSROOM\svc_test strip NT SERVICE\OmniIngestService", plan.grants.len())));
         let lines = log.lines();
         assert!(lines.contains(&r"  Service account changed: runs as NEWSROOM\svc_test.".to_string()), "{lines:#?}");
@@ -4908,8 +5109,12 @@ mod tests {
             assert_eq!(report.failure.as_deref(), Some(error), "{step}");
             let lines = log.lines();
             let at = lines.iter().position(|l| l.starts_with(&format!("#{step}"))).unwrap();
-            let mut expected: Vec<String> =
-                ["", &format!("✗ {error}"), "  Putting the previous state back…", "#stop_service"].map(String::from).to_vec();
+            let mut expected: Vec<String> = ["", &format!("✗ {error}"), "  Putting the previous state back…"].map(String::from).to_vec();
+            // P17.2b: the forward path let the mark go before its start; the way back takes it again.
+            if matches!(step, "start_service" | "wait_for_health") {
+                expected.push(r"#hold_service C:\OmniTest".into());
+            }
+            expected.push("#stop_service".into());
             if exe_back {
                 expected.push(format!("#restore_previous {exe}"));
             }
@@ -4924,10 +5129,13 @@ mod tests {
                 expected.push(format!("#open_firewall {exe} 8090"));
             }
             expected.extend(
-                ["  Starting the service and waiting for it to answer…", "#start_service", health, "✓ The previous state is running."]
+                ["  Starting the service and waiting for it to answer…", "#release_service", "#stop_service", "#start_service", health, "✓ The previous state is running."]
                     .map(String::from),
             );
             assert_eq!(lines[at + 1..], expected, "{step}");
+            // Held from before the stop, never while a start is made.
+            let first = |p: &dyn Fn(&String) -> bool| lines.iter().position(p).unwrap_or_else(|| panic!("{step}: {lines:#?}"));
+            assert!(first(&|l| l.starts_with("#hold_service")) < first(&|l| l == "#stop_service"), "{step}");
             let back = report.way_back.as_ref().unwrap();
             assert_eq!(back.firewall, if firewall_back { Restore::Restored } else { Restore::NotChanged }, "{step}");
             assert_eq!(rolled_back_message(&report, false), format!("The upgrade failed ({error}) and the previous version was put back; it is running."));
@@ -4966,6 +5174,8 @@ mod tests {
         // It runs here, with this root's (new) configuration: waited for there.
         assert!(lines.ends_with(&[
             "  Starting the service and waiting for it to answer…".to_string(),
+            "#release_service".into(),
+            "#stop_service".into(),
             "#start_service".into(),
             "#wait_for_health 127.0.0.1:8080 tls=false 240s".into(),
             "! The service is running, but not in its previous state; see the lines above.".into(),
@@ -5126,10 +5336,13 @@ mod tests {
         assert_eq!(
             lines[at + 1..],
             [
+                r"#hold_service C:\OmniTest",
                 "#stop_service",
                 r"#restore_previous C:\OmniTest\omni-ingest.exe",
                 r"  The service stays registered for C:\OmniTest\omni-ingest.exe as NT SERVICE\OmniIngestService: the previous account's password is not known to Setup.",
                 "  Starting the service and waiting for it to answer…",
+                "#release_service",
+                "#stop_service",
                 "#start_service",
                 "#wait_for_health 127.0.0.1:8090 tls=false 240s",
                 "! The service is running, but not in its previous state; see the lines above.",
@@ -5180,10 +5393,13 @@ mod tests {
         assert_eq!(
             lines[at + 1..],
             [
+                r"#hold_service C:\OmniTest",
                 "#stop_service",
                 r"#restore_previous C:\OmniTest\omni-ingest.exe",
                 "! The previous omni-ingest.exe was not put back (restore_previous failed (test)).",
                 "  Starting the service and waiting for it to answer…",
+                "#release_service",
+                "#stop_service",
                 "#start_service",
                 "! The service would not start (start_service failed (test)).",
                 r"✗ The service is NOT running. See C:\OmniTest\logs and Event Viewer → Windows Logs → Application.",
@@ -5239,17 +5455,23 @@ mod tests {
             s,
             [
                 format!("#create_dir {ROOT}"),
+                format!("#hold_service {ROOT}"),
                 "#stop_service".into(),
                 "#ensure_dirs".into(),
                 r"#create_watchfolder C:\Dalet\ingest".into(),
                 r"#reconfigure_service C:\OmniTest\omni-ingest.exe as LocalSystem password=none".into(),
                 format!(r"#apply_acls {} grants for LocalSystem strip NT SERVICE\OmniIngestService", plan.grants.len()),
                 r"#open_firewall C:\OmniTest\omni-ingest.exe 8090".into(),
+                "#release_service".into(),
+                "#stop_service".into(),
                 "#start_service".into(),
                 "#wait_for_health 127.0.0.1:8090 tls=false 240s".into(),
+                format!("#hold_service {ROOT}"),
                 "#stop_service".into(),
                 r"#reconfigure_service C:\OmniTest\omni-ingest.exe as NT SERVICE\OmniIngestService password=none".into(),
                 format!(r"#apply_acls {} grants for NT SERVICE\OmniIngestService strip -", plan.rollback_grants.len()),
+                "#release_service".into(),
+                "#stop_service".into(),
                 "#start_service".into(),
                 "#wait_for_health 127.0.0.1:8090 tls=false 240s".into(),
             ]
@@ -5273,7 +5495,105 @@ mod tests {
         assert_eq!(format!("{e:#}"), "The service would not start: start_service failed (test)");
         assert_eq!(log.lines().last().unwrap(), "#start_service");
         assert!(!log.lines().iter().any(|l| l.contains("Putting the previous") || l.starts_with("#restore")));
-        assert_eq!(steps(&log).iter().filter(|l| *l == "#stop_service").count(), 0);
+        // P17.2b: only the stop right before Setup's start (a no-op on a new service).
+        let s = steps(&log);
+        assert_eq!(s.iter().filter(|l| *l == "#stop_service").count(), 1);
+        assert_eq!(s[s.len() - 2..], ["#stop_service", "#start_service"]);
+        // P17.2b: no service existed, so Setup's mark is never held.
+        assert!(!steps(&log).iter().any(|l| l.starts_with("#hold_service")), "{:#?}", log.lines());
+    }
+
+    /// P17.2b: an error after the mark is held, with no way back, still lets it
+    /// go: a mark held by a Setup left on screen would keep the service down.
+    #[test]
+    fn an_early_error_after_the_hold_lets_setup_s_mark_go() {
+        let marks = |log: &Log| -> Vec<String> {
+            steps(log).into_iter().filter(|l| l.starts_with("#hold_service") || l == "#release_service").collect()
+        };
+        // The stop fails: the run ends with that error, before the way back exists.
+        let plan = plan_install(&opts(), &installed(DEFAULT_SERVICE_ACCOUNT)).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.fail = vec![("stop_service", 1)];
+        let e = run(&plan, &Answers::default(), &log, machine).unwrap_err();
+        assert!(format!("{e:#}").starts_with("The running service would not stop"), "{e:#}");
+        assert_eq!(marks(&log), [format!("#hold_service {ROOT}"), "#release_service".into()]);
+        assert_eq!(steps(&log).last().unwrap(), "#release_service");
+
+        // An installation whose service was gone, no answer, and the executable
+        // cannot be put back: an error, and the mark is let go.
+        let mut probe = installed(DEFAULT_SERVICE_ACCOUNT);
+        probe.service = None;
+        let plan = plan_install(&opts(), &probe).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.had_previous = true;
+        machine.health = None;
+        machine.fail = vec![("restore_previous", 1)];
+        let e = run(&plan, &Answers::default(), &log, machine).unwrap_err();
+        assert!(format!("{e:#}").starts_with("Rollback failed"), "{e:#}");
+        assert_eq!(marks(&log), [format!("#hold_service {ROOT}"), "#release_service".into()]);
+        assert_eq!(steps(&log).last().unwrap(), "#release_service");
+    }
+
+    /// P17.2b round 3: a second Setup finds the first one's mark held and
+    /// refuses before anything changes, rather than stopping the service and
+    /// rolling back under the first one.
+    #[test]
+    fn a_second_setup_refuses_while_another_holds_the_mark() {
+        let plan = plan_install(&opts(), &installed(DEFAULT_SERVICE_ACCOUNT)).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.had_previous = true;
+        machine.busy = true;
+        let e = run(&plan, &Answers::default(), &log, machine).unwrap_err();
+        assert_eq!(e.to_string(), "Another Setup is working on this installation. Wait for it to finish.");
+        let s = steps(&log);
+        assert_eq!(s, [format!("#create_dir {ROOT}"), format!("#hold_service {ROOT} busy")], "touches nothing else");
+    }
+
+    /// P17.2b: before each of Setup's starts, whatever runs is stopped; a stop
+    /// that fails there on the forward path is a forward error and takes the way back.
+    #[test]
+    fn a_stop_before_setup_s_start_that_fails_takes_the_way_back() {
+        let plan = plan_install(&opts(), &installed(DEFAULT_SERVICE_ACCOUNT)).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.had_previous = true;
+        // 1 = the stop before the work, 2 = the stop right before the forward start.
+        machine.fail = vec![("stop_service", 2)];
+        let report = run(&plan, &Answers::default(), &log, machine).unwrap();
+        assert!(report.rolled_back && report.restored_running);
+        assert_eq!(report.failure.as_deref(), Some("The service Windows had started would not stop: stop_service failed (test)"));
+        let s = steps(&log);
+        // The forward start was never made; the way back's is the only one.
+        assert_eq!(s.iter().filter(|l| *l == "#start_service").count(), 1, "{s:#?}");
+        // Every start comes right after a stop, which comes right after the mark is let go.
+        for (i, _) in s.iter().enumerate().filter(|(_, l)| *l == "#start_service") {
+            assert_eq!(s[i - 2..i], ["#release_service", "#stop_service"], "{s:#?}");
+        }
+    }
+
+    /// P17.2b: replacing the executable is tried again while an instance Windows
+    /// started maps it for a moment; one that never succeeds keeps its error.
+    #[test]
+    fn a_replacement_is_tried_again_and_keeps_its_error_when_it_never_succeeds() {
+        let mut tries = 0;
+        let r = patiently(REPLACE_ATTEMPTS, Duration::ZERO, || {
+            tries += 1;
+            if tries <= 2 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(tries) }
+        });
+        assert_eq!(r.unwrap(), 3);
+
+        let mut tries = 0;
+        let e = patiently(REPLACE_ATTEMPTS, Duration::ZERO, || -> std::io::Result<()> {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(32));
+        assert_eq!(tries, REPLACE_ATTEMPTS);
+        assert!(REPLACE_ATTEMPTS as u128 * REPLACE_PAUSE.as_millis() >= 4_500, "about 5 s in all");
     }
 
     // ---- P13.1b2 round 4 -------------------------------------------------------------

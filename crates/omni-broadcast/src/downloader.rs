@@ -39,6 +39,14 @@ impl std::fmt::Display for DownloadError {
 
 impl std::error::Error for DownloadError {}
 
+/// The longest a download may run, however steadily it progresses (P17.14):
+/// a long programme over a slow link, not a flat 30 minutes.
+pub const DOWNLOAD_WALL_CLOCK: Duration = Duration::from_secs(4 * 3600);
+
+/// A download that prints no line for this long is stopped (P17.14): with
+/// `--progress`, yt-dlp prints a line per progress update, so silence means stalled.
+pub const DOWNLOAD_IDLE: Duration = Duration::from_secs(10 * 60);
+
 /// Options for one download.
 pub struct DownloadOpts<'a> {
     /// Sent with the request. Many Greek portals 403 a bare fetch of a stream
@@ -56,7 +64,10 @@ pub struct DownloadOpts<'a> {
     pub insecure_tls: bool,
     pub max_height: u32,
     pub concurrent_fragments: u32,
+    /// The wall clock of the whole download ([`DOWNLOAD_WALL_CLOCK`] by default).
     pub timeout: Duration,
+    /// A download that prints nothing for this long has stalled (P17.14).
+    pub idle_timeout: Duration,
     pub cancel: Option<CancellationToken>,
     /// Deno, for YouTube's JavaScript challenge (plan P6.8). `download`
     /// fills it from `bin/` when the caller leaves it empty.
@@ -119,7 +130,8 @@ impl Default for DownloadOpts<'_> {
             insecure_tls: false,
             max_height: 1080,
             concurrent_fragments: 4,
-            timeout: Duration::from_secs(1800),
+            timeout: DOWNLOAD_WALL_CLOCK,
+            idle_timeout: DOWNLOAD_IDLE,
             cancel: None,
             js_runtime: None,
             ffmpeg: None,
@@ -349,6 +361,9 @@ pub fn is_video_platform(url: &str) -> bool {
 
 pub struct Downloader {
     ytdl_path: PathBuf,
+    /// When set, each run takes the live yt-dlp of this `bin\` at its start
+    /// (`ytdl_exe_in`), instead of `ytdl_path` (P17.20c).
+    live_bin: Option<PathBuf>,
     /// `deno.exe` next to yt-dlp, when it is there.
     deno: Option<PathBuf>,
     /// The ffmpeg the daemon resolved, handed to every run ([`hardening_args`]).
@@ -379,6 +394,7 @@ fn cancelled_before_start() -> RunOutcome {
         stderr_tail: String::new(),
         timed_out: false,
         cancelled: true,
+        stalled: false,
     }
 }
 
@@ -527,6 +543,8 @@ fn js_runtime_args(deno: Option<&Path>) -> Vec<String> {
 /// with (P11.4e): no `yt-dlp.conf` and no plugin folder of the account's
 /// profile changes what it does, and the merge uses the pinned ffmpeg, not
 /// whichever one yt-dlp finds.
+/// `--encoding utf-8`: on a pipe yt-dlp otherwise writes in the ANSI code
+/// page (cp1253 on a Greek Windows), and the runner reads UTF-8 (P17.13).
 ///
 /// `--ffmpeg-location` is decided from the path's text alone (no disk access).
 /// yt-dlp looks for `ffmpeg` inside a folder it is given, and checks that a
@@ -539,7 +557,12 @@ fn js_runtime_args(deno: Option<&Path>) -> Vec<String> {
 ///
 /// `None` leaves the location to yt-dlp.
 pub fn hardening_args(ffmpeg: Option<&Path>) -> Vec<String> {
-    let mut args = vec!["--ignore-config".to_string(), "--no-plugin-dirs".to_string()];
+    let mut args = vec![
+        "--ignore-config".to_string(),
+        "--no-plugin-dirs".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
+    ];
     if let Some(p) = ffmpeg {
         let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
         let named_ffmpeg = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -577,6 +600,7 @@ impl Downloader {
             .find(|p| p.is_file());
         Self {
             ytdl_path,
+            live_bin: None,
             deno,
             ffmpeg: ffmpeg.map(Path::to_path_buf),
             cookie_jar: None,
@@ -584,6 +608,24 @@ impl Downloader {
             pacer: pacer.clone(),
             on_wait: None,
             fail_fast: true,
+        }
+    }
+
+    /// Each run takes the live yt-dlp of `bin_dir` when it starts (the folder
+    /// build once installed, else the one-file exe), so a build installed or
+    /// updated during the run is used by the next run (P17.20c). Swaps rename
+    /// whole folders, so a run always starts a complete build. `None`: the
+    /// path given to [`Self::new`] (a `ytdl_path` set in config.json).
+    pub fn resolving_live_in(mut self, bin_dir: Option<&Path>) -> Self {
+        self.live_bin = bin_dir.map(Path::to_path_buf);
+        self
+    }
+
+    /// The yt-dlp the next run starts.
+    pub fn ytdl(&self) -> PathBuf {
+        match &self.live_bin {
+            Some(bin) => omni_core::dependencies::ytdl_exe_in(bin),
+            None => self.ytdl_path.clone(),
         }
     }
 
@@ -610,7 +652,12 @@ impl Downloader {
         cancel: Option<&CancellationToken>,
         early: Option<&TurnSlot>,
     ) -> Result<RunOutcome> {
-        paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, || run(&self.ytdl_path, args, opts)).await
+        paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, || {
+            // Resolved when the turn comes, as the run starts (P17.20c).
+            let ytdl = self.ytdl();
+            async move { run(&ytdl, args, opts).await }
+        })
+        .await
     }
 
     /// A probe's run, as `run_capture` runs it: stdout kept. The public probes
@@ -691,6 +738,11 @@ impl Downloader {
             // restart or reap, then an override to a new link) as "already
             // downloaded": that would deliver the old link's video (P1.16).
             "--force-overwrites".into(),
+            // `--print` implies `--quiet`, which hides progress; without this
+            // flag the pinned yt-dlp prints no OMNIPROGRESS line, the desk's
+            // bar never moves, the platform turn is held to the end (P11.4),
+            // and the idle limit would kill every long download (P17.14).
+            "--progress".into(),
             "--newline".into(),
             "--no-warnings".into(),
             "--no-color".into(),
@@ -788,15 +840,21 @@ impl Downloader {
         let turn: TurnSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let first_progress = turn.clone();
 
-        let mut run_opts = RunOpts::new(opts.timeout).on_stdout_line(move |line| {
-            if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
-                if let Some(p) = progress_line(rest, &first_progress) {
-                    on_progress(p);
+        // A stream yt-dlp hands to ffmpeg (an HLS it cannot fetch natively)
+        // prints nothing until the end, so the growth of the files in the
+        // job's download folder counts as activity too (P17.14).
+        let mut run_opts = RunOpts::new(opts.timeout)
+            .with_idle_timeout(opts.idle_timeout)
+            .with_activity_dir(output_dir)
+            .on_stdout_line(move |line| {
+                if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
+                    if let Some(p) = progress_line(rest, &first_progress) {
+                        on_progress(p);
+                    }
+                } else if !line.trim().is_empty() {
+                    sink.lock().unwrap().push(line.trim().to_string());
                 }
-            } else if !line.trim().is_empty() {
-                sink.lock().unwrap().push(line.trim().to_string());
-            }
-        });
+            });
         if let Some(token) = opts.cancel.clone() {
             run_opts = run_opts.with_cancel(token);
         }
@@ -813,7 +871,7 @@ impl Downloader {
         let outcome = self
             .run_ytdlp(url, args, run_opts, opts.cancel.as_ref(), Some(&turn))
             .await
-            .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl_path))?;
+            .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))?;
 
         if !outcome.success {
             let code = if outcome.timed_out {
@@ -823,11 +881,12 @@ impl Downloader {
             } else {
                 classify_download_error(&outcome.stderr_tail)
             };
-            return Err(DownloadError {
-                code,
-                message: scrub_error(first_error_line(&outcome.stderr_tail), opts.cookie_values),
-            }
-            .into());
+            let line = if outcome.timed_out {
+                timeout_message(outcome.stalled, opts.idle_timeout, opts.timeout, &outcome.stderr_tail)
+            } else {
+                first_error_line(&outcome.stderr_tail)
+            };
+            return Err(DownloadError { code, message: scrub_error(line, opts.cookie_values) }.into());
         }
 
         // `--print after_move:filepath` gives the real path. Fall back to a
@@ -853,6 +912,7 @@ impl Downloader {
         // no referer or user agent.
         let prober = Downloader {
             ytdl_path: self.ytdl_path.clone(),
+            live_bin: self.live_bin.clone(),
             deno: self.deno.clone(),
             ffmpeg: opts.ffmpeg.map(Path::to_path_buf),
             cookie_jar: opts.cookie_jar.map(Path::to_path_buf).or_else(|| self.cookie_jar.clone()),
@@ -1574,6 +1634,20 @@ pub(crate) fn first_error_line(stderr: &str) -> String {
         .collect()
 }
 
+/// What a timed-out download says (P17.14): whether it stalled (`idle`) or
+/// ran past its wall clock (`wall`), then yt-dlp's last word, if any.
+fn timeout_message(stalled: bool, idle: Duration, wall: Duration, stderr: &str) -> String {
+    let mut text = if stalled {
+        format!("yt-dlp received nothing for {} min and was stopped", idle.as_secs() / 60)
+    } else {
+        format!("yt-dlp was still downloading after {} min and was stopped", wall.as_secs() / 60)
+    };
+    if !stderr.trim().is_empty() {
+        text.push_str(&format!("; last line: {}", first_error_line(stderr)));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2078,13 +2152,13 @@ mod tests {
                 ("cookie test", crate::cookie_file::test_args(ffmpeg, jar, url), "--cookies"),
             ];
             for (name, args, first) in table {
-                assert_eq!(&args[..2], ["--ignore-config", "--no-plugin-dirs"], "{name}: {args:?}");
+                assert_eq!(&args[..4], ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"], "{name}: {args:?}");
                 let rest = match ffmpeg {
                     Some(_) => {
-                        assert_eq!(&args[2..4], ["--ffmpeg-location", r"C:\omni\bin"], "{name}: {args:?}");
-                        4
+                        assert_eq!(&args[4..6], ["--ffmpeg-location", r"C:\omni\bin"], "{name}: {args:?}");
+                        6
                     }
-                    None => 2,
+                    None => 4,
                 };
                 assert_eq!(args.iter().filter(|a| *a == "--ffmpeg-location").count(), usize::from(ffmpeg.is_some()), "{name}: {args:?}");
                 assert_eq!(args[rest], first, "{name}: the rest of the list follows the hardening flags: {args:?}");
@@ -2097,23 +2171,297 @@ mod tests {
     fn the_ffmpeg_location_is_one_yt_dlp_finds_the_same_ffmpeg_at() {
         let exe = |p: &str| hardening_args(Some(Path::new(p)));
         // Named ffmpeg: its folder (yt-dlp looks for `ffmpeg` inside).
-        assert_eq!(exe(r"C:\omni\bin\ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs", "--ffmpeg-location", r"C:\omni\bin"]);
-        assert_eq!(exe(r"\\server\tools\ffmpeg\FFMPEG.EXE")[3], r"\\server\tools\ffmpeg");
-        assert_eq!(exe(r"C:\omni\bin\ffmpeg")[3], r"C:\omni\bin");
+        assert_eq!(
+            exe(r"C:\omni\bin\ffmpeg.exe"),
+            ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--ffmpeg-location", r"C:\omni\bin"]
+        );
+        assert_eq!(exe(r"\\server\tools\ffmpeg\FFMPEG.EXE")[5], r"\\server\tools\ffmpeg");
+        assert_eq!(exe(r"C:\omni\bin\ffmpeg")[5], r"C:\omni\bin");
         // A renamed binary (a config override): the binary itself, since its
         // folder holds no `ffmpeg.exe`.
-        assert_eq!(exe(r"D:\tools\ffmpeg-arm64.exe")[3], r"D:\tools\ffmpeg-arm64.exe");
+        assert_eq!(exe(r"D:\tools\ffmpeg-arm64.exe")[5], r"D:\tools\ffmpeg-arm64.exe");
         // A folder is passed as it is.
-        assert_eq!(exe(r"C:\omni\bin")[3], r"C:\omni\bin");
-        assert_eq!(exe(r"C:\tools\ffmpeg-7.1")[3], r"C:\tools\ffmpeg-7.1");
+        assert_eq!(exe(r"C:\omni\bin")[5], r"C:\omni\bin");
+        assert_eq!(exe(r"C:\tools\ffmpeg-7.1")[5], r"C:\tools\ffmpeg-7.1");
         // A bare name (found on PATH) names no location: none is given, and
         // yt-dlp finds it as before.
-        assert_eq!(exe("ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs"]);
-        assert_eq!(exe("ffmpeg"), ["--ignore-config", "--no-plugin-dirs"]);
-        assert_eq!(hardening_args(None), ["--ignore-config", "--no-plugin-dirs"]);
+        assert_eq!(exe("ffmpeg.exe"), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
+        assert_eq!(exe("ffmpeg"), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
+        assert_eq!(hardening_args(None), ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8"]);
     }
 
-    /// The pinned yt-dlp knows the three flags by these names: a `--simulate`
+    /// P17.14: only the download asks yt-dlp for progress lines (`--print`
+    /// hides them otherwise); a probe's stdout is its answer and stays clean.
+    #[test]
+    fn a_download_asks_for_progress_and_a_probe_does_not() {
+        let url = "https://www.example.gr/news/1";
+        let args = Downloader::build_args(url, Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
+        let i = args.iter().position(|a| a == "--progress").expect("the download asks for --progress");
+        assert_eq!(args[i + 1], "--newline", "{args:?}");
+        let dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        let jar = Path::new("C:/temp/jobs/7/cookies.txt");
+        for (name, a) in [
+            ("probe", dl.probe_args(url)),
+            ("page_videos", dl.page_videos_args(url)),
+            ("probe_media", dl.probe_media_args(url)),
+            ("probe_candidate", dl.probe_candidate_args(url, Some("https://r.example"), Some("UA"), Some("a=1"))),
+            ("probe_info", dl.probe_info_args(url)),
+            ("cookie test", crate::cookie_file::test_args(None, jar, url)),
+        ] {
+            assert!(!a.iter().any(|x| x == "--progress"), "{name}: {a:?}");
+        }
+        let d = DownloadOpts::default();
+        assert_eq!(d.timeout, Duration::from_secs(4 * 3600));
+        assert_eq!(d.idle_timeout, Duration::from_secs(10 * 60));
+    }
+
+    /// P17.14: a timed-out download says which limit stopped it.
+    #[test]
+    fn a_timeout_says_whether_the_download_stalled_or_ran_too_long() {
+        assert_eq!(
+            timeout_message(true, DOWNLOAD_IDLE, DOWNLOAD_WALL_CLOCK, ""),
+            "yt-dlp received nothing for 10 min and was stopped"
+        );
+        let long = timeout_message(false, DOWNLOAD_IDLE, DOWNLOAD_WALL_CLOCK, "ERROR: x");
+        assert!(long.ends_with("after 240 min and was stopped; last line: ERROR: x"), "{long}");
+        assert!(long.starts_with("yt-dlp was still downloading"), "{long}");
+    }
+
+    /// Serves `body` as `video/mp4` to every request on loopback, paced so a
+    /// download takes about a second. The task ends when aborted.
+    async fn serve_clip(body: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = std::sync::Arc::new(body);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                        if head.len() > 65536 {
+                            return;
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if !head.starts_with(b"HEAD ") {
+                        for chunk in body.chunks(256 * 1024) {
+                            if sock.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    /// P17.14: the idle limit rests on this. With `--print` (which implies
+    /// `--quiet`) the pinned yt-dlp printed no progress line at all; with
+    /// `--progress` it does, on stdout, and the `--print` path is still read
+    /// from the same stream. Loopback only, no external network.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_prints_progress_lines_for_a_download() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let body: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+        let (port, server) = serve_clip(body.clone()).await;
+        let url = format!("http://127.0.0.1:{port}/clip.mp4");
+        let tmp = tempfile::tempdir().unwrap();
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default());
+
+        // Through `download`, as a job runs it.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let file = tokio::time::timeout(
+            Duration::from_secs(120),
+            dl.download(1, &url, &tmp.path().join("a"), DownloadOpts::default(), move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .await
+        .expect("the loopback download finishes")
+        .expect("the loopback download succeeds");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), body.len() as u64);
+        assert!(seen.load(Ordering::Relaxed) >= 1, "no progress line reached the callback");
+
+        // The same arguments, every stdout line kept: each progress line
+        // parses, and the one other line is the `--print` path of the file.
+        let dir = tmp.path().join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let out = run(
+            &ytdl,
+            args,
+            RunOpts::new(Duration::from_secs(120)).on_stdout_line(move |l| sink.lock().unwrap().push(l.to_string())),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert!(out.success, "stderr: {}", out.stderr_tail);
+        let lines = lines.lock().unwrap().clone();
+        let (progress, other): (Vec<String>, Vec<String>) = lines.into_iter().partition(|l| l.starts_with("OMNIPROGRESS "));
+        assert!(!progress.is_empty(), "no progress line on stdout; other lines {other:?}, stderr {:?}", out.stderr_tail);
+        for p in &progress {
+            assert!(parse_progress(p.strip_prefix("OMNIPROGRESS ").unwrap()).is_some(), "unparsed: {p:?}");
+        }
+        let other: Vec<String> = other.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        assert_eq!(other.len(), 1, "only the --print path besides progress: {other:?}");
+        let printed = printed_path_in_dir(&other, &dir).expect("the --print path is read");
+        assert_eq!(std::fs::metadata(&printed).unwrap().len(), body.len() as u64);
+        assert!(!out.stderr_tail.contains("OMNIPROGRESS"), "progress went to stderr: {:?}", out.stderr_tail);
+        eprintln!("progress lines: {}, path line: {:?}", progress.len(), other[0]);
+    }
+
+    /// Serves the files of `dir` on loopback, each `.ts` segment after `delay`.
+    async fn serve_dir(dir: PathBuf, delay: Duration) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let dir = dir.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                        if head.len() > 65536 {
+                            return;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+                    let name = path.trim_start_matches('/');
+                    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+                    let body = if ok { std::fs::read(dir.join(name)).ok() } else { None };
+                    let Some(body) = body else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    };
+                    let kind = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
+                    if name.ends_with(".ts") {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if !text.starts_with("HEAD ") {
+                        let _ = sock.write_all(&body).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    /// P17.14 review: a stream yt-dlp hands to its ffmpeg downloader (our
+    /// download arguments plus `--downloader ffmpeg`), against a loopback HLS
+    /// of eight segments served one every 2 s. The pinned 2026.08.19 printed
+    /// nothing on stdout or stderr until the end (17 s); under the download's
+    /// own options, scaled to an 8 s idle limit, the growing file keeps it alive.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_on_the_ffmpeg_route_shows_activity() {
+        use std::sync::{Arc, Mutex};
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("index.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=16:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=16",
+                "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        let (port, server) = serve_dir(site, Duration::from_secs(2)).await;
+        let url = format!("http://127.0.0.1:{port}/index.m3u8");
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default());
+
+        let dir = tmp.path().join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
+        let last = args.pop().unwrap();
+        args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+        // Seen with the pinned tool: `source.mp4.part` appears at about 5.6 s
+        // (ffmpeg reads the first segments first), then grows by 256 KiB at
+        // most 3.6 s apart; 8 s leaves room for the idle/4 sampling.
+        let idle = Duration::from_secs(8);
+        let started = std::time::Instant::now();
+        let first_line = Arc::new(Mutex::new(None::<Duration>));
+        let sink = first_line.clone();
+        let out = run(
+            &ytdl,
+            args,
+            RunOpts::new(Duration::from_secs(120)).with_idle_timeout(idle).with_activity_dir(&dir).on_stdout_line(move |_| {
+                sink.lock().unwrap().get_or_insert(started.elapsed());
+            }),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let first_line = *first_line.lock().unwrap();
+        eprintln!("ffmpeg route: elapsed {:.1} s, first stdout line at {first_line:?}, stderr {:?}", out.elapsed.as_secs_f64(), out.stderr_tail);
+        if first_line.is_some_and(|t| t < idle) {
+            eprintln!("WARNING: this yt-dlp now prints early on its ffmpeg route; the folder growth was not what kept it alive");
+        }
+        assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
+        assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
+        assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
+    }
+
+    /// The pinned yt-dlp knows the four flags by these names: a `--simulate`
     /// of an address that is not a URL (refused at once, no network) ends the
     /// same with them as without. An unknown flag ends otherwise, checked too:
     /// `--version` would not do, it exits 0 even with an unknown flag.
@@ -2830,6 +3178,30 @@ mod platform_probe_tests {
             .unwrap_err();
         assert_eq!(tokio::time::Instant::now() - t0, RATE_LIMIT_COOL_DOWN);
         assert!(e.contains("could not run yt-dlp"), "{e}");
+    }
+
+    /// P17.20c: a downloader that resolves the live yt-dlp starts, at each run,
+    /// the build `bin\` holds then: the one-file exe, then the folder build once
+    /// it is installed. Neither file runs here, so the spawn error names it.
+    #[tokio::test]
+    async fn each_run_starts_the_live_yt_dlp_of_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        let legacy = bin.join("yt-dlp.exe");
+        let folder = bin.join("yt-dlp").join("yt-dlp.exe");
+        std::fs::write(&legacy, b"not a program").unwrap();
+        let dl = Downloader::new(&legacy, None, &HostPacer::default()).resolving_live_in(Some(bin));
+        let url = "https://example.invalid/clip";
+        let e = dl.probe_info(url, Duration::from_secs(10)).await.unwrap_err();
+        assert!(e.contains(&format!("{legacy:?}")), "the one-file build was not started: {e}");
+        // The background install (or a nightly) puts the folder build in place.
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(&folder, b"not a program either").unwrap();
+        let e = dl.probe_info(url, Duration::from_secs(10)).await.unwrap_err();
+        assert!(e.contains(&format!("{folder:?}")), "the next run did not start the folder build: {e}");
+        // A fixed path (a `ytdl_path` in config.json) stays fixed.
+        let fixed = Downloader::new(&legacy, None, &HostPacer::default()).resolving_live_in(None);
+        assert_eq!(fixed.ytdl(), legacy);
     }
 
     /// P11.15a4: a file-locker share's download is logged by its site, never by

@@ -9,7 +9,6 @@ omni-core = { path = "../omni-core" }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 anyhow = "1.0"
-thiserror = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

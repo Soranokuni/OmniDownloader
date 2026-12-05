@@ -17,6 +17,8 @@
     not carry this machine's user profile or checkout path. The flags go in
     CARGO_ENCODED_RUSTFLAGS (a caller's RUSTFLAGS is not used), and the
     caller's value is put back when the script ends, however it ends.
+    Both builds use --locked, as CI does: a Cargo.lock that does not match
+    the manifests stops the package.
   * -OutDir (default dist, absolute or relative to the repository; never a
     drive root or the repository itself) receives OmniIngest-<v>-<date>-<arch>\,
     its .zip, OmniIngest-Setup-<v>-<date>-<arch>.exe and its .sha256. Outputs
@@ -168,10 +170,10 @@ try {
     )
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
     Write-Host "Building the release for $triple (static C runtime) in $targetDir ..."
-    cargo build --release --target $triple --target-dir $targetDir
+    cargo build --release --locked --target $triple --target-dir $targetDir
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     # The Setup program: the same flags, target and target directory.
-    cargo build --release -p omni-setup --target $triple --target-dir $targetDir
+    cargo build --release --locked -p omni-setup --target $triple --target-dir $targetDir
     if ($LASTEXITCODE -ne 0) { throw "cargo build of the Setup program failed" }
 
     $built = Join-Path $targetDir "$triple\release"

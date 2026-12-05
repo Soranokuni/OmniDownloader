@@ -264,7 +264,13 @@ pub fn build_logout_cookie(secure: bool) -> HeaderValue {
 // ==========================================
 
 /// Resolve the principal for a request: session first, allowlist second.
-pub async fn resolve_principal(parts: &Parts, state: &AppState) -> Option<Principal> {
+///
+/// A repository error is 503, never 401: a 401 sends the panel to /login and
+/// loses what was typed (P17.23).
+pub async fn resolve_principal(
+    parts: &Parts,
+    state: &AppState,
+) -> Result<Option<Principal>, ApiError> {
     let (open_networks, trusted, trust_header, idle_hours) = {
         let cfg = state.config.read().await;
         (
@@ -281,25 +287,31 @@ pub async fn resolve_principal(parts: &Parts, state: &AppState) -> Option<Princi
         // end of a shift.
         let idle = chrono::Duration::hours(idle_hours);
         match state.repo.touch_session(&token, idle) {
-            Ok(true) => {
-                if let Ok(Some(user)) = state.repo.get_user_by_session_token(&token) {
-                    return Some(Principal::User(Box::new(user)));
+            Ok(true) => match state.repo.get_user_by_session_token(&token) {
+                Ok(Some(user)) => return Ok(Some(Principal::User(Box::new(user)))),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = ?e, "Session lookup failed; answering 503");
+                    return Err(ApiError::unavailable());
                 }
-            }
+            },
             Ok(false) => {
                 tracing::debug!("Session rejected: idle timeout or unknown token");
             }
             Err(e) => {
-                tracing::error!(error = ?e, "Session lookup failed");
+                tracing::warn!(error = ?e, "Session lookup failed; answering 503");
+                return Err(ApiError::unavailable());
             }
         }
     }
 
-    let ip = client_ip(parts, &trusted, trust_header)?;
+    let Some(ip) = client_ip(parts, &trusted, trust_header) else {
+        return Ok(None);
+    };
     if open_networks.contains(ip) {
-        Some(Principal::OpenMcr(ip))
+        Ok(Some(Principal::OpenMcr(ip)))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -338,6 +350,16 @@ impl ApiError {
             StatusCode::FORBIDDEN,
             "FORBIDDEN",
             "This action requires a higher access level.",
+        )
+    }
+
+    /// The database did not answer the session lookup (P17.23). Carries no
+    /// SQLite text; the detail goes to the log.
+    pub fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DATABASE_UNAVAILABLE",
+            "Η βάση δεδομένων δεν απαντά αυτή τη στιγμή· δοκιμάστε ξανά σε λίγο. Η σύνδεσή σας δεν έληξε.",
         )
     }
 
@@ -440,10 +462,10 @@ pub struct MaybePrincipal(pub Option<Principal>);
 
 #[axum::async_trait]
 impl FromRequestParts<AppState> for MaybePrincipal {
-    type Rejection = std::convert::Infallible;
+    type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        Ok(MaybePrincipal(resolve_principal(parts, state).await))
+        Ok(MaybePrincipal(resolve_principal(parts, state).await?))
     }
 }
 
@@ -452,7 +474,7 @@ impl FromRequestParts<AppState> for RequireMcr {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state).await {
+        match resolve_principal(parts, state).await? {
             Some(Principal::User(u)) if state.default_admin_locks(&u) => {
                 Err(ApiError::password_change_required())
             }
@@ -468,7 +490,7 @@ impl FromRequestParts<AppState> for RequireUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state).await {
+        match resolve_principal(parts, state).await? {
             Some(Principal::User(u)) if state.default_admin_locks(&u) => {
                 Err(ApiError::password_change_required())
             }
@@ -485,7 +507,7 @@ impl FromRequestParts<AppState> for RequireAdmin {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state).await {
+        match resolve_principal(parts, state).await? {
             Some(Principal::User(u)) if state.default_admin_locks(&u) => {
                 Err(ApiError::password_change_required())
             }
@@ -501,7 +523,7 @@ impl FromRequestParts<AppState> for RequireUserAllowDefault {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state).await {
+        match resolve_principal(parts, state).await? {
             Some(Principal::User(u)) => Ok(RequireUserAllowDefault(*u)),
             Some(Principal::OpenMcr(_)) | None => Err(ApiError::unauthorized()),
         }
@@ -513,7 +535,7 @@ impl FromRequestParts<AppState> for RequireAdminAllowDefault {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state).await {
+        match resolve_principal(parts, state).await? {
             Some(Principal::User(u)) if u.role == UserRole::Admin => Ok(RequireAdminAllowDefault(*u)),
             Some(Principal::User(_)) | Some(Principal::OpenMcr(_)) => Err(ApiError::forbidden()),
             None => Err(ApiError::unauthorized()),

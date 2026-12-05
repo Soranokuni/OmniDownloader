@@ -188,17 +188,6 @@ impl Drop for GatePass {
     }
 }
 
-/// Jitter a nightly job by up to ±`spread`.
-///
-/// Every install firing at exactly 03:00 is a self-inflicted thundering herd on
-/// the GitHub release endpoint, and it makes a rate-limited failure look like a
-/// network fault.
-pub fn nightly_jitter(spread: Duration) -> Duration {
-    use rand::Rng;
-    let max = spread.as_secs().max(1);
-    Duration::from_secs(rand::thread_rng().gen_range(0..=max))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,12 +333,5 @@ mod tests {
         assert!(!gate.is_paused(), "no drain, no pause");
         // And the lock is free again.
         assert!(tokio::time::timeout(Duration::from_millis(200), gate.lock_swaps()).await.is_ok());
-    }
-    #[test]
-    fn jitter_stays_inside_its_window() {
-        for _ in 0..200 {
-            let d = nightly_jitter(Duration::from_secs(1200));
-            assert!(d.as_secs() <= 1200);
-        }
     }
 }

@@ -224,12 +224,12 @@ impl ProgressGate {
 
 /// A progress callback for one stage of one job: owns its own gate, so the
 /// first line of the next stage is written at once. Errors are ignored, as
-/// progress is display only.
-fn progress_writer(repo: Repository, job_id: i64) -> impl FnMut(f64, &str, &str) + Send + 'static {
+/// progress is display only; a run that lost the lease (`owner`) writes nothing.
+fn progress_writer(repo: Repository, job_id: i64, owner: String) -> impl FnMut(f64, &str, &str) + Send + 'static {
     let mut gate = ProgressGate::new();
     move |percent, speed, eta| {
         if gate.allow(Instant::now(), percent) {
-            let _ = repo.update_job_progress(job_id, percent, speed, eta);
+            let _ = repo.update_job_progress(job_id, &owner, percent, speed, eta);
         }
     }
 }
@@ -276,8 +276,10 @@ mod progress_gate_tests {
             .enqueue(&NewJob::new("https://news.example/story-1", "1_ANNA_TEST", "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
             .unwrap()
             .job_id();
+        // Progress lands only for the run that holds the lease.
+        assert_eq!(repo.lease_job("w-test", 60).unwrap().map(|j| j.id), Some(id));
 
-        let mut write = progress_writer(repo.clone(), id);
+        let mut write = progress_writer(repo.clone(), id, "w-test".to_string());
         let started = Instant::now();
         write(10.0, "1MiB/s", "00:10");
         assert_eq!(row_progress(&repo, id), 10.0);
@@ -295,7 +297,7 @@ mod progress_gate_tests {
         assert_eq!(row_progress(&repo, id), 100.0);
 
         // The next stage has its own gate: its first value is written at once.
-        let mut next = progress_writer(repo.clone(), id);
+        let mut next = progress_writer(repo.clone(), id, "w-test".to_string());
         next(5.0, "2.0x", "01:00");
         assert_eq!(row_progress(&repo, id), 5.0);
     }
@@ -304,6 +306,20 @@ mod progress_gate_tests {
 #[cfg(test)]
 mod waiting_rule_tests {
     use super::*;
+
+    /// P17.12b: the transcode stage reads free space off the async threads,
+    /// bounded; `room_for` itself stays sync for its other callers.
+    #[test]
+    fn the_transcode_stage_reads_free_space_off_the_async_threads() {
+        let src = include_str!("pipeline.rs");
+        // Built in two parts so this test's own text (above the stage) is not found.
+        let start = src.find(concat!("\n    async fn ", "finish_from_source(")).expect("finish_from_source");
+        let len = src[start..].find("\n    }\n").expect("the end of finish_from_source");
+        let stage = &src[start..start + len];
+        let calls: Vec<&str> = stage.lines().filter(|l| l.contains("room_for(")).collect();
+        assert_eq!(calls.len(), 1, "one room_for call in the transcode stage: {calls:?}");
+        assert!(calls[0].contains("on_blocking_thread("), "room_for runs inline: {}", calls[0]);
+    }
 
     /// B1 of P11.2a: a waiting video is not copied into a share without room
     /// for it and 64 MiB; unknown space is not held against it.
@@ -356,6 +372,30 @@ mod waiting_rule_tests {
         engine.forget_waits(7);
         assert_eq!((engine.wait_backoff(7).num_seconds(), engine.wait_line(7)), (30, None));
         assert_eq!(engine.wait_line(8).as_deref(), Some("other job"));
+    }
+
+    /// P17.20c: a job's yt-dlp is the live build of `bin\` when its download
+    /// starts, not the path fixed when the daemon started: once the folder
+    /// build is installed, the next job runs it.
+    #[test]
+    fn a_jobs_yt_dlp_is_the_live_build_when_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let bin = p("bin");
+        std::fs::create_dir_all(bin.join("yt-dlp")).unwrap();
+        let legacy = bin.join("yt-dlp.exe");
+        std::fs::write(&legacy, b"one-file").unwrap();
+        let engine = BroadcastEngine::new(repo, legacy.clone(), p("f"), p("p"), p("b"), p("temp"), p("watch")).with_live_ytdl(Some(bin.clone()));
+        assert_eq!(engine.ytdl_live_bin(), Some(bin.as_path()));
+        assert_eq!(engine.downloader_for(1, JobStage::Download).ytdl(), legacy);
+        let folder = bin.join("yt-dlp").join("yt-dlp.exe");
+        std::fs::write(&folder, b"folder").unwrap();
+        assert_eq!(engine.downloader_for(2, JobStage::Download).ytdl(), folder, "the next job kept the start-up yt-dlp");
+        assert_eq!(engine.clone().downloader_for(3, JobStage::Extract).ytdl(), folder, "a clone of the engine (the ladder's) did not");
+        // No live bin (a `ytdl_path` in config.json): the fixed path.
+        let fixed = engine.with_live_ytdl(None);
+        assert_eq!(fixed.downloader_for(4, JobStage::Download).ytdl(), legacy);
     }
 
     /// P11.3a: the age limit on automatic retries is two hours unless set,
@@ -618,6 +658,9 @@ pub async fn switch_watchfolder(
 pub struct BroadcastEngine {
     repo: Repository,
     ytdl_path: PathBuf,
+    /// When set, every yt-dlp run takes the live build of this `bin\` as it
+    /// starts, not `ytdl_path` (P17.20c, [`Self::with_live_ytdl`]).
+    ytdl_live_bin: Option<PathBuf>,
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     bmxtranswrap_path: PathBuf,
@@ -713,7 +756,25 @@ impl BroadcastEngine {
 
     /// A downloader on this engine's pacer, its waits written to job `job_id`'s history.
     fn downloader_for(&self, job_id: i64, stage: JobStage) -> Downloader {
-        Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer).for_a_job().on_pace_wait(self.pace_note(job_id, stage))
+        Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer)
+            .resolving_live_in(self.ytdl_live_bin.as_deref())
+            .for_a_job()
+            .on_pace_wait(self.pace_note(job_id, stage))
+    }
+
+    /// Every yt-dlp run of the jobs (and of the repair ladder, which asks
+    /// [`Self::ytdl_live_bin`]) takes the live build of `bin_dir` as it starts:
+    /// a folder build installed or updated while the daemon runs reaches the
+    /// next run, not only the next start (P17.20c). `None` (a `ytdl_path` set
+    /// in config.json): the path given to [`Self::new`].
+    pub fn with_live_ytdl(mut self, bin_dir: Option<PathBuf>) -> Self {
+        self.ytdl_live_bin = bin_dir;
+        self
+    }
+
+    /// The `bin\` whose live yt-dlp every run takes, when set ([`Self::with_live_ytdl`]).
+    pub fn ytdl_live_bin(&self) -> Option<&Path> {
+        self.ytdl_live_bin.as_deref()
     }
 
     /// Count one more wait of `job_id` (the first of a series when `first`).
@@ -899,6 +960,7 @@ impl BroadcastEngine {
         Self {
             repo,
             ytdl_path,
+            ytdl_live_bin: None,
             ffmpeg_path,
             ffprobe_path,
             bmxtranswrap_path,
@@ -1181,7 +1243,7 @@ impl BroadcastEngine {
 
         // 1. Download stage
         let raw_download_res =
-            self.download_source(job_id, &url, &job_temp, SourceContext { referer, user_agent, cookies }, &cancel, FormatRoute::Usual).await;
+            self.download_source(job_id, owner, &url, &job_temp, SourceContext { referer, user_agent, cookies }, &cancel, FormatRoute::Usual).await;
 
         let downloaded_file = match raw_download_res {
             Ok(path) => path,
@@ -1217,6 +1279,7 @@ impl BroadcastEngine {
     async fn download_source(
         &self,
         job_id: i64,
+        owner: &str,
         url: &str,
         job_temp: &Path,
         context: SourceContext<'_>,
@@ -1247,7 +1310,7 @@ impl BroadcastEngine {
                     ..Default::default()
                 },
                 {
-                    let mut write = progress_writer(self.repo.clone(), job_id);
+                    let mut write = progress_writer(self.repo.clone(), job_id, owner.to_string());
                     move |prog| write(prog.percent, &prog.speed, &prog.eta)
                 },
             )
@@ -1366,10 +1429,10 @@ impl BroadcastEngine {
             (source, false)
         } else {
             self.enter_stage(job_id, owner, JobStage::Download, job_temp).await?;
-            let path = self.download_source(job_id, &job.url, job_temp, context, cancel, FormatRoute::Second).await?;
+            let path = self.download_source(job_id, owner, &job.url, job_temp, context, cancel, FormatRoute::Second).await?;
             (path, true)
         };
-        let _ = self.repo.update_job_progress(job_id, 0.0, "Remuxing", "--:--");
+        let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Remuxing", "--:--");
         let remuxed = crate::second_route::remux(&self.ffmpeg_path, &self.ffprobe_path, &source, job_temp, cancel.clone()).await?;
         if downloaded {
             let _ = tokio::fs::remove_file(&source).await;
@@ -1411,7 +1474,7 @@ impl BroadcastEngine {
         let encoder = match self.encoder_slots.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                let _ = self.repo.update_job_progress(job_id, 0.0, "Waiting for encoder", "--:--");
+                let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for encoder", "--:--");
                 let _ = self.repo.record_event(
                     job_id,
                     "INFO",
@@ -1434,7 +1497,7 @@ impl BroadcastEngine {
             drop(encoder);
             return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await);
         }
-        let _ = self.repo.update_job_progress(job_id, 0.0, "Transcoding", "--:--");
+        let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 
         let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path);
         if let Some(t) = &cancel {
@@ -1446,16 +1509,27 @@ impl BroadcastEngine {
         // database down with it. Waiting may fix it: LOW_DISK goes back to
         // the queue for 10 min, three times, and then to review (a clip that
         // needs more room than the volume has fails the same way every run).
+        // The free space is read off the async threads, for at most 15 s
+        // (P17.12b); a volume that does not answer is not held against the job.
         if let Ok(probe) = transcoder.probe_source(&downloaded_file).await {
-            if let Err(why) = room_for(probe.duration_secs, &job_temp, &self.watchfolder_dir()) {
-                warn!("Job #{job_id}: {why}");
-                let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &why);
-                drop(encoder);
-                WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
-                return Err(anyhow::anyhow!("{}: {why}", ErrorCode::LowDisk.as_str()).context(ErrorCode::LowDisk.as_str()));
+            let (d, t, w) = (probe.duration_secs, job_temp.clone(), self.watchfolder_dir());
+            let limit = omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT;
+            match omni_core::selftest::on_blocking_thread(limit, move || room_for(d, &t, &w)).await {
+                Some(Ok(())) => {}
+                Some(Err(why)) => {
+                    warn!("Job #{job_id}: {why}");
+                    let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &why);
+                    drop(encoder);
+                    WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
+                    return Err(anyhow::anyhow!("{}: {why}", ErrorCode::LowDisk.as_str()).context(ErrorCode::LowDisk.as_str()));
+                }
+                None => warn!(
+                    "Job #{job_id}: free space could not be read within {} s; not held against the job",
+                    limit.as_secs()
+                ),
             }
         }
-        let mut write_progress = progress_writer(self.repo.clone(), job_id);
+        let mut write_progress = progress_writer(self.repo.clone(), job_id, owner.to_string());
         let transcode_res = transcoder
             .transcode(job_id, &downloaded_file, &job_temp, move |prog| {
                 write_progress(prog.percent, &prog.speed, &prog.eta)
@@ -1484,7 +1558,7 @@ impl BroadcastEngine {
         // stage is REWRAP, which is when a rename starts being refused, so
         // one either lands here or is turned down; never half-applied.
         let slug = self.repo.get_job(job_id).ok().flatten().map(|j| j.slug).unwrap_or(slug);
-        let _ = self.repo.update_job_progress(job_id, 99.0, "Rewrapping", "--:--");
+        let _ = self.repo.update_job_progress(job_id, owner, 99.0, "Rewrapping", "--:--");
 
         let rewrapper = Rewrapper::new(&self.bmxtranswrap_path);
         let final_temp_mxf = match rewrapper
@@ -1531,7 +1605,7 @@ impl BroadcastEngine {
         };
 
         if let Ok(json) = serde_json::to_string(&report) {
-            let _ = self.repo.set_compliance_report(job_id, &json);
+            let _ = self.repo.set_compliance_report(job_id, owner, &json);
         }
 
         if !report.pass {
@@ -1621,7 +1695,7 @@ impl BroadcastEngine {
 
         // 6. Record the file.
         let dest_str = delivered.path.to_string_lossy().to_string();
-        let _ = self.repo.update_job_progress(job_id, 100.0, "Completed", "00:00");
+        let _ = self.repo.update_job_progress(job_id, owner, 100.0, "Completed", "00:00");
         match self.repo.set_delivered_file(job_id, owner, &dest_str, duration) {
             Ok(true) => {}
             Ok(false) => warn!("Job #{job_id}: lease lost after delivery; the file {dest_str} is in the watchfolder"),
@@ -2248,7 +2322,7 @@ impl BroadcastEngine {
             }
         };
         if let Ok(json) = serde_json::to_string(&report) {
-            let _ = self.repo.set_compliance_report(job_id, &json);
+            let _ = self.repo.set_compliance_report(job_id, owner, &json);
         }
         if !report.pass {
             let summary = report.summary();
@@ -2327,7 +2401,7 @@ impl BroadcastEngine {
         }
 
         let dest_str = delivered.path.to_string_lossy().to_string();
-        let _ = self.repo.update_job_progress(job_id, 100.0, "Completed", "00:00");
+        let _ = self.repo.update_job_progress(job_id, owner, 100.0, "Completed", "00:00");
         match self.repo.record_held_delivery(job_id, owner, &dest_str, duration) {
             Ok(true) => {}
             Ok(false) => {

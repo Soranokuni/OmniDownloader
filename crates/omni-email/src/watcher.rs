@@ -3,20 +3,22 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use omni_core::config::AppConfig;
 use omni_core::health::{Check, HealthState};
 use omni_core::models::{Enqueued, JobStatus, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS, MAIL_KEEP_DAYS};
+use omni_core::task_faults::{caught, guarded, TaskFaults};
 
 use crate::assist::{Assist, LiveAssist};
 use crate::graph::{GraphMailSource, RetryAfter};
 use crate::mail::InboundMail;
 use crate::parser::{ParsedEmail, Tier};
-use crate::source::{MailGone, MailHeader, MailOutcome, MailSource};
+use crate::source::{temporary_fetch_error, MailGone, MailHeader, MailOutcome, MailSource, Temporary};
 
 /// New messages processed per poll. The rest wait for the next poll, oldest
 /// change first; the checkpoint does not pass them.
@@ -160,8 +162,21 @@ pub struct EmailWatcher {
     /// Where the poll result is reported (plan P6.2). `None` in tests and in
     /// any caller that does not care.
     health: Option<HealthState>,
+    /// The daemon's background-task faults (P17.3): with `health`, a poll runs
+    /// under [`guarded`], so a panic in it does not end the loop.
+    faults: Option<TaskFaults>,
     /// Failed processing attempts per message id, since start-up.
     attempts: Arc<Mutex<HashMap<String, u32>>>,
+    /// The messages whose fetch failed with a [`Temporary`] error (P17.8), per
+    /// path and message id: when they may be fetched again, and since when they
+    /// fail; past `retry.max_age_mins` such an error counts as an attempt.
+    /// Forgotten at a restart: a daemon restarted more often than the limit
+    /// never counts such a mail. It holds the checkpoint, so the listing keeps
+    /// finding it; it is dropped as too old only by the record window
+    /// (`MAIL_KEEP_DAYS - MAIL_RECORD_MARGIN_DAYS`), never recorded FAILED.
+    temporary_fetches: Arc<Mutex<HashMap<(Lane, String), Paced>>>,
+    /// The time used for [`Self::temporary_fetches`] only; `Utc::now` but in tests.
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     /// Second opinion on journalist and keywords (plan P4.4).
     /// Shared with the admin panel, which may swap it (plan P4.22).
     assist: LiveAssist,
@@ -169,6 +184,12 @@ pub struct EmailWatcher {
     /// Not under `temp/jobs`, which start-up sweeps for every job that is
     /// not running — a queued attachment job would lose its only source.
     attachments_dir: PathBuf,
+    /// Set when the daemon is stopping (P17.7): a poll finishes the mail in
+    /// hand and takes no further one. Never set for a watcher with no signal.
+    stop: Arc<AtomicBool>,
+    /// The shutdown signal, looked at between mails; given by
+    /// [`Self::start_polling_loop`] to each poll it runs.
+    stop_signal: Option<Arc<Mutex<tokio::sync::broadcast::Receiver<()>>>>,
 }
 
 /// What one poll did, for health and tests.
@@ -189,6 +210,13 @@ pub struct PollReport {
     pub retrying: usize,
     /// Gave up: marked failed on the server.
     pub failed: usize,
+}
+
+/// A panic while reading one mail, as an ordinary error for that mail (P17.3):
+/// its attempt is counted, and after [`MAX_PROCESS_ATTEMPTS`] it is recorded
+/// FAILED and shown in the Email tab, instead of the same mail ending every poll.
+fn panic_as_error<T>(caught: std::result::Result<Result<T>, String>) -> Result<T> {
+    caught.unwrap_or_else(|text| Err(anyhow::anyhow!("internal error while reading this mail: {text}")))
 }
 
 /// Reduce an error chain to one line an operator can act on.
@@ -235,7 +263,39 @@ impl EmailWatcher {
             secret_expires,
             live,
             health: None,
+            faults: None,
             attempts: Arc::new(Mutex::new(HashMap::new())),
+            temporary_fetches: Arc::new(Mutex::new(HashMap::new())),
+            clock: Arc::new(Utc::now),
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_signal: None,
+        }
+    }
+
+    /// Stop taking mails once `stop` is set (P17.7): the mail in hand is
+    /// finished first. The daemon's loop sets it from its shutdown signal.
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Whether a stop was asked: the flag, or the shutdown signal arrived.
+    fn stop_asked(&self) -> bool {
+        if self.stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(signal) = &self.stop_signal else {
+            return false;
+        };
+        let mut rx = signal.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.try_recv() {
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => false,
+            // A signal, a lagged one, or a sender gone: the loop's own receiver
+            // ends the loop on each of them.
+            _ => {
+                self.stop.store(true, Ordering::SeqCst);
+                true
+            }
         }
     }
 
@@ -275,6 +335,108 @@ impl EmailWatcher {
         self
     }
 
+    /// Note a panic in a poll in the daemon's background-task faults (P17.3).
+    pub fn with_task_faults(mut self, faults: TaskFaults) -> Self {
+        self.faults = Some(faults);
+        self
+    }
+
+    /// The failed attempts per message id. A poisoned lock is still used: one
+    /// caught panic must not make every later poll panic too (P17.3).
+    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.attempts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Read the time for the limit on temporary fetch errors from `clock` (tests).
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The paced messages; a poisoned lock is still used, as for [`Self::attempts`].
+    fn temporary_fetches(&self) -> std::sync::MutexGuard<'_, HashMap<(Lane, String), Paced>> {
+        self.temporary_fetches.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The message `id` failed temporarily on `lane` and its next try is not
+    /// due yet: it is not fetched now.
+    fn not_yet_due(&self, lane: Lane, id: &str) -> bool {
+        let now = (self.clock)();
+        let due = self.temporary_fetches().get(&(lane, id.to_string())).map(|p| p.next_try);
+        due.is_some_and(|next| now < next)
+    }
+
+    /// The message `id` was fetched, is gone, or was given up on: no more pacing.
+    fn forget_temporary(&self, lane: Lane, id: &str) {
+        self.temporary_fetches().remove(&(lane, id.to_string()));
+    }
+
+    /// What the fetch error `e` of the message `id` on `lane` is. A temporary
+    /// one paces the message (its next try is put off) and, once the message
+    /// has failed temporarily for longer than the retry limit
+    /// (`retry.max_age_mins`), is counted like any other failure.
+    fn fetch_failure(&self, lane: Lane, id: &str, e: &anyhow::Error) -> FetchFailure {
+        let Some(t) = temporary_fetch_error(e) else {
+            return FetchFailure::Answered;
+        };
+        let now = (self.clock)();
+        let (first, tries) = {
+            let mut map = self.temporary_fetches();
+            let p = map.entry((lane, id.to_string())).or_insert(Paced { first: now, tries: 0, next_try: now });
+            p.tries += 1;
+            p.next_try = now + pacing_wait(p.tries, t);
+            (p.first, p.tries)
+        };
+        let limit = chrono::Duration::minutes(self.config.retry.max_age_mins.clamp(30, 360));
+        if now - first > limit {
+            warn!("EmailWatcher: message {id} has not been readable for over {} min; counted as a failed attempt", limit.num_minutes());
+            return FetchFailure::PastLimit;
+        }
+        FetchFailure::Temporary { t, fresh: tries == 1 }
+    }
+
+    /// A temporary fetch error within the limit: no attempt counted. A `fresh`
+    /// one (the message's first) ends the poll (`Err`) when the server asked
+    /// to wait, or when the fetch before it was a fresh temporary failure too
+    /// (`in_a_row`). One of a message already known to fail is only held: it
+    /// never ends the poll and neither reads nor sets `in_a_row`, so it cannot
+    /// block the mail behind it however the poll's backoff grows.
+    fn hold_back(&self, subject: &str, e: anyhow::Error, t: Temporary, fresh: bool, in_a_row: &mut bool) -> Result<()> {
+        warn!(
+            "EmailWatcher: '{subject}' not read this time ({}); tried again later, no attempt counted",
+            short_reason(&e)
+        );
+        if !fresh {
+            return Ok(());
+        }
+        match t {
+            Temporary::RetryAfter(_) => Err(e.context("the mailbox asked to wait; mail not yet read waits for the next poll")),
+            Temporary::Other if *in_a_row => {
+                Err(e.context("the mailbox is not answering; mail not yet read waits for the next poll"))
+            }
+            Temporary::Other => {
+                *in_a_row = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// The mails held for a temporary fetch error (P17.8) for at least
+    /// [`HELD_MAIL_VISIBLE_AFTER`], on either lane, as a Degraded line: they
+    /// are not on the desk while held. Counts and minutes only.
+    fn held_mail_check(&self) -> Option<Check> {
+        let now = (self.clock)();
+        let visible = chrono::Duration::from_std(HELD_MAIL_VISIBLE_AFTER).unwrap_or(chrono::Duration::minutes(15));
+        let map = self.temporary_fetches();
+        let held: Vec<DateTime<Utc>> = map.values().map(|p| p.first).filter(|first| now - *first >= visible).collect();
+        let oldest = held.iter().min()?;
+        Some(Check::degraded(format!(
+            "{} mail(s) could not be fetched from the mailbox for {} min; they are tried again by themselves",
+            held.len(),
+            (now - *oldest).num_minutes()
+        )))
+    }
+
     fn report_health(&self, check: Check) {
         if let Some(h) = &self.health {
             // `set_if_changed` keeps `last_ok` meaning "when this last worked".
@@ -293,6 +455,9 @@ impl EmailWatcher {
         // The mail given up on before this start gets its one more try (P11.11b).
         self.live.arm_failed_retry(RETRY_AFTER_RESTART);
         let mut idle = false;
+        // A poll is never cut in the middle of a mail; it hears a stop between
+        // two mails through its own receiver (P17.7), and this loop then ends here.
+        let stop_signal = Arc::new(Mutex::new(shutdown_rx.resubscribe()));
 
         loop {
             let wait = backoff.next_wait(poll_interval);
@@ -313,7 +478,8 @@ impl EmailWatcher {
                 }
                 _ = tokio::time::sleep(wait) => {}
             }
-            let poll = self.snapshot();
+            let mut poll = self.snapshot();
+            poll.stop_signal = Some(stop_signal.clone());
             if !poll.source.is_configured() {
                 // Once, not every poll: a station may run without mail for good.
                 if !idle {
@@ -324,7 +490,12 @@ impl EmailWatcher {
                 continue;
             }
             idle = false;
-            poll.poll_and_report(&mut backoff, poll_interval).await;
+            match (&self.faults, &self.health) {
+                (Some(faults), Some(health)) => {
+                    guarded(faults, health, "mail", poll.poll_and_report(&mut backoff, poll_interval)).await;
+                }
+                _ => poll.poll_and_report(&mut backoff, poll_interval).await,
+            }
         }
     }
 
@@ -354,10 +525,13 @@ impl EmailWatcher {
                 }
                 // A secret about to expire outranks "working" (P11.11d): the day it
                 // expires, mail stops with no other warning.
+                // Then mails held for a temporary fetch error (P17.8b): not on the desk while held.
                 let today = chrono::Local::now().date_naive();
-                self.report_health(secret_expiry_check(self.secret_expires, today).unwrap_or_else(|| {
-                    Check::ok(format!("polling {} every {}s", self.source.describe(), poll_interval.as_secs()))
-                }));
+                self.report_health(
+                    secret_expiry_check(self.secret_expires, today).or_else(|| self.held_mail_check()).unwrap_or_else(
+                        || Check::ok(format!("polling {} every {}s", self.source.describe(), poll_interval.as_secs())),
+                    ),
+                );
                 if let Some(cause) = self.live.take_failed_retry() {
                     if let Err(e) = self.request_failed_mail_retry(&cause) {
                         // Kept for the next good poll: the database was busy, not the mail.
@@ -401,27 +575,60 @@ impl EmailWatcher {
     pub async fn poll_once(&self) -> Result<PollReport> {
         let mut reprocessed = 0;
         self.reprocess_requested(&mut reprocessed).await?;
+        if self.stop_asked() {
+            return Ok(PollReport { reprocessed, ..Default::default() });
+        }
         let mut report = self.poll_changed().await?;
         report.reprocessed = reprocessed;
         Ok(report)
     }
 
-    /// Mail an operator asked to have read again (plan P4.25): fetched by
-    /// its mailbox id and parsed as new. Jobs it already has are not queued
-    /// twice (URL dedup); only what is missing is added.
+    /// Mail an operator asked to have read again (plan P4.25), or the system's
+    /// own re-read of a mail it gave up on (P11.11b): fetched by its mailbox id
+    /// and parsed as new. For an operator's request only URL dedup applies (a
+    /// link whose job is no longer active is queued again); the system's own
+    /// re-read also finds the mail's existing jobs (P17.7). A stop asked between
+    /// two mails leaves the rest for later.
     async fn reprocess_requested(&self, done: &mut usize) -> Result<()> {
         for (key, source_id, attempts) in self.repo.pending_mail_reprocess()? {
+            if self.stop_asked() {
+                info!("EmailWatcher: stopping; the other mails asked for again wait for the next start");
+                break;
+            }
+            // Its fetch failed temporarily and the next try is not due (P17.8).
+            if self.not_yet_due(Lane::Reread, &source_id) {
+                debug!("EmailWatcher: reprocess of {key} waits for its next try");
+                continue;
+            }
             let give_up = |why: &str| {
+                self.forget_temporary(Lane::Reread, &source_id);
                 let _ = self.repo.finish_mail_reprocess(&key);
                 let _ = self.repo.log_audit("ERROR", "EMAIL", &format!("Could not reprocess {key}: {why}"));
             };
-            let mail = match self.source.fetch_mail(&source_id).await {
-                Ok(m) => m,
+            // A panic while fetching or reading this mail fails this mail only (P17.3).
+            let mail = match panic_as_error(caught(self.source.fetch_mail(&source_id)).await) {
+                Ok(m) => {
+                    self.forget_temporary(Lane::Reread, &source_id);
+                    m
+                }
                 Err(e) if e.chain().any(|c| c.is::<MailGone>()) => {
                     give_up("it is no longer in the mailbox");
                     continue;
                 }
                 Err(e) => {
+                    // The mailbox busy or out of reach (P17.8): no attempt noted, and
+                    // only the server's first request to wait for this mail stops the
+                    // poll (and the listing); a later one only paces the request.
+                    if let FetchFailure::Temporary { t, fresh } = self.fetch_failure(Lane::Reread, &source_id, &e) {
+                        warn!(
+                            "EmailWatcher: reprocess of {key} not fetched this time ({}); tried again later, no attempt noted",
+                            short_reason(&e)
+                        );
+                        if let (Temporary::RetryAfter(_), true) = (t, fresh) {
+                            return Err(e.context("the mailbox asked to wait; mail not yet read waits for the next poll"));
+                        }
+                        continue;
+                    }
                     warn!("EmailWatcher: reprocess of {key} failed to fetch: {e:#}");
                     self.repo.note_mail_reprocess_failure(&key)?;
                     if attempts + 1 >= MAX_PROCESS_ATTEMPTS as i64 {
@@ -431,10 +638,14 @@ impl EmailWatcher {
                 }
             };
             // The system's own re-read (P11.11b) never delivers a link delivered under any name.
-            let automatic = self.repo.mail_reprocess_is_automatic(&key)?;
+            let reading = if self.repo.mail_reprocess_is_automatic(&key)? {
+                Reading::AutomaticAgain
+            } else {
+                Reading::OperatorAgain
+            };
             let previous = self.repo.get_processed_mail(&key)?;
             self.repo.forget_processed_mail(&key)?;
-            match self.process_mail_as(&mail, automatic).await {
+            match panic_as_error(caught(self.process_mail_as(&mail, reading)).await) {
                 Ok(_) => {
                     self.repo.finish_mail_reprocess(&key)?;
                     let now = self.repo.get_processed_mail(&key)?;
@@ -505,8 +716,24 @@ impl EmailWatcher {
         // next poll skips them cheaply).
         let mut advance_to = checkpoint;
         let mut held = false;
+        // The last fetch failed temporarily (P17.8), and the poll's end if one ends it.
+        let mut in_a_row = false;
+        let mut ended = None;
         for h in &headers {
-            let settled = self.handle(h, received_floor, undated_too_old, &mut report).await?;
+            // Between two mails, never inside one (P17.7): what was settled
+            // still moves the checkpoint, the rest waits for the next start.
+            if self.stop_asked() {
+                info!("EmailWatcher: stopping; the mails not yet read wait for the next start");
+                break;
+            }
+            let settled = match self.handle(h, received_floor, undated_too_old, &mut report, &mut in_a_row).await? {
+                Step::Settled => true,
+                Step::Held => false,
+                Step::EndPoll(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            };
             if !settled {
                 held = true;
             } else if !held && advance_to.map_or(true, |c| h.modified_at > c) {
@@ -518,6 +745,11 @@ impl EmailWatcher {
                 self.repo.set_mail_checkpoint(&key, t)?;
             }
         }
+        // The mailbox asked to wait or is not answering: the poll fails, so the
+        // loop's backoff applies (and a `RetryAfter` in the chain is honoured).
+        if let Some(e) = ended {
+            return Err(e);
+        }
         if report.fetched > 0 {
             info!(
                 "EmailWatcher: {} new message(s); {} processed, {} retrying, {} failed",
@@ -527,21 +759,23 @@ impl EmailWatcher {
         Ok(report)
     }
 
-    /// Deal with one listed message. `Ok(true)` when it is settled and the
-    /// checkpoint may pass it.
+    /// Deal with one listed message: settled (the checkpoint may pass it),
+    /// held, or the poll ends here (P17.8). `in_a_row`: the fetch before this
+    /// one failed temporarily.
     async fn handle(
         &self,
         h: &MailHeader,
         received_floor: DateTime<Utc>,
         undated_too_old: bool,
         report: &mut PollReport,
-    ) -> Result<bool> {
+        in_a_row: &mut bool,
+    ) -> Result<Step> {
         let key = key_for(&h.internet_message_id, &h.id);
         // E-07, and the heart of read-only ingest: seen before, nothing to
         // do, whatever the mailbox says about read state.
         if self.repo.get_processed_mail(&key)?.is_some() {
             report.already_seen += 1;
-            return Ok(true);
+            return Ok(Step::Settled);
         }
         if h.received_at.map_or(undated_too_old, |r| r < received_floor) {
             info!(
@@ -551,35 +785,65 @@ impl EmailWatcher {
                 h.received_at.map(|r| r.to_rfc3339()).unwrap_or_default()
             );
             report.too_old += 1;
-            return Ok(true);
+            return Ok(Step::Settled);
+        }
+        // Its fetch failed temporarily and the next try is not due (P17.8):
+        // held without a fetch, and no part of "in a row".
+        if self.not_yet_due(Lane::Listing, &h.id) {
+            debug!("EmailWatcher: '{}' waits for its next try", h.subject);
+            return Ok(Step::Held);
         }
         if report.fetched >= FETCH_LIMIT {
-            return Ok(false);
+            return Ok(Step::Held);
         }
 
         report.fetched += 1;
-        let result = match self.source.fetch_mail(&h.id).await {
-            Ok(mail) => self.process_mail(&mail).await.map(|handled| (mail, handled)),
+        // A panic while fetching or reading this mail fails this mail only (P17.3).
+        let result = match panic_as_error(caught(self.source.fetch_mail(&h.id)).await) {
+            Ok(mail) => {
+                *in_a_row = false;
+                self.forget_temporary(Lane::Listing, &h.id);
+                panic_as_error(caught(self.process_mail(&mail)).await).map(|handled| (mail, handled))
+            }
             Err(e) if e.chain().any(|c| c.is::<MailGone>()) => {
                 info!("EmailWatcher: '{}' left the inbox before it was read; skipped", h.subject);
-                self.attempts.lock().unwrap().remove(&h.id);
-                return Ok(true);
+                *in_a_row = false;
+                self.attempts().remove(&h.id);
+                self.forget_temporary(Lane::Listing, &h.id);
+                return Ok(Step::Settled);
             }
-            Err(e) => Err(e),
+            Err(e) => match self.fetch_failure(Lane::Listing, &h.id, &e) {
+                // The mailbox busy or out of reach (P17.8): no attempt counted.
+                FetchFailure::Temporary { t, fresh } => {
+                    report.retrying += 1;
+                    return Ok(match self.hold_back(&h.subject, e, t, fresh, in_a_row) {
+                        Ok(()) => Step::Held,
+                        Err(end) => Step::EndPoll(end),
+                    });
+                }
+                // Still not answering, past the limit: counted, the poll goes on.
+                // A mail known to fail, so "in a row" is left as it is.
+                FetchFailure::PastLimit => Err(e),
+                // The server answered: a failure of the mail.
+                FetchFailure::Answered => {
+                    *in_a_row = false;
+                    Err(e)
+                }
+            },
         };
         match result {
-            Ok((_, Handled::GaveUpEarlier)) => Ok(true),
+            Ok((_, Handled::GaveUpEarlier)) => Ok(Step::Settled),
             Ok((mail, Handled::Done)) => {
-                self.attempts.lock().unwrap().remove(&h.id);
+                self.attempts().remove(&h.id);
                 if let Err(e) = self.source.mark_processed(&mail.id, MailOutcome::Processed).await {
                     // The jobs and the processed_mail row exist; marking is
                     // only a courtesy to people reading the mailbox.
                     warn!("EmailWatcher: could not mark message {} processed: {e:#}", mail.id);
                 }
                 report.processed += 1;
-                Ok(true)
+                Ok(Step::Settled)
             }
-            Err(e) => Ok(self.note_failure(h, &key, &e, report).await),
+            Err(e) => Ok(if self.note_failure(h, &key, &e, report).await { Step::Settled } else { Step::Held }),
         }
     }
 
@@ -588,7 +852,7 @@ impl EmailWatcher {
     /// it is now settled.
     async fn note_failure(&self, h: &MailHeader, key: &str, e: &anyhow::Error, report: &mut PollReport) -> bool {
         let n = {
-            let mut attempts = self.attempts.lock().unwrap();
+            let mut attempts = self.attempts();
             let n = attempts.entry(h.id.clone()).or_insert(0);
             *n += 1;
             *n
@@ -613,7 +877,7 @@ impl EmailWatcher {
             outcome: MailOutcome::Failed.as_str().into(),
             from_address: Some(h.from_address.clone()),
             subject: Some(h.subject.clone()),
-            jobs_json: "[]".into(),
+            jobs_json: self.jobs_made_by(key),
             received_at: h.received_at,
             ..Default::default()
         }) {
@@ -622,12 +886,37 @@ impl EmailWatcher {
             report.retrying += 1;
             return false;
         }
-        self.attempts.lock().unwrap().remove(&h.id);
+        self.attempts().remove(&h.id);
+        self.forget_temporary(Lane::Listing, &h.id);
         if let Err(e) = self.source.mark_processed(&h.id, MailOutcome::Failed).await {
             warn!("EmailWatcher: could not mark message {} failed: {e:#}", h.id);
         }
         report.failed += 1;
         true
+    }
+
+    /// The `jobs_json` of a mail given up on (P17.7): the jobs its failed
+    /// readings did queue, so the desk sees them under it. `"[]"` when they
+    /// cannot be read: the mail must still be recorded FAILED.
+    fn jobs_made_by(&self, key: &str) -> String {
+        let listed = self.repo.jobs_of_mail(key).and_then(|jobs| {
+            let records: Vec<QueuedFromMail> = jobs
+                .into_iter()
+                .map(|j| QueuedFromMail {
+                    index_str: j.index_str,
+                    slug: j.slug,
+                    url: j.url,
+                    status: j.status.as_str().to_string(),
+                    result: Enqueued::Created { id: j.id },
+                    attachment_id: None,
+                })
+                .collect();
+            Ok(serde_json::to_string(&records)?)
+        });
+        listed.unwrap_or_else(|e| {
+            warn!("EmailWatcher: could not list the jobs of {key}, recorded as failed without them: {e:#}");
+            "[]".into()
+        })
     }
 
     /// Handle one mail that did not come from a listing, such as a saved
@@ -645,15 +934,17 @@ impl EmailWatcher {
     /// Parse one message and queue its jobs (plan P4.5).
     ///
     /// Returns only after every job is persisted; any error leaves the
-    /// message for the next poll. A retry after a partial failure is safe: the
-    /// jobs already created come back from `enqueue` as `DuplicateActive`.
+    /// message for the next poll. A retry after a partial failure is safe
+    /// (P17.7): when the system reads a mail again by itself, a link of that
+    /// mail that already has a job gets no second one (found by
+    /// [`Repository::job_of_mail`], in any status, and reported as
+    /// `DuplicateActive`), and an attachment job still waiting for its file gets it.
     async fn process_mail(&self, mail: &InboundMail) -> Result<Handled> {
-        self.process_mail_as(mail, false).await
+        self.process_mail_as(mail, Reading::First).await
     }
 
-    /// [`Self::process_mail`]; `automatic`: the system's own re-read of a mail it
-    /// gave up on, whose jobs are queued with [`Repository::enqueue_automatic`].
-    async fn process_mail_as(&self, mail: &InboundMail, automatic: bool) -> Result<Handled> {
+    /// [`Self::process_mail`] for one kind of [`Reading`].
+    async fn process_mail_as(&self, mail: &InboundMail, reading: Reading) -> Result<Handled> {
         let key = mail_key(mail);
 
         // E-07: the server can show a message as unread again (a lost flag,
@@ -677,7 +968,7 @@ impl EmailWatcher {
             .find(|j| j.surname == parsed.journalist.surname)
             .map(|j| j.default_priority)
             .unwrap_or(0);
-        let mut records = self.enqueue_parsed(mail, &parsed, default_priority, automatic)?;
+        let mut records = self.enqueue_parsed(mail, &parsed, default_priority, reading)?;
         self.fetch_attachments(mail, &mut records).await;
 
         info!(
@@ -724,9 +1015,15 @@ impl EmailWatcher {
     /// Never fails the message: the jobs already exist, and retrying the mail
     /// would only find them again. A failed download leaves its job as
     /// MANUAL_DOWNLOAD with an event saying why, which is where a human looks.
+    /// An attachment job an interrupted reading of this mail left without its
+    /// file gets it now (P17.7); a download is written over whatever that
+    /// reading left at the same path.
     async fn fetch_attachments(&self, mail: &InboundMail, records: &mut [QueuedFromMail]) {
         for rec in records.iter_mut() {
-            let (Some(att_id), Enqueued::Created { id }) = (rec.attachment_id.clone(), rec.result.clone()) else {
+            let Some(att_id) = rec.attachment_id.clone() else {
+                continue;
+            };
+            let Some(id) = self.attachment_job_to_fill(mail, &rec.result) else {
                 continue;
             };
             let name = mail
@@ -762,12 +1059,37 @@ impl EmailWatcher {
         }
     }
 
+    /// The attachment job whose file is to be downloaded now: one just queued,
+    /// or (P17.7) one of this mail still parked as MANUAL_DOWNLOAD with no
+    /// source. One that has its source, that MCR moved on, or that another mail
+    /// made is left as it is.
+    fn attachment_job_to_fill(&self, mail: &InboundMail, result: &Enqueued) -> Option<i64> {
+        match result {
+            Enqueued::Created { id } => Some(*id),
+            Enqueued::DuplicateActive { existing_id } => match self.repo.get_job(*existing_id) {
+                Ok(Some(j))
+                    if j.status == JobStatus::ManualDownload
+                        && j.source_path.is_none()
+                        && j.email_message_id.as_deref() == Some(mail_key(mail).as_str()) =>
+                {
+                    Some(j.id)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    warn!("EmailWatcher: could not read job #{existing_id} to save its attachment: {e:#}");
+                    None
+                }
+            },
+            Enqueued::DuplicateRecent { .. } => None,
+        }
+    }
+
     fn enqueue_parsed(
         &self,
         mail: &InboundMail,
         parsed: &ParsedEmail,
         default_priority: i32,
-        automatic: bool,
+        reading: Reading,
     ) -> Result<Vec<QueuedFromMail>> {
         let journalist = &parsed.journalist.surname;
         let mut notes = format!("Email: {}", mail.subject);
@@ -811,20 +1133,42 @@ impl EmailWatcher {
                 parent_job_id: None,
                 queued_by_operator: false,
             };
-            let result = if automatic {
-                self.repo.enqueue_automatic(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
-            } else {
-                self.repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
+            // When the system reads a mail again by itself, a link of that mail
+            // that already has a job gets no second one (P17.7): an interrupted
+            // reading (a stop, a crash, a failed record) made it, and `enqueue`
+            // would not see it once it left PENDING (a locker link waiting for
+            // MCR, an attachment without its file). An operator's reprocess
+            // queues as before, with URL dedup only.
+            let made = match reading {
+                Reading::First | Reading::AutomaticAgain => self.repo.job_of_mail(&mail_key(mail), &job.url)?,
+                Reading::OperatorAgain => None,
             };
-            match &result {
-                Enqueued::Created { id } => info!("EmailWatcher: queued job #{id} {slug} ({})", status.as_str()),
-                Enqueued::DuplicateActive { existing_id } => {
-                    info!("EmailWatcher: a link on {} already queued as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+            let (result, status) = match made {
+                Some((existing_id, now)) => {
+                    info!(
+                        "EmailWatcher: a link on {} already queued from this mail as job #{existing_id}",
+                        omni_core::urlnorm::site_for_log(&job.url)
+                    );
+                    (Enqueued::DuplicateActive { existing_id }, now)
                 }
-                Enqueued::DuplicateRecent { existing_id } => {
-                    info!("EmailWatcher: a link on {} delivered recently as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+                None => {
+                    let result = if reading == Reading::AutomaticAgain {
+                        self.repo.enqueue_automatic(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
+                    } else {
+                        self.repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS)?
+                    };
+                    match &result {
+                        Enqueued::Created { id } => info!("EmailWatcher: queued job #{id} {slug} ({})", status.as_str()),
+                        Enqueued::DuplicateActive { existing_id } => {
+                            info!("EmailWatcher: a link on {} already queued as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+                        }
+                        Enqueued::DuplicateRecent { existing_id } => {
+                            info!("EmailWatcher: a link on {} delivered recently as job #{existing_id}", omni_core::urlnorm::site_for_log(&job.url))
+                        }
+                    }
+                    (result, status)
                 }
-            }
+            };
             out.push(QueuedFromMail {
                 index_str: job.index_str.clone(),
                 slug,
@@ -842,9 +1186,88 @@ impl EmailWatcher {
 /// Defined in omni-core, where the desk's "late" rule needs it too (P11.3b).
 pub use omni_core::models::URGENT_PRIORITY_BOOST;
 
+/// Which reading of a mail this is (P17.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// The poll, or `ingest`: a mail not recorded yet (perhaps read before and
+    /// interrupted).
+    First,
+    /// The system's own re-read of a mail it gave up on (P11.11b): queued with
+    /// [`Repository::enqueue_automatic`].
+    AutomaticAgain,
+    /// An operator asked for the mail to be read again (P4.25): queued with
+    /// [`Repository::enqueue`], URL dedup only.
+    OperatorAgain,
+}
+
 enum Handled {
     Done,
     GaveUpEarlier,
+}
+
+/// The path a message is fetched on (P17.8): its pacing on one path does not
+/// touch the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    /// The poll's listing ([`EmailWatcher::handle`]).
+    Listing,
+    /// A request to read a mail again ([`EmailWatcher::reprocess_requested`]).
+    Reread,
+}
+
+/// A message whose fetch failed temporarily (P17.8).
+#[derive(Debug, Clone, Copy)]
+struct Paced {
+    /// When it first failed temporarily: the retry limit counts from here.
+    first: DateTime<Utc>,
+    /// Temporary failures so far.
+    tries: u32,
+    /// Not fetched again before this.
+    next_try: DateTime<Utc>,
+}
+
+/// How long a mail is held for a temporary fetch error before the `mail` health
+/// line says so (P17.8b): shorter holds are blips the pacing absorbs.
+const HELD_MAIL_VISIBLE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// The first wait after a temporary fetch failure; it doubles with each one.
+const PACING_FIRST: Duration = Duration::from_secs(60);
+/// The longest wait between two tries of a message that fails temporarily.
+const PACING_MAX: Duration = Duration::from_secs(600);
+
+/// How long a message waits after its `tries`-th temporary failure `t`:
+/// 60 s doubling to at most 600 s, and never less than the server asked.
+fn pacing_wait(tries: u32, t: Temporary) -> chrono::Duration {
+    let doubled = PACING_FIRST.saturating_mul(1u32 << tries.saturating_sub(1).min(10)).min(PACING_MAX);
+    let asked = match t {
+        Temporary::RetryAfter(d) => d,
+        Temporary::Other => Duration::ZERO,
+    };
+    chrono::Duration::from_std(doubled.max(asked)).unwrap_or(chrono::Duration::seconds(600))
+}
+
+/// What a failed fetch of a message is (P17.8).
+enum FetchFailure {
+    /// The server answered (a 4xx, an unreadable message, a panic): a failure
+    /// of the message, counted.
+    Answered,
+    /// Busy, throttled or out of reach, within the retry limit: not counted.
+    /// `fresh`: the message's first such failure (it was not paced before);
+    /// only a fresh one can end a poll.
+    Temporary { t: Temporary, fresh: bool },
+    /// Still out of reach, past the retry limit: counted.
+    PastLimit,
+}
+
+/// What [`EmailWatcher::handle`] did with one listed message.
+enum Step {
+    /// Done, given up on, gone or too old: the checkpoint may pass it.
+    Settled,
+    /// To be tried again: it holds the checkpoint.
+    Held,
+    /// Held, and the poll ends with this error (P17.8): the mailbox asked to
+    /// wait or is not answering.
+    EndPoll(anyhow::Error),
 }
 
 /// What [`EmailWatcher::ingest`] did with a mail.
@@ -1068,6 +1491,27 @@ mod tests {
         repo.set_mail_checkpoint("list:test", Utc::now() - checkpoint_age).unwrap();
         let watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }));
         watcher.poll_changed().await.unwrap()
+    }
+
+    /// P17.7: the daemon's shutdown signal reaches a poll between two mails
+    /// through the receiver the loop gives it; with no signal, never a stop.
+    #[tokio::test]
+    async fn the_shutdown_signal_is_heard_between_mails_and_only_once_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let headers = vec![header(1, Some(chrono::Duration::minutes(1)))];
+        let mut watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }));
+        assert!(!watcher.stop_asked(), "a watcher with no signal stopped");
+
+        let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+        watcher.stop_signal = Some(Arc::new(Mutex::new(rx)));
+        assert!(!watcher.stop_asked(), "stopped before the signal");
+        tx.send(()).unwrap();
+        assert!(watcher.stop_asked());
+        assert!(watcher.stop_asked(), "a stop heard once is kept");
+        // The headers after it are not taken.
+        let r = watcher.poll_changed().await.unwrap();
+        assert_eq!(r.fetched, 0);
     }
 
     #[tokio::test]
@@ -1359,5 +1803,171 @@ mod tests {
 
         b.succeeded();
         assert_eq!(b.next_wait(poll), poll);
+    }
+
+    /// Lists one mail; its fetch answers 503 while `down` is set (P17.8b).
+    struct Flaky {
+        mail: InboundMail,
+        modified_at: DateTime<Utc>,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MailSource for Flaky {
+        fn describe(&self) -> String {
+            "flaky".into()
+        }
+        fn checkpoint_key(&self) -> String {
+            "flaky:test".into()
+        }
+        fn is_configured(&self) -> bool {
+            true
+        }
+        async fn list_changed(&self, since: DateTime<Utc>, _: usize) -> Result<Vec<MailHeader>> {
+            if self.modified_at < since {
+                return Ok(Vec::new());
+            }
+            Ok(vec![MailHeader {
+                id: self.mail.id.clone(),
+                internet_message_id: self.mail.internet_message_id.clone(),
+                subject: self.mail.subject.clone(),
+                from_address: self.mail.from_address.clone(),
+                received_at: self.mail.received_at,
+                modified_at: self.modified_at,
+            }])
+        }
+        async fn fetch_mail(&self, _: &str) -> Result<InboundMail> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::graph::GraphError {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    message: "Example error message".into(),
+                }
+                .into());
+            }
+            Ok(self.mail.clone())
+        }
+        async fn mark_processed(&self, _: &str, _: MailOutcome) -> Result<()> {
+            Ok(())
+        }
+        async fn download_attachment(&self, _: &str, _: &str, _: &std::path::Path) -> Result<PathBuf> {
+            anyhow::bail!("none")
+        }
+        async fn reply(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn health(&self) -> crate::source::MailHealth {
+            crate::source::MailHealth { ok: true, detail: "flaky".into() }
+        }
+    }
+
+    /// A clock the test moves by hand.
+    fn hand_clock() -> (Arc<Mutex<DateTime<Utc>>>, Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) {
+        let now = Arc::new(Mutex::new(Utc::now()));
+        let reader = now.clone();
+        (now, Arc::new(move || *reader.lock().unwrap()))
+    }
+
+    fn mail_line(health: &HealthState) -> Check {
+        health.all().into_iter().find(|(n, _)| n == omni_core::health::checks::MAIL).unwrap().1
+    }
+
+    /// P17.8b: a mail held for a temporary fetch error is not on the desk, so the
+    /// `mail` line turns Degraded once it has been held for 15 minutes, and Ok again
+    /// once it is read.
+    #[tokio::test]
+    async fn a_mail_held_for_a_temporary_error_shows_on_the_mail_line_after_fifteen_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let health = HealthState::new();
+        let mail = InboundMail {
+            id: "held-1".into(),
+            internet_message_id: "<held-1@news.example>".into(),
+            from_address: "stranger@elsewhere.example".into(),
+            subject: "Πλάνα".into(),
+            received_at: Some(Utc::now() - chrono::Duration::minutes(5)),
+            body_text: "Καλημέρα\n".into(),
+            ..Default::default()
+        };
+        let source = Arc::new(Flaky {
+            mail,
+            modified_at: Utc::now() - chrono::Duration::minutes(5),
+            down: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (now, clock) = hand_clock();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo.clone(), source.clone())
+            .with_health(health.clone())
+            .with_clock(clock);
+        let (mut backoff, every) = (Backoff::default(), Duration::from_secs(30));
+        let start = *now.lock().unwrap();
+
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert_eq!(mail_line(&health).state, Health::Ok, "{:?}", mail_line(&health));
+
+        *now.lock().unwrap() = start + chrono::Duration::minutes(14);
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert_eq!(mail_line(&health).state, Health::Ok, "a 14-minute hold is not shown: {:?}", mail_line(&health));
+
+        *now.lock().unwrap() = start + chrono::Duration::minutes(16);
+        watcher.poll_and_report(&mut backoff, every).await;
+        let line = mail_line(&health);
+        assert_eq!(line.state, Health::Degraded, "{line:?}");
+        assert_eq!(
+            line.detail.as_deref(),
+            Some("1 mail(s) could not be fetched from the mailbox for 16 min; they are tried again by themselves")
+        );
+
+        source.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        *now.lock().unwrap() = start + chrono::Duration::minutes(30);
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert!(repo.get_processed_mail("<held-1@news.example>").unwrap().is_some(), "the mail was read");
+        watcher.poll_and_report(&mut backoff, every).await;
+        assert_eq!(mail_line(&health).state, Health::Ok, "{:?}", mail_line(&health));
+    }
+
+    fn hold(watcher: &EmailWatcher, lane: Lane, id: &str, since: DateTime<Utc>) {
+        watcher.temporary_fetches().insert((lane, id.into()), Paced { first: since, tries: 3, next_try: since });
+    }
+
+    #[tokio::test]
+    async fn a_secret_about_to_expire_outranks_a_held_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let health = HealthState::new();
+        let source = Arc::new(ScriptedSource { fail: std::sync::atomic::AtomicBool::new(false) });
+        let soon = chrono::Local::now().date_naive() + chrono::Duration::days(20);
+        let live = LiveMail::new(MailSettings { source, secret_expires: Some(soon) });
+        let (now, clock) = hand_clock();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, named("unused"))
+            .with_live_mail(live)
+            .with_health(health.clone())
+            .with_clock(clock);
+        let t = *now.lock().unwrap();
+        hold(&watcher, Lane::Listing, "id1", t - chrono::Duration::minutes(40));
+        assert!(watcher.held_mail_check().is_some(), "both apply");
+
+        watcher.poll_and_report(&mut Backoff::default(), Duration::from_secs(30)).await;
+        let line = mail_line(&health);
+        let detail = line.detail.unwrap_or_default();
+        assert!(detail.contains("client secret expires"), "{detail}");
+        assert!(!detail.contains("could not be fetched"), "{detail}");
+    }
+
+    #[test]
+    fn only_the_mails_held_past_the_threshold_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let (now, clock) = hand_clock();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, named("unused")).with_clock(clock);
+        let t = *now.lock().unwrap();
+        assert!(watcher.held_mail_check().is_none(), "nothing held");
+        hold(&watcher, Lane::Listing, "id1", t - chrono::Duration::minutes(2));
+        assert!(watcher.held_mail_check().is_none(), "a 2-minute hold is not shown");
+        hold(&watcher, Lane::Reread, "id2", t - chrono::Duration::minutes(20));
+        let check = watcher.held_mail_check().unwrap();
+        assert_eq!(check.state, Health::Degraded);
+        assert_eq!(
+            check.detail.as_deref(),
+            Some("1 mail(s) could not be fetched from the mailbox for 20 min; they are tried again by themselves")
+        );
     }
 }

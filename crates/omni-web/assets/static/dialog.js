@@ -23,8 +23,8 @@
  * promptDialog resolves the text, or null when cancelled.
  */
 
-import { el } from '/static/app.js?v=6';
-import { t } from '/static/text.js?v=10';
+import { el } from '/static/app.js?v=7';
+import { t } from '/static/text.js?v=12';
 
 let openNow = false;
 let seq = 0;

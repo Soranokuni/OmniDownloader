@@ -227,6 +227,45 @@ impl Alerter {
     }
 }
 
+/// The panels' server cannot be read about in the panel: its outage is written here (P17.4).
+pub(crate) const WEB_DOWN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The web server's outage, written once when it has lasted [`WEB_DOWN_AFTER`]
+/// and once when it serves again. A short one (the network card not up yet at
+/// boot) writes nothing.
+#[derive(Default)]
+pub(crate) struct WebAlerts {
+    told: bool,
+}
+
+impl WebAlerts {
+    /// The entry to write for `event`, if any.
+    pub(crate) fn on(&mut self, event: &omni_web::server::ServeEvent, redactions: Option<&omni_core::logging::Redactions>) -> Option<Alert> {
+        use omni_web::server::ServeEvent;
+        match event {
+            ServeEvent::Failing { addr, reason, failing_for, retry_in, .. } if !self.told && *failing_for >= WEB_DOWN_AFTER => {
+                self.told = true;
+                let reason = mask_addresses(&crate::one_safe_line(reason, redactions));
+                Some(Alert {
+                    level: EventLevel::Error,
+                    message: format!(
+                        "The control panels cannot start on {addr}: {reason}. Mail is still received and videos are still delivered, \
+                         but nobody can open the desk or approve a held video. The service keeps trying by itself (next try in {} s). \
+                         Fix: free the port, or correct web_host, web_port or tls.cert_path in config.json and restart the service.",
+                        retry_in.as_secs()
+                    ),
+                })
+            }
+            ServeEvent::Failing { .. } => None,
+            ServeEvent::Listening { url } if self.told => {
+                self.told = false;
+                Some(Alert { level: EventLevel::Info, message: format!("The control panels are serving again on {url}.") })
+            }
+            ServeEvent::Listening { .. } => None,
+        }
+    }
+}
+
 /// Write `alert` to the file log, and to the Event Log when running as the service.
 pub(crate) fn write(alert: &Alert, event_log: bool) {
     match alert.level {
@@ -434,6 +473,57 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all[0].message.starts_with("14 video(s)") && all[0].message.contains("and 4 more"), "{all:?}");
         assert!(!all[0].message.contains("http"), "no addresses");
+    }
+
+    /// P17.4: a short outage of the panels writes nothing; one of a minute is
+    /// written once, and its end once.
+    #[test]
+    fn the_panels_outage_is_written_once_after_a_minute_and_its_end_once() {
+        use omni_web::server::ServeEvent;
+        let s = std::time::Duration::from_secs;
+        let failing = |secs: u64, reason: &str| ServeEvent::Failing {
+            addr: "0.0.0.0:8080".into(),
+            reason: reason.into(),
+            attempt: 1,
+            failing_for: s(secs),
+            retry_in: s(40),
+        };
+        let listening = ServeEvent::Listening { url: "http://0.0.0.0:8080".into() };
+        let reason = "Could not listen on 0.0.0.0:8080: Only one usage of each socket address is normally permitted. (os error 10048)";
+
+        let mut w = WebAlerts::default();
+        assert_eq!(w.on(&listening, None), None, "nothing told, nothing to end");
+        for secs in [0, 5, 59] {
+            assert_eq!(w.on(&failing(secs, reason), None), None, "a {secs} s outage writes nothing");
+        }
+        let down = w.on(&failing(60, reason), None).expect("one minute down is written");
+        assert_eq!(down.level, EventLevel::Error);
+        assert_eq!(
+            down.message,
+            format!(
+                "The control panels cannot start on 0.0.0.0:8080: {reason}. Mail is still received and videos are still delivered, \
+                 but nobody can open the desk or approve a held video. The service keeps trying by itself (next try in 40 s). \
+                 Fix: free the port, or correct web_host, web_port or tls.cert_path in config.json and restart the service."
+            )
+        );
+        for secs in [61, 300, 3600] {
+            assert_eq!(w.on(&failing(secs, reason), None), None, "written once");
+        }
+        assert_eq!(
+            w.on(&listening, None),
+            Some(Alert { level: EventLevel::Info, message: "The control panels are serving again on http://0.0.0.0:8080.".into() })
+        );
+        assert_eq!(w.on(&listening, None), None, "the end is written once");
+        assert_eq!(w.on(&failing(0, reason), None), None, "a new short outage writes nothing");
+
+        // A reason never carries a known secret, an address or a line break.
+        let secrets = omni_core::logging::Redactions::new(vec!["pfx-Pass-77xq".into()]);
+        let mut w = WebAlerts::default();
+        let planted = "Failed opening the certificate\r\nas svc-panel@station-news.example with pfx-Pass-77xq\nrefused";
+        let m = w.on(&failing(90, planted), Some(&secrets)).expect("written").message;
+        assert!(!m.contains("pfx-Pass-77xq") && m.contains("***"), "{m}");
+        assert!(!m.contains("svc-panel@") && m.contains("[address]"), "{m}");
+        assert!(!m.contains('\n') && !m.contains('\r'), "{m}");
     }
 
     #[test]

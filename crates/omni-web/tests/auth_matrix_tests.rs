@@ -1414,7 +1414,7 @@ async fn w07_state_changing_requests_need_the_panel_marker_and_a_same_origin() -
     );
 
     // GET is never blocked by the guard.
-    let status = h.request("GET", "/api/jobs", Mcr).await;
+    let status = h.request("GET", "/api/jobs?view=live", Mcr).await;
     assert_eq!(status, StatusCode::OK);
     Ok(())
 }

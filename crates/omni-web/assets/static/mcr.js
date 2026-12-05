@@ -14,26 +14,26 @@
 
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
-} from '/static/app.js?v=6';
-import { toast } from '/static/toast.js?v=11';
+} from '/static/app.js?v=7';
+import { toast } from '/static/toast.js?v=13';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride, discardJob as deskDiscard, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, markDoneJob as deskMarkDone, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-} from '/static/desk.js?v=28';
-import { deferAction, visible } from '/static/undo.js?v=12';
-import { infoDialog } from '/static/dialog.js?v=11';
-import { STATUS, statusBadge } from '/static/status.js?v=11';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=11';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=36';
+} from '/static/desk.js?v=30';
+import { deferAction, visible } from '/static/undo.js?v=14';
+import { infoDialog } from '/static/dialog.js?v=13';
+import { STATUS, statusBadge } from '/static/status.js?v=13';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=13';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=38';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=23';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=23';
-import { t, tn, applyText } from '/static/text.js?v=10';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=9';
+} from '/static/notify.js?v=25';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=25';
+import { t, tn, applyText } from '/static/text.js?v=12';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=11';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -217,12 +217,19 @@ async function loadStatusOnce() {
   const banner = document.getElementById('health-banner');
   if (problems.length === 0) {
     banner.hidden = true;
+    banner.dataset.sig = '';
   } else {
     banner.hidden = false;
-    // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
-    render(banner, el('div', { class: 'card attention' },
-      el('strong', {}, t(problems.some(([name, c]) => name !== 'mail' && c.state === 'down') ? 'health.banner.stopped' : 'health.banner.attention')),
-      ...problems.map(([name, c]) => el('div', { class: 'banner-line' }, healthTextNodes(name, c, data)))));
+    const headline = problems.some(([name, c]) => name !== 'mail' && c.state === 'down') ? 'health.banner.stopped' : 'health.banner.attention';
+    // Redrawn only on a change (P17.35b): a selection in it survives the 5 s poll.
+    const sig = JSON.stringify([headline, problems, data.sites || null]);
+    if (banner.dataset.sig !== sig) {
+      banner.dataset.sig = sig;
+      // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
+      render(banner, el('div', { class: 'card attention' },
+        el('strong', {}, t(headline)),
+        ...problems.map(([name, c]) => el('div', { class: 'banner-line' }, healthTextNodes(name, c, data)))));
+    }
   }
   renderSelfheal(data.selfheal);
   watchStatus(data);
@@ -276,11 +283,18 @@ function paintHealth(data) {
   document.getElementById('health-text').textContent = s.text;
   healthPill.dataset.tone = s.tone;
   if (!data) {
+    if (healthPanel.dataset.sig === 'down') return;
+    healthPanel.dataset.sig = 'down';
     render(healthPanel, el('p', { class: 'hp-line' }, t('health.panel.down')));
     return;
   }
   const checks = data.checks || {};
   const q = data.queue;
+  // Redrawn only on a change (P17.35b): focus and a selection in the panel survive the 5 s poll.
+  const sig = JSON.stringify([s.text, s.count, checks, data.sites || null, data.disk?.watchfolder?.free_gb ?? null,
+    data.disk?.temp?.free_gb ?? null, q ? [q.pending, q.running, q.approval] : null]);
+  if (healthPanel.dataset.sig === sig) return;
+  healthPanel.dataset.sig = sig;
   const lines = Object.entries(checks).map(([name, c]) => {
     const bad = c.state !== 'ok';
     let tech = null;
@@ -391,6 +405,10 @@ function showCounts(counts) {
 let refreshing = false;
 let refreshAgain = false;
 async function refresh() {
+  // A hidden desk tab fetches no list (P17.32); it refreshes when shown
+  // again (the visibilitychange listener). Status, the late strip and the
+  // chimes go on while hidden.
+  if (document.hidden) return;
   // One at a time; a request that arrives meanwhile (a tab click during the
   // five-second refresh) runs as soon as the current one ends, instead of
   // being dropped and leaving the new tab's placeholder on screen.
@@ -460,11 +478,19 @@ function offersOf(job) {
 
 function renderOffers(targetId, jobs) {
   const withOffers = jobs.filter((j) => offersOf(j).length > 0);
+  const target = document.getElementById(targetId);
+  if (!target) return;
+  // Redrawn only on a change (P17.35b): focus on an offer's button survives the poll.
+  const sig = withOffers.length === 0
+    ? ''
+    : JSON.stringify(withOffers.map((j) => [j.id, fileName(j), offersOf(j), j.offer_slugs || null]));
+  if (target.dataset.sig === sig) return;
+  target.dataset.sig = sig;
   if (withOffers.length === 0) {
-    render(targetId);
+    render(target);
     return;
   }
-  render(targetId, el('div', { class: 'card stack' },
+  render(target, el('div', { class: 'card stack' },
     el('h3', { class: 'job-name' }, t('offers.title')),
     el('p', { class: 'note flat' }, t('offers.note')),
     ...withOffers.flatMap((job) => offersOf(job).map((offer) => {
@@ -831,7 +857,7 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
  * the cards as they are. */
 async function loadApproval() {
   try {
-    const data = await fetchPage('approval');
+    const data = await fetchPage('approval', { counts: '0' });
     syncApproval(document.getElementById('approval-section'), data.jobs || [], {
       mailLink, historyPanel, markDone: (job) => deskMarkDone(job, refresh), refresh,
     });
@@ -1441,7 +1467,8 @@ async function loadLate() {
   try {
     let data;
     try {
-      data = await api('/api/jobs?view=late');
+      // Twice the strip, so a row hidden by a pending «Αναίρεση» leaves no gap; no badges (P17.31).
+      data = await api(`/api/jobs?view=late&per_page=${LATE_ROWS * 2}&counts=0`);
     } catch (e) { failed(e); return; }
     const jobs = visible('late', data.jobs || []);
     const shown = jobs.slice(0, LATE_ROWS);
@@ -1498,14 +1525,38 @@ function onLiveMessage(message) {
 const seenStage = new Map();
 
 let liveSource = null;
-try {
-  // `desk=1`: this is an MCR desk (P11.10). The server counts the desks that
-  // are open, and a held video's approval clock runs only while one is. Only
-  // the desk says so: the admin panel and the wall board open no such stream.
-  liveSource = new EventSource('/api/events?desk=1');
+let liveRetryMs = 5000;
+let liveRetryTimer = null;
+// `desk=1`: this is an MCR desk (P11.10). The server counts the desks that
+// are open, and a held video's approval clock runs only while one is. Only
+// the desk says so: the admin panel and the wall board open no such stream.
+// A stream the server closed (a restart, a 503, a 403) is opened again after
+// 5 s, then at most every 30 s; the approval clock of held videos runs only
+// while one is open.
+function openLive() {
+  liveRetryTimer = null;
+  try {
+    liveSource = new EventSource('/api/events?desk=1');
+  } catch {
+    liveSource = null;
+    scheduleLive();
+    return;
+  }
+  liveSource.onopen = () => { liveRetryMs = 5000; };
   liveSource.onmessage = onLiveMessage;
-} catch { /* polling alone */ }
+  // Any error: close this one and open a new one on our own back-off, so
+  // there is one stream at a time and no browser retry to race.
+  liveSource.onerror = () => { liveSource.close(); liveSource = null; scheduleLive(); };
+}
+function scheduleLive() {
+  if (liveRetryTimer) return;
+  liveRetryTimer = setTimeout(openLive, liveRetryMs);
+  liveRetryMs = Math.min(liveRetryMs * 2, 30000);
+}
+openLive();
 // Events are an accelerator; the poll stays the source of truth (new, requeued
 // and reaped jobs and health changes send none), so it never depends on the stream.
+// A hidden tab skips the lists (refresh); shown again, it catches up at once.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(reloadAll, 5000);
 reloadAll();

@@ -54,6 +54,9 @@ const TEXT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><tit
 <article><h1>Fixture text</h1><p>Only words here.</p></article>
 </body></html>"#;
 
+/// A page whose main thread hangs 0.8 s after it loads (P17.16): no script run in it ever answers.
+const BUSY_PAGE: &str = "<!doctype html><title>busy</title><script>setTimeout(() => { for(;;){} }, 800);</script>";
+
 const BLOCKED_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Just a moment</title></head><body>
 <p>Checking your browser.</p></body></html>"#;
 
@@ -101,6 +104,8 @@ async fn serve() -> std::net::SocketAddr {
         .route("/probe", get(|| async { Html(PROBE_PAGE) }))
         .route("/clip", get(|| async { Html(VIDEO_TAG_PAGE) }))
         .route("/text", get(|| async { Html(TEXT_PAGE) }))
+        // P17.17: an article whose own path matches the "*/vast*" ad pattern.
+        .route("/news/vast-majority-of-voters", get(|| async { Html(TEXT_PAGE) }))
         .route("/slash/", get(|| async { Html(TEXT_PAGE) }))
         .route(
             "/slash",
@@ -111,6 +116,7 @@ async fn serve() -> std::net::SocketAddr {
             get(|| async { (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, "/login")]) }),
         )
         .route("/login", get(|| async { Html(TEXT_PAGE) }))
+        .route("/busy", get(|| async { Html(BUSY_PAGE) }))
         // P15.5: a photo server's extension-less address, and a blocked video
         // answering with an error image.
         .route("/static-rsc-4/AbCdEf123", get(|| async { ([(CONTENT_TYPE, "image/jpeg")], tiny_jpeg()) }))
@@ -135,6 +141,137 @@ async fn serve() -> std::net::SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     addr
+}
+
+/// One router on its own port (P17.17: the article and the consent dialog
+/// must be on different sites).
+async fn serve_app(app: Router) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+/// A CMP dialog in its own frame, as Sourcepoint serves it (P17.17).
+const CONSENT_DIALOG: &str = r#"<!doctype html><html><body><p>We value your privacy</p>
+<button title="Manage options">Manage</button>
+<button title="Accept all" onclick="parent.postMessage('consent-accepted','*')">Accept all</button>
+</body></html>"#;
+
+/// An article whose player appears only after the dialog posts its consent.
+fn gated_article(dialog: &str) -> String {
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Fixture gated</title></head><body>
+<article><h1>Fixture gated</h1><div id="slot"></div></article>
+{dialog}
+<script>
+window.addEventListener('message', (e) => {{
+  if (e.data !== 'consent-accepted' || document.getElementById('gated-player')) return;
+  const v = document.createElement('video'); v.id = 'gated-player'; v.muted = true;
+  document.getElementById('slot').appendChild(v);
+}});
+</script></body></html>"#
+    )
+}
+
+/// Serves the dialog on `localhost` and the article on `127.0.0.1`; returns the article's address.
+async fn serve_gated(dialog_markup: impl Fn(u16) -> String) -> String {
+    let cmp = serve_app(Router::new().route("/dialog", get(|| async { Html(CONSENT_DIALOG) }))).await;
+    let page = gated_article(&dialog_markup(cmp));
+    let port = serve_app(Router::new().route("/article", get(move || async move { Html(page.clone()) }))).await;
+    format!("http://127.0.0.1:{port}/article")
+}
+
+/// P17.17: the diagnostic run installs the same patterns as the sniff, so an
+/// article whose path has "vast" in it is loaded, not blocked.
+#[tokio::test]
+async fn a_diagnostic_run_loads_an_article_whose_path_matches_an_ad_pattern() {
+    if !browser_installed() {
+        eprintln!("WARNING: skipping evidence test -- no Chrome/Edge installed");
+        return;
+    }
+    let adblock = tempfile::tempdir().unwrap();
+    UnifiedAdBlocker::init(adblock.path().to_path_buf());
+    let addr = serve().await;
+
+    let started = std::time::Instant::now();
+    let url = format!("http://{addr}/news/vast-majority-of-voters");
+    let run = StreamSniffer::diagnose(&url, 40);
+    let (snap, diag) = tokio::time::timeout(std::time::Duration::from_secs(120), run).await.expect("the diagnostic run stalled");
+    eprintln!("vast-path diagnostic run took {:?}", started.elapsed());
+
+    let doc: Vec<_> = snap.network.iter().filter(|n| n.url.ends_with("/news/vast-majority-of-voters")).collect();
+    eprintln!("document entries: {doc:?}");
+    assert!(diag.complete, "the document was blocked: {doc:?}");
+    assert!(
+        snap.final_url.as_deref().is_some_and(|u| u.ends_with("/news/vast-majority-of-voters")),
+        "{:?}",
+        snap.final_url
+    );
+    assert!(doc.iter().any(|n| n.status == Some(200)), "network: {:?}", snap.network);
+    assert_eq!(snap.title.as_deref(), Some("Fixture text"));
+}
+
+/// P17.17: a consent dialog in another site's frame is accepted by the
+/// diagnostic run, so the player behind it is seen.
+#[tokio::test]
+async fn a_consent_dialog_in_another_sites_frame_is_accepted_by_the_diagnostic_run() {
+    if !browser_installed() {
+        eprintln!("WARNING: skipping evidence test -- no Chrome/Edge installed");
+        return;
+    }
+    let adblock = tempfile::tempdir().unwrap();
+    UnifiedAdBlocker::init(adblock.path().to_path_buf());
+    let url = serve_gated(|cmp| {
+        format!(r#"<iframe id="sp_message_iframe_900001" src="http://localhost:{cmp}/dialog" width="400" height="200"></iframe>"#)
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    let run = StreamSniffer::diagnose(&url, 40);
+    let (snap, diag) = tokio::time::timeout(std::time::Duration::from_secs(120), run).await.expect("the diagnostic run stalled");
+    eprintln!("consent-frame diagnostic run took {:?}", started.elapsed());
+
+    assert!(
+        snap.players.iter().any(|p| p.tag == "video" && p.html.contains("gated-player")),
+        "players: {:?}",
+        snap.players
+    );
+    assert!(diag.complete);
+}
+
+/// P17.17: a dialog whose frame appears 3 s after the load is accepted by the
+/// second consent round (load + 6 s).
+#[tokio::test]
+async fn a_consent_dialog_that_appears_late_is_accepted_by_the_second_round() {
+    if !browser_installed() {
+        eprintln!("WARNING: skipping evidence test -- no Chrome/Edge installed");
+        return;
+    }
+    let adblock = tempfile::tempdir().unwrap();
+    UnifiedAdBlocker::init(adblock.path().to_path_buf());
+    let url = serve_gated(|cmp| {
+        format!(
+            r#"<script>window.addEventListener('load', () => setTimeout(() => {{
+  const f = document.createElement('iframe'); f.id = 'sp_message_iframe_900002';
+  f.src = 'http://localhost:{cmp}/dialog'; f.width = '400'; f.height = '200';
+  document.body.appendChild(f);
+}}, 3000));</script>"#
+        )
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    let run = StreamSniffer::diagnose(&url, 40);
+    let (snap, diag) = tokio::time::timeout(std::time::Duration::from_secs(120), run).await.expect("the diagnostic run stalled");
+    eprintln!("late-consent diagnostic run took {:?}", started.elapsed());
+
+    assert!(
+        snap.players.iter().any(|p| p.tag == "video" && p.html.contains("gated-player")),
+        "players: {:?}",
+        snap.players
+    );
+    assert!(diag.complete);
 }
 
 #[tokio::test]
@@ -373,4 +510,38 @@ async fn a_blocked_address_answering_with_an_error_image_is_not_a_photo() {
     assert!(matches!(err.downcast_ref::<BrowserError>(), Some(BrowserError::NoStreamFound(_))), "{err:#}");
     let doc = sniffed.snapshot.network.iter().find(|n| n.url.ends_with("/v/expired")).expect("the document was seen");
     assert_eq!((doc.status, doc.mime.as_deref()), (Some(403), Some("image/png")), "the browser saw the error image");
+}
+
+/// P17.16: a page whose main thread never answers again still ends within the
+/// sniff's time plus its allowance, and hands back what the browser saw.
+#[tokio::test]
+async fn a_page_whose_thread_hangs_ends_within_the_sniff_allowance() {
+    if !browser_installed() {
+        eprintln!("WARNING: skipping evidence test -- no Chrome/Edge installed");
+        return;
+    }
+    let adblock = tempfile::tempdir().unwrap();
+    UnifiedAdBlocker::init(adblock.path().to_path_buf());
+    let addr = serve().await;
+
+    let url = format!("http://{addr}/busy");
+    let started = std::time::Instant::now();
+    let run = StreamSniffer::extract_with_evidence(&url, 8);
+    let sniffed = tokio::time::timeout(std::time::Duration::from_secs(120), run).await.expect("the sniff stalled");
+    let elapsed = started.elapsed();
+    eprintln!("busy page sniff ended after {elapsed:?}");
+    // Launch and shutdown get 30 s on top of the sniff's own allowance.
+    let allowance = std::time::Duration::from_secs(8) + omni_browser::sniffer::SNIFF_OVERRUN + std::time::Duration::from_secs(30);
+    assert!(elapsed < allowance, "{elapsed:?} >= {allowance:?}");
+    let err = sniffed.media.expect_err("a hung page has no video");
+    // The inner bounds or the outer limit may end it.
+    assert!(
+        matches!(err.downcast_ref::<BrowserError>(), Some(BrowserError::Timeout(_) | BrowserError::NoStreamFound(_))),
+        "{err:#}"
+    );
+    assert!(
+        sniffed.snapshot.network.iter().any(|n| n.url.ends_with("/busy")),
+        "network: {:?}",
+        sniffed.snapshot.network
+    );
 }
