@@ -360,7 +360,7 @@ fn walk(dir: &Path) -> Vec<String> {
 
 /// A job leased by OWNER, parked and back in the queue, with its workspace.
 fn parked_without_tools(repo: &Repository, root: &Path, n: u32) -> i64 {
-    let new = NewJob::new(&format!("https://news.example.invalid/{n}"), &format!("{n}_ELENI_TEST"), "ELENI");
+    let new = NewJob::new(format!("https://news.example.invalid/{n}"), format!("{n}_ELENI_TEST"), "ELENI");
     let id = repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
     assert_eq!(repo.lease_job(OWNER, 600).unwrap().unwrap().id, id);
     let ws = root.join("temp").join("jobs").join(id.to_string());

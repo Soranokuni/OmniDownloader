@@ -3,9 +3,9 @@
  * Loaded when the section is first opened.
  */
 
-import { api, el, render, toast } from '/static/app.js?v=7';
-import { runWizard } from '/static/wizard.js?v=18';
-import { confirmDialog } from '/static/dialog.js?v=13';
+import { api, el, render, toast } from '/static/app.js?v=8';
+import { runWizard } from '/static/wizard.js?v=19';
+import { confirmDialog } from '/static/dialog.js?v=14';
 import { t } from '/static/admin-text.js?v=8';
 
 const setupState = await api('/api/admin/settings').catch(() => null);

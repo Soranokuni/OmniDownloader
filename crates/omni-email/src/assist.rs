@@ -451,7 +451,6 @@ fn schema() -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_prompt(
     mail: &InboundMail,
     body: &str,

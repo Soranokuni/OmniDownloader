@@ -207,8 +207,8 @@ fn the_scope_cap_retires_the_lowest_ranked_llm_recipe() -> Result<()> {
 
     let fifth = id_of(r.insert_recipe(&site("a.example", 5, Origin::Llm), t0() + days(1))?);
     assert_eq!(state_of(&c, ids[0]), ("retired".into(), Some("evicted".into())));
-    for i in 1..4 {
-        assert_ne!(state_of(&c, ids[i]).0, "retired", "recipe {} must stay", i + 1);
+    for (i, &id) in ids.iter().enumerate().take(4).skip(1) {
+        assert_ne!(state_of(&c, id).0, "retired", "recipe {} must stay", i + 1);
     }
     assert_ne!(state_of(&c, fifth).0, "retired");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM recipes WHERE scope_key = 'a.example' AND state <> 'retired'"), 4);
@@ -401,7 +401,7 @@ fn recipes_for_site_orders_by_tier_and_leaves_out_what_must_not_run() -> Result<
     assert_eq!(order[..2], [s_other, p_other]);
     // untried generic recipes tie on rank: hash order decides
     let hash_of = |id: i64| r.recipes_for_site("b.example", Some("videojs"), now).unwrap().into_iter().find(|x| x.id == id).unwrap().hash;
-    let mut generics = vec![g_fine, g_bad];
+    let mut generics = [g_fine, g_bad];
     generics.sort_by_key(|id| hash_of(*id));
     assert_eq!(order[2..], generics[..]);
     Ok(())

@@ -164,7 +164,7 @@ async fn an_article_picture_may_be_two_mib_and_not_a_byte_more_while_a_recipe_fe
     let err = f.get_image_bytes(&url("imgbig"), soon()).await.unwrap_err().to_string();
     assert!(err.contains("larger than"), "{err}");
     // The same body is far over the recipe cap.
-    assert!(MAX_IMAGE_BYTES > MAX_BODY_BYTES);
+    const { assert!(MAX_IMAGE_BYTES > MAX_BODY_BYTES) };
     assert!(f.get(&url("imgedge"), soon()).await.is_err(), "the recipe path keeps its 1 MiB cap");
     // A private address is refused before anything connects.
     assert!(f.get_image_bytes(&format!("http://127.0.0.1:{}/imgedge", addr.port()), soon()).await.is_err());

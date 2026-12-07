@@ -1802,6 +1802,11 @@ Facebook, και το YouTube όταν δείχνει "confirm you're not a bot"
 | `omni-ingest benchmark run [--mode extract\|full] [--targets 1-65] [--parallel 2]` | Εκτελεί το σώμα δοκιμών. Επίσης `benchmark list` και `benchmark report <id>`. |
 | `omni-ingest adblock status\|update` | Δείχνει ή ενημερώνει τις λίστες αποκλεισμού. |
 
+Δύο σενάρια PowerShell είναι στον φάκελο `scripts\` του πηγαίου κώδικα, όχι στον φάκελο της έκδοσης:
+
+- Το `scripts\benchmark_corpus.ps1` ξεκινά το `omni-ingest benchmark run` για τους 65 συνδέσμους του σώματος δοκιμών και γράφει την αναφορά στο `data\benchmarks\`.
+- Το `scripts\soak_feed.ps1` στέλνει δοκιμαστικά email σε μια δοκιμαστική εγκατάσταση και ελέγχει κάθε MXF που παραδίδει (η δοκιμή 14 ημερών).
+
 **Setup** (`OmniIngest-Setup.exe`, §2). Μπορείτε να γράψετε έναν διακόπτη ως
 `/x`, `-x` ή `--x`, με κεφαλαία ή πεζά. Χωρίς `/quiet`, το Setup δείχνει τις
 σελίδες του και ζητά μόνο του δικαιώματα διαχειριστή. Το

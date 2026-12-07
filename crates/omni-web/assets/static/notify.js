@@ -22,12 +22,12 @@
  * Every word is in text.el.js (P12.7): `notify.*` and `health.*`.
  */
 
-import { api, el } from '/static/app.js?v=7';
-import { toast } from '/static/toast.js?v=13';
+import { api, el } from '/static/app.js?v=8';
+import { toast } from '/static/toast.js?v=14';
 import { t, tn, has } from '/static/text.js?v=12';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=10';
+} from '/static/sound.js?v=11';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;

@@ -736,7 +736,7 @@ impl EmailWatcher {
             };
             if !settled {
                 held = true;
-            } else if !held && advance_to.map_or(true, |c| h.modified_at > c) {
+            } else if !held && advance_to.is_none_or(|c| h.modified_at > c) {
                 advance_to = Some(h.modified_at);
             }
         }
@@ -1861,7 +1861,8 @@ mod tests {
     }
 
     /// A clock the test moves by hand.
-    fn hand_clock() -> (Arc<Mutex<DateTime<Utc>>>, Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) {
+    type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+    fn hand_clock() -> (Arc<Mutex<DateTime<Utc>>>, Clock) {
         let now = Arc::new(Mutex::new(Utc::now()));
         let reader = now.clone();
         (now, Arc::new(move || *reader.lock().unwrap()))

@@ -143,9 +143,7 @@ impl Rewrapper {
         })?;
 
         if !final_temp_mxf.exists() {
-            return Err(anyhow!(
-                "REWRAP_FAILED: bmxtranswrap reported success but produced no file at {final_temp_mxf:?}"
-            ));
+            return Err(no_output(&final_temp_mxf));
         }
 
         Ok(final_temp_mxf)
@@ -157,7 +155,8 @@ impl Rewrapper {
 /// so the chain reads as that code.
 fn timed_out(outcome: RunOutcome, limit: Duration, job_id: i64, bytes: u64) -> anyhow::Error {
     let what = format!(
-        "REWRAP_TIMEOUT: bmxtranswrap exceeded {} s for job #{job_id} ({:.1} GB intermediate)",
+        "{}: bmxtranswrap exceeded {} s for job #{job_id} ({:.1} GB intermediate)",
+        ErrorCode::RewrapTimeout.as_str(),
         limit.as_secs(),
         bytes as f64 / 1e9
     );
@@ -166,6 +165,14 @@ fn timed_out(outcome: RunOutcome, limit: Duration, job_id: i64, bytes: u64) -> a
         // Cannot happen: a timed-out run is never a success.
         Ok(_) => anyhow!("{what}"),
     }
+}
+
+/// The error for a bmxtranswrap run that exited 0 but left no file.
+fn no_output(final_temp_mxf: &Path) -> anyhow::Error {
+    anyhow!(
+        "{}: bmxtranswrap reported success but produced no file at {final_temp_mxf:?}",
+        ErrorCode::RewrapFailed.as_str()
+    )
 }
 
 /// The code for a bmxtranswrap run that failed: a full disk is LOW_DISK and
@@ -229,6 +236,43 @@ mod tests {
         );
         assert!(text.contains("Writing frame 41000"), "the stderr tail was lost: {text}");
         assert_eq!(crate::errors::code_in_text(&text), Some(ErrorCode::RewrapTimeout));
+    }
+
+    #[test]
+    fn rewrap_errors_keep_their_text_and_code() {
+        let e = no_output(Path::new("C:/temp/7_output.mxf"));
+        let text = format!("{e:#}");
+        assert_eq!(
+            text,
+            "REWRAP_FAILED: bmxtranswrap reported success but produced no file at \"C:/temp/7_output.mxf\""
+        );
+        assert_eq!(format!("{e}"), text);
+        assert_eq!(crate::errors::code_in_text(&text), Some(ErrorCode::RewrapFailed));
+
+        // The timeout's outermost context is the whole line, as before.
+        let o = RunOutcome {
+            exit_code: None,
+            success: false,
+            elapsed: Duration::from_secs(600),
+            stdout: String::new(),
+            stderr_tail: "tail\n".into(),
+            timed_out: true,
+            cancelled: false,
+            stalled: false,
+        };
+        let e = timed_out(o, Duration::from_secs(600), 7, 1_000_000_000);
+        assert_eq!(
+            format!("{e}"),
+            "REWRAP_TIMEOUT: bmxtranswrap exceeded 600 s for job #7 (1.0 GB intermediate)"
+        );
+        assert_eq!(crate::errors::code_in_text(&format!("{e:#}")), Some(ErrorCode::RewrapTimeout));
+
+        // No error code is spelled as a literal in this file's production code.
+        let src = include_str!("rewrapper.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("tests")];
+        for lit in ["\"REWRAP_FAILED", "\"REWRAP_TIMEOUT"] {
+            assert!(!prod.contains(lit), "{lit} literal in rewrapper.rs");
+        }
     }
 
     #[test]

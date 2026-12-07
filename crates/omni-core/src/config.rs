@@ -1600,19 +1600,11 @@ impl AppConfig {
     /// Resolve a config path against the **install directory** (plan P0.1, W-10).
     ///
     /// Under the Windows service the process working directory is
-    /// `C:\Windows\System32`, so the previous CWD-relative behaviour silently
-    /// created a second, empty `data/omni.db` there while the operator stared at
-    /// an empty queue. Callers that hold an [`AppPaths`] should prefer
-    /// [`AppPaths::resolve`]; this method exists for the code paths that only
-    /// have a config, and delegates to the same logic.
-    pub fn resolve_path_in(&self, paths: &AppPaths, relative_or_absolute: &str) -> PathBuf {
-        paths.resolve(relative_or_absolute)
-    }
-
-    /// Resolve against the discovered install root.
-    ///
-    /// Kept for call sites that have no `AppPaths` to hand. It discovers the
-    /// root from the executable location, never from the CWD.
+    /// `C:\Windows\System32`, so a CWD-relative path would silently create a
+    /// second, empty `data/omni.db` there. Callers that hold an [`AppPaths`]
+    /// use [`AppPaths::resolve`]; this is for call sites that have no
+    /// `AppPaths` to hand. It discovers the root from the executable
+    /// location, never from the CWD.
     pub fn resolve_path(&self, relative_or_absolute: &str) -> PathBuf {
         let p = Path::new(relative_or_absolute);
         if p.is_absolute() {
@@ -1821,7 +1813,7 @@ mod tests {
             reads.set(reads.get() + 1);
             Err(std::io::Error::other("The process cannot access the file because it is being used by another process."))
         };
-        let e = load_or_last_good_with(&path, &held, std::time::Duration::ZERO).err().expect("the copy was used for a file that is only held");
+        let e = load_or_last_good_with(&path, &held, std::time::Duration::ZERO).expect_err("the copy was used for a file that is only held");
         assert_eq!(reads.get(), CONFIG_READ_TRIES);
         assert!(format!("{e:#}").contains("Failed reading config file"), "{e:#}");
 
@@ -1861,7 +1853,7 @@ mod tests {
             std::fs::read(p)
         };
         std::fs::remove_file(last_good_path(&path).unwrap()).unwrap();
-        let e = load_or_last_good_with(&path, &counted, std::time::Duration::ZERO).err().expect("no copy: the error stands");
+        let e = load_or_last_good_with(&path, &counted, std::time::Duration::ZERO).expect_err("no copy: the error stands");
         assert!(format!("{e:#}").contains("is not valid UTF-8 text"), "{e:#}");
         assert_eq!(reads.get(), 1, "bytes that are not UTF-8 are not read again");
     }
@@ -1873,7 +1865,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let (_dir, path) = installed_with_copy(8089);
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let e = load_or_last_good(&path).err().expect("the copy was used for a file that is only held");
+        let e = load_or_last_good(&path).expect_err("the copy was used for a file that is only held");
         assert!(format!("{e:#}").contains("Failed reading config file"), "{e:#}");
         drop(lock);
         assert_eq!(load_or_last_good(&path).unwrap().config.web_port, 8089);
@@ -2202,6 +2194,41 @@ mod tests {
         // Saved and read back unchanged.
         let back: AppConfig = serde_json::from_str(&serde_json::to_string(&all).unwrap()).unwrap();
         check(&back.retry, (200, 15, 7, 90));
+    }
+
+    /// P17.56: the shipped example names every top-level setting the daemon
+    /// writes, except the short list below; its archive and log sections hold
+    /// the real defaults.
+    #[test]
+    fn the_example_names_every_top_level_setting() {
+        // Each with the reason it is left out of the example.
+        const NOT_IN_EXAMPLE: &[(&str, &str)] = &[
+            ("parser", "long built-in domain and keyword lists; a copy would stop a config getting new defaults"),
+            ("setup_test_url", "the wizard's built-in test link; the wizard sets it"),
+        ];
+        let example: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        let written = serde_json::to_value(AppConfig::default()).unwrap();
+        let missing: Vec<&String> = written
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| example.get(k.as_str()).is_none() && !NOT_IN_EXAMPLE.iter().any(|(n, _)| n == k))
+            .collect();
+        assert!(missing.is_empty(), "config.example.json lacks {missing:?}");
+        for (name, reason) in NOT_IN_EXAMPLE {
+            assert!(written.get(name).is_some(), "{name} is exempt ({reason}) but no longer written");
+        }
+        let defaults = AppConfig::default();
+        let back: AppConfig = serde_json::from_value(example).unwrap();
+        assert_eq!(
+            (back.archive.enabled, back.archive.retention_days, back.archive.path.as_str()),
+            (defaults.archive.enabled, defaults.archive.retention_days, defaults.archive.path.as_str())
+        );
+        assert_eq!(
+            (back.log.filter.as_str(), back.log.json, back.log.retention_days, back.log.max_total_mb),
+            (defaults.log.filter.as_str(), defaults.log.json, defaults.log.retention_days, defaults.log.max_total_mb)
+        );
     }
 
     /// P11.4: one run per platform, 8 s apart, unless set; a config without

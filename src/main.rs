@@ -534,7 +534,7 @@ async fn dev_hold(
     let repo = Repository::new(&db_path)?;
     let temp_path = paths.resolve(&config.temp_path);
     let watchfolder_path = paths.resolve(&config.watchfolder_path);
-    let deps = DependencyManager::new(&paths.resolve(&config.bin_dir));
+    let deps = DependencyManager::new(paths.resolve(&config.bin_dir));
     let tool = |configured: &Option<String>, name: &str| {
         configured
             .as_ref()
@@ -681,7 +681,8 @@ fn dev_seed_repair(repo: &Repository) -> Result<()> {
     };
     let nonce = now.timestamp_nanos_opt().unwrap_or_default();
     // (domain, mode, outcome, decision, image distance, length ok, expected secs, ms, hours ago)
-    let runs: [(&str, &str, &str, Option<&str>, Option<i64>, bool, Option<f64>, i64, i64); 7] = [
+    type Run<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<i64>, bool, Option<f64>, i64, i64);
+    let runs: [Run; 7] = [
         ("broken.dev-seed.example", "hold", "held", Some("approved"), Some(3), true, Some(62.0), 41_000, 30),
         ("broken.dev-seed.example", "hold", "held", Some("rejected"), Some(31), false, Some(180.0), 52_000, 72),
         ("broken.dev-seed.example", "hold", "held", None, Some(8), true, Some(61.0), 38_000, 2),
@@ -875,6 +876,8 @@ fn main() -> Result<()> {
 
 async fn cli_main() -> Result<()> {
     let cli = Cli::parse();
+    // One browser identity (P17.51): crates without omni-browser read it from omni-core.
+    omni_core::net::set_browser_user_agent(omni_browser::browser::current_user_agent());
 
     // The installer runs from a release folder, which is not an install:
     // nothing is created or logged next to it (plan P9).
@@ -1678,6 +1681,7 @@ async fn run_daemon(
             watchfolder_path.clone(),
         )
         .with_encoder_slots(config.max_concurrent_transcodes.clamp(1, 8))
+        .with_download_slots(config.max_concurrent_downloads.clamp(1, 10))
         .with_delivery_paths(delivery_paths.clone())
         // A file-locker share's download is bounded (P11.15a2).
         .with_locker_max_file_bytes(config.locker.max_file_bytes())
@@ -2395,9 +2399,11 @@ async fn run_daemon(
         // slot back once its source is on disk, so the next download starts
         // while it waits for an encoder. Jobs in flight are capped at downloads
         // + encoders, so downloads run ahead of the encoders by a bounded amount.
+        // The download slots are the engine's: its second route's download
+        // takes from the same ones (P17.38).
         let max_concurrency = config.max_concurrent_downloads.clamp(1, 10);
         let max_encoders = config.max_concurrent_transcodes.clamp(1, 8);
-        let semaphore = Arc::new(Semaphore::new(max_concurrency));
+        let semaphore = broadcast_engine.download_permits();
         let in_flight = Arc::new(Semaphore::new(max_concurrency + max_encoders));
         let mut worker_rx = shutdown_tx.subscribe();
         let repo_worker = repo.clone();
@@ -2959,7 +2965,7 @@ async fn nightly_ytdl_update(
         dep_mgr.discard_staged_ytdl();
         info!("yt-dlp is already the latest release");
         // No update is waiting any more (P11.4).
-        selfcheck::note_postponed(&dep_mgr.get_bin_dir(), false);
+        selfcheck::note_postponed(dep_mgr.get_bin_dir(), false);
         return UpdateRun::new(TaskOutcome::Ok, "already the latest");
     }
     if reverify {
@@ -3049,7 +3055,7 @@ async fn nightly_ytdl_update(
         }
     }
     if let Some(postponed) = act.postponed_night {
-        selfcheck::note_postponed(&dep_mgr.get_bin_dir(), postponed);
+        selfcheck::note_postponed(dep_mgr.get_bin_dir(), postponed);
     }
     ytdl_second_chance(repo, &act);
     UpdateRun::new(act.outcome, verdict_reason(&verdict))
@@ -3538,7 +3544,6 @@ fn note_folder_build(bin_dir: &std::path::Path, installed: bool, now: chrono::Da
     }
 }
 
-/// Everything the maintenance tasks need, gathered once at start-up.
 /// Restrict `dirs` to SYSTEM, Administrators and the service account (P3.5).
 /// Does nothing unless `service_mode`. A failure is a warning and an amber
 /// health line; it never stops the service.
@@ -3589,6 +3594,7 @@ impl omni_web::state::CookieTester for CookieJarTester {
     }
 }
 
+/// Everything the maintenance tasks need, gathered once at start-up.
 struct MaintenanceContext {
     bin_dir: PathBuf,
     temp_path: PathBuf,
@@ -4368,7 +4374,7 @@ mod tests {
         let long = anyhow::anyhow!("Αποτυχία φόρτωσης ρυθμίσεων ".repeat(60));
         let text = super::service_failure_text(&long, None);
         assert_eq!(text.chars().count(), super::SERVICE_FAILURE_MAX_CHARS);
-        assert!(super::SERVICE_FAILURE_MAX_CHARS <= 600);
+        const { assert!(super::SERVICE_FAILURE_MAX_CHARS <= 600) };
     }
 
     /// P17.3: why the queue worker loop ended, from its join result.
@@ -4646,6 +4652,20 @@ mod tests {
         let pending = tokio::spawn(std::future::pending::<()>());
         pending.abort();
         assert!(super::joined(pending.await).unwrap_err().is_cancelled());
+    }
+
+    /// P17.38c: the worker loop and the engine's second route count downloads
+    /// on one semaphore, sized from `max_concurrent_downloads`.
+    #[test]
+    fn the_worker_loop_and_the_engine_share_the_download_slots() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let shared = concat!("let semaphore = broadcast_engine", ".download_permits();");
+        let sized = concat!(".with_download_slots(", "config.max_concurrent_downloads");
+        let own = concat!("Semaphore::new(", "max_concurrency)");
+        assert_eq!(daemon.matches(shared).count(), 1, "the worker loop does not take the engine's download slots");
+        assert_eq!(daemon.matches(sized).count(), 1, "the engine's download slots are not sized from the config");
+        assert_eq!(daemon.matches(own).count(), 0, "the worker loop counts downloads on a semaphore of its own");
     }
 
     /// The source without its test module and without whole-line `//` comments.

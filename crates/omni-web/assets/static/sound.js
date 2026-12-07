@@ -19,9 +19,9 @@
  * `unlock()` is called from one.
  */
 
-import { el } from '/static/app.js?v=7';
+import { el } from '/static/app.js?v=8';
 import { t } from '/static/text.js?v=12';
-import { infoDialog } from '/static/dialog.js?v=13';
+import { infoDialog } from '/static/dialog.js?v=14';
 
 const PREF_KEY = 'omni.mcr.sound';
 // Before P12.9 there was only on/off: 'off' there still means silence.

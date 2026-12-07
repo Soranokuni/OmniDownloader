@@ -53,7 +53,7 @@ fn app(with_default: bool) -> Result<App> {
     let mut config = AppConfig::default();
     config.security.login_rate_limit_per_5min = 10_000;
     config.security.login_rate_limit_per_account_hour = 10_000;
-    config.save_to_file(&dir.path().join("config.json"))?;
+    config.save_to_file(dir.path().join("config.json"))?;
     let state = AppState::new(repo.clone(), config, dir.path().join("config.json"))
         .with_secret_store(omni_core::secrets::SecretStore::new(dir.path().join("secrets.bin")));
     Ok(App { router: WebServer::build_router(state.clone()), repo, state, dir })

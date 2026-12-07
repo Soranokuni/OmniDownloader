@@ -225,6 +225,10 @@ pub mod warnings {
     /// Keywords the meter still scores low after every source was tried
     /// (P4.34); detail `1A TREILER (generic, shared by 4 links), …`.
     pub const KEYWORD_UNCERTAIN: &str = "KEYWORD_UNCERTAIN";
+    /// The mail's text was longer than
+    /// [`MAX_READABLE_BODY`](crate::mail::MAX_READABLE_BODY): only its start
+    /// was read, links further down were not seen (P17.39).
+    pub const BODY_TRUNCATED: &str = "BODY_TRUNCATED";
 }
 
 // ---------------------------------------------------------------------------
@@ -888,13 +892,17 @@ static RE_URL: LazyLock<Regex> =
 /// A link typed without `https://` or `www.` (plan P4.11), only for hosts
 /// that are nearly always a link to video or a transfer, and only with a
 /// path: `youtube.com/watch?v=…`, `fb.watch/…`, `we.tl/t-…`. A bare portal
-/// name in a sentence ("στο sigma.gr") is not one.
+/// name in a sentence ("στο sigma.gr") is not one. The lockers come from
+/// [`LOCKER_DOMAINS`] (P17.53).
 static RE_BARE_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r#"(?i)\b(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com|instagram\.com|facebook\.com"#,
-        r#"|fb\.watch|tiktok\.com|x\.com|twitter\.com|vimeo\.com|dailymotion\.com|dai\.ly"#,
-        r#"|wetransfer\.com|we\.tl|transfernow\.net|myairbridge\.com|filemail\.com|fex\.net|kdrive\.infomaniak\.com|1drv\.ms"#,
-        r#"|onedrive\.live\.com|drive\.google\.com|dropbox\.com)/[^\s<>"'«»\[\]{}|\\^`]+"#
+    let lockers: Vec<String> = LOCKER_DOMAINS.iter().map(|d| regex::escape(d)).collect();
+    Regex::new(&format!(
+        r#"(?i)\b(?:[a-z0-9-]+\.)*(?:{}|{})/[^\s<>"'«»\[\]{{}}|\\^`]+"#,
+        concat!(
+            r#"youtube\.com|youtu\.be|youtube-nocookie\.com|instagram\.com|facebook\.com"#,
+            r#"|fb\.watch|tiktok\.com|x\.com|twitter\.com|vimeo\.com|dailymotion\.com|dai\.ly"#,
+        ),
+        lockers.join("|")
     ))
     .unwrap()
 });
@@ -1582,22 +1590,8 @@ pub fn is_transfer_service_page(url: &str) -> bool {
     omni_core::locker::is_transfer_service(url) && !omni_core::locker::is_share_link(url)
 }
 
-const LOCKER_DOMAINS: &[&str] = &[
-    "wetransfer.com",
-    "we.tl",
-    "transfernow.net",
-    "swisstransfer.com",
-    "myairbridge.com",
-    "mab.to",
-    "filemail.com",
-    "fex.net",
-    "kdrive.infomaniak.com",
-    "1drv.ms",
-    "onedrive.live.com",
-    "sharepoint.com",
-    "drive.google.com",
-    "dropbox.com",
-];
+/// File-locker hosts: omni-core's one list (P17.53).
+const LOCKER_DOMAINS: &[&str] = omni_core::locker::HOSTS;
 
 const IMAGE_EXTENSIONS: &[&str] = &[".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic"];
 
@@ -1859,7 +1853,7 @@ fn fold_stretched(t: &str) -> String {
         }
         let run = j - i;
         let keep = if run >= 3 && c.is_alphabetic() { 1 } else { run };
-        out.extend(std::iter::repeat(c).take(keep));
+        out.extend(std::iter::repeat_n(c, keep));
         i = j;
     }
     out
@@ -2414,6 +2408,9 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
 
     // 1. Cleanup.
     let body = cleaned_body(mail);
+    if mail.body_was_cut() {
+        warnings.push(Warning { code: warnings::BODY_TRUNCATED.into(), detail: None });
+    }
 
     // A transfer service's mail about files the desk sent, or its other mail
     // (P15.1): every link is seen and none is queued.
@@ -2812,6 +2809,119 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         ignored_urls,
         warnings,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hooks for the LLM assist (plan P4.4). Everything the model proposes passes
+// through one of these; none of them can add a URL or an index.
+// ---------------------------------------------------------------------------
+
+/// The roster surname a proposed name refers to, under the same rules the
+/// parser uses (aliases, genitive prefixes, ambiguity).
+///
+/// Every word must name the same journalist: `PAPADAKI` and `Anna Papadaki`
+/// pass, `ANNA; DROP TABLE` does not — a roster name buried in other text is
+/// not an answer. `None` for nobody, several people, or `MCR`.
+pub fn resolve_name(roster: &[Journalist], name: &str) -> Option<String> {
+    let ix = Roster::new(roster);
+    let words: Vec<&str> = tokens(name).collect();
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for w in words {
+        let Lookup::One(s) = ix.lookup(w) else {
+            return None;
+        };
+        match &found {
+            Some(prev) if *prev != s => return None,
+            _ => found = Some(s),
+        }
+    }
+    found.filter(|s| s != "MCR")
+}
+
+static RE_KEYWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9]{2,20}$").unwrap());
+
+/// A keyword as the LLM proposed it, if it is one: transliterated, and then
+/// exactly `^[A-Z0-9]{2,20}$` — no spaces, no punctuation, nothing trimmed
+/// into shape.
+pub fn valid_keyword(raw: &str) -> Option<String> {
+    let k = translit(raw.trim());
+    // A model that has no keyword sometimes answers the word for "nothing"
+    // as a string; "NULL" would pass the pattern and name a file.
+    const NOTHING: &[&str] = &["NULL", "NONE", "NIL", "NA", "N/A", "UNDEFINED", "UNKNOWN", "EMPTY", "KEYWORD", "ASSET"];
+    // A keyword that is junk through and through (MP4, FILE382, a phone
+    // number, HASSENT) names no story, from the model either (P15.10).
+    (RE_KEYWORD.is_match(&k) && !STOPWORDS.contains(&k.as_str()) && !NOTHING.contains(&k.as_str()) && !is_junk_keyword(&k))
+        .then_some(k)
+}
+
+/// A video keyword as the LLM wrote it (P4.34), in Greek or Latin, one or
+/// two words: transliterated by this crate's ELOT 743 (so ΟΦΗ is OFI here
+/// as everywhere else, not the model's own "OFY"), spaces and punctuation
+/// dropped, at most 20 characters like every keyword, and refused when it
+/// is a placeholder or names nothing (TRAILER).
+pub fn keyword_from_model(raw: &str) -> Option<String> {
+    let joined: String = translit(raw.trim()).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let k: String = fold_stretched(&joined.to_ascii_uppercase()).chars().take(MAX_KEYWORD).collect();
+    valid_keyword(&k).filter(|k| !is_generic_keyword(k))
+}
+
+/// Adopt a journalist for a mail the parser left unresolved: the −0.2
+/// confidence penalty is taken back and every job's status recomputed.
+pub fn adopt_journalist(parsed: &mut ParsedEmail, surname: String, cfg: &ParserConfig) {
+    // Unresolved, or only the MCR desk by sender address (plan P4.26).
+    let was_unresolved = parsed.journalist.how == Resolution::Unresolved;
+    if !was_unresolved && parsed.journalist.surname != "MCR" {
+        return;
+    }
+    parsed.journalist = ResolvedJournalist {
+        surname,
+        how: Resolution::LlmAssist,
+    };
+    parsed
+        .warnings
+        .retain(|w| w.code != warnings::JOURNALIST_UNRESOLVED && w.code != warnings::JOURNALIST_AMBIGUOUS);
+    if !was_unresolved {
+        return; // no unresolved-journalist penalty was taken
+    }
+    for s in &mut parsed.sections {
+        for j in &mut s.jobs {
+            j.confidence = round2(j.confidence + 0.2);
+            j.status = status_for(j.tier, j.confidence, cfg);
+        }
+    }
+}
+
+/// Sections whose title produced no keyword, so their jobs fell back to a
+/// URL slug or `ASSET`: where a keyword from the LLM helps.
+pub fn sections_needing_keyword(parsed: &ParsedEmail) -> Vec<(String, String)> {
+    parsed
+        .sections
+        .iter()
+        .filter(|s| s.keyword.is_none() && !s.jobs.is_empty())
+        .filter_map(|s| s.title.clone().map(|t| (s.index_str.clone(), t)))
+        .collect()
+}
+
+/// Give a section a keyword. With `all_jobs` false only jobs that fell back
+/// to `ASSET` change; attachment jobs keep their file-name keyword.
+pub fn set_section_keyword(parsed: &mut ParsedEmail, index: &str, keyword: &str, all_jobs: bool) -> bool {
+    let Some(s) = parsed.sections.iter_mut().find(|s| s.index_str == index) else {
+        return false;
+    };
+    let mut changed = false;
+    for j in &mut s.jobs {
+        if j.tier != Tier::Attachment && (all_jobs || j.keyword == "ASSET") {
+            j.keyword = keyword.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        s.keyword = Some(keyword.to_string());
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -3679,15 +3789,16 @@ https://youtu.be/sent-on";
         let prefix = "https://news.example/";
         let at_limit = format!("{prefix}{}", "a".repeat(MAX_URL_LEN - prefix.len()));
         assert_eq!(at_limit.len(), MAX_URL_LEN);
-        assert_eq!(urls(&at_limit), [at_limit.clone()]);
+        assert_eq!(urls(&at_limit), std::slice::from_ref(&at_limit));
         assert_eq!(urls(&format!("{at_limit}a")), Vec::<String>::new());
     }
 
     /// P17.1: a whole mail with a hostile chain in it is parsed, on a stack
     /// the size of a tokio worker's, and only the real link becomes a job.
+    /// About 870 KB, under the 1 MiB the parser reads (P17.39).
     #[test]
     fn a_mail_with_a_huge_wrapper_chain_still_parses_its_real_link() {
-        let body = "https://www.google.com/url?q=".repeat(100_000)
+        let body = "https://www.google.com/url?q=".repeat(30_000)
             + "https://youtu.be/x\nhttps://www.youtube.com/watch?v=abc";
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
@@ -3919,6 +4030,24 @@ https://youtu.be/sent-on";
         assert_eq!(classify("https://fex.net/s/abc1d2e", &ParserConfig::default()), Tier::Locker);
     }
 
+    /// P17.53: every host on omni-core's locker list is a locker here, and
+    /// found when typed without a scheme (MEGA, SwissTransfer, mab.to and
+    /// SharePoint were missing from one list or the other).
+    #[test]
+    fn every_core_locker_host_is_a_locker_and_found_without_a_scheme() {
+        let c = ParserConfig::default();
+        for host in omni_core::locker::HOSTS {
+            let url = format!("https://{host}/s/Ab12Cd34");
+            assert_eq!(classify(&url, &c), Tier::Locker, "{url}");
+            let text = format!("Τα πλάνα: {host}/s/Ab12Cd34 ευχαριστώ");
+            let found: Vec<String> = find_urls(&text).into_iter().map(|(_, u)| u).collect();
+            assert_eq!(found, [url], "{text}");
+        }
+        assert_eq!(classify("https://mega.nz/file/Ab12Cd34#key", &c), Tier::Locker);
+        let found: Vec<String> = find_urls("δες contoso.sharepoint.com/:v:/s/news/Ab12").into_iter().map(|(_, u)| u).collect();
+        assert_eq!(found, ["https://contoso.sharepoint.com/:v:/s/news/Ab12"]);
+    }
+
     /// P15.11 round 2: a kDrive share typed without `https://` is a link,
     /// and a locker for MCR.
     #[test]
@@ -4068,117 +4197,63 @@ https://youtu.be/sent-on";
         let p = parse(&mail("x", "a.papadaki@example.gr", "https://example.org/story"), &roster(), &ParserConfig::default());
         assert_eq!(p.jobs().next().unwrap().status, JobStatus::Pending);
     }
-}
 
-// ---------------------------------------------------------------------------
-// Hooks for the LLM assist (plan P4.4). Everything the model proposes passes
-// through one of these; none of them can add a URL or an index.
-// ---------------------------------------------------------------------------
+    const NEAR_LINK: &str = "https://www.youtube.com/watch?v=nearlink001";
+    const FAR_LINK: &str = "https://www.youtube.com/watch?v=farlink0002";
 
-/// The roster surname a proposed name refers to, under the same rules the
-/// parser uses (aliases, genitive prefixes, ambiguity).
-///
-/// Every word must name the same journalist: `PAPADAKI` and `Anna Papadaki`
-/// pass, `ANNA; DROP TABLE` does not — a roster name buried in other text is
-/// not an answer. `None` for nobody, several people, or `MCR`.
-pub fn resolve_name(roster: &[Journalist], name: &str) -> Option<String> {
-    let ix = Roster::new(roster);
-    let words: Vec<&str> = tokens(name).collect();
-    if words.is_empty() || words.len() > 3 {
-        return None;
-    }
-    let mut found: Option<String> = None;
-    for w in words {
-        let Lookup::One(s) = ix.lookup(w) else {
-            return None;
-        };
-        match &found {
-            Some(prev) if *prev != s => return None,
-            _ => found = Some(s),
+    /// About 3 MB of `filler` lines (each passed through `wrap`), the near
+    /// link at about 0.5 MB and the far one at about 2 MB.
+    fn huge_body(wrap: impl Fn(&str) -> String) -> String {
+        let filler = wrap(&"Συνεχίζεται το ρεπορτάζ για το λιμάνι με λεπτομέρειες. ".repeat(3));
+        let mut body = String::new();
+        for (until, link) in [(512 * 1024, Some(NEAR_LINK)), (2 * 1024 * 1024, Some(FAR_LINK)), (3 * 1024 * 1024, None)] {
+            while body.len() < until {
+                body.push_str(&filler);
+            }
+            if let Some(link) = link {
+                body.push_str(&wrap(link));
+            }
         }
+        body
     }
-    found.filter(|s| s != "MCR")
-}
 
-static RE_KEYWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9]{2,20}$").unwrap());
-
-/// A keyword as the LLM proposed it, if it is one: transliterated, and then
-/// exactly `^[A-Z0-9]{2,20}$` — no spaces, no punctuation, nothing trimmed
-/// into shape.
-pub fn valid_keyword(raw: &str) -> Option<String> {
-    let k = translit(raw.trim());
-    // A model that has no keyword sometimes answers the word for "nothing"
-    // as a string; "NULL" would pass the pattern and name a file.
-    const NOTHING: &[&str] = &["NULL", "NONE", "NIL", "NA", "N/A", "UNDEFINED", "UNKNOWN", "EMPTY", "KEYWORD", "ASSET"];
-    // A keyword that is junk through and through (MP4, FILE382, a phone
-    // number, HASSENT) names no story, from the model either (P15.10).
-    (RE_KEYWORD.is_match(&k) && !STOPWORDS.contains(&k.as_str()) && !NOTHING.contains(&k.as_str()) && !is_junk_keyword(&k))
-        .then_some(k)
-}
-
-/// A video keyword as the LLM wrote it (P4.34), in Greek or Latin, one or
-/// two words: transliterated by this crate's ELOT 743 (so ΟΦΗ is OFI here
-/// as everywhere else, not the model's own "OFY"), spaces and punctuation
-/// dropped, at most 20 characters like every keyword, and refused when it
-/// is a placeholder or names nothing (TRAILER).
-pub fn keyword_from_model(raw: &str) -> Option<String> {
-    let joined: String = translit(raw.trim()).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let k: String = fold_stretched(&joined.to_ascii_uppercase()).chars().take(MAX_KEYWORD).collect();
-    valid_keyword(&k).filter(|k| !is_generic_keyword(k))
-}
-
-/// Adopt a journalist for a mail the parser left unresolved: the −0.2
-/// confidence penalty is taken back and every job's status recomputed.
-pub fn adopt_journalist(parsed: &mut ParsedEmail, surname: String, cfg: &ParserConfig) {
-    // Unresolved, or only the MCR desk by sender address (plan P4.26).
-    let was_unresolved = parsed.journalist.how == Resolution::Unresolved;
-    if !was_unresolved && parsed.journalist.surname != "MCR" {
-        return;
+    fn assert_only_the_near_link_is_read(p: &ParsedEmail) {
+        let urls: Vec<&str> = p.jobs().map(|j| j.url.as_str()).collect();
+        assert!(urls.contains(&NEAR_LINK), "{urls:?}");
+        assert!(!urls.contains(&FAR_LINK), "{urls:?}");
+        assert!(!p.ignored_urls.iter().any(|u| u == FAR_LINK));
+        assert!(p.has_warning(warnings::BODY_TRUNCATED));
     }
-    parsed.journalist = ResolvedJournalist {
-        surname,
-        how: Resolution::LlmAssist,
-    };
-    parsed
-        .warnings
-        .retain(|w| w.code != warnings::JOURNALIST_UNRESOLVED && w.code != warnings::JOURNALIST_AMBIGUOUS);
-    if !was_unresolved {
-        return; // no unresolved-journalist penalty was taken
-    }
-    for s in &mut parsed.sections {
-        for j in &mut s.jobs {
-            j.confidence = round2(j.confidence + 0.2);
-            j.status = status_for(j.tier, j.confidence, cfg);
-        }
-    }
-}
 
-/// Sections whose title produced no keyword, so their jobs fell back to a
-/// URL slug or `ASSET`: where a keyword from the LLM helps.
-pub fn sections_needing_keyword(parsed: &ParsedEmail) -> Vec<(String, String)> {
-    parsed
-        .sections
-        .iter()
-        .filter(|s| s.keyword.is_none() && !s.jobs.is_empty())
-        .filter_map(|s| s.title.clone().map(|t| (s.index_str.clone(), t)))
-        .collect()
-}
+    /// P17.39: a text body past 1 MiB is read up to the last line before the
+    /// limit, and MCR is told.
+    #[test]
+    fn a_text_body_over_the_limit_is_cut_at_a_line_and_flagged() {
+        let body = huge_body(|l| format!("{l}\n"));
+        let m = mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body);
+        let p = parse(&m, &roster(), &ParserConfig::default());
+        assert_only_the_near_link_is_read(&p);
+        let read = m.readable_body();
+        assert!(read.len() <= crate::mail::MAX_READABLE_BODY);
+        assert!(body[read.len()..].starts_with('\n'), "the cut ends a line");
+        assert!(m.body_was_cut());
+    }
 
-/// Give a section a keyword. With `all_jobs` false only jobs that fell back
-/// to `ASSET` change; attachment jobs keep their file-name keyword.
-pub fn set_section_keyword(parsed: &mut ParsedEmail, index: &str, keyword: &str, all_jobs: bool) -> bool {
-    let Some(s) = parsed.sections.iter_mut().find(|s| s.index_str == index) else {
-        return false;
-    };
-    let mut changed = false;
-    for j in &mut s.jobs {
-        if j.tier != Tier::Attachment && (all_jobs || j.keyword == "ASSET") {
-            j.keyword = keyword.to_string();
-            changed = true;
-        }
+    /// The same for an HTML-only mail: the cut applies to the converted text.
+    #[test]
+    fn an_html_body_over_the_limit_is_cut_after_conversion() {
+        let html = huge_body(|l| {
+            if l.starts_with("https://") {
+                format!("<p><a href=\"{l}\">Δείτε το βίντεο</a></p>\n")
+            } else {
+                format!("<p><span>{l}</span></p>\n")
+            }
+        });
+        let m = InboundMail { body_html: Some(html), ..mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", "") };
+        let p = parse(&m, &roster(), &ParserConfig::default());
+        assert_only_the_near_link_is_read(&p);
+        let read = m.readable_body();
+        assert!(read.len() <= crate::mail::MAX_READABLE_BODY);
+        assert!(read.ends_with("λεπτομέρειες."), "the cut ends a line: {:?}", read.chars().rev().take(40).collect::<String>());
     }
-    if changed {
-        s.keyword = Some(keyword.to_string());
-    }
-    changed
 }

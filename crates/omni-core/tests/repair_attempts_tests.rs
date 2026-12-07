@@ -17,7 +17,7 @@ fn queue(repo: &Repository, url: &str, n: u32) -> Enqueued {
 }
 
 fn queue_for(repo: &Repository, url: &str, n: u32, journalist: &str) -> Enqueued {
-    repo.enqueue(&NewJob::new(url, &format!("{n}_{journalist}_TEST"), journalist), DEFAULT_DEDUP_WINDOW_HOURS).unwrap()
+    repo.enqueue(&NewJob::new(url, format!("{n}_{journalist}_TEST"), journalist), DEFAULT_DEDUP_WINDOW_HOURS).unwrap()
 }
 
 /// A re-sent link while the first copy waits for MCR must not become a second

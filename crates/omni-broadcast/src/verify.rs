@@ -57,6 +57,8 @@ pub struct ComplianceReport {
     pub pass: bool,
     pub checks: Vec<Check>,
     /// Measured loudness, when the transcode normalised the audio.
+    /// Never set (always `None`): kept so the report stored on jobs keeps its
+    /// JSON shape.
     pub output_lufs: Option<f64>,
 }
 

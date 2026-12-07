@@ -378,21 +378,21 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 30),
-        ("inbox.js", 38),
-        ("approval.js", 25),
-        ("notify.js", 25),
-        ("mcr.js", 68),
-        ("status.js", 13),
+        ("desk.js", 31),
+        ("inbox.js", 39),
+        ("approval.js", 26),
+        ("notify.js", 26),
+        ("mcr.js", 69),
+        ("status.js", 14),
         ("status.css", 12),
         ("worklist.js", 13),
-        ("undo.js", 14),
-        ("dialog.js", 13),
-        ("keys.js", 11),
-        ("sound.js", 10),
-        ("board.js", 8),
-        ("user.js", 24),
-        ("toast.js", 13),
+        ("undo.js", 15),
+        ("dialog.js", 14),
+        ("keys.js", 12),
+        ("sound.js", 11),
+        ("board.js", 9),
+        ("user.js", 25),
+        ("toast.js", 14),
         ("text.js", 12),
         ("text.el.js", 12),
     ] {
@@ -1052,10 +1052,10 @@ fn a_refused_secret_save_is_told_in_greek_on_a_greek_page() {
     );
     // The server sends that code.
     assert!(include_str!("../src/routes.rs").contains("\"SECRET_STORE_UNREADABLE\""), "the server never sends the code");
-    // app.js changed in this item: every page imports it at v=7.
+    // app.js changed in P17.50: every page imports it at v=8.
     for (name, src) in &assets {
         for (i, _) in src.match_indices("/static/app.js?v=") {
-            assert!(src[i..].starts_with("/static/app.js?v=7'"), "{name} imports an old app.js");
+            assert!(src[i..].starts_with("/static/app.js?v=8'"), "{name} imports an old app.js");
         }
     }
 }
@@ -1736,8 +1736,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=24"), "user.html does not import user.js?v=24");
-    assert!(!page.contains("/static/user.js?v=23"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=25"), "user.html does not import user.js?v=25");
+    assert!(!page.contains("/static/user.js?v=24"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1753,11 +1753,11 @@ fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=48"), "admin.html does not import admin.js?v=48");
-    assert!(!admin.contains("/static/admin.js?v=47"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=49"), "admin.html does not import admin.js?v=49");
+    assert!(!admin.contains("/static/admin.js?v=48"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
-    assert!(login.contains("/static/login.js?v=8"), "login.html does not import login.js?v=8");
-    assert!(!login.contains("/static/login.js?v=7"), "login.html still imports the old login.js");
+    assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
+    assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
 
     let js = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(js.contains("password_change_required"), "admin.js ignores the first-run flag");
@@ -1879,7 +1879,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["18".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["19".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");

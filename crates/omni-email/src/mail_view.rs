@@ -529,6 +529,10 @@ fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>, has_jobs: boo
             warnings::KEYWORD_UNCERTAIN => warn(format!(
                 "Λέξη-κλειδί αβέβαιη (δεν ξεχωρίζει τα βίντεο ή είναι γενική λέξη): {detail}. Ελέγξτε το όνομα του αρχείου."
             )),
+            warnings::BODY_TRUNCATED => warn(
+                "Το κείμενο του email ξεπερνούσε το 1 MB: διαβάστηκε μόνο η αρχή του. Ελέγξτε το email για συνδέσμους πιο κάτω."
+                    .into(),
+            ),
             _ => continue,
         };
         out.push(note);

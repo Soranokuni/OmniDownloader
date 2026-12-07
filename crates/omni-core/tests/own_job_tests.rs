@@ -30,6 +30,8 @@ fn tool(name: &str) -> PathBuf {
 /// Runs only when the test below starts this binary again with the env var.
 #[test]
 #[ignore]
+// The plain child is left running on purpose: the parent test finds its pid and checks containment.
+#[allow(clippy::zombie_processes)]
 fn helper_in_its_own_job() {
     if std::env::var(HELPER_ENV).as_deref() != Ok("1") {
         return;
@@ -135,7 +137,7 @@ fn the_daemon_job_kills_children_and_lets_the_restart_helper_go() {
         let left = guard.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(line) => {
-                if let Some(pid) = pid_after(&[line.clone()], "PLAIN=").or_else(|| pid_after(&[line.clone()], "DETACHED=")) {
+                if let Some(pid) = pid_after(std::slice::from_ref(&line), "PLAIN=").or_else(|| pid_after(std::slice::from_ref(&line), "DETACHED=")) {
                     cleanup.pids.push(pid);
                 }
                 lines.push(line);

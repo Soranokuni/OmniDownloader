@@ -33,7 +33,7 @@ impl Fixture {
     fn queue(&self, n: u32) -> i64 {
         self.repo
             .enqueue(
-                &NewJob::new(&format!("https://example.invalid/v{n}"), &format!("{n}_ANNA_TEST"), "ANNA"),
+                &NewJob::new(format!("https://example.invalid/v{n}"), format!("{n}_ANNA_TEST"), "ANNA"),
                 DEFAULT_DEDUP_WINDOW_HOURS,
             )
             .unwrap()

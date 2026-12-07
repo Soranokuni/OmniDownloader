@@ -913,7 +913,7 @@ async fn run_job_steps(
                         info!("Job #{job_id}: cancelled while the browser was on the {vendor} page; stopped");
                         return Ok(());
                     };
-                    if let Ok(_) = &got {
+                    if got.is_ok() {
                         note_event(repo, job_id, "INFO", Some(JobStage::Download), &format!("{vendor} page: the browser downloaded the file"));
                     }
                     got
@@ -1712,7 +1712,7 @@ fn note_site_outcome(
 fn should_diagnose(mode: RepairMode, passive: Option<EvidenceClass>, is_platform: bool) -> bool {
     mode != RepairMode::Off
         && !is_platform
-        && passive.map_or(true, |c| matches!(c, EvidenceClass::Weak | EvidenceClass::None))
+        && passive.is_none_or(|c| matches!(c, EvidenceClass::Weak | EvidenceClass::None))
 }
 
 /// The code and the one-line reason (Greek, for the MCR card) a page's
@@ -1954,7 +1954,7 @@ async fn ytdlp_attempt(
                     warn!("Job #{job_id}: no longer ours; not queuing the article's other videos");
                     return Ok(None);
                 }
-                let facts = article_facts(engine, &job, &first, &videos, &scan_meta, &cancel).await;
+                let facts = article_facts(engine, job, &first, &videos, &scan_meta, cancel).await;
                 let count = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
                 scan_siblings =
                     omni_broadcast::article::plan_article_videos_facts(&job.url, &first, &videos, &job.index_str, count, &facts)
@@ -1967,7 +1967,7 @@ async fn ytdlp_attempt(
                 page_referer = Some(orig_url.to_string());
             }
         }
-    } else if scan_count == 1 && videos.len() == 1 && other_site(&orig_url, &videos[0]) {
+    } else if scan_count == 1 && videos.len() == 1 && other_site(orig_url, &videos[0]) {
         // The article's one video is another site's (an X post, say): that site's
         // cookie jar joins the job's, and its name is in the login hint. The
         // download itself is unchanged.
@@ -2632,7 +2632,7 @@ mod tests {
             let id = self
                 .repo()
                 .enqueue(
-                    &omni_core::models::NewJob::new(&format!("https://example.gr/p118/{n}"), &format!("{n}_ELENI_P118"), "ELENI"),
+                    &omni_core::models::NewJob::new(format!("https://example.gr/p118/{n}"), format!("{n}_ELENI_P118"), "ELENI"),
                     omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
                 )
                 .unwrap()

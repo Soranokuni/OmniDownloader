@@ -280,14 +280,14 @@ fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
     };
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: plaintext.len() as u32,
             pbData: plaintext.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
 
         CryptProtectData(
-            &mut input,
+            &input,
             windows::core::w!("OmniDownloader secrets"),
             None,
             None,
@@ -311,14 +311,14 @@ fn unprotect(blob: &[u8]) -> Result<Vec<u8>> {
     };
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: blob.len() as u32,
             pbData: blob.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
 
         CryptUnprotectData(
-            &mut input,
+            &input,
             None,
             None,
             None,
@@ -438,7 +438,7 @@ mod tests {
         store.set(keys::GRAPH_CLIENT_SECRET, "something").unwrap();
         store.set(keys::GRAPH_CLIENT_SECRET, "").unwrap();
         assert_eq!(store.get(keys::GRAPH_CLIENT_SECRET).unwrap(), None);
-        assert_eq!(store.status()[keys::GRAPH_CLIENT_SECRET], false);
+        assert!(!store.status()[keys::GRAPH_CLIENT_SECRET]);
     }
 
     #[test]

@@ -37,7 +37,7 @@ fn has_signature(hay: &str, sig: &str) -> bool {
         return hay.contains(sig);
     }
     hay.match_indices(sig).any(|(at, _)| {
-        !hay[at + sig.len()..].chars().next().map_or(false, |c| c.is_ascii_alphanumeric())
+        !hay[at + sig.len()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
     })
 }
 

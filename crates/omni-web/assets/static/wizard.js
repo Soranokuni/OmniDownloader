@@ -8,7 +8,7 @@
  * English with the page's language switch, which redraws the open step.
  */
 
-import { api, el, render, toast } from '/static/app.js?v=7';
+import { api, el, render, toast } from '/static/app.js?v=8';
 import { t, onLanguageChange } from '/static/admin-text.js?v=8';
 
 // Each mode's name and summary are `wizard.mode.<id>` and `wizard.mode.<id>.about`.

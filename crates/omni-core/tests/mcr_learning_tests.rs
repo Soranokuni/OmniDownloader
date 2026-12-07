@@ -85,7 +85,7 @@ impl Rig {
     fn held(&self, n: u32, recipe: Option<(i64, &str)>, urls: &[&str], index: usize) -> i64 {
         let id = self
             .repo
-            .enqueue(&NewJob::new(&format!("https://news.example/story-{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
+            .enqueue(&NewJob::new(format!("https://news.example/story-{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
             .unwrap()
             .job_id();
         assert!(self.repo.lease_job_by_id(id, "w", 180).unwrap());

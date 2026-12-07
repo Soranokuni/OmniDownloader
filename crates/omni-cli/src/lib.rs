@@ -15,6 +15,8 @@ use std::env;
 use std::path::Path;
 
 
+// Built once per command line; boxing the install fields would only churn the callers.
+#[allow(clippy::large_enum_variant)]
 pub enum ServiceSubcommand {
     Install {
         /// Account to run as, e.g. `DOMAIN\svc_omni`. `None` = the virtual
@@ -214,7 +216,7 @@ pub fn handle_admin_command(repo: &Repository, cmd: AdminSubcommand) -> Result<(
                      or create one (`omni-ingest admin create-admin <login>`)."
                 );
             }
-            println!("\n{:<40} {:<10} {}", "Sign-in address", "Role", "Active");
+            println!("\n{:<40} {:<10} Active", "Sign-in address", "Role");
             for u in users {
                 println!("{:<40} {:<10} {}", u.email, u.role.as_str(), if u.is_active { "yes" } else { "NO" });
             }

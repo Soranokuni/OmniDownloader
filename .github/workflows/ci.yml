@@ -33,12 +33,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned (P17.40): a newer clippy must not fail an untouched tree. Move
+      # it on purpose, with the clippy findings of the new version fixed.
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Release build (warnings are errors)
         run: cargo build --release --workspace --locked
+
+      # The lint policy is [workspace.lints] in Cargo.toml.
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # --show-output: libtest hides a passing test's output, and a test that
       # skipped for want of bin/ passes; its WARNING line must still be seen.

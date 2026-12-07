@@ -34,8 +34,10 @@ mod windows_impl {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 
-    static DAEMON_RUNNER: Mutex<Option<Box<dyn FnOnce(tokio::sync::mpsc::Receiver<()>) -> Result<()> + Send>>> =
-        Mutex::new(None);
+    /// The daemon body, handed the stop signal by the service control handler.
+    type DaemonRunner = Box<dyn FnOnce(tokio::sync::mpsc::Receiver<()>) -> Result<()> + Send>;
+
+    static DAEMON_RUNNER: Mutex<Option<DaemonRunner>> = Mutex::new(None);
 
     define_windows_service!(ffi_service_main, my_service_main);
 
@@ -1011,7 +1013,7 @@ pub fn exe_of_service_command(command: &str) -> std::path::PathBuf {
     let longest = lower
         .match_indices(".exe")
         .map(|(i, _)| i + 4)
-        .filter(|&end| s[end..].chars().next().map_or(true, char::is_whitespace))
+        .filter(|&end| s[end..].chars().next().is_none_or(char::is_whitespace))
         .last();
     std::path::PathBuf::from(match longest {
         Some(end) => &s[..end],

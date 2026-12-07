@@ -17,7 +17,7 @@ fn repo(dir: &TempDir) -> Repository {
 /// A finished attempt on `domain` that called the model `calls` times and ended `outcome`.
 fn attempt(repo: &Repository, n: u32, domain: &str, calls: i64, outcome: &str) {
     let job = repo
-        .enqueue(&NewJob::new(&format!("https://{domain}/story-{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
+        .enqueue(&NewJob::new(format!("https://{domain}/story-{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
         .unwrap()
         .job_id();
     let id = repo.start_attempt(job, "hold", Utc::now()).unwrap();

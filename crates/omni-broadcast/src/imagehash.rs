@@ -81,7 +81,7 @@ pub fn sample_times(duration: f64) -> Vec<f64> {
     t.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mut out: Vec<f64> = Vec::new();
     for x in t {
-        if out.last().map_or(true, |l| x - l >= 0.5) {
+        if out.last().is_none_or(|l| x - l >= 0.5) {
             out.push(x);
         }
     }
@@ -112,7 +112,7 @@ pub fn is_flat(px: &[u8; FRAME_BYTES]) -> bool {
 
 /// One hash per 9x8 chunk of `raw`; `None` for a flat one.
 fn chunks_to_hashes(raw: &[u8]) -> Vec<Option<u64>> {
-    raw.chunks_exact(FRAME_BYTES)
+    raw.as_chunks::<FRAME_BYTES>().0.iter()
         .map(|c| {
             let mut px = [0u8; FRAME_BYTES];
             px.copy_from_slice(c);

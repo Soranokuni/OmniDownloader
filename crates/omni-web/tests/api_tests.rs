@@ -1018,7 +1018,7 @@ async fn cancel_and_discard_fire_the_running_workers_token() -> Result<()> {
         let id = app
             .repo
             .enqueue(
-                &omni_core::models::NewJob::new(&format!("https://example.gr/kill{n}"), &format!("{n}_NIKOLAOU_KILL"), "NIKOLAOU"),
+                &omni_core::models::NewJob::new(format!("https://example.gr/kill{n}"), format!("{n}_NIKOLAOU_KILL"), "NIKOLAOU"),
                 omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
             )?
             .job_id();
@@ -1157,7 +1157,7 @@ fn held_job(app: &App, n: u32) -> Result<i64> {
     let id = app
         .repo
         .enqueue(
-            &omni_core::models::NewJob::new(&format!("https://example.gr/h{n}"), &format!("{n}_NIKOLAOU_HELD"), "NIKOLAOU"),
+            &omni_core::models::NewJob::new(format!("https://example.gr/h{n}"), format!("{n}_NIKOLAOU_HELD"), "NIKOLAOU"),
             omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
         )?
         .job_id();
@@ -2119,6 +2119,7 @@ async fn the_late_limits_are_the_configured_ones() -> Result<()> {
 
 /// P12.4: the inline rename field's live preview names the file the rename then gives. Same
 /// keyword (Greek transliterated, upper case, letters and digits), and nothing under two of them.
+/// The preview is `/api/slug-preview?for=rename` (P17.50 removed `/api/keyword-preview`).
 #[tokio::test]
 async fn the_keyword_preview_is_the_keyword_the_rename_stores() -> Result<()> {
     let app = App::new()?;
@@ -2136,7 +2137,7 @@ async fn the_keyword_preview_is_the_keyword_the_rename_stores() -> Result<()> {
 
     for (typed, want) in [("σεισμός σητεία", Some("SEISMOSSITEIA")), ("Fire-Heraklion 2", Some("FIREHERAKLION2")), ("ά!", None)] {
         let (status, preview) = app
-            .send("GET", &format!("/api/keyword-preview?text={}", encode(typed)), &app.mcr_token, None)
+            .send("GET", &format!("/api/slug-preview?for=rename&keyword={}", encode(typed)), &app.mcr_token, None)
             .await?;
         assert_eq!(status, StatusCode::OK, "{preview}");
         assert_eq!(preview["keyword"].as_str(), want, "preview of {typed:?}");
@@ -2154,7 +2155,7 @@ async fn the_keyword_preview_is_the_keyword_the_rename_stores() -> Result<()> {
     }
     // A long paste is cut, never refused.
     let long = "a".repeat(5000);
-    let (status, preview) = app.send("GET", &format!("/api/keyword-preview?text={long}"), &app.mcr_token, None).await?;
+    let (status, preview) = app.send("GET", &format!("/api/slug-preview?for=rename&keyword={long}"), &app.mcr_token, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(preview["keyword"].as_str().map(str::len), Some(20));
     Ok(())

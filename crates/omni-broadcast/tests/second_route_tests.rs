@@ -7,9 +7,12 @@
 //! Skipped with a visible warning when `bin/` lacks a tool.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use omni_broadcast::pipeline::{BroadcastEngine, RunOutcome};
+use omni_broadcast::pipeline::{BroadcastEngine, DeliveryMode, LeaseLost, RunOutcome};
+use tokio_util::sync::CancellationToken;
 use omni_core::models::{JobStatus, NewJob};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
 
@@ -341,7 +344,7 @@ async fn a_link_whose_first_download_was_cut_is_downloaded_again_and_delivered()
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
     let id = r.repo.enqueue(&NewJob::new(url.as_str(), SLUG, "KALOGEROU"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
-    serve(listener, r.repo.clone(), id, cut, whole);
+    let _requests = serve(listener, r.repo.clone(), id, cut, whole);
     let job = r.lease(id);
 
     let outcome = r.engine.process_job_mode(job, OWNER, None, None, None, None, omni_broadcast::pipeline::DeliveryMode::Deliver).await;
@@ -357,21 +360,179 @@ async fn a_link_whose_first_download_was_cut_is_downloaded_again_and_delivered()
     assert!((secs - 10.0).abs() < 0.5, "the whole video: {secs} s");
 }
 
-/// Serves `cut` at `/clip.mp4` until job `id` has taken its second route, then `whole`.
-fn serve(listener: tokio::net::TcpListener, repo: Repository, id: i64, cut: Vec<u8>, whole: Vec<u8>) {
+/// Serves `cut` at `/clip.mp4` until job `id` has taken its second route, then
+/// `whole`. Returns the number of requests served so far.
+fn serve(listener: tokio::net::TcpListener, repo: Repository, id: i64, cut: Vec<u8>, whole: Vec<u8>) -> Arc<AtomicUsize> {
     use axum::{extract::State, http::header, routing::get, Router};
     struct Files {
         repo: Repository,
         id: i64,
         cut: Vec<u8>,
         whole: Vec<u8>,
+        requests: Arc<AtomicUsize>,
     }
     async fn clip(State(f): State<Arc<Files>>) -> ([(header::HeaderName, &'static str); 1], Vec<u8>) {
+        f.requests.fetch_add(1, Ordering::SeqCst);
         let taken = f.repo.second_route_at(f.id).unwrap().is_some();
         ([(header::CONTENT_TYPE, "video/mp4")], if taken { f.whole.clone() } else { f.cut.clone() })
     }
-    let app = Router::new().route("/clip.mp4", get(clip)).with_state(Arc::new(Files { repo, id, cut, whole }));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let files = Files { repo, id, cut, whole, requests: requests.clone() };
+    let app = Router::new().route("/clip.mp4", get(clip)).with_state(Arc::new(files));
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
+    requests
+}
+
+/// A link job whose first download arrives cut and whose download after the
+/// second route is taken arrives whole (`whole_after_route` false: cut every time),
+/// leased by OWNER on an engine with one download slot. Returns the rig, the
+/// job and the server's request count.
+async fn one_slot_link_job(t: &Tools, ytdl: PathBuf, whole_after_route: bool) -> (Rig, omni_core::models::Job, Arc<AtomicUsize>) {
+    let mut r = rig(t, ytdl, true);
+    r.engine = r.engine.clone().with_download_slots(1);
+    let served = r.root.join("served").join("clip.mp4");
+    let whole = cut_mp4(t, &served).await;
+    let cut = std::fs::read(&served).unwrap();
+    let after = if whole_after_route { whole } else { cut.clone() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
+    let id = r.repo.enqueue(&NewJob::new(url.as_str(), SLUG, "KALOGEROU"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    let requests = serve(listener, r.repo.clone(), id, cut, after);
+    let job = r.lease(id);
+    (r, job, requests)
+}
+
+const WAIT_LINE: &str = "Waiting for a free download slot before the second route";
+
+/// Polls (at most 120 s) until job `id`'s history has the wait line.
+async fn until_waiting(r: &Rig, id: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while r.lines(id, WAIT_LINE).is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "the job never waited for a download slot: {:?}", r.lines(id, ""));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// P17.38c: the second route's download takes a download slot. With one slot,
+/// held by a competitor once the job reaches its encode, the job waits before
+/// it takes its second route and downloads nothing; when the slot comes back
+/// it downloads again and delivers, and every slot is handed back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_download_waits_for_a_free_download_slot() {
+    let Some(t) = tools("the second-download slot test") else { return };
+    let Some(ytdl) = bin("yt-dlp") else {
+        eprintln!("WARNING: skipping the second-download slot test -- yt-dlp not in bin/");
+        return;
+    };
+    let (r, job, requests) = one_slot_link_job(&t, ytdl, true).await;
+    let id = job.id;
+    let permits = r.engine.download_permits();
+    // The job's own slot, as the worker loop gives it.
+    r.engine.hold_download_slot(id, OWNER, permits.clone().acquire_owned().await.unwrap());
+    let _guard = r.engine.download_slot_guard(id, OWNER);
+    // A competitor queued behind the job: it gets the slot when the job reaches its encode.
+    let competitor = tokio::spawn({
+        let permits = permits.clone();
+        async move { permits.acquire_owned().await.unwrap() }
+    });
+    let engine = r.engine.clone();
+    let token = CancellationToken::new();
+    let run = tokio::spawn({
+        let token = token.clone();
+        async move { engine.process_job_mode(job, OWNER, None, None, None, Some(token), DeliveryMode::Deliver).await }
+    });
+
+    let held = tokio::time::timeout(Duration::from_secs(120), competitor).await.expect("the competitor never got the slot").unwrap();
+    until_waiting(&r, id).await;
+    // yt-dlp's generic extractor asks more than once per download (two
+    // requests with today's build), so downloads are told apart by count changes.
+    let first = requests.load(Ordering::SeqCst);
+    assert!(first >= 1, "the first download was not made");
+    assert_eq!(r.repo.second_route_at(id).unwrap(), None, "the route is taken before the job has a slot");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), first, "the second download ran while the only slot was someone else's");
+
+    drop(held);
+    let outcome = tokio::time::timeout(Duration::from_secs(120), run).await.expect("the job never finished").unwrap();
+    match outcome {
+        Ok(RunOutcome::Delivered) => {}
+        other => panic!("the second download should deliver: {other:?}"),
+    }
+    assert!(requests.load(Ordering::SeqCst) > first, "the second download was not made");
+    assert!(!r.engine.holds_download_slot(id, OWNER));
+    assert_eq!(permits.available_permits(), 1, "a download slot was not handed back");
+    assert_eq!(r.lines(id, ROUTE_LINE).len(), 1);
+    assert_eq!(r.lines(id, WAIT_LINE).len(), 1);
+}
+
+/// P17.38c: a job cancelled while it waits for a download slot loses its
+/// lease and keeps its second route for a later run; the slot is not leaked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_cancelled_while_it_waits_for_a_slot_keeps_its_second_route() {
+    let Some(t) = tools("the cancelled-wait test") else { return };
+    let Some(ytdl) = bin("yt-dlp") else {
+        eprintln!("WARNING: skipping the cancelled-wait test -- yt-dlp not in bin/");
+        return;
+    };
+    let (r, job, requests) = one_slot_link_job(&t, ytdl, true).await;
+    let id = job.id;
+    let permits = r.engine.download_permits();
+    r.engine.hold_download_slot(id, OWNER, permits.clone().acquire_owned().await.unwrap());
+    let _guard = r.engine.download_slot_guard(id, OWNER);
+    let competitor = tokio::spawn({
+        let permits = permits.clone();
+        async move { permits.acquire_owned().await.unwrap() }
+    });
+    let engine = r.engine.clone();
+    let token = CancellationToken::new();
+    let run = tokio::spawn({
+        let token = token.clone();
+        async move { engine.process_job_mode(job, OWNER, None, None, None, Some(token), DeliveryMode::Deliver).await }
+    });
+
+    let held = tokio::time::timeout(Duration::from_secs(120), competitor).await.expect("the competitor never got the slot").unwrap();
+    until_waiting(&r, id).await;
+    let first = requests.load(Ordering::SeqCst);
+    assert!(first >= 1, "the first download was not made");
+    token.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(60), run).await.expect("a cancel did not end the wait").unwrap().expect_err("cancelled");
+    assert!(err.downcast_ref::<LeaseLost>().is_some(), "{err:#}");
+    assert_eq!(r.repo.second_route_at(id).unwrap(), None, "a cancel while waiting used the route up");
+    assert_eq!(requests.load(Ordering::SeqCst), first, "a second download was made");
+    assert!(r.lines(id, ROUTE_LINE).is_empty());
+    drop(held);
+    assert_eq!(permits.available_permits(), 1, "a download slot was not handed back");
+}
+
+/// P17.38c: a job whose second route an earlier run took does not wait for a
+/// download slot it would never use: its first failure stands at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taken_second_route_does_not_wait_for_a_slot() {
+    let Some(t) = tools("the taken-route test") else { return };
+    let Some(ytdl) = bin("yt-dlp") else {
+        eprintln!("WARNING: skipping the taken-route test -- yt-dlp not in bin/");
+        return;
+    };
+    // Served cut every time: the route is taken from the start.
+    let (r, job, requests) = one_slot_link_job(&t, ytdl, false).await;
+    let id = job.id;
+    assert!(r.repo.claim_second_route(id, OWNER).unwrap());
+    let permits = r.engine.download_permits();
+    // The test holds the only slot throughout; the job has none of its own.
+    let held = permits.clone().acquire_owned().await.unwrap();
+
+    let run = r.engine.process_job_mode(job, OWNER, None, None, None, None, DeliveryMode::Deliver);
+    let err = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .expect("the job waited for a slot for a route it cannot take")
+        .expect_err("the cut download cannot be made");
+    assert_eq!(omni_broadcast::errors::code_in_text(&format!("{err:#}")), Some(omni_broadcast::errors::ErrorCode::TranscodeFailed), "{err:#}");
+    assert!(r.lines(id, WAIT_LINE).is_empty());
+    assert!(r.lines(id, ROUTE_LINE).is_empty());
+    let made = requests.load(Ordering::SeqCst);
+    assert!(made >= 1, "the first download was not made");
+    drop(held);
+    assert_eq!(permits.available_permits(), 1);
 }

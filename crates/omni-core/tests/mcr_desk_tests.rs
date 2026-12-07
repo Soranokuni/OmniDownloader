@@ -468,7 +468,7 @@ fn old_page(conn: &rusqlite::Connection, view: JobsView, f: &JobsFilter, page: i
     let mut values: Vec<String> = Vec::new();
     if !f.search.is_empty() {
         clauses.push("(slug LIKE ? OR url LIKE ? OR keyword LIKE ? OR journalist LIKE ?)".into());
-        values.extend(std::iter::repeat(format!("%{}%", f.search)).take(4));
+        values.extend(std::iter::repeat_n(format!("%{}%", f.search), 4));
     }
     if !f.journalist.is_empty() {
         clauses.push("journalist = ?".into());

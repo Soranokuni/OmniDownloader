@@ -321,6 +321,7 @@ impl NetworkLog {
         }
     }
 
+    #[cfg(test)]
     pub fn into_entries(self) -> Vec<NetworkEntry> {
         self.entries.into_iter().map(|(_, e)| e).collect()
     }
@@ -733,7 +734,8 @@ pub fn classify(
 /// do not count. Other query parameters do: `index.php?id=1` and
 /// `index.php?option=com_users` are different pages.
 pub fn same_page(a: &str, b: &str) -> bool {
-    fn key(u: &str) -> Option<(String, Option<u16>, String, Vec<(String, String)>)> {
+    type Key = (String, Option<u16>, String, Vec<(String, String)>);
+    fn key(u: &str) -> Option<Key> {
         let u = reqwest::Url::parse(u).ok()?;
         let host = u.host_str()?.to_ascii_lowercase();
         let host = host.strip_prefix("www.").unwrap_or(&host).to_string();

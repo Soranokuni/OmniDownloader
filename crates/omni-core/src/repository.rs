@@ -644,7 +644,8 @@ fn best_effort_outcome_write(conn: &rusqlite::Connection, id: i64, outcome: &str
 /// discard, before the DELETE). `discard` records the operator's discard as
 /// the touch. Writes nothing for a job that is gone.
 fn record_outcome(conn: &rusqlite::Connection, id: i64, outcome: &str, ended_at: &str, discard: bool) -> Result<()> {
-    let row: Option<(String, i64, Option<String>, Option<String>, Option<String>)> = conn
+    type Row = Option<(String, i64, Option<String>, Option<String>, Option<String>)>;
+    let row: Row = conn
         .query_row(
             "SELECT url, human_touched, touch_reason, first_error_code, email_message_id FROM queue WHERE id = ?",
             params![id],
@@ -1349,16 +1350,14 @@ impl Repository {
     // Job Queue Operations
     // ==========================================
 
-    /// Convenience wrapper around [`Repository::enqueue`].
+    /// Convenience wrapper around [`Repository::enqueue`], used by tests only.
     ///
-    /// Kept for the existing call sites (web form, email watcher) while Phase 4
-    /// moves them to `NewJob`. It routes through `enqueue`, so rows created this
-    /// way still get a `url_normalized` dedup key and the journalist's priority
-    /// floor -- a direct INSERT here would create jobs invisible to dedup.
+    /// It routes through `enqueue`, so rows created this way still get a
+    /// `url_normalized` dedup key and the journalist's priority floor.
     ///
     /// Returns the job id, which for a duplicate is the *existing* job's id.
-    /// Callers that need to tell the difference should use `enqueue` directly.
-    #[allow(clippy::too_many_arguments)]
+    /// Callers that need to tell the difference use `enqueue` directly.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn add_job(
         &self,
         url: &str,
@@ -2105,6 +2104,7 @@ impl Repository {
     /// (P10.5), and to jobs whose finished video waits for the watchfolder
     /// (P11.2a). Delivering such a job downloads and encodes nothing, so the
     /// worker loop may take one when every download slot is busy.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn lease_approved_held_job(&self, owner: &str, lease_secs: i64) -> Result<Option<Job>> {
         self.lease_approved_held_job_when(owner, lease_secs, true)
     }
@@ -2617,13 +2617,6 @@ impl Repository {
         Ok(n.unwrap_or(0))
     }
 
-    /// May a video this recipe found on `domain` skip MCR's approval (P10.16a)?
-    /// Only when `min_approvals > 0`, the recipe is that exact one (ids are
-    /// reused, so the hash must match), is not retired, and on this domain is
-    /// Active with at least `min_approvals` MCR approvals, no rejection ever (the
-    /// site row's count, and no attempt of this recipe there that MCR rejected for
-    /// any reason: «Δεν είναι αξιοποιήσιμο» and «Άλλο» end the trust too) and its
-    /// steps not barred there.
     /// Whether MCR pressed «Νέα λήψη» on this job after a trusted recipe delivered it:
     /// its next run is held whatever the trust, so the same video cannot go on air twice
     /// unapproved (P10.16). Also after «Δοκιμή ξανά» on a waiting job whose
@@ -2641,6 +2634,13 @@ impl Repository {
         )?)
     }
 
+    /// May a video this recipe found on `domain` skip MCR's approval (P10.16a)?
+    /// Only when `min_approvals > 0`, the recipe is that exact one (ids are
+    /// reused, so the hash must match), is not retired, and on this domain is
+    /// Active with at least `min_approvals` MCR approvals, no rejection ever (the
+    /// site row's count, and no attempt of this recipe there that MCR rejected for
+    /// any reason: «Δεν είναι αξιοποιήσιμο» and «Άλλο» end the trust too) and its
+    /// steps not barred there.
     pub fn recipe_trusted_on(&self, recipe_id: i64, recipe_hash: &str, domain: &str, min_approvals: i64) -> Result<bool> {
         if min_approvals <= 0 || recipe_hash.is_empty() || domain.is_empty() {
             return Ok(false);
@@ -2674,6 +2674,7 @@ impl Repository {
     }
 
     /// `shipped` | `admin` | `llm`, or `None` when the recipe is gone.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn recipe_origin(&self, recipe_id: i64) -> Result<Option<String>> {
         let conn = self.pool.get()?;
         Ok(conn
@@ -2792,6 +2793,7 @@ impl Repository {
         Ok(until.flatten().and_then(|t| timestamps::parse_opt(Some(t))).is_some_and(|t| t > now))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn close_llm_breaker(&self, domain: &str) -> Result<()> {
         let conn = self.pool.get()?;
         conn.execute(
@@ -3000,7 +3002,8 @@ impl Repository {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // While the share was asked, the run may have renewed its lease, finished, been
         // cancelled or written another marker: then the look is stale and nothing is written.
-        let row: Option<(i32, i32, bool, Option<String>, Option<i64>, Option<i64>)> = tx
+        type Row = Option<(i32, i32, bool, Option<String>, Option<i64>, Option<i64>)>;
+        let row: Row = tx
             .query_row(
                 "SELECT attempts, max_attempts, delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded
                  FROM queue
@@ -3197,7 +3200,8 @@ impl Repository {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // The panels are up during recovery: MCR may have cancelled the job, or the marker
         // changed, while the share was asked. Then the look is stale and nothing is written.
-        let row: Option<(bool, Option<String>, Option<i64>, Option<i64>)> = tx
+        type Row = Option<(bool, Option<String>, Option<i64>, Option<i64>)>;
+        let row: Row = tx
             .query_row(
                 "SELECT delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded FROM queue
                  WHERE id = ? AND status = 'RUNNING' AND lease_owner LIKE ?",
@@ -3515,6 +3519,8 @@ impl Repository {
         Ok(DeliverySettled::Review)
     }
 
+    /// Tests only (P17.55): sets any status with no lease, event or outcome row.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_job_status(&self, id: i64, status: JobStatus, error_message: Option<&str>, file_path: Option<&str>, duration: Option<f64>) -> Result<()> {
         let conn = self.pool.get()?;
         conn.execute(
@@ -3721,6 +3727,7 @@ impl Repository {
         Ok(summary)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_jobs_by_status(&self, status: JobStatus) -> Result<Vec<Job>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare("SELECT * FROM queue WHERE status = ? ORDER BY priority DESC, created_at DESC")?;
@@ -3814,7 +3821,7 @@ impl Repository {
                 "(slug LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR keyword LIKE ? ESCAPE '\\' OR journalist LIKE ? ESCAPE '\\')"
                     .into(),
             );
-            values.extend(std::iter::repeat(like).take(4));
+            values.extend(std::iter::repeat_n(like, 4));
         }
         if !filter.journalist.trim().is_empty() {
             clauses.push("journalist = ?".into());
@@ -4827,6 +4834,7 @@ impl Repository {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_session(&self, user_id: i64, token: &str, expires_in_days: i64) -> Result<()> {
         self.create_session_for(user_id, token, Duration::days(expires_in_days))
     }
@@ -5528,6 +5536,7 @@ impl Repository {
     /// (`2026-09-19 17:00:00`); SQLite compares those as text and `'T'` (0x54)
     /// sorts above `' '` (0x20), so any session expiring *earlier the same day*
     /// still authenticated.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_session_for(&self, user_id: i64, token: &str, lifetime: Duration) -> Result<()> {
         self.create_session_with_meta(user_id, token, lifetime, None, None)
     }
@@ -5814,7 +5823,7 @@ impl Repository {
         let dir = self.data_dir().ok_or_else(|| anyhow::anyhow!("no data directory"))?;
         let raw = std::fs::read_to_string(dir.join("backups").join("taxonomy").join(name))
             .with_context(|| format!("no backup {name}"))?;
-        Ok(serde_json::from_str(&raw).with_context(|| format!("backup {name} is not a taxonomy file"))?)
+        serde_json::from_str(&raw).with_context(|| format!("backup {name} is not a taxonomy file"))
     }
 
     /// Put a backup back exactly: groups and people it does not list are
@@ -6102,7 +6111,7 @@ impl Repository {
         Ok(())
     }
 
-    /// The newest handled mail first, for the admin panel and `mail-history`.
+    // The newest handled mail first, for the admin panel and `mail-history`.
     // ------------------------------------------------------------------
     // Self-check links (plan P6.7)
     // ------------------------------------------------------------------
@@ -6646,7 +6655,7 @@ pub fn held_sweep_action(
     let Some(job) = job else { return HeldSweep::Forget };
     match decision {
         None => match job {
-            JobStatus::AwaitingApproval if expires_at.map_or(true, |t| t < now) => HeldSweep::Expire,
+            JobStatus::AwaitingApproval if expires_at.is_none_or(|t| t < now) => HeldSweep::Expire,
             // Running: the hold is being written right now.
             JobStatus::AwaitingApproval | JobStatus::Running => HeldSweep::Keep,
             _ => HeldSweep::Supersede,
@@ -7029,7 +7038,8 @@ impl Repository {
     pub fn wrong_video_after_auto_delivery(&self, job_id: i64, by: &str, now: chrono::DateTime<Utc>) -> Result<WrongVideoOutcome> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let attempt: Option<(i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = tx
+        type Attempt = Option<(i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>;
+        let attempt: Attempt = tx
             .query_row(
                 "SELECT id, recipe_id, recipe_hash, domain, held_url, outcome, mcr_decision FROM repair_attempts
                  WHERE job_id = ? ORDER BY id DESC LIMIT 1",
@@ -7096,6 +7106,7 @@ impl Repository {
 
     /// How many verified candidates MCR could still ask for after the held one
     /// of this job (the count behind «Επόμενη επιλογή (n)»).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn next_left(&self, job_id: i64, now: chrono::DateTime<Utc>) -> Result<usize> {
         let Some(hold) = self.latest_held_attempt(job_id)? else { return Ok(0) };
         self.next_left_of(&hold, now)
@@ -7698,7 +7709,8 @@ impl Repository {
     pub fn account_held_clocks(&self, now: chrono::DateTime<Utc>, watched: bool, max_gap: Duration) -> Result<usize> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = {
+        type Row = (i64, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Row> = {
             let mut stmt = tx.prepare(
                 "SELECT h.job_id, h.clock_at, h.created_at, h.expires_at
                    FROM held_outputs h JOIN queue q ON q.id = h.job_id
@@ -8173,7 +8185,7 @@ mod recipe_sql {
             .query_row("SELECT reason FROM recipe_tombstones WHERE hash = ?", params![new.hash], |r| r.get(0))
             .optional()?;
         if let Some(reason) = tomb {
-            if RetiredReason::parse(&reason).map_or(false, RetiredReason::refuses_return) {
+            if RetiredReason::parse(&reason).is_some_and(RetiredReason::refuses_return) {
                 return Ok(InsertOutcome::Refused(reason));
             }
             conn.execute("DELETE FROM recipe_tombstones WHERE hash = ?", params![new.hash])?;
@@ -8473,14 +8485,14 @@ mod recipe_sql {
                 let rows = load_rows(&conn, head.id)?;
                 let mine = rows.iter().find(|(d, _)| d == domain).map(|(_, r)| r);
                 let retry = with_failing && mine.is_some_and(|r| r.suspended_reason == Some(SuspendReason::Failing));
-                if mine.map_or(false, SiteRow::is_suspended) && !retry {
+                if mine.is_some_and(SiteRow::is_suspended) && !retry {
                     continue;
                 }
                 // Steps MCR rejected on this domain stay barred, whatever recipe carries them.
                 if is_barred(&conn, &head.steps_hash, domain)? {
                     continue;
                 }
-                let active = mine.map_or(false, |r| r.state == SiteState::Active);
+                let active = mine.is_some_and(|r| r.state == SiteState::Active);
                 let tier = match head.scope_kind {
                     ScopeKind::Site if active => 1,
                     ScopeKind::Site => 2,
@@ -8900,7 +8912,7 @@ mod recipe_sql {
                 return Ok(AdminRetire::Shipped);
             }
             // Retired as evicted, superseded or failing it could still be revived: re-label it `admin`.
-            if head.state == RecipeState::Retired && head.retired_reason.map_or(false, RetiredReason::refuses_return) {
+            if head.state == RecipeState::Retired && head.retired_reason.is_some_and(RetiredReason::refuses_return) {
                 return Ok(AdminRetire::AlreadyRetired);
             }
             if head.state == RecipeState::Retired {
@@ -9382,7 +9394,7 @@ mod tests {
     /// when given; its lease expired when `expired`, with `attempts` of `max` spent.
     fn p176_job(repo: &Repository, n: u32, marker: Option<&str>, expired: bool, attempts: i32, max: i32) -> Result<i64> {
         let id = repo
-            .enqueue(&NewJob::new(&format!("https://example.invalid/v/{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .enqueue(&NewJob::new(format!("https://example.invalid/v/{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
             .job_id();
         assert_eq!(repo.lease_job(P176_OWNER, 3600)?.map(|j| j.id), Some(id));
         assert!(repo.set_stage(id, P176_OWNER, JobStage::Deliver)?);
@@ -10201,7 +10213,7 @@ mod tests {
         ];
         for (n, (status, allowed)) in cases.into_iter().enumerate() {
             let url = format!("https://example.gr/v{n}");
-            let id = repo.enqueue(&NewJob::new(&url, &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+            let id = repo.enqueue(&NewJob::new(&url, format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
             repo.update_job_status(id, status, None, None, None)?;
             assert_eq!(repo.retry_job(id, None)?, allowed, "{}", status.as_str());
             let expected = if allowed { JobStatus::Pending } else { status };
@@ -10230,7 +10242,7 @@ mod tests {
     /// A job made by `enqueue`, then set to `status` with the given timestamps.
     fn purge_job(repo: &Repository, n: usize, status: &str, completed_at: Option<String>, updated_at: String) -> Result<i64> {
         let id = repo
-            .enqueue(&NewJob::new(&format!("https://purge{n}.example/v"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .enqueue(&NewJob::new(format!("https://purge{n}.example/v"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
             .job_id();
         repo.pool.get()?.execute(
             "UPDATE queue SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
@@ -10736,7 +10748,7 @@ mod tests {
         let temp_db = NamedTempFile::new()?;
         let repo = Repository::new(temp_db.path())?;
         let finished = |n: u32, status: JobStatus, code: Option<&str>| -> Result<(String, String)> {
-            let job = crate::models::NewJob::new(&format!("https://example.gr/p155/{n}"), &format!("{n}_ARGYRI_P155"), "ARGYRI");
+            let job = crate::models::NewJob::new(format!("https://example.gr/p155/{n}"), format!("{n}_ARGYRI_P155"), "ARGYRI");
             let id = repo.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
             assert_eq!(repo.lease_job("w1", 120)?.map(|j| j.id), Some(id));
             assert!(repo.finish(id, "w1", status, code, Some("x"), None)?);

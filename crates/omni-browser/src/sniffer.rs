@@ -142,7 +142,6 @@ const LAZY_SCROLL_JS: &str = lazy_scroll_js!("window.scrollTo(0, 0);");
 const LAZY_SCROLL_KEEP_JS: &str = lazy_scroll_js!("if (els.length) { try { els[els.length - 1].scrollIntoView({ block: 'center' }); } catch (e) {} }");
 
 
-/// The whole live run is cut here whatever the caller's budget.
 /// A page that has shown nothing decisive this far into the sniff may be visited once at its canonical address.
 const CANONICAL_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// What a sniff may take beyond its polling time before it is cut (P17.16):
@@ -167,6 +166,7 @@ const CONSENT_ROUND_LIMIT: Duration = Duration::from_secs(8);
 const DIAG_SECOND_CONSENT_AFTER: Duration = Duration::from_secs(6);
 const CONSENT_ROUND_MIN: Duration = Duration::from_secs(1);
 
+/// The whole live run is cut here whatever the caller's budget.
 const LIVE_RUN_CAP_SECS: u64 = 40;
 
 /// What is left of `budget_secs` for the sniff after `waited` for a free
@@ -373,12 +373,6 @@ impl StreamSniffer {
         }
 
         0
-    }
-
-    /// Convenience wrapper returning only the highest quality stream URL.
-    pub async fn extract_video_stream(target_url: &str, timeout_secs: u64) -> Result<String> {
-        let media = Self::extract_media_bundle(target_url, timeout_secs).await?;
-        Ok(media.primary_stream)
     }
 
     /// Launch the browser and find the video on a built-in test page (an X
@@ -867,9 +861,8 @@ impl StreamSniffer {
 
         // Navigate now that everything is listening. The load may never finish on a page with a
         // live player; the polling below is what bounds it.
-        match tokio::time::timeout(Duration::from_secs(15), page.goto(target_url)).await {
-            Ok(Err(e)) => return Err(anyhow!("Failed opening page: {}", e)),
-            Ok(Ok(_)) | Err(_) => {}
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(15), page.goto(target_url)).await {
+            return Err(anyhow!("Failed opening page: {}", e));
         }
 
         // 3. Initial wait for page scripts and DOM initialization
@@ -1850,7 +1843,7 @@ fn final_candidates(
         .filter_map(|(_, u)| glomex::parse_embed(u))
         .map(|e| e.playlist_id)
         .collect();
-    list.retain(|(_, u)| glomex::clip_id_of_stream(u).map_or(true, |clip| !embedded.contains(&clip)));
+    list.retain(|(_, u)| glomex::clip_id_of_stream(u).is_none_or(|clip| !embedded.contains(&clip)));
     let contextual_player = list.iter().any(|(_, u)| dom_meta.get(u).is_some_and(|m| m.contextual));
     let mut meta = HashMap::new();
     for (_, u) in &list {

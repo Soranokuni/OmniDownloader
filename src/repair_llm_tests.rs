@@ -55,7 +55,7 @@ pub(super) fn today() -> String {
 fn next_job(r: &Rig, n: u32, url: &str) -> Job {
     // The same link for the same journalist is a duplicate while the first is active: another query each time.
     let url = format!("{url}?job={n}");
-    r.repo.enqueue(&NewJob::new(&url, &format!("{n}_ANNA_TEST"), "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+    r.repo.enqueue(&NewJob::new(&url, format!("{n}_ANNA_TEST"), "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
     r.repo.lease_job(OWNER, 600).unwrap().expect("leased")
 }
 

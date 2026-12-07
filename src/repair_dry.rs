@@ -260,7 +260,7 @@ fn without_site_furniture(
     url: &str,
     seen: &mut SniffSeen,
     normal: &mut Normal,
-    steps: &mut Vec<Step>,
+    steps: &mut [Step],
 ) -> Vec<omni_core::site_videos::Furniture> {
     let all: Vec<String> = if seen.all.is_empty() { seen.stream.iter().cloned().collect() } else { seen.all.clone() };
     if all.is_empty() {
@@ -650,8 +650,10 @@ pub async fn dry_run(ctx: &RepairCtx, url: &str, use_llm: bool, deadline: Instan
             RecipeOutcome::Rejected(why) => format!("rejected: {}", clip(&why)),
         };
     };
+    // The rows first, then one batch on one parse of the page (P17.36).
+    let started_in_time = Instant::now() < deadline;
+    let mut batch: Vec<(usize, &RankedRecipe, Recipe)> = Vec::new();
     for r in &ranked {
-        let t1 = Instant::now();
         rows.push(RecipeRow {
             name: match r.scope_kind {
                 ScopeKind::Generic => r.scope_key.clone(),
@@ -666,22 +668,28 @@ pub async fn dry_run(ctx: &RepairCtx, url: &str, use_llm: bool, deadline: Instan
             ms: 0,
         });
         let i = rows.len() - 1;
-        if Instant::now() >= deadline {
+        if !started_in_time {
             continue;
         }
         let Ok(parsed) = Recipe::from_json(&r.recipe_json) else {
             rows[i].outcome = "stored recipe is unreadable".into();
             continue;
         };
-        let slice = (Instant::now() + RECIPE_SLICE).min(deadline);
-        let outcome = recipe::run(&parsed, &snap, env.fetcher(), slice).await;
-        if outcome == RecipeOutcome::NeedsLivePage {
-            rows[i].outcome = "not tried: needs a page action, and the one live page load was not available".into();
-            live.push((i, r, parsed));
-        } else {
-            take(&mut rows, &mut produced, &mut cands, i, r, &snap, outcome);
+        batch.push((i, r, parsed));
+    }
+    let snap = Arc::new(snap);
+    if !batch.is_empty() {
+        let refs: Vec<&Recipe> = batch.iter().map(|(_, _, p)| p).collect();
+        let runs = recipe::run_many(&refs, Arc::clone(&snap), env.fetcher(), RECIPE_SLICE, deadline).await;
+        for ((i, r, parsed), run) in batch.into_iter().zip(runs) {
+            if run.outcome == RecipeOutcome::NeedsLivePage {
+                rows[i].outcome = "not tried: needs a page action, and the one live page load was not available".into();
+                live.push((i, r, parsed));
+            } else if let Some(took) = run.elapsed {
+                take(&mut rows, &mut produced, &mut cands, i, r, &snap, run.outcome);
+                rows[i].ms = took.as_millis() as u64;
+            }
         }
-        rows[i].ms = ms(t1);
     }
     steps.push(Step { name: "Recipes".into(), ms: ms(t), note: format!("{} tried", ranked.len()) });
 

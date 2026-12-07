@@ -39,16 +39,133 @@ pub struct InboundMail {
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<AttachmentMeta>,
+    /// The HTML part converted to text, made on the first read (P17.39).
+    /// Only a `body_html` written after a read could make it stale; no code
+    /// does that (the sources fill the body before anyone reads it).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub readable_cache: ReadableCache,
+}
+
+/// The most of a mail's text anyone reads (P17.39), in bytes.
+pub const MAX_READABLE_BODY: usize = 1024 * 1024;
+
+/// The HTML body as text, cut to [`MAX_READABLE_BODY`], and whether it was
+/// cut. A clone starts empty, so a copy whose body is changed converts anew.
+#[derive(Default)]
+pub struct ReadableCache(std::sync::OnceLock<(String, bool)>);
+
+impl Clone for ReadableCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for ReadableCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadableCache(..)")
+    }
+}
+
+/// How far back from the limit [`cut_body`] looks for a line end or a space.
+const CUT_WINDOW: usize = 64 * 1024;
+
+/// `s` cut to at most [`MAX_READABLE_BODY`] bytes; `true` when it was cut.
+///
+/// The cut is the last line end within [`CUT_WINDOW`] before the limit, else
+/// the last whitespace in that window, else the limit on a character
+/// boundary: a far-away line end never throws most of the megabyte away.
+/// The kept text never ends inside a link: when its last token is a link
+/// and the text after the cut goes on with it (the cut splits the token, or
+/// the next line is one token of URL characters, as a hard wrap leaves it),
+/// the cut moves back to the line end before that token (within
+/// [`CUT_WINDOW`]), else to just before the token. This repeats, so a link
+/// wrapped over several lines is dropped whole, never queued in part.
+fn cut_body(s: &str) -> (&str, bool) {
+    if s.len() <= MAX_READABLE_BODY {
+        return (s, false);
+    }
+    let mut end = MAX_READABLE_BODY;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut floor = end.saturating_sub(CUT_WINDOW);
+    while !s.is_char_boundary(floor) {
+        floor += 1;
+    }
+    let window = &s[floor..end];
+    let mut cut = window
+        .rfind('\n')
+        .or_else(|| window.char_indices().rev().find(|(_, c)| c.is_whitespace()).map(|(i, _)| i))
+        .map(|i| floor + i)
+        .unwrap_or(end);
+    while let Some(token_start) = link_cut_at(s, cut) {
+        let line_end = s[..token_start].rfind('\n').filter(|&i| token_start - i <= CUT_WINDOW);
+        cut = line_end.unwrap_or(token_start);
+    }
+    (&s[..cut], true)
+}
+
+/// A link token, or a bare host with a path (`we.tl/t-…`).
+static RE_LINK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:https?://|www\.|^[^a-z0-9]*(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}/)").unwrap()
+});
+
+/// When `s[..cut]` ends inside a link that `s[cut..]` goes on with, the
+/// start of that link's token; see [`cut_body`].
+fn link_cut_at(s: &str, cut: usize) -> Option<usize> {
+    let kept = s[..cut].trim_end();
+    let token_start = kept.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    let token = &kept[token_start..];
+    if token.is_empty() || !RE_LINK_TOKEN.is_match(token) {
+        return None;
+    }
+    let rest = &s[kept.len()..];
+    if !rest.starts_with(char::is_whitespace) {
+        return Some(token_start); // the cut splits the token
+    }
+    // Spaces then more text on the same line end the link; a line end goes
+    // on to the next line, which continues the link only when it is one
+    // token of URL characters that does not start a link of its own.
+    let after = rest.trim_start_matches([' ', '\t', '\r']);
+    let next = after.strip_prefix('\n')?;
+    let next = next.trim_start_matches([' ', '\t', '\r']);
+    let is_url_char = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
+    let len = next.find(char::is_whitespace).unwrap_or(next.len());
+    let (word, tail) = next.split_at(len);
+    let line_ends = tail.trim_start_matches([' ', '\t', '\r']);
+    let continues = !word.is_empty()
+        && word.chars().all(is_url_char)
+        && !RE_LINK_TOKEN.is_match(word)
+        && (line_ends.is_empty() || line_ends.starts_with('\n'));
+    continues.then_some(token_start)
 }
 
 impl InboundMail {
     /// The body the parser should read: the text part, or the HTML part
     /// reduced to text when there is no usable text part (defect E-06).
+    /// At most [`MAX_READABLE_BODY`] bytes (P17.39).
     pub fn readable_body(&self) -> String {
+        self.readable().0.to_string()
+    }
+
+    /// Whether [`Self::readable_body`] is only the start of the mail's text.
+    pub fn body_was_cut(&self) -> bool {
+        self.readable().1
+    }
+
+    /// The text body is cut each time (no copy); the HTML body is converted
+    /// once per mail (P17.39).
+    fn readable(&self) -> (&str, bool) {
         if !self.body_text.trim().is_empty() {
-            return self.body_text.clone();
+            return cut_body(&self.body_text);
         }
-        self.body_html.as_deref().map(html_to_text).unwrap_or_default()
+        let (text, cut) = self.readable_cache.0.get_or_init(|| {
+            let t = self.body_html.as_deref().map(html_to_text).unwrap_or_default();
+            let (s, c) = cut_body(&t);
+            (s.to_string(), c)
+        });
+        (text.as_str(), *cut)
     }
 
     /// Read a raw RFC 822 message (an `.eml` file or a fixture).
@@ -248,6 +365,12 @@ fn number_ordered_lists(html: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`html_to_text`] ran on this thread (P17.39 tests).
+    pub(crate) static HTML_TO_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 static RE_TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
 static RE_ENTITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,8});").unwrap());
@@ -258,6 +381,8 @@ static RE_ENTITY: LazyLock<Regex> =
 /// anchor text is not the URL itself (a headline, "εδώ"), the href is appended
 /// so the parser still sees it.
 pub fn html_to_text(html: &str) -> String {
+    #[cfg(test)]
+    HTML_TO_TEXT_CALLS.with(|c| c.set(c.get() + 1));
     let s = RE_COMMENTS.replace_all(html, "");
     let s = RE_DROP_BLOCKS.replace_all(&s, "");
     let s = RE_ANCHOR.replace_all(&s, |c: &regex::Captures| {
@@ -370,6 +495,171 @@ mod tests {
         assert!(text.contains("1. Παρέλαση & άλλα"), "{text}");
         assert!(!text.contains("color:red"));
         assert!(!text.contains('<'));
+    }
+
+    fn html_to_text_calls() -> usize {
+        HTML_TO_TEXT_CALLS.with(|c| c.get())
+    }
+
+    /// P17.39: the parser, the locker check, the group step, the assist and
+    /// the stored record all read one conversion of an HTML-only mail.
+    #[test]
+    fn one_html_conversion_per_mail_through_parse_assist_and_record() {
+        use crate::locker_notice::{notice_kind, NoticeKind};
+        use omni_core::models::Journalist;
+        use omni_core::taxonomy::Group;
+
+        let mail = InboundMail {
+            from_address: "noreply@wetransfer.com".into(),
+            subject: "Nikos Example has sent you files".into(),
+            internet_message_id: "<p1739@example.gr>".into(),
+            body_html: Some(
+                "<p>Nikos Example has sent you files</p>\
+                 <p><a href=\"https://we.tl/t-abcdef1739\">Get your files</a></p>"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let roster = vec![Journalist {
+            id: 0,
+            surname: "MCR".into(),
+            full_name: "Master Control Room".into(),
+            emails: vec!["desk@example.gr".into()],
+            default_priority: 0,
+            aliases: vec![],
+            groups: vec![],
+            created_at: None,
+        }];
+        let groups = vec![Group {
+            code: "NEWS".into(),
+            name: "Δελτίο".into(),
+            kind: "news".into(),
+            keywords: vec!["DELTIO".into()],
+            description: String::new(),
+        }];
+
+        HTML_TO_TEXT_CALLS.with(|c| c.set(0));
+        let mut parsed = crate::parser::parse(&mail, &roster, &crate::parser::ParserConfig::default());
+        crate::groups::resolve_group(&mail, &mut parsed, &roster, &groups);
+        let _assist_input = mail.readable_body();
+        crate::groups::resolve_group(&mail, &mut parsed, &roster, &groups);
+        let _record = crate::mail_view::stored_text(&mail.readable_body());
+        assert_eq!(html_to_text_calls(), 1);
+        assert!(matches!(notice_kind(&mail, &[]), NoticeKind::Delivery { .. }));
+        assert_eq!(html_to_text_calls(), 1);
+    }
+
+    #[test]
+    fn a_clone_does_not_carry_a_stale_conversion() {
+        let mail = InboundMail { body_html: Some("<p>https://youtu.be/first00001</p>".into()), ..Default::default() };
+        assert!(mail.readable_body().contains("first00001"));
+        let mut copy = mail.clone();
+        copy.body_html = Some("<p>https://youtu.be/second0002</p>".into());
+        assert!(copy.readable_body().contains("second0002"), "{}", copy.readable_body());
+        assert!(mail.readable_body().contains("first00001"));
+    }
+
+    #[test]
+    fn the_limit_is_exact_and_never_splits_a_character() {
+        let at = |s: String| InboundMail { body_text: s, ..Default::default() };
+
+        let exact = at("a".repeat(MAX_READABLE_BODY));
+        assert!(!exact.body_was_cut());
+        assert_eq!(exact.readable_body().len(), MAX_READABLE_BODY);
+
+        let over = at("a".repeat(MAX_READABLE_BODY + 1));
+        assert!(over.body_was_cut());
+        assert_eq!(over.readable_body().len(), MAX_READABLE_BODY);
+
+        // Two-byte Greek letters, no line end or space, with the limit
+        // inside a letter: cut on the letter before it.
+        let greek = at(format!("x{}", "α".repeat(MAX_READABLE_BODY / 2 + 10)));
+        assert!(!greek.body_text.is_char_boundary(MAX_READABLE_BODY));
+        assert!(greek.body_was_cut());
+        let read = greek.readable_body();
+        assert_eq!(read.len(), MAX_READABLE_BODY - 1);
+        assert!(read.ends_with('α'));
+    }
+
+    fn parse_text(body: String) -> (InboundMail, crate::parser::ParsedEmail) {
+        let mail = InboundMail {
+            from_address: "desk@example.gr".into(),
+            subject: "ΘΕΜΑΤΑ".into(),
+            internet_message_id: "<cut1739@example.gr>".into(),
+            body_text: body,
+            ..Default::default()
+        };
+        let roster = vec![omni_core::models::Journalist {
+            id: 1,
+            surname: "Exampleou".into(),
+            full_name: "Maria Exampleou".into(),
+            emails: vec!["desk@example.gr".into()],
+            default_priority: 0,
+            aliases: vec![],
+            groups: vec![],
+            created_at: None,
+        }];
+        let parsed = crate::parser::parse(&mail, &roster, &crate::parser::ParserConfig::default());
+        (mail, parsed)
+    }
+
+    /// P17.39 fix: a line end far before the limit does not throw the rest
+    /// of the megabyte away.
+    #[test]
+    fn a_long_line_after_a_short_one_keeps_most_of_the_megabyte() {
+        const LINK: &str = "https://www.youtube.com/watch?v=longline001";
+        let mut line = String::new();
+        while line.len() < 300 * 1024 {
+            line.push_str("lorem ipsum ");
+        }
+        line.push_str(LINK);
+        while line.len() < 1536 * 1024 {
+            line.push_str(" lorem ipsum");
+        }
+        let (mail, parsed) = parse_text(format!("Hi\n{line}\n"));
+        let urls: Vec<&str> = parsed.jobs().map(|j| j.url.as_str()).collect();
+        assert!(urls.contains(&LINK), "{urls:?}");
+        assert!(mail.readable_body().len() > MAX_READABLE_BODY - CUT_WINDOW, "{}", mail.readable_body().len());
+        assert!(parsed.has_warning(crate::parser::warnings::BODY_TRUNCATED));
+    }
+
+    /// P17.39 fix: a link hard-wrapped over the cut is dropped whole; its
+    /// first half is never a job.
+    #[test]
+    fn a_link_wrapped_across_the_cut_is_not_queued_half() {
+        const FIRST: &str = "https://www.example-news.gr/video/2026/12/05/";
+        const SECOND: &str = "limani-story-1739.html";
+        let full = format!("{FIRST}{SECOND}");
+        let filler = "Συνεχίζεται το ρεπορτάζ για το λιμάνι με λεπτομέρειες.\n";
+        // The first half ends 6 bytes before the limit; the second crosses it.
+        let target = MAX_READABLE_BODY - 6 - FIRST.len();
+        let mut body = String::new();
+        while body.len() + filler.len() < target - 1 {
+            body.push_str(filler);
+        }
+        body.push_str(&"z".repeat(target - 1 - body.len()));
+        body.push('\n');
+        assert_eq!(body.len(), target);
+        body.push_str(&format!("{FIRST}\n{SECOND}\n"));
+        assert!(body.len() > MAX_READABLE_BODY && body.len() - SECOND.len() - 1 < MAX_READABLE_BODY);
+        while body.len() < MAX_READABLE_BODY + 4096 {
+            body.push_str(filler);
+        }
+        let (mail, parsed) = parse_text(body);
+        let urls: Vec<&str> = parsed.jobs().map(|j| j.url.as_str()).collect();
+        assert!(!urls.iter().any(|u| full.starts_with(u.trim_end_matches('/'))), "{urls:?}");
+        assert!(!mail.readable_body().contains(FIRST));
+        assert!(parsed.has_warning(crate::parser::warnings::BODY_TRUNCATED));
+    }
+
+    /// The control for the test above: the same wrapped link inside the
+    /// limit is joined and queued whole.
+    #[test]
+    fn the_same_wrapped_link_inside_the_limit_is_queued_whole() {
+        let (_, parsed) =
+            parse_text("Δείτε:\nhttps://www.example-news.gr/video/2026/12/05/\nlimani-story-1739.html\n".into());
+        let urls: Vec<&str> = parsed.jobs().map(|j| j.url.as_str()).collect();
+        assert_eq!(urls, ["https://www.example-news.gr/video/2026/12/05/limani-story-1739.html"]);
     }
 
     #[test]

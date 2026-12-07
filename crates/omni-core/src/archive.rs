@@ -166,25 +166,25 @@ pub fn sidecar(job: &Job, archived_name: &str, source_bytes: u64, delivered_file
 
 /// Copy `from` to `to`, flushed to disk. It is written under `{to}.tmp` and
 /// renamed, so nobody ever sees a partial `to`; a failure removes the partial.
+///
+/// The copy is the operating system's (CopyFileEx on Windows: large pipelined
+/// I/O, a server-side copy on SMB) instead of an 8 KiB `std::io::copy` (P17.38).
 fn copy_durably(from: &Path, to: &Path) -> Result<u64> {
-    let mut src = fs::File::open(from).with_context(|| format!("cannot read {from:?}"))?;
-    copy_reader_durably(&mut src, to)
-}
-
-fn copy_reader_durably(src: &mut impl std::io::Read, to: &Path) -> Result<u64> {
     let mut tmp_name = to.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     // A temp file left by a crash is ours (our name, inside the archive root).
     let _ = fs::remove_file(&tmp);
     let result = (|| -> Result<u64> {
-        let mut dst = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("cannot create {tmp:?}"))?;
-        let n = std::io::copy(src, &mut dst)?;
-        dst.sync_all()?;
+        fs::copy(from, &tmp).with_context(|| format!("cannot copy {from:?} to {tmp:?}"))?;
+        // The OS copy carries the source's attributes. A read-only copy could
+        // not be flushed, cleaned up here, or purged by retention later. A
+        // refused clear is an error like any other here: the cleanup below
+        // removes the `.tmp`.
+        make_writable(&tmp).with_context(|| format!("cannot make {tmp:?} writable"))?;
+        let dst = fs::OpenOptions::new().write(true).open(&tmp).with_context(|| format!("cannot flush {tmp:?}"))?;
+        dst.sync_all().with_context(|| format!("cannot flush {tmp:?}"))?;
+        let n = dst.metadata().with_context(|| format!("cannot read {tmp:?}"))?.len();
         drop(dst);
         fs::rename(&tmp, to).with_context(|| format!("cannot move {tmp:?} to {to:?}"))?;
         Ok(n)
@@ -193,6 +193,28 @@ fn copy_reader_durably(src: &mut impl std::io::Read, to: &Path) -> Result<u64> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`make_writable`] fail, as a share that refuses it does.
+    static FAIL_MAKE_WRITABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clear the read-only flag on `path` if it is set.
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_MAKE_WRITABLE.with(|f| f.get()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "test: read-only clear refused"));
+    }
+    let mut perms = fs::metadata(path)?.permissions();
+    if perms.readonly() {
+        // Windows: clears FILE_ATTRIBUTE_READONLY.
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
 }
 
 /// Keep `source` in the archive under `day`, with its sidecar.
@@ -544,37 +566,141 @@ mod tests {
         assert!(!s.writes() && s.purges());
     }
 
+    fn tmp_of(p: &Path) -> PathBuf {
+        let mut name = p.as_os_str().to_os_string();
+        name.push(".tmp");
+        PathBuf::from(name)
+    }
+
     #[test]
     fn a_stale_temp_file_from_a_crash_does_not_block_the_copy() {
         let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        fs::write(&src, b"whole").unwrap();
         let dest = tmp.path().join("1_A.mp4");
         fs::write(tmp.path().join("1_A.mp4.tmp"), b"half a file from a crash").unwrap();
-        assert_eq!(copy_reader_durably(&mut &b"whole"[..], &dest).unwrap(), 5);
+        assert_eq!(copy_durably(&src, &dest).unwrap(), 5);
         assert_eq!(fs::read(&dest).unwrap(), b"whole");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        let mut names: Vec<_> = fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("1_A.mp4"), std::ffi::OsString::from("src.mp4")]);
     }
 
     #[test]
     fn a_failed_copy_leaves_neither_a_partial_file_nor_a_temp_file() {
-        struct Dies(u8);
-        impl std::io::Read for Dies {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.0 == 0 {
-                    return Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full"));
-                }
-                self.0 -= 1;
-                buf[..4].copy_from_slice(b"data");
-                Ok(4)
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        fs::write(&src, b"whole").unwrap();
+        let dest = tmp.path().join("1_A.mp4");
+        // A directory where the file should go: the copy to the temp file
+        // succeeds, the rename onto the directory fails.
+        fs::create_dir(&dest).unwrap();
+        assert!(copy_durably(&src, &dest).is_err());
+        assert!(!tmp_of(&dest).exists(), "a partial temp file was left behind");
+        assert!(dest.is_dir(), "the directory in the way must stay as it was");
+        // And a good copy appears whole, with no temp file next to it.
+        fs::remove_dir(&dest).unwrap();
+        assert_eq!(copy_durably(&src, &dest).unwrap(), 5);
+        assert_eq!(fs::read(&dest).unwrap(), b"whole");
+        assert!(!tmp_of(&dest).exists());
+    }
+
+    fn sha256(p: &Path) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(fs::read(p).unwrap()).to_vec()
+    }
+
+    #[test]
+    fn a_copied_source_is_byte_identical() {
+        use crate::models::NewJob;
+        use crate::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::new(tmp.path().join("omni.db")).unwrap();
+        let id = repo
+            .enqueue(&NewJob::new("https://example.gr/v/1", "1_TESTOPOULOU_LIMANI", "TESTOPOULOU"), DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        let job = repo.get_job(id).unwrap().unwrap();
+
+        // 3 MiB of deterministic pseudo-random bytes (an LCG), outside job temp.
+        let attachments = tmp.path().join("attachments");
+        fs::create_dir_all(&attachments).unwrap();
+        let src = attachments.join("clip.mxf");
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) as u8
+            })
+            .collect();
+        fs::write(&src, &bytes).unwrap();
+        let other_job_temp = tmp.path().join("temp").join("jobs").join(id.to_string());
+        fs::create_dir_all(&other_job_temp).unwrap();
+
+        let root = tmp.path().join("archive");
+        let d = day(2026, 10, 17);
+        let archived = archive_source(&root, &job, &src, &other_job_temp, "X.mxf", d).unwrap();
+        assert_eq!(sha256(&archived), sha256(&src), "the archived copy differs from its source");
+        assert_eq!(fs::metadata(&archived).unwrap().len(), bytes.len() as u64);
+        assert!(src.exists(), "a file outside job temp is copied, never moved");
+        let tmps: Vec<_> = fs::read_dir(day_dir(&root, d))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "temp files left: {tmps:?}");
+    }
+
+    #[test]
+    fn a_read_only_source_is_archived_and_the_copy_is_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        fs::write(&src, b"whole").unwrap();
+        let mut p = fs::metadata(&src).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&src, p).unwrap();
+        let dest = tmp.path().join("1_A.mp4");
+
+        let copied = copy_durably(&src, &dest);
+
+        // Let the tempdir go whatever happened above.
+        let mut p = fs::metadata(&src).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        fs::set_permissions(&src, p).unwrap();
+
+        assert_eq!(copied.unwrap(), 5);
+        assert!(!fs::metadata(&dest).unwrap().permissions().readonly(), "the archived copy is read-only");
+        assert!(!tmp_of(&dest).exists());
+        fs::remove_file(&dest).expect("retention must be able to delete the archived copy");
+    }
+
+    /// A share that refuses to clear the read-only flag: the copy fails and
+    /// leaves no read-only `.tmp` in the day folder.
+    #[test]
+    fn a_refused_read_only_clear_leaves_no_temp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        fs::write(&src, b"whole").unwrap();
+        let mut p = fs::metadata(&src).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&src, p).unwrap();
+        let dest = tmp.path().join("1_A.mp4");
+
+        FAIL_MAKE_WRITABLE.with(|f| f.set(true));
+        let copied = copy_durably(&src, &dest);
+        FAIL_MAKE_WRITABLE.with(|f| f.set(false));
+
+        let left = tmp_of(&dest).exists();
+        // Let the tempdir go whatever happened above.
+        for path in [src, tmp_of(&dest)] {
+            if path.exists() {
+                let _ = make_writable(&path);
             }
         }
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("1_A.mp4");
-        assert!(copy_reader_durably(&mut Dies(3), &dest).is_err());
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "a partial file was left behind");
-        // And a good copy appears whole, with no temp file next to it.
-        assert_eq!(copy_reader_durably(&mut &b"whole"[..], &dest).unwrap(), 5);
-        assert_eq!(fs::read(&dest).unwrap(), b"whole");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert!(copied.is_err());
+        assert!(!left, "a read-only .tmp was left in the archive");
+        assert!(!dest.exists());
     }
 
     #[test]

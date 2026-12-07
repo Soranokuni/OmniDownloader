@@ -682,9 +682,9 @@ mod tests {
     async fn websocket_and_other_schemes_are_refused_and_blank_pages_pass() {
         let resolve = |_h: String, port: u16| async move { Ok::<_, std::io::Error>(vec![std::net::SocketAddr::from(([93, 184, 216, 34], port))]) };
         let refused = Mutex::new(HashSet::new());
-        assert!(!allowed("wss://files.example/socket", &none_allowed(), resolve.clone(), &refused).await);
-        assert!(!allowed("ws://other.example/socket", &none_allowed(), resolve.clone(), &refused).await);
-        assert!(allowed("about:blank", &none_allowed(), resolve.clone(), &refused).await);
+        assert!(!allowed("wss://files.example/socket", &none_allowed(), resolve, &refused).await);
+        assert!(!allowed("ws://other.example/socket", &none_allowed(), resolve, &refused).await);
+        assert!(allowed("about:blank", &none_allowed(), resolve, &refused).await);
         assert!(allowed("data:text/plain,hi", &none_allowed(), resolve, &refused).await);
     }
 }

@@ -49,6 +49,22 @@ impl Fetcher for NoFetch {
     }
 }
 
+/// No network either, but runs its hook at every call first (a moment inside
+/// the recipe batch).
+#[derive(Default)]
+struct HookFetch {
+    hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+#[async_trait]
+impl Fetcher for HookFetch {
+    async fn get(&self, _url: &str, _deadline: Instant) -> Result<String> {
+        if let Some(h) = self.hook.lock().unwrap().as_ref() {
+            h();
+        }
+        Err(anyhow::anyhow!("no network in tests"))
+    }
+}
+
 /// Everything outside the ladder, scripted.
 struct Fake {
     diagnose_snap: Mutex<Option<PageSnapshot>>,
@@ -65,7 +81,7 @@ struct Fake {
     script: Mutex<VecDeque<std::result::Result<RunOutcome, ErrorCode>>>,
     /// Runs at every download call, before it answers (what the repair row says at that moment).
     at_download: Mutex<Option<Box<dyn Fn() + Send>>>,
-    fetch: NoFetch,
+    fetch: HookFetch,
     /// ffmpeg for the card evidence; `None` = the ladder gets no card tools.
     card_ffmpeg: Option<PathBuf>,
     card_cap: Option<Duration>,
@@ -177,7 +193,7 @@ impl Fake {
             downloads: Mutex::new(Vec::new()),
             script: Mutex::new(VecDeque::new()),
             at_download: Mutex::new(None),
-            fetch: NoFetch,
+            fetch: HookFetch::default(),
             card_ffmpeg: None,
             card_cap: None,
             pics: Pics::default(),
@@ -427,7 +443,7 @@ async fn shadow_records_what_it_would_use_and_never_downloads() {
     let hash = shipped_hash("next_data_media");
     let ev = events(&r);
     let want = format!("Η αυτόματη επισκευή θα χρησιμοποιούσε: cdn.news.example.gr (02:00, recipe:{})", &hash[..8]);
-    assert!(ev.iter().any(|m| *m == want), "{ev:?}");
+    assert!(ev.contains(&want), "{ev:?}");
     let at = r.repo.latest_attempt(r.job.id).unwrap().unwrap();
     assert_eq!((at.mode.as_str(), at.rung.as_deref(), at.outcome.as_deref()), ("shadow", Some("recipes"), Some("shadow_found")));
     assert_eq!(at.recipe_hash.as_deref(), Some(hash.as_str()), "the FULL recipe hash is recorded");
@@ -573,13 +589,54 @@ async fn a_recipe_whose_every_candidate_fails_the_gate_records_a_miss() {
     assert!(state("next_data_media").is_none(), "its candidate verified");
 }
 
+fn gate_cand(url: &str) -> Candidate {
+    Candidate { url: url.into(), referer: None, origin: "recipe:abcd1234".into(), position: None, in_article: None }
+}
+
+/// A conclusive verdict: the probe looked at the address and failed it.
+fn gate_rejected(url: &str) -> repair_gate::Rejected {
+    let failed = repair_gate::Check { name: "probe", ok: false, detail: "Ο έλεγχος του cdn.news.example.gr απέτυχε".into() };
+    repair_gate::Rejected { candidate: gate_cand(url), checks: vec![failed] }
+}
+
+fn gate_verified(url: &str) -> Verified {
+    Verified { candidate: gate_cand(url), duration_secs: 60.0, height: 1080, kind: ProbeKind::Direct, checks: Vec::new(), score: 0 }
+}
+
+/// The `NoCandidate` events the recipe has on the domain (one more is recorded to read them).
+fn misses_of(r: &Rig, id: i64) -> i64 {
+    let row = r.repo.recipe_event(id, DOMAIN, Event::NoCandidate, Utc::now()).unwrap();
+    row.consecutive_fail - 1
+}
+
+/// The job path decides per recipe, as the canary probe does: a recipe that
+/// gave one verified address has not failed, whatever its other address did.
+#[test]
+fn one_verified_and_one_rejected_address_record_no_miss() {
+    let r = rig(RepairMode::Shadow);
+    let id = r.repo.recipes_for_site(DOMAIN, None, Utc::now()).unwrap()[0].id;
+    let ran = vec![Ran { id, url: A.into() }, Ran { id, url: B.into() }];
+    record_misses(&r.ctx, &ran, &[gate_verified(A)], &[gate_rejected(B)], DOMAIN);
+    assert_eq!(misses_of(&r, id), 0, "a recipe with a verified address records no miss");
+}
+
+/// Two conclusively rejected addresses of one recipe are one miss, not two.
+#[test]
+fn two_rejected_addresses_record_one_miss() {
+    let r = rig(RepairMode::Shadow);
+    let id = r.repo.recipes_for_site(DOMAIN, None, Utc::now()).unwrap()[0].id;
+    let ran = vec![Ran { id, url: A.into() }, Ran { id, url: B.into() }];
+    record_misses(&r.ctx, &ran, &[], &[gate_rejected(A), gate_rejected(B)], DOMAIN);
+    assert_eq!(misses_of(&r, id), 1, "one miss per recipe");
+}
+
 /// A recipe whose candidate the gate never looked at (a better video was
 /// accepted first) has not failed: no miss is recorded for it.
 #[tokio::test]
 async fn a_candidate_the_gate_never_probed_gives_its_recipe_no_miss() {
     let r = rig(RepairMode::Shadow);
     let mut snap = three();
-    snap.html = Some(format!("{}{}", snap.html.unwrap(), format!(r#"<meta property="og:video:url" content="{D}">"#)));
+    snap.html = Some(format!(r#"{}<meta property="og:video:url" content="{D}">"#, snap.html.unwrap()));
     let res = go(&r, Some(snap), &Prior::default()).await;
     let LadderResult::ShadowFound { verified } = res else { panic!("expected a find, got {res:?}") };
     assert_eq!(verified.len(), 3);
@@ -667,6 +724,42 @@ async fn a_lost_lease_ends_the_ladder_before_any_work_or_write() {
     assert!(r.fake.downloads().is_empty());
     assert_eq!(with_rows(&r), 0, "no recipe event for a job that is not ours");
     assert!(events(&r).iter().all(|m| !m.contains("επισκευή")), "{:?}", events(&r));
+}
+
+/// P17.36: the passive recipes run as one batch and their misses are recorded
+/// after it. A lease lost while the batch ran (here: during a site recipe's
+/// fetch) ends the ladder with no recipe event at all.
+#[tokio::test]
+async fn a_lease_lost_during_the_recipe_batch_writes_no_recipe_event() {
+    use omni_core::recipe_score::{InsertOutcome, NewRecipe, Origin, ScopeKind};
+    let r = rig(RepairMode::Hold);
+    let rec = Recipe::from_json(
+        r##"{"dsl_version":1,"steps":[{"op":"attr","css":"div#p","attr":"data-api"},{"op":"fetch","from":0,"ptr":"/u"},{"op":"media","from":1,"referer":"page"}]}"##,
+    )
+    .unwrap();
+    let new = NewRecipe {
+        scope_kind: ScopeKind::Site,
+        scope_key: DOMAIN.to_string(),
+        family: None,
+        recipe_json: rec.canonical_json(),
+        hash: recipe::scope_hash("site", DOMAIN, &rec),
+        steps_hash: recipe::steps_hash(&rec),
+        dsl_version: rec.dsl_version,
+        origin: Origin::Admin,
+    };
+    assert!(matches!(r.repo.insert_recipe(&new, Utc::now()).unwrap(), InsertOutcome::Inserted(_)));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let (repo, id, n) = (r.repo.clone(), r.job.id, fetches.clone());
+    *r.fake.fetch.hook.lock().unwrap() = Some(Box::new(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+        assert!(repo.finish(id, OWNER, JobStatus::AwaitingApproval, None, None, None).unwrap());
+    }));
+    let snap = page(r#"<html><body><p>no video yet</p><div id="p" data-api="https://cdn.news.example.gr/api/1"></div></body></html>"#);
+    let res = go(&r, Some(snap), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::Lost), "{res:?}");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "the lease was lost inside the batch");
+    assert_eq!(with_rows(&r), 0, "no recipe event after the lease was lost");
+    assert_eq!(r.fake.probes(), 0);
 }
 
 #[tokio::test]
@@ -1319,7 +1412,7 @@ impl Env for Local {
         mode: DeliveryMode,
     ) -> Result<RunOutcome> {
         job.url = job.url.replace(&format!("{FAKE_HOST}:{}", self.addr.port()), &self.addr.to_string());
-        self.engine.process_job_mode(job, owner, referer.as_deref(), Some(BROWSER_UA), None, Some(cancel.clone()), mode).await
+        self.engine.process_job_mode(job, owner, referer.as_deref(), Some(omni_browser::browser::current_user_agent()), None, Some(cancel.clone()), mode).await
     }
 }
 
@@ -2337,7 +2430,8 @@ async fn a_trusted_video_with_no_attempt_to_mark_is_held() {
 async fn a_trusted_delivery_is_marked_on_the_attempt_before_the_pipeline_runs() {
     let (r, id) = trusted_rig(5, 5);
     let db = r._dir.0.join("omni.db");
-    let seen: Arc<Mutex<Vec<(Option<String>, Option<i64>, Option<String>)>>> = Arc::default();
+    type Seen = Vec<(Option<String>, Option<i64>, Option<String>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
     let (job_id, seen2) = (r.job.id, seen.clone());
     *r.fake.at_download.lock().unwrap() = Some(Box::new(move || {
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2559,7 +2653,7 @@ async fn an_unconfirmed_trusted_delivery_in_review_says_nobody_approved_it() {
     // Job 2: the trusted recipe's delivery. Job 3: an ordinary one. Both cut at the rename.
     let mut jobs = Vec::new();
     for n in [2, 3] {
-        let new = NewJob::new(&format!("https://news.example.gr/story/{n}"), &format!("{n}_ANNA_TEST"), "ANNA");
+        let new = NewJob::new(format!("https://news.example.gr/story/{n}"), format!("{n}_ANNA_TEST"), "ANNA");
         let job_id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
         assert_eq!(r.repo.lease_job(HOST_OWNER, 600).unwrap().unwrap().id, job_id);
         if n == 2 {

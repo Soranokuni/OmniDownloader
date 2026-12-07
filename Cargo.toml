@@ -11,6 +11,18 @@ members = [
 ]
 resolver = "2"
 
+# Checked in CI with `cargo clippy --workspace --all-targets -- -D warnings` (P17.40).
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+# Builders and stage functions take their inputs as plain arguments on purpose.
+too_many_arguments = "allow"
+
+[lints]
+workspace = true
+
 [package]
 name = "omni-ingest"
 version = "1.0.0"
@@ -73,6 +85,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+omni-core = { path = "crates/omni-core", features = ["test-support"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 # Paused time in tests: the pacer's waits and cool-downs without real sleeps (P11.4).

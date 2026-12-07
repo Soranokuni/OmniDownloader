@@ -14,26 +14,26 @@
 
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
-} from '/static/app.js?v=7';
-import { toast } from '/static/toast.js?v=13';
+} from '/static/app.js?v=8';
+import { toast } from '/static/toast.js?v=14';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride, discardJob as deskDiscard, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, markDoneJob as deskMarkDone, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-} from '/static/desk.js?v=30';
-import { deferAction, visible } from '/static/undo.js?v=14';
-import { infoDialog } from '/static/dialog.js?v=13';
-import { STATUS, statusBadge } from '/static/status.js?v=13';
+} from '/static/desk.js?v=31';
+import { deferAction, visible } from '/static/undo.js?v=15';
+import { infoDialog } from '/static/dialog.js?v=14';
+import { STATUS, statusBadge } from '/static/status.js?v=14';
 import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=13';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=38';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=39';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=25';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=25';
+} from '/static/notify.js?v=26';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=26';
 import { t, tn, applyText } from '/static/text.js?v=12';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=11';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=12';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).

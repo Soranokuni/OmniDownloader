@@ -776,6 +776,25 @@ pub async fn screen_public(urls: Vec<String>, allow: &CidrSet, timeout: std::tim
     screen_public_with(urls, allow, timeout, system_lookup).await
 }
 
+/// The browser user agent the daemon set at start-up (P17.51).
+static BROWSER_USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Used only before [`set_browser_user_agent`] (tests): no browser version,
+/// so nothing here ages.
+const UNSET_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+
+/// Set once, by the daemon at start-up, to the installed browser's user
+/// agent (`omni_browser::browser::current_user_agent`), so crates that do not
+/// depend on omni-browser present the same browser. A second call is ignored.
+pub fn set_browser_user_agent(ua: &str) {
+    let _ = BROWSER_USER_AGENT.set(ua.to_string());
+}
+
+/// The user agent set by [`set_browser_user_agent`].
+pub fn browser_user_agent() -> &'static str {
+    BROWSER_USER_AGENT.get().map(String::as_str).unwrap_or(UNSET_USER_AGENT)
+}
+
 /// Redirect hops [`get_public_with`] follows (reqwest's default policy limit).
 const MAX_PUBLIC_HOPS: usize = 10;
 
@@ -852,6 +871,15 @@ pub async fn get_public(url: &str, how: PublicGet<'_>) -> Option<reqwest::Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P17.51: the daemon's user agent is what the other crates read; the
+    /// first one set stays.
+    #[test]
+    fn the_browser_user_agent_is_the_one_the_daemon_set() {
+        set_browser_user_agent("Mozilla/5.0 test-browser/1");
+        set_browser_user_agent("Mozilla/5.0 second/2");
+        assert_eq!(browser_user_agent(), "Mozilla/5.0 test-browser/1");
+    }
 
     #[cfg(windows)]
     #[test]

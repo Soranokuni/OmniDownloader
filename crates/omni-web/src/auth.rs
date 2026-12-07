@@ -204,7 +204,7 @@ fn parse_forwarded_entry(entry: &str) -> Option<IpAddr> {
     if entry.matches(':').count() == 1 {
         let (host, port) = entry.split_once(':')?;
         if port.parse::<u16>().is_ok() {
-            return host.parse::<std::net::Ipv4Addr>().ok().map(|v4| IpAddr::V4(v4));
+            return host.parse::<std::net::Ipv4Addr>().ok().map(IpAddr::V4);
         }
     }
     None

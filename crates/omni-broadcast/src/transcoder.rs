@@ -67,6 +67,11 @@ pub fn truncation(source_secs: f64, output_secs: f64) -> Option<String> {
     })
 }
 
+/// The error for a transcode that `truncation` found cut short.
+fn cut_short(msg: &str) -> anyhow::Error {
+    anyhow!("{msg}").context(ErrorCode::TranscodeFailed.as_str())
+}
+
 /// loudnorm's upper bound for its `LRA` option.
 pub const MAX_LRA_OPTION: f64 = 50.0;
 
@@ -101,7 +106,8 @@ pub fn peak_limited_gain(m: &LoudnessMeasurement, target: &LoudnessTarget) -> Op
     Some((gain, m.input_i + gain))
 }
 
-/// Loudness policy (config `audio.*`).
+/// Loudness policy. Not configurable: the pipeline always uses `Default`
+/// (EBU R128, -23 LUFS, -1 dBTP, LRA 7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoudnessTarget {
     pub enabled: bool,
@@ -681,29 +687,52 @@ impl Transcoder {
         input_path: &Path,
         temp_dir: &Path,
         loudness: &LoudnessTarget,
+        on_progress: F,
+    ) -> Result<(PathBuf, f64)>
+    where
+        F: FnMut(TranscodeProgress) + Send + 'static,
+    {
+        tokio::fs::create_dir_all(temp_dir).await?;
+        let probe = self.probe_for_transcode(job_id, input_path).await?;
+        self.transcode_with_probe(job_id, &probe, input_path, temp_dir, loudness, on_progress)
+            .await
+    }
+
+    /// Probe the source for a transcode, and fail the job if we cannot.
+    /// Guessing here is what put silent clips on air (defect D-07): an
+    /// unreadable source is PROBE_FAILED, never "no audio".
+    pub async fn probe_for_transcode(&self, job_id: i64, input_path: &Path) -> Result<SourceProbe> {
+        self.probe_source(input_path)
+            .await
+            .with_context(|| format!("PROBE_FAILED for job #{job_id}"))
+    }
+
+    /// Transcode a source already probed by [`Self::probe_for_transcode`], so
+    /// the stage probes each source once (P17.38). Same encode as
+    /// [`Self::transcode_with_target`] for the same probe.
+    pub async fn transcode_with_probe<F>(
+        &self,
+        job_id: i64,
+        probe: &SourceProbe,
+        input_path: &Path,
+        temp_dir: &Path,
+        loudness: &LoudnessTarget,
         mut on_progress: F,
     ) -> Result<(PathBuf, f64)>
     where
         F: FnMut(TranscodeProgress) + Send + 'static,
     {
         tokio::fs::create_dir_all(temp_dir).await?;
-
-        // Probe first, and fail the job if we cannot. Guessing here is what put
-        // silent clips on air (defect D-07).
-        let probe = self
-            .probe_source(input_path)
-            .await
-            .with_context(|| format!("PROBE_FAILED for job #{job_id}"))?;
         let duration = probe.duration_secs;
 
-        let measurement = self.measure_loudness(&probe, loudness, input_path).await;
+        let measurement = self.measure_loudness(probe, loudness, input_path).await;
 
         let intermediate_mxf = temp_dir.join(format!("{job_id}_transcode.mxf"));
         if intermediate_mxf.exists() {
             let _ = tokio::fs::remove_file(&intermediate_mxf).await;
         }
 
-        let plan = build_plan(&probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf);
+        let plan = build_plan(probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf);
         info!("Job #{job_id}: {}", plan.note);
 
         // `-progress pipe:1` emits key=value lines; out_time_us against the
@@ -769,7 +798,7 @@ impl Transcoder {
             .map(|p| p.duration_secs)
             .unwrap_or(0.0);
         if let Some(msg) = truncation(duration, produced) {
-            return Err(anyhow!("{msg}").context("TRANSCODE_FAILED"));
+            return Err(cut_short(&msg));
         }
 
         Ok((intermediate_mxf, duration))
@@ -820,6 +849,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cut_short_transcode_reads_as_transcode_failed() {
+        let msg = truncation(163.0, 160.2).expect("cut short");
+        let e = cut_short(&msg);
+        assert_eq!(format!("{e}"), "TRANSCODE_FAILED");
+        let text = format!("{e:#}");
+        assert_eq!(text, format!("TRANSCODE_FAILED: {msg}"));
+        assert_eq!(crate::errors::code_in_text(&text), Some(ErrorCode::TranscodeFailed));
+        let src = include_str!("transcoder.rs");
+        assert_eq!(src.matches(concat!("return Err(", "cut_short(&msg));")).count(), 1);
+        assert!(!src.contains(concat!(".context(\"", "TRANSCODE_FAILED\")")));
+    }
+
+    #[test]
     fn a_failed_encode_names_why_it_failed() {
         let full = "ffmpeg exited with code Some(1). stderr tail: [out#0/mxf @ 000001] av_interleaved_write_frame(): No space left on device\nConversion failed!";
         assert_eq!(transcode_failure_code(false, full), ErrorCode::LowDisk);
@@ -854,7 +896,7 @@ mod tests {
         // The body ends at the close of the impl block: the constants that
         // follow it legitimately hold 10_800.0.
         let src = include_str!("transcoder.rs");
-        let start = src.find("pub async fn transcode_with_target").expect("fn");
+        let start = src.find(concat!("pub async fn ", "transcode_with_probe")).expect("fn");
         let rest = &src[start..];
         let end = rest.find("\n}\n").expect("end of impl");
         let body = &rest[..end];

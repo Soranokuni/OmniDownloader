@@ -3,7 +3,7 @@
  * is first opened. Words by key from admin-text.*.js (P13.6).
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=7';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=8';
 import { t } from '/static/admin-text.js?v=8';
 
 // The autonomy report (P11.0): the soak test's figure and why people were needed.

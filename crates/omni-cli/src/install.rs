@@ -858,7 +858,7 @@ fn plan_from(target: Target, o: &InstallOptions, answers: &Answers, probe: &dyn 
     let account = if decision.register {
         // The decision `choose_account` makes, with its prompts turned into questions.
         let choice = default_or_given(o.account.as_deref());
-        let defaulted = o.account.as_deref().map_or(true, |s| s.trim().is_empty());
+        let defaulted = o.account.as_deref().is_none_or(|s| s.trim().is_empty());
         // `network_share_warning_applies`, judged with the probe's drives. A
         // passwordless account picked on Setup's pages is asked about too (P13.1c).
         let asks = defaulted || o.confirm_share_for_passwordless;
@@ -984,7 +984,7 @@ fn imported_config(old: &Path, new: &AppPaths, probe: &dyn Probe) -> Result<(App
     let mut config = probe.load_config(&old_paths.config).context("The old config.json cannot be read")?;
     let db = old_paths.resolve(&config.database_path);
     let wal = db.with_extension("db-wal");
-    if probe.file_len(&wal).map_or(false, |n| n > 0) {
+    if probe.file_len(&wal).is_some_and(|n| n > 0) {
         bail!(
             "{} is still in use (its write-ahead log is not empty). Stop the old OmniDownloader first \
              (close its console window or stop its service), then run the installer again.",
@@ -1881,7 +1881,7 @@ pub fn rolled_back_message(report: &InstallReport, account_change: bool) -> Stri
     let failure = failure.trim_end_matches('.');
     let what = if account_change { "The account change" } else { "The upgrade" };
     // A registration kept as entered is told as such, never as "undone" (W5).
-    let complete = report.way_back.as_ref().map_or(true, |b| {
+    let complete = report.way_back.as_ref().is_none_or(|b| {
         !matches!(b.registration, RegistrationRestore::NotRestored { .. } | RegistrationRestore::KeptAsEntered { .. })
             && [&b.exe, &b.config, &b.firewall].iter().all(|r| !matches!(r, Restore::NotRestored { .. }))
     });
@@ -2137,7 +2137,7 @@ pub fn program_files(root: &Path) -> Vec<PathBuf> {
 /// `LocalSystem` or a built-in account on the command line chose it knowingly.
 pub(crate) fn choose_account(account: Option<&str>, watchfolder: &str, yes: bool) -> Result<Option<ServiceAccount>> {
     let choice = default_or_given(account);
-    let defaulted = account.map_or(true, |s| s.trim().is_empty());
+    let defaulted = account.is_none_or(|s| s.trim().is_empty());
     if defaulted && network_share_warning_applies(watchfolder, &choice) {
         let who = choice_name(&choice);
         println!();
@@ -2292,10 +2292,10 @@ pub(crate) fn account_plan_with(
     current_account: Option<&str>,
     same_dir: &dyn Fn(&Path, &Path) -> bool,
 ) -> AccountPlan {
-    let asked = account_arg.map_or(false, |s| !s.trim().is_empty());
-    let register = installed_exe.map_or(true, |p| !same_file_with(p, target_exe, same_dir)) || asked;
+    let asked = account_arg.is_some_and(|s| !s.trim().is_empty());
+    let register = installed_exe.is_none_or(|p| !same_file_with(p, target_exe, same_dir)) || asked;
     let switch_hint = !register
-        && current_account.map_or(false, |c| matches!(default_or_given(Some(c)), AccountChoice::LocalSystem));
+        && current_account.is_some_and(|c| matches!(default_or_given(Some(c)), AccountChoice::LocalSystem));
     AccountPlan { register, switch_hint }
 }
 
@@ -3108,7 +3108,7 @@ mod tests {
             plan.iter().all(|(p, r)| *p != root || *r == Rights::LockRoot),
             "the install root gets the lockdown, never a Modify grant"
         );
-        assert!(plan.iter().all(|(p, _)| p.file_name().map_or(true, |n| n != "omni-ingest.exe")));
+        assert!(plan.iter().all(|(p, _)| p.file_name().is_none_or(|n| n != "omni-ingest.exe")));
         // A network watchfolder is not ours to grant.
         config.watchfolder_path = r"\\dalet\ingest".into();
         let remote = grant_plan(&paths, &config, true);

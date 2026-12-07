@@ -10,7 +10,7 @@
  * use this one. Nothing here builds HTML from a string.
  */
 
-import { el } from '/static/app.js?v=7';
+import { el } from '/static/app.js?v=8';
 import { t } from '/static/text.js?v=12';
 
 export const MAX_ERRORS = 3;

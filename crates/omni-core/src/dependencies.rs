@@ -372,16 +372,6 @@ impl DependencyManager {
         Ok(self.ytdl_live())
     }
 
-    /// Stage, then apply immediately.
-    ///
-    /// Kept for the manual "update now" button, where the operator is watching
-    /// and has chosen the moment. The nightly path stages and applies
-    /// separately so it can wait for downloads to finish.
-    pub async fn download_ytdl(&self, channel: &str) -> Result<PathBuf> {
-        self.stage_ytdl(channel).await?;
-        self.apply_staged_ytdl()
-    }
-
     // ------------------------------------------------------------------
     // Deno: the JavaScript runtime yt-dlp needs for YouTube (plan P6.8)
     // ------------------------------------------------------------------

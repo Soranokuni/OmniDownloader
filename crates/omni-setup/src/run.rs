@@ -122,15 +122,15 @@ pub fn parse_admin_url(url: &str) -> Option<(bool, u16)> {
 
 /// The line for plan questions `/quiet` cannot answer; `None` when there are none.
 pub fn unanswerable(questions: &[Question]) -> Option<String> {
-    questions.iter().find_map(|q| match q {
-        Question::NeedPassword { account } => Some(format!(
+    questions.first().map(|q| match q {
+        Question::NeedPassword { account } => format!(
             "{account} needs a password, which an unattended install is never given. Run Setup without /quiet \
              to type it in the Windows credential prompt, or use the virtual account (/account default)."
-        )),
+        ),
         Question::ConfirmUncWithoutAccount { prompt, .. } => {
-            Some(format!("Setup would have to ask \"{prompt}\"; an unattended install cannot. Give /account."))
+            format!("Setup would have to ask \"{prompt}\"; an unattended install cannot. Give /account.")
         }
-        Question::NeedWatchfolder { .. } => Some("Setup would have to ask for the watchfolder; give it in an answer file.".into()),
+        Question::NeedWatchfolder { .. } => "Setup would have to ask for the watchfolder; give it in an answer file.".into(),
     })
 }
 

@@ -571,7 +571,7 @@ async fn a_locker_a_person_must_fetch_goes_to_the_desk_and_a_direct_share_does_n
     omni_core::net::refuse_lookups_for_tests();
     let r = rig();
     for (n, url, vendor) in [(1, "https://we.tl/t-abc123", "WeTransfer"), (2, "https://www.dropbox.com/sh/folder1/AAB?dl=0", "Dropbox")] {
-        let id = r.repo.enqueue(&NewJob::new(url, &format!("{n}_ANNA_TEST"), "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+        let id = r.repo.enqueue(&NewJob::new(url, format!("{n}_ANNA_TEST"), "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
         let job = r.lease(id);
         r.run_job(job).await;
         let row = r.row(id);

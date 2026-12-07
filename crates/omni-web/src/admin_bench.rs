@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 use omni_core::benchmark::{self, Mode, CORPUS};
 
@@ -113,13 +112,11 @@ pub async fn api_admin_benchmark_run(
     let Some(starter) = state.benchmark_starter.as_ref() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "UNAVAILABLE", "The benchmark is not available here."));
     };
-    let notify_state = state.clone();
     let request = BenchRequest {
         mode,
         targets: targets.clone(),
         parallel,
         force: payload.force,
-        notify: Arc::new(move || notify_state.broadcast_event("benchmark")),
     };
     match starter.start(request) {
         Ok(run_id) => {
@@ -135,7 +132,6 @@ pub async fn api_admin_benchmark_run(
                     if payload.force { ", forced" } else { "" }
                 ),
             );
-            state.broadcast_event("benchmark");
             Ok(Json(json!({ "run_id": run_id, "mode": mode.as_str(), "targets": targets.len(), "parallel": parallel })))
         }
         Err(BenchStartError::Refused(why)) => Err(ApiError::new(StatusCode::CONFLICT, "BENCHMARK_REFUSED", why)),

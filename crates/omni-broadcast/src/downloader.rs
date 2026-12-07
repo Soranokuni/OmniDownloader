@@ -1614,7 +1614,7 @@ pub(crate) async fn find_downloaded_file(dir: &Path) -> Option<PathBuf> {
         if !meta.is_file() {
             continue;
         }
-        if best.as_ref().map_or(true, |(size, _)| meta.len() > *size) {
+        if best.as_ref().is_none_or(|(size, _)| meta.len() > *size) {
             best = Some((meta.len(), path));
         }
     }

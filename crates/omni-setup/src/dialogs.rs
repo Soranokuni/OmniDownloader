@@ -262,12 +262,10 @@ mod sys {
                     send(hwnd, TDM_CLICK_BUTTON.0, cb.default_button as usize, 0);
                 }
             }
-            TDN_BUTTON_CLICKED => {
-                // A half-finished install is worse than a wait: nothing closes
-                // the progress page before the work is done.
-                if cb.watch.as_ref().is_some_and(|w| !w.done.load(Ordering::SeqCst)) {
-                    return S_FALSE;
-                }
+            // A half-finished install is worse than a wait: nothing closes
+            // the progress page before the work is done.
+            TDN_BUTTON_CLICKED if cb.watch.as_ref().is_some_and(|w| !w.done.load(Ordering::SeqCst)) => {
+                return S_FALSE;
             }
             _ => {}
         }
@@ -397,7 +395,7 @@ mod sys {
                 Some(&info),
                 0,
                 &mut package,
-                (!prefill.is_empty()).then(|| prefill.as_ptr() as *const std::ffi::c_void),
+                (!prefill.is_empty()).then_some(prefill.as_ptr() as *const std::ffi::c_void),
                 prefill.len() as u32,
                 &mut out,
                 &mut out_size,

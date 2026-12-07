@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(registrable_domain("https://sport.protothema.gr/x").as_deref(), Some("protothema.gr"));
         // Two-label public suffix.
         assert_eq!(registrable_domain("https://www.theguardian.co.uk/x").as_deref(), Some("theguardian.co.uk"));
-        assert_eq!(registrable_domain("").is_none(), true);
+        assert!(registrable_domain("").is_none());
         // The whole Public Suffix List (P14.6): deeper suffixes, and an address is its own.
         assert_eq!(registrable_domain("https://news.site.com.gr/a").as_deref(), Some("site.com.gr"));
         assert_eq!(registrable_domain("https://www.ypes.gov.gr/a").as_deref(), Some("ypes.gov.gr"));

@@ -519,14 +519,12 @@ impl BenchmarkStarter for Starter {
         };
         let alive = self.alive.clone();
         let bench = self.bench.clone();
-        let notify = request.notify;
         tokio::spawn(async move {
-            let each = notify.clone();
-            let on_target: OnTarget = Arc::new(move |_, _, _, _| each());
+            // The admin card polls the run; nothing to announce per target.
+            let on_target: OnTarget = Arc::new(|_, _, _, _| {});
             // `execute` ends the run as failed on any error.
             let _ = bench.execute(run_id, &opts, on_target).await;
             alive.store(false, Ordering::SeqCst);
-            notify();
         });
         Ok(run_id)
     }

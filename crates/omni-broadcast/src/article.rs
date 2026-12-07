@@ -302,6 +302,8 @@ pub fn plan_article_videos_facts(
         let mut next = 1usize;
         let mut siblings = Vec::new();
         let mut offered = Vec::new();
+        // Sibling slug numbering: kept as written (P17.40).
+        #[allow(clippy::explicit_counter_loop)]
         for (i, url) in others.into_iter().enumerate() {
             if i < wanted {
                 siblings.push((url, name(next)));
