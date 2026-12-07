@@ -3,12 +3,13 @@
 import {
   api, el, render, fmtTime, logout,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=14';
+import { toast } from '/static/toast.js?v=15';
 // A job's state, for the journalist who sent it: the `user` words of the
 // one table the desk uses too (P12.1), in the same colours.
-import { statusBadge } from '/static/status.js?v=14';
-import { deferAction, hiddenNow } from '/static/undo.js?v=15';
-import { t, tn, applyText } from '/static/text.js?v=12';
+import { statusBadge } from '/static/status.js?v=15';
+import { deferAction, hiddenNow } from '/static/undo.js?v=16';
+import { confirmDialog } from '/static/dialog.js?v=15';
+import { t, tn, applyText } from '/static/text.js?v=13';
 
 // The page's fixed words, from the dictionary (P12.10).
 applyText();
@@ -308,6 +309,17 @@ document.getElementById('password-form').addEventListener('submit', async (event
 });
 
 document.getElementById('logout-btn').addEventListener('click', logout);
+
+/* «Αποσύνδεση από όλες τις συσκευές» (P17.64): asked first; the server ends
+ * every session of the account, this one too, so the page goes to /login. */
+async function logoutAll() {
+  if (!await confirmDialog({ title: t('user.page.logout_all'), body: t('user.logout_all.ask'), confirm: t('page.logout'), danger: true })) return;
+  try {
+    await api('/api/auth/logout-all', { method: 'POST' });
+    location.href = '/login';
+  } catch (e) { toast(e.message, 'bad'); }
+}
+document.getElementById('logout-all-btn').addEventListener('click', logoutAll);
 
 loadMe();
 loadPrefs();

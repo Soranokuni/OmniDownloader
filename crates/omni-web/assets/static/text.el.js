@@ -709,6 +709,8 @@ export default {
   'user.page.pw_current': 'Τρέχων κωδικός',
   'user.page.pw_new': 'Νέος κωδικός (τουλάχιστον 12 χαρακτήρες)',
   'user.page.pw_note': 'Με την αλλαγή του κωδικού αποσυνδέεστε από όλες τις συσκευές.',
+  'user.page.logout_all': 'Αποσύνδεση από όλες τις συσκευές',
+  'user.logout_all.ask': 'Θα αποσυνδεθείτε από όλες τις συσκευές, και από αυτή. Συνέχεια;',
   // The broadcast specification: words only; the values are the on-air format, unchanged.
   'spec.title': 'Προδιαγραφές κάθε αρχείου που παραδίδεται',
   'spec.video': 'Κωδικοποίηση βίντεο',

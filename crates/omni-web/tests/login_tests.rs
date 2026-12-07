@@ -337,6 +337,48 @@ async fn changing_a_password_ends_every_session_for_that_account() -> Result<()>
     Ok(())
 }
 
+/// P17.64: «Αποσύνδεση από όλες τις συσκευές» on /user. Every session of the
+/// caller's account ends, this one included, and its cookie is cleared; another
+/// account's session is kept.
+#[tokio::test]
+async fn signing_out_everywhere_ends_every_session_of_that_account_and_no_other() -> Result<()> {
+    let app = build(|_| {})?;
+    let (_, cookie_a) = login(&app, "10.0.0.1:1", "reporter@example.gr", PASSWORD).await?;
+    let (_, cookie_b) = login(&app, "10.0.0.2:1", "reporter@example.gr", PASSWORD).await?;
+    let (token_a, token_b) = (session_token(cookie_a.unwrap()), session_token(cookie_b.unwrap()));
+    let admin = admin_session(&app)?;
+
+    let res = app
+        .router
+        .clone()
+        .layer(MockConnectInfo("10.0.0.1:1".parse::<SocketAddr>()?))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout-all")
+                .header("x-omni-request", "1")
+                .header("cookie", format!("omni_session={token_a}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cleared = res.headers().get("set-cookie").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(cleared.starts_with("omni_session=;") && cleared.contains("Max-Age=0"), "the cookie is not cleared: {cleared}");
+    let body: serde_json::Value = serde_json::from_slice(&res.into_body().collect().await?.to_bytes())?;
+    assert_eq!(body["sessions_ended"], json!(2), "{body}");
+
+    for token in [&token_a, &token_b] {
+        let (status, body) = get_as(&app, "10.0.0.1:1", "/api/auth/me", Some(token)).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a session of the account survived: {body}");
+        // The page the button sends the browser to: /user now goes to /login.
+        let (status, _) = get_as(&app, "10.0.0.1:1", "/user", Some(token)).await?;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    }
+    let (status, body) = get_as(&app, "10.0.0.3:1", "/api/auth/me", Some(&admin)).await?;
+    assert_eq!(status, StatusCode::OK, "another account's session was ended: {body}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_password_change_needs_the_current_password() -> Result<()> {
     let app = build(|_| {})?;
