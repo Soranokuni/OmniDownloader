@@ -101,7 +101,8 @@ pub fn peak_limited_gain(m: &LoudnessMeasurement, target: &LoudnessTarget) -> Op
     Some((gain, m.input_i + gain))
 }
 
-/// Loudness policy (config `audio.*`).
+/// Loudness policy. Not configurable: the pipeline always uses `Default`
+/// (EBU R128, -23 LUFS, -1 dBTP, LRA 7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoudnessTarget {
     pub enabled: bool,
