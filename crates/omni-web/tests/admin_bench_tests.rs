@@ -34,7 +34,6 @@ struct FakeStarter {
 impl BenchmarkStarter for FakeStarter {
     fn start(&self, request: BenchRequest) -> Result<i64, BenchStartError> {
         self.asked.lock().unwrap().push((request.mode, request.targets.clone(), request.parallel, request.force));
-        (request.notify)();
         self.answer.lock().unwrap().clone()
     }
 }
@@ -111,8 +110,9 @@ async fn a_start_request_is_checked_and_handed_to_the_runner() -> Result<()> {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(serde_json::from_str::<Value>(&body)?["run_id"], 7);
     assert_eq!(s.asked.lock().unwrap().as_slice(), &[(Mode::Extract, vec![1, 2, 3, 4, 5, 9], 3, false)]);
-    // The card refetches on any event: the start announced itself.
-    assert_eq!(app.events.try_recv().as_deref(), Ok(r#"{"type":"benchmark"}"#));
+    // No live event (P17.50): the admin card polls, no page listens, and every
+    // desk would reload on it.
+    assert!(app.events.try_recv().is_err(), "a benchmark start sent a live event");
 
     // An empty target list means the whole corpus; the default is two at once; force is passed on.
     let (status, _) = app.send("POST", "/api/admin/benchmarks/run", Some(json!({"mode": "full", "force": true}))).await?;

@@ -149,7 +149,6 @@ pub async fn api_admin_tool_install(
         if let Ok(check) = tokio::task::spawn_blocking(move || mgr.pinned_tools_check(&st, &ov)).await {
             task_state.health.set(omni_core::health::checks::PINNED_TOOLS, check);
         }
-        task_state.broadcast_event("tools");
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "started", "tool": group }))))
 }

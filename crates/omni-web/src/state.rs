@@ -62,8 +62,6 @@ pub struct BenchRequest {
     pub parallel: u32,
     /// Run although a job is running.
     pub force: bool,
-    /// Called when a target is done and when the run ends; the card refetches.
-    pub notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Why a benchmark run did not start.

@@ -2,12 +2,12 @@
 
 import {
   api, el, render, fmtTime, logout,
-} from '/static/app.js?v=7';
-import { toast } from '/static/toast.js?v=13';
+} from '/static/app.js?v=8';
+import { toast } from '/static/toast.js?v=14';
 // A job's state, for the journalist who sent it: the `user` words of the
 // one table the desk uses too (P12.1), in the same colours.
-import { statusBadge } from '/static/status.js?v=13';
-import { deferAction, hiddenNow } from '/static/undo.js?v=14';
+import { statusBadge } from '/static/status.js?v=14';
+import { deferAction, hiddenNow } from '/static/undo.js?v=15';
 import { t, tn, applyText } from '/static/text.js?v=12';
 
 // The page's fixed words, from the dictionary (P12.10).

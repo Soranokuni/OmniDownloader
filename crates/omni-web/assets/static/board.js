@@ -14,9 +14,9 @@
  * `stage.*`). Nothing is built from an HTML string: see app.js.
  */
 
-import { api, el, render } from '/static/app.js?v=7';
-import { stageLine, fileName } from '/static/desk.js?v=30';
-import { healthProblems, healthSummary, checkTexts } from '/static/notify.js?v=25';
+import { api, el, render } from '/static/app.js?v=8';
+import { stageLine, fileName } from '/static/desk.js?v=31';
+import { healthProblems, healthSummary, checkTexts } from '/static/notify.js?v=26';
 import { t, tn, applyText } from '/static/text.js?v=12';
 
 applyText();

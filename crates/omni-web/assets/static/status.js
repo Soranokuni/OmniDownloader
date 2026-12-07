@@ -12,7 +12,7 @@
  * in text.el.js (`status.<STATUS>.label|short|phrase|user`, `tone.<tone>`).
  */
 
-import { el } from '/static/app.js?v=7';
+import { el } from '/static/app.js?v=8';
 import { t } from '/static/text.js?v=12';
 
 /** The colour families and their marks (a text glyph: no sprite needed, so a

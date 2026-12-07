@@ -8,24 +8,12 @@
  *
  * The fix is structural rather than a sanitiser: everything here builds DOM
  * nodes and sets `textContent`. There is no HTML-string path to get wrong, and
- * `tests/xss_tests.rs` fails the build if `innerHTML` reappears in an asset.
+ * `tests/assets_tests.rs` fails the build if `innerHTML` reappears in an asset.
  */
 
 /* ------------------------------------------------------------------ *
  * DOM building
  * ------------------------------------------------------------------ */
-
-/** Escape for the rare case where a string must go into an attribute value
- *  that is built by hand. Prefer `el()` -- this exists so that any remaining
- *  string path has one obvious, tested helper. */
-export function esc(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 /**
  * Build an element.
@@ -235,29 +223,6 @@ export function fmtDuration(seconds) {
   // "4:25", "0:47": minutes and seconds, as on a clip's timecode.
   const s = Math.round(seconds);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
-
-/** Map a job status to a badge colour class. */
-export function statusClass(status) {
-  switch (status) {
-    case 'COMPLETED':
-    case 'COMPLETED_MANUAL':
-      return 'ok';
-    case 'DOWNLOADING':
-    case 'EXTRACTING':
-      return 'info';
-    case 'TRANSCODING':
-    case 'REWRAPPING':
-    case 'DELIVERING':
-      return 'busy';
-    case 'FAILED':
-      return 'bad';
-    case 'REQUIRES_REVIEW':
-    case 'MANUAL_DOWNLOAD':
-      return 'warn';
-    default:
-      return '';
-  }
 }
 
 /** Log out, then go to the login page. */

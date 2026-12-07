@@ -16,8 +16,8 @@
  * effort. Nothing here builds HTML from a string.
  */
 
-import { el } from '/static/app.js?v=7';
-import { toast } from '/static/toast.js?v=13';
+import { el } from '/static/app.js?v=8';
+import { toast } from '/static/toast.js?v=14';
 import { t } from '/static/text.js?v=12';
 
 export const UNDO_MS = 8000;
