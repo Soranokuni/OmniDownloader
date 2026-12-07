@@ -1583,3 +1583,32 @@ async fn a_header_already_seen_does_not_reset_the_limit_of_its_reread() {
     watcher.poll_once().await.unwrap();
     assert_eq!(repo.pending_mail_reprocess().unwrap()[0].2, 1, "past the limit the re-read was not counted");
 }
+
+/// P17.67: a mail with 105 video links queues the first 100; the record keeps
+/// the other 5 for MCR, and a re-read queues no 101st.
+#[tokio::test]
+async fn a_mail_past_the_link_limit_queues_the_first_hundred_and_a_reread_no_more() {
+    let yt = |i: usize| format!("https://www.youtube.com/watch?v=v{i:010}");
+    let body = (1..=105).map(yt).collect::<Vec<_>>().join("\n");
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", &body)]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+
+    let own = |repo: &Repository| {
+        repo.get_all_jobs().unwrap().into_iter().filter(|j| j.email_message_id.as_deref() == Some("<m1@example.gr>")).count()
+    };
+    assert_eq!(own(&repo), omni_email::parser::MAX_AUTO_JOBS_PER_MAIL);
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!(row.outcome, "JOBS");
+    let parse: omni_email::mail_view::MailParseSummary = serde_json::from_str(row.parse_json.as_deref().unwrap()).unwrap();
+    assert_eq!(parse.over_limit, (101..=105).map(yt).collect::<Vec<_>>());
+    let w = parse.warnings.iter().find(|w| w.code == omni_email::parser::warnings::TOO_MANY_LINKS).expect("warned");
+    assert_eq!(w.detail.as_deref(), Some("5"));
+
+    // An operator's re-read decides the same: no 101st job.
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
+    assert_eq!(own(&repo), 100, "a re-read queued past the limit");
+    assert_eq!(repo.get_all_jobs().unwrap().len(), 100);
+}

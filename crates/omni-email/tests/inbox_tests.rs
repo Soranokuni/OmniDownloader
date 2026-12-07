@@ -292,3 +292,42 @@ fn a_cancelled_video_is_an_operator_decision_not_a_failure() {
     let cy = s.iter().find(|x| x.id == "mail:<cy@x>").unwrap();
     assert!(cy.settled && !cy.ok, "{cy:?}");
 }
+
+/// P17.67: a mail whose queued videos are all delivered is not done while
+/// links past the per-mail limit still wait for MCR; once MCR has queued
+/// them (here delivered too), it is done as before.
+#[test]
+fn a_mail_with_links_past_the_limit_is_not_done_until_mcr_queues_them() {
+    let (_d, repo) = repo();
+    let key = "<flood@x>";
+    mail(&repo, key, "ΠΟΛΛΑ ΒΙΝΤΕΟ", 30, &[("https://youtu.be/f1", JobStatus::Completed), ("https://youtu.be/f2", JobStatus::Completed)]);
+    let mut row = repo.get_processed_mail(key).unwrap().unwrap();
+    row.parse_json = Some(
+        serde_json::json!({ "journalist": "GEORGIOU", "how": "sender", "outcome": "JOBS",
+                            "warnings": [{ "code": "TOO_MANY_LINKS", "detail": "1" }],
+                            "over_limit": ["https://youtu.be/f3"] })
+        .to_string(),
+    );
+    repo.record_processed_mail(&row).unwrap();
+    let since = Utc::now() - Duration::hours(48);
+    let state = |repo: &Repository| list(repo).into_iter().find(|e| e.key == key).unwrap().state;
+
+    assert_eq!(state(&repo), EntryState::Attention, "a link past the limit still waits");
+    let s = inbox::settlements(&list(&repo), since);
+    assert!(!s.iter().find(|x| x.id == "mail:<flood@x>").unwrap().ok, "no «done» chime");
+
+    // MCR queues the waiting link from the mail; it is delivered.
+    let mut new = NewJob::new("https://youtu.be/f3", "3_GEORGIOU_FLOOD", "GEORGIOU");
+    new.index_str = "3".into();
+    new.email_message_id = Some(key.into());
+    let result = repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+    set_status(&repo, result.job_id(), JobStatus::Completed);
+    repo.append_mail_job(
+        key,
+        &serde_json::json!({ "index_str": "3", "slug": "3_GEORGIOU_FLOOD", "url": "https://youtu.be/f3", "status": "PENDING", "result": result }),
+    )
+    .unwrap();
+    assert_eq!(state(&repo), EntryState::Done, "every link past the limit has a job");
+    let s = inbox::settlements(&list(&repo), since);
+    assert!(s.iter().find(|x| x.id == "mail:<flood@x>").unwrap().ok);
+}

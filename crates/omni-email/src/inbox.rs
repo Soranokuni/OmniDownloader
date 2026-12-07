@@ -179,7 +179,11 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             .and_then(|a| serde_json::from_str::<Vec<AttachmentMeta>>(a).ok())
             .map(|v| v.len())
             .unwrap_or(0);
-        let state = if m.outcome == "FAILED" { EntryState::Failed } else { state_of(&js) };
+        let state = match if m.outcome == "FAILED" { EntryState::Failed } else { state_of(&js) } {
+            // Links past the limit still wait for MCR (P17.67): not done yet.
+            EntryState::Done if links_wait_past_limit(summary.as_ref(), &queued) => EntryState::Attention,
+            s => s,
+        };
         let journalist = summary
             .as_ref()
             .map(|s| s.journalist.clone())
@@ -395,6 +399,18 @@ fn state_of(jobs: &[&InboxJobRow]) -> EntryState {
     } else {
         EntryState::Done
     }
+}
+
+/// The mail had links past [`MAX_AUTO_JOBS_PER_MAIL`](crate::parser::MAX_AUTO_JOBS_PER_MAIL)
+/// and MCR has not queued every one of them yet (P17.67). A link MCR queued
+/// and later discarded counts as decided.
+fn links_wait_past_limit(summary: Option<&MailParseSummary>, queued: &[QueuedFromMail]) -> bool {
+    let Some(s) = summary.filter(|s| s.warnings.iter().any(|w| w.code == crate::parser::warnings::TOO_MANY_LINKS)) else {
+        return false;
+    };
+    let key = |u: &str| omni_core::urlnorm::normalize(crate::parser::without_annotation(u));
+    let recorded: HashSet<String> = queued.iter().filter(|q| q.attachment_id.is_none()).map(|q| key(&q.url)).collect();
+    s.over_limit.iter().any(|u| !recorded.contains(&key(u)))
 }
 
 /// `www.portal.gr/kosmos/…/arthro`: enough of a link to recognise it.

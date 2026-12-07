@@ -711,6 +711,89 @@ async fn a_skipped_link_can_be_queued_from_its_mail_once() -> Result<()> {
     Ok(())
 }
 
+fn yt167(i: usize) -> String {
+    format!("https://www.youtube.com/watch?v=v{i:010}")
+}
+
+/// P17.67: a handled mail of 105 links whose first 100 were queued; its kept
+/// text shows the first `shown` links.
+fn seed_over_limit_mail(app: &App, key: &str, shown: usize) -> Result<()> {
+    let yt = yt167;
+    let mut records = Vec::new();
+    for i in 1..=100 {
+        let slug = format!("1{}_GEORGIOU_SEISMOS", i);
+        let mut new = omni_core::models::NewJob::new(yt(i), slug.clone(), "GEORGIOU");
+        new.keyword = "SEISMOS".into();
+        new.email_message_id = Some(key.into());
+        let result = app.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?;
+        records.push(json!({ "index_str": "1", "slug": slug, "url": yt(i), "status": "PENDING", "result": result }));
+    }
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        outcome: "JOBS".into(),
+        from_address: Some("e.georgiou@example.gr".into()),
+        subject: Some("ΘΕΜΑΤΑ ΕΛΕΝΗΣ".into()),
+        jobs_json: json!(records).to_string(),
+        received_at: Some(chrono::Utc::now()),
+        body_text: Some(format!("1. ΣΕΙΣΜΟΣ\n{}", (1..=shown).map(yt).collect::<Vec<_>>().join("\n"))),
+        parse_json: Some(
+            json!({ "journalist": "GEORGIOU", "how": "sender", "outcome": "JOBS",
+                    "warnings": [{ "code": "TOO_MANY_LINKS", "detail": "5" }],
+                    "over_limit": (101..=105).map(yt).collect::<Vec<_>>(),
+                    "sections": [{ "index_str": "1", "keyword": "SEISMOS" }] })
+            .to_string(),
+        ),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// P17.67: a link past the per-mail limit is queued from its mail by MCR,
+/// once; a link the watcher queued is refused.
+#[tokio::test]
+async fn a_link_past_the_limit_can_be_queued_from_its_mail_once() -> Result<()> {
+    let app = App::new()?;
+    let key = "<m167@example.gr>";
+    let yt = yt167;
+    seed_over_limit_mail(&app, key, 105)?;
+    let send = |url: String| json!({ "key": key, "url": url });
+
+    let (status, body) = app.send("POST", "/api/mails/queue-link", &app.mcr_token, Some(send(yt(101)))).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = app.repo.get_job(body["job_id"].as_i64().unwrap())?.unwrap();
+    assert_eq!((job.url.as_str(), job.email_message_id.as_deref()), (yt(101).as_str(), Some(key)));
+    assert_eq!(app.repo.get_all_jobs()?.len(), 101);
+
+    let (status, _) = app.send("POST", "/api/mails/queue-link", &app.mcr_token, Some(send(yt(101)))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a second click");
+    let (status, body) = app.send("POST", "/api/mails/queue-link", &app.mcr_token, Some(send(yt(1)))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.to_string().contains("έχει ήδη μπει στην ουρά"), "{body}");
+    assert_eq!(app.repo.get_all_jobs()?.len(), 101);
+    Ok(())
+}
+
+/// P17.67: a link past the limit that the kept text no longer shows (the text
+/// is cut at 256 KiB) can still be queued from its mail.
+#[tokio::test]
+async fn a_link_past_the_limit_missing_from_the_kept_text_can_be_queued() -> Result<()> {
+    let app = App::new()?;
+    let key = "<m167cut@example.gr>";
+    seed_over_limit_mail(&app, key, 100)?;
+    let (_, view) = app.send("GET", &format!("/api/mails/view?key={}", q(key)), &app.mcr_token, None).await?;
+    let listed = view["links"].as_array().unwrap().iter().find(|l| l["url"] == yt167(103)).cloned().expect("listed");
+    assert_eq!(listed["skip"]["can_queue"], true, "{listed}");
+
+    let send = json!({ "key": key, "url": yt167(103) });
+    let (status, body) = app.send("POST", "/api/mails/queue-link", &app.mcr_token, Some(send.clone())).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = app.repo.get_job(body["job_id"].as_i64().unwrap())?.unwrap();
+    assert_eq!(job.url, yt167(103));
+    let (status, _) = app.send("POST", "/api/mails/queue-link", &app.mcr_token, Some(send)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a second click");
+    Ok(())
+}
+
 /// P11.15a: from the mail view, a locker share of one file fetched directly
 /// is queued for the pipeline; a locker a person must fetch waits for MCR.
 #[tokio::test]
