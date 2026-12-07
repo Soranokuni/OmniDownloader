@@ -1678,6 +1678,7 @@ async fn run_daemon(
             watchfolder_path.clone(),
         )
         .with_encoder_slots(config.max_concurrent_transcodes.clamp(1, 8))
+        .with_download_slots(config.max_concurrent_downloads.clamp(1, 10))
         .with_delivery_paths(delivery_paths.clone())
         // A file-locker share's download is bounded (P11.15a2).
         .with_locker_max_file_bytes(config.locker.max_file_bytes())
@@ -2395,9 +2396,11 @@ async fn run_daemon(
         // slot back once its source is on disk, so the next download starts
         // while it waits for an encoder. Jobs in flight are capped at downloads
         // + encoders, so downloads run ahead of the encoders by a bounded amount.
+        // The download slots are the engine's: its second route's download
+        // takes from the same ones (P17.38).
         let max_concurrency = config.max_concurrent_downloads.clamp(1, 10);
         let max_encoders = config.max_concurrent_transcodes.clamp(1, 8);
-        let semaphore = Arc::new(Semaphore::new(max_concurrency));
+        let semaphore = broadcast_engine.download_permits();
         let in_flight = Arc::new(Semaphore::new(max_concurrency + max_encoders));
         let mut worker_rx = shutdown_tx.subscribe();
         let repo_worker = repo.clone();
@@ -4646,6 +4649,20 @@ mod tests {
         let pending = tokio::spawn(std::future::pending::<()>());
         pending.abort();
         assert!(super::joined(pending.await).unwrap_err().is_cancelled());
+    }
+
+    /// P17.38c: the worker loop and the engine's second route count downloads
+    /// on one semaphore, sized from `max_concurrent_downloads`.
+    #[test]
+    fn the_worker_loop_and_the_engine_share_the_download_slots() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let shared = concat!("let semaphore = broadcast_engine", ".download_permits();");
+        let sized = concat!(".with_download_slots(", "config.max_concurrent_downloads");
+        let own = concat!("Semaphore::new(", "max_concurrency)");
+        assert_eq!(daemon.matches(shared).count(), 1, "the worker loop does not take the engine's download slots");
+        assert_eq!(daemon.matches(sized).count(), 1, "the engine's download slots are not sized from the config");
+        assert_eq!(daemon.matches(own).count(), 0, "the worker loop counts downloads on a semaphore of its own");
     }
 
     /// The source without its test module and without whole-line `//` comments.

@@ -15,7 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use omni_broadcast::probe;
-use omni_broadcast::transcoder::{LoudnessTarget, Transcoder};
+use omni_broadcast::probe::ScanType;
+use omni_broadcast::transcoder::{build_plan, LoudnessTarget, Transcoder};
 use omni_broadcast::verify::verify_mxf;
 
 fn bin_dir() -> PathBuf {
@@ -627,4 +628,98 @@ async fn a_failed_encode_or_rewrap_carries_its_stage_code() {
         .await
         .expect_err("bmxtranswrap cannot rewrap an MP4");
     assert_eq!(code_in_text(&format!("{err:#}")), Some(ErrorCode::RewrapFailed), "{err:#}");
+}
+
+/// The frames of an intermediate, by `ffmpeg -f framemd5`, without the
+/// `#` header lines.
+async fn framemd5(ffmpeg: &Path, mxf: &Path) -> Vec<String> {
+    let txt = mxf.with_extension("framemd5.txt");
+    let args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        mxf.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0".into(),
+        "-f".into(),
+        "framemd5".into(),
+        txt.to_string_lossy().into_owned(),
+    ];
+    let out = omni_core::process::run(ffmpeg, &args, omni_core::process::RunOpts::new(std::time::Duration::from_secs(120)))
+        .await
+        .expect("framemd5 run");
+    assert!(out.success, "framemd5 of {mxf:?} failed");
+    let text = std::fs::read_to_string(&txt).expect("framemd5 output");
+    let lines: Vec<String> = text.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect();
+    assert!(!lines.is_empty(), "framemd5 of {mxf:?} is empty");
+    lines
+}
+
+/// P17.38a: probing the same source twice gives the same probe, and the same
+/// probe gives the same encoder arguments; a different probe does not.
+#[tokio::test]
+async fn one_probe_gives_the_same_encoder_arguments_as_two() {
+    let Some((ffmpeg, ffprobe)) = toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mp4");
+    assert!(make_source(&ffmpeg, &src, "25", 3, true).await, "could not build the 25p source");
+    let out = dir.path().join("1_transcode.mxf");
+
+    let t = Transcoder::new(&ffmpeg, &ffprobe);
+    let p1 = t.probe_source(&src).await.expect("probe 1");
+    let p2 = t.probe_source(&src).await.expect("probe 2");
+    assert_eq!(serde_json::to_value(&p1).unwrap(), serde_json::to_value(&p2).unwrap(), "two probes of one file differ");
+
+    let target = LoudnessTarget::default();
+    let a1 = build_plan(&p1, &target, None, &src, &out).args;
+    let a2 = build_plan(&p2, &target, None, &src, &out).args;
+    assert_eq!(a1, a2, "one probe and two give different encoder arguments");
+
+    // The direction that can break: a different source rate is a different plan
+    // (50p and 25p share one chain; 60p is brought down to 50 first).
+    let mut p60 = p1.clone();
+    p60.video.fps = 60.0;
+    assert_ne!(build_plan(&p60,&target, None, &src, &out).args, a1, "the plan ignores the probe");
+}
+
+/// P17.38a: the encode with the stage's probe is frame-for-frame the encode
+/// that probes for itself; a different probe gives different frames.
+#[tokio::test]
+async fn transcoding_with_the_stage_probe_is_frame_identical() {
+    let Some((ffmpeg, ffprobe)) = toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mp4");
+    assert!(make_source(&ffmpeg, &src, "25", 3, true).await, "could not build the 25p source");
+    let t = Transcoder::new(&ffmpeg, &ffprobe);
+    let target = LoudnessTarget::default();
+
+    // (A) the transcoder probes for itself.
+    let (mxf_a, _) = t
+        .transcode_with_target(1, &src, &dir.path().join("a"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode A: {e:#}"));
+    // (B) the stage's probe is handed in.
+    let p = t.probe_for_transcode(1, &src).await.expect("probe");
+    let (mxf_b, _) = t
+        .transcode_with_probe(1, &p, &src, &dir.path().join("b"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode B: {e:#}"));
+    let (fa, fb) = (framemd5(&ffmpeg, &mxf_a).await, framemd5(&ffmpeg, &mxf_b).await);
+    assert_eq!(fa, fb, "the encode with the stage's probe differs from the one that probes itself");
+
+    // (C) built-in negative control: the same source read as 25i TFF takes
+    // another video branch, and its frames differ.
+    let mut interlaced = p.clone();
+    interlaced.video.fps = 25.0;
+    interlaced.video.scan = ScanType::InterlacedTff;
+    let (mxf_c, _) = t
+        .transcode_with_probe(1, &interlaced, &src, &dir.path().join("c"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode C: {e:#}"));
+    assert_ne!(framemd5(&ffmpeg, &mxf_c).await, fa, "framemd5 cannot tell two different encodes apart");
 }

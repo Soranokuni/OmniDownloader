@@ -17,7 +17,7 @@ use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute};
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
 use crate::rewrapper::Rewrapper;
-use crate::transcoder::Transcoder;
+use crate::transcoder::{LoudnessTarget, Transcoder};
 
 /// `Err(why)` when the temp or watchfolder volume lacks room for a clip of
 /// `duration_secs` (see [`omni_core::selftest::space_needed`]). A volume
@@ -44,6 +44,10 @@ pub fn room_for(duration_secs: f64, temp: &std::path::Path, watchfolder: &std::p
 /// 50 Mbps 1080i encode keeps about six cores busy; two fill the reference
 /// MCR machine (12 threads).
 pub const DEFAULT_ENCODER_SLOTS: usize = 2;
+
+/// Downloads running at once unless the daemon says otherwise: the default
+/// of config's `max_concurrent_downloads` (the daemon always sets it).
+pub const DEFAULT_DOWNLOAD_SLOTS: usize = 3;
 
 /// The worker no longer holds the job's lease (discarded, requeued, or taken
 /// by another worker). Carried inside the pipeline's error so the worker
@@ -319,6 +323,24 @@ mod waiting_rule_tests {
         let calls: Vec<&str> = stage.lines().filter(|l| l.contains("room_for(")).collect();
         assert_eq!(calls.len(), 1, "one room_for call in the transcode stage: {calls:?}");
         assert!(calls[0].contains("on_blocking_thread("), "room_for runs inline: {}", calls[0]);
+    }
+
+    /// P17.38a: the transcode stage probes its source once and hands that
+    /// probe to the encode, which does not probe again.
+    #[test]
+    fn the_transcode_stage_probes_its_source_once() {
+        let src = include_str!("pipeline.rs");
+        let start = src.find(concat!("\n    async fn ", "finish_from_source(")).expect("finish_from_source");
+        let len = src[start..].find("\n    }\n").expect("the end of finish_from_source");
+        let stage = &src[start..start + len];
+        let probes: Vec<&str> = stage
+            .lines()
+            .filter(|l| l.contains(concat!("probe_for_", "transcode(")) || l.contains(concat!("probe_", "source(")))
+            .collect();
+        assert_eq!(probes.len(), 1, "one probe in the transcode stage: {probes:?}");
+        assert!(stage.lines().any(|l| l.contains(concat!("transcode_with_", "probe("))), "the encode does not take the stage's probe");
+        let reprobing: Vec<&str> = stage.lines().filter(|l| l.contains(concat!(".trans", "code("))).collect();
+        assert!(reprobing.is_empty(), "an encode that probes again: {reprobing:?}");
     }
 
     /// B1 of P11.2a: a waiting video is not copied into a share without room
@@ -672,6 +694,10 @@ pub struct BroadcastEngine {
     /// downloading hands back its download slot and waits here, and the
     /// next download starts instead of sitting behind someone's encode.
     encoder_slots: Arc<Semaphore>,
+    /// The daemon's download limit, shared with the worker loop, which takes
+    /// a permit before it leases a job; the second route's download takes
+    /// one here (P17.38). Clones, the repair ladder's included, share it.
+    download_permits: Arc<Semaphore>,
     /// The download slot each job holds until it reaches the encoder, keyed by
     /// job and lease owner: a worker whose lease was reaped must not hand
     /// back the slot of the worker that leased the job again.
@@ -841,6 +867,19 @@ impl BroadcastEngine {
         self
     }
 
+    /// At most `n` downloads at once (at least one). Call before the engine
+    /// is cloned: the clones share the slots.
+    pub fn with_download_slots(mut self, n: usize) -> Self {
+        self.download_permits = Arc::new(Semaphore::new(n.max(1)));
+        self
+    }
+
+    /// The download slots: the worker loop takes a permit from these before
+    /// it leases a job, so it and the engine count the same downloads.
+    pub fn download_permits(&self) -> Arc<Semaphore> {
+        self.download_permits.clone()
+    }
+
     /// Give the engine the download slot job `job_id` was leased under; it
     /// is released when the job starts waiting for an encoder, or by
     /// [`Self::release_download_slot`] when the job ends before that.
@@ -967,6 +1006,7 @@ impl BroadcastEngine {
             temp_dir,
             delivery: DeliveryPaths::new(watchfolder_dir, None),
             encoder_slots: Arc::new(Semaphore::new(DEFAULT_ENCODER_SLOTS)),
+            download_permits: Arc::new(Semaphore::new(DEFAULT_DOWNLOAD_SLOTS)),
             download_slots: Arc::new(Mutex::new(HashMap::new())),
             login_sites: Arc::new(Mutex::new(HashMap::new())),
             max_filesizes: Arc::new(Mutex::new(HashMap::new())),
@@ -1355,6 +1395,17 @@ impl BroadcastEngine {
             return Err(first_err);
         };
         let job_id = job.id;
+        let attachment = job.url.starts_with("attachment://");
+        // The download takes a download slot like any other (P17.38), and it
+        // is taken before the route is claimed, so a stop or a cancel while it
+        // waits does not use the route up. An attachment downloads nothing.
+        let _slot = if attachment { None } else { self.second_route_slot(job_id, owner, &cancel, &job_temp).await? };
+        if is_cancelled(&cancel) {
+            return Err(self.lost(job_id, JobStage::Download, &job_temp).await);
+        }
+        if self.is_stopping() {
+            return Err(first_err);
+        }
         match self.repo.claim_second_route(job_id, owner) {
             Ok(true) => {}
             Ok(false) if !self.repo.owns_lease(job_id, owner).unwrap_or(true) => {
@@ -1368,7 +1419,6 @@ impl BroadcastEngine {
             }
         }
 
-        let attachment = job.url.starts_with("attachment://");
         let line = if attachment {
             format!("{code}: second route: the attached file is copied into a clean container and made again")
         } else {
@@ -1405,6 +1455,47 @@ impl BroadcastEngine {
         }
     }
 
+    /// A download slot for the second route's download (P17.38), waiting for
+    /// one when none is free. The job holds no download or encoder permit
+    /// here, so the wait ends when a download ends. A route an earlier run
+    /// took is not waited for (`None`): its claim fails and the first failure
+    /// stands. Cancelled while it waits: the lease is lost.
+    async fn second_route_slot(
+        &self,
+        job_id: i64,
+        owner: &str,
+        cancel: &Option<CancellationToken>,
+        job_temp: &Path,
+    ) -> Result<Option<DownloadSlotGuard>> {
+        // The job's first slot went back at TRANSCODE; never wait on our own.
+        self.release_download_slot(job_id, owner);
+        let permit = match self.download_permits.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                if matches!(self.repo.second_route_at(job_id), Ok(Some(_))) {
+                    return Ok(None);
+                }
+                let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for download slot", "--:--");
+                let _ = self.repo.record_event(
+                    job_id,
+                    "INFO",
+                    Some(JobStage::Download),
+                    "Waiting for a free download slot before the second route",
+                );
+                let wait = self.download_permits.clone().acquire_owned();
+                match cancel {
+                    Some(t) => tokio::select! {
+                        _ = t.cancelled() => return Err(self.lost(job_id, JobStage::Download, job_temp).await),
+                        p = wait => p.context("download slots closed").context(ErrorCode::PipelineFailed.as_str())?,
+                    },
+                    None => wait.await.context("download slots closed").context(ErrorCode::PipelineFailed.as_str())?,
+                }
+            }
+        };
+        self.hold_download_slot(job_id, owner, permit);
+        Ok(Some(self.download_slot_guard(job_id, owner)))
+    }
+
     /// The second route's source in `job_temp` (P11.6): the link downloaded
     /// again with the second route's formats (an attachment's file as it is),
     /// copied into a clean container. A downloaded file is removed once
@@ -1429,8 +1520,10 @@ impl BroadcastEngine {
             (source, false)
         } else {
             self.enter_stage(job_id, owner, JobStage::Download, job_temp).await?;
-            let path = self.download_source(job_id, owner, &job.url, job_temp, context, cancel, FormatRoute::Second).await?;
-            (path, true)
+            let downloaded = self.download_source(job_id, owner, &job.url, job_temp, context, cancel, FormatRoute::Second).await;
+            // The network part is over: the remux needs no download slot.
+            self.release_download_slot(job_id, owner);
+            (downloaded?, true)
         };
         let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Remuxing", "--:--");
         let remuxed = crate::second_route::remux(&self.ffmpeg_path, &self.ffprobe_path, &source, job_temp, cancel.clone()).await?;
@@ -1511,7 +1604,10 @@ impl BroadcastEngine {
         // needs more room than the volume has fails the same way every run).
         // The free space is read off the async threads, for at most 15 s
         // (P17.12b); a volume that does not answer is not held against the job.
-        if let Ok(probe) = transcoder.probe_source(&downloaded_file).await {
+        // The source is probed once, here, and the encode uses that probe
+        // (P17.38); a failed probe is PROBE_FAILED below, with no room check.
+        let probed = transcoder.probe_for_transcode(job_id, &downloaded_file).await;
+        if let Ok(probe) = &probed {
             let (d, t, w) = (probe.duration_secs, job_temp.clone(), self.watchfolder_dir());
             let limit = omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT;
             match omni_core::selftest::on_blocking_thread(limit, move || room_for(d, &t, &w)).await {
@@ -1530,11 +1626,16 @@ impl BroadcastEngine {
             }
         }
         let mut write_progress = progress_writer(self.repo.clone(), job_id, owner.to_string());
-        let transcode_res = transcoder
-            .transcode(job_id, &downloaded_file, &job_temp, move |prog| {
-                write_progress(prog.percent, &prog.speed, &prog.eta)
-            })
-            .await;
+        let transcode_res = match probed {
+            Ok(probe) => {
+                transcoder
+                    .transcode_with_probe(job_id, &probe, &downloaded_file, &job_temp, &LoudnessTarget::default(), move |prog| {
+                        write_progress(prog.percent, &prog.speed, &prog.eta)
+                    })
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         drop(encoder);
 
         let (intermediate_mxf, duration) = match transcode_res {

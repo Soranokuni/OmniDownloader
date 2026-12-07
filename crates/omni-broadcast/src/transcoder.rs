@@ -681,29 +681,52 @@ impl Transcoder {
         input_path: &Path,
         temp_dir: &Path,
         loudness: &LoudnessTarget,
+        on_progress: F,
+    ) -> Result<(PathBuf, f64)>
+    where
+        F: FnMut(TranscodeProgress) + Send + 'static,
+    {
+        tokio::fs::create_dir_all(temp_dir).await?;
+        let probe = self.probe_for_transcode(job_id, input_path).await?;
+        self.transcode_with_probe(job_id, &probe, input_path, temp_dir, loudness, on_progress)
+            .await
+    }
+
+    /// Probe the source for a transcode, and fail the job if we cannot.
+    /// Guessing here is what put silent clips on air (defect D-07): an
+    /// unreadable source is PROBE_FAILED, never "no audio".
+    pub async fn probe_for_transcode(&self, job_id: i64, input_path: &Path) -> Result<SourceProbe> {
+        self.probe_source(input_path)
+            .await
+            .with_context(|| format!("PROBE_FAILED for job #{job_id}"))
+    }
+
+    /// Transcode a source already probed by [`Self::probe_for_transcode`], so
+    /// the stage probes each source once (P17.38). Same encode as
+    /// [`Self::transcode_with_target`] for the same probe.
+    pub async fn transcode_with_probe<F>(
+        &self,
+        job_id: i64,
+        probe: &SourceProbe,
+        input_path: &Path,
+        temp_dir: &Path,
+        loudness: &LoudnessTarget,
         mut on_progress: F,
     ) -> Result<(PathBuf, f64)>
     where
         F: FnMut(TranscodeProgress) + Send + 'static,
     {
         tokio::fs::create_dir_all(temp_dir).await?;
-
-        // Probe first, and fail the job if we cannot. Guessing here is what put
-        // silent clips on air (defect D-07).
-        let probe = self
-            .probe_source(input_path)
-            .await
-            .with_context(|| format!("PROBE_FAILED for job #{job_id}"))?;
         let duration = probe.duration_secs;
 
-        let measurement = self.measure_loudness(&probe, loudness, input_path).await;
+        let measurement = self.measure_loudness(probe, loudness, input_path).await;
 
         let intermediate_mxf = temp_dir.join(format!("{job_id}_transcode.mxf"));
         if intermediate_mxf.exists() {
             let _ = tokio::fs::remove_file(&intermediate_mxf).await;
         }
 
-        let plan = build_plan(&probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf);
+        let plan = build_plan(probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf);
         info!("Job #{job_id}: {}", plan.note);
 
         // `-progress pipe:1` emits key=value lines; out_time_us against the
@@ -854,7 +877,7 @@ mod tests {
         // The body ends at the close of the impl block: the constants that
         // follow it legitimately hold 10_800.0.
         let src = include_str!("transcoder.rs");
-        let start = src.find("pub async fn transcode_with_target").expect("fn");
+        let start = src.find(concat!("pub async fn ", "transcode_with_probe")).expect("fn");
         let rest = &src[start..];
         let end = rest.find("\n}\n").expect("end of impl");
         let body = &rest[..end];
