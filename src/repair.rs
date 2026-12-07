@@ -929,28 +929,36 @@ async fn find_and_verify(
     let mut acc = Acc::default();
     // Recipes that need a click or a wait: held back for the one live load.
     let mut live: Vec<(&RankedRecipe, Recipe)> = Vec::new();
-    for r in &ranked {
+    // One batch on one parse of the page (P17.36); nothing is recorded until
+    // the batch is back and the lease is still ours.
+    let snap = Arc::new(snap);
+    if Instant::now() >= deadline {
+        acc.cut = true;
+    } else {
+        let parsed: Vec<Option<Recipe>> = ranked.iter().map(|r| Recipe::from_json(&r.recipe_json).ok()).collect();
+        let refs: Vec<&Recipe> = parsed.iter().flatten().collect();
+        let runs = tokio::select! {
+            o = recipe::run_many(&refs, Arc::clone(&snap), env.fetcher(), RECIPE_SLICE, deadline) => o,
+            _ = cancel.cancelled() => return Phase::Lost,
+        };
         if lost(ctx, job.id, owner, cancel) {
             return Phase::Lost;
         }
-        if Instant::now() >= deadline {
-            acc.cut = true;
-            break;
+        let mut runs = runs.into_iter();
+        for (r, p) in ranked.iter().zip(parsed) {
+            let Some(p) = p else {
+                no_candidate(ctx, r.id, domain);
+                continue;
+            };
+            let Some(run) = runs.next() else { break };
+            if run.outcome == RecipeOutcome::NeedsLivePage {
+                live.push((r, p));
+            } else if run.elapsed.is_none() {
+                acc.cut = true;
+            } else {
+                absorb(ctx, &mut acc, prior, r, &snap, run.outcome, domain, deadline);
+            }
         }
-        let Ok(parsed) = Recipe::from_json(&r.recipe_json) else {
-            no_candidate(ctx, r.id, domain);
-            continue;
-        };
-        let slice = (Instant::now() + RECIPE_SLICE).min(deadline);
-        let outcome = tokio::select! {
-            o = recipe::run(&parsed, &snap, env.fetcher(), slice) => o,
-            _ = cancel.cancelled() => return Phase::Lost,
-        };
-        if outcome == RecipeOutcome::NeedsLivePage {
-            live.push((r, parsed));
-            continue;
-        }
-        absorb(ctx, &mut acc, prior, r, &snap, outcome, domain, deadline);
     }
 
     // b2. Recipes with live actions: at most one live page load per ladder
@@ -1022,7 +1030,7 @@ async fn find_and_verify(
     }
     let Acc { cands, by_url, ran, mut cut } = acc;
     if cands.is_empty() {
-        return Phase::Found { verified: Vec::new(), recipes: by_url, cut, snap: Box::new(snap), live: live_note, live_tried };
+        return Phase::Found { verified: Vec::new(), recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried };
     }
     if lost(ctx, job.id, owner, cancel) {
         return Phase::Lost;
@@ -1064,7 +1072,7 @@ async fn find_and_verify(
             no_candidate(ctx, r.id, domain);
         }
     }
-    Phase::Found { verified, recipes: by_url, cut, snap: Box::new(snap), live: live_note, live_tried }
+    Phase::Found { verified, recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried }
 }
 
 /// Run the ladder once for a failed web job.
@@ -2411,21 +2419,24 @@ async fn probe_page(
     }
     let mut acc = PageAcc::default();
     let mut live: Vec<(&RankedRecipe, Recipe)> = Vec::new();
-    for r in &ranked {
-        if Instant::now() >= deadline {
-            break;
+    // One batch on one parse of the page (P17.36).
+    let snap = Arc::new(snap);
+    if Instant::now() < deadline {
+        let parsed: Vec<Option<Recipe>> = ranked.iter().map(|r| Recipe::from_json(&r.recipe_json).ok()).collect();
+        let refs: Vec<&Recipe> = parsed.iter().flatten().collect();
+        let mut runs = recipe::run_many(&refs, Arc::clone(&snap), env.fetcher(), RECIPE_SLICE, deadline).await.into_iter();
+        for (r, p) in ranked.iter().zip(parsed) {
+            let Some(p) = p else {
+                acc.misses.push(r.id);
+                continue;
+            };
+            let Some(run) = runs.next() else { break };
+            if run.outcome == RecipeOutcome::NeedsLivePage {
+                live.push((r, p));
+            } else if run.elapsed.is_some() {
+                probe_take(&mut acc, prior, r, &snap, run.outcome);
+            }
         }
-        let Ok(parsed) = Recipe::from_json(&r.recipe_json) else {
-            acc.misses.push(r.id);
-            continue;
-        };
-        let slice = (Instant::now() + RECIPE_SLICE).min(deadline);
-        let outcome = recipe::run(&parsed, &snap, env.fetcher(), slice).await;
-        if outcome == RecipeOutcome::NeedsLivePage {
-            live.push((r, parsed));
-            continue;
-        }
-        probe_take(&mut acc, prior, r, &snap, outcome);
     }
 
     // The one live page load of this page, with the gate's share of the budget kept.

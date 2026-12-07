@@ -15,7 +15,9 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 pub const DSL_VERSION: u32 = 1;
@@ -156,8 +158,11 @@ pub(crate) fn selector_allowed(v: &str) -> bool {
     if !v.is_ascii() || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
+    static NTH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\s*([+-]?\d*[nN](\s*[+-]\s*\d+)?|[+-]?\d+|even|odd)\s*$").expect("static regex")
+    });
     let c: Vec<char> = v.chars().collect();
-    let nth = Regex::new(r"^\s*([+-]?\d*[nN](\s*[+-]\s*\d+)?|[+-]?\d+|even|odd)\s*$").expect("static regex");
+    let nth = &*NTH;
     let mut quote: Option<char> = None;
     let mut bracket = false;
     let mut not_depth = 0usize;
@@ -773,39 +778,78 @@ fn net_value(snap: &PageSnapshot, url_re: &str, mime: Option<&str>) -> Option<St
         .map(|n| n.url.clone())
 }
 
-/// The parsed page, built the first time a step needs it.
-fn page<'a>(doc: &'a mut Option<Html>, snap: &PageSnapshot) -> Option<&'a Html> {
-    if doc.is_none() {
-        *doc = Some(Html::parse_document(snap.html.as_deref()?));
+enum DocState {
+    NotYet,
+    NoHtml,
+    TooComplex,
+    Parsed(Html),
+}
+
+/// The parsed page of one snapshot, built the first time a recipe needs it and
+/// shared by every recipe evaluated with it. `Html` is not `Send`: a `PageDoc`
+/// lives and dies on one thread.
+struct PageDoc<'s> {
+    snap: &'s PageSnapshot,
+    state: DocState,
+    #[cfg(test)]
+    parses: usize,
+}
+
+impl<'s> PageDoc<'s> {
+    fn new(snap: &'s PageSnapshot) -> Self {
+        PageDoc {
+            snap,
+            state: DocState::NotYet,
+            #[cfg(test)]
+            parses: 0,
+        }
     }
-    doc.as_ref()
+
+    /// The page, parsed once: `prescan`, the parse, then `dom_cost`. A page over
+    /// a limit is "page too complex" on every call; no html is `None`.
+    fn page(&mut self) -> Result<Option<&Html>, Stop> {
+        if matches!(self.state, DocState::NotYet) {
+            self.state = match self.snap.html.as_deref() {
+                None => DocState::NoHtml,
+                Some(h) if !prescan(h) => DocState::TooComplex,
+                Some(h) => {
+                    #[cfg(test)]
+                    {
+                        self.parses += 1;
+                    }
+                    let parsed = Html::parse_document(h);
+                    let (depth, path_bytes) = dom_cost(&parsed, MAX_DOM_DEPTH, MAX_PATH_ATTR_BYTES);
+                    if depth > MAX_DOM_DEPTH || path_bytes > MAX_PATH_ATTR_BYTES {
+                        DocState::TooComplex
+                    } else {
+                        DocState::Parsed(parsed)
+                    }
+                }
+            };
+        }
+        match &self.state {
+            DocState::Parsed(h) => Ok(Some(h)),
+            DocState::TooComplex => Err(Stop::Rejected("page too complex".to_string())),
+            DocState::NoHtml | DocState::NotYet => Ok(None),
+        }
+    }
 }
 
 /// Evaluate the source and transform steps in `range` (no `Fetch`, no live
-/// actions). Holds the parsed page only inside this call.
+/// actions) on the page of `doc`, which parses it at most once.
 fn eval_range(
     recipe: &Recipe,
-    snap: &PageSnapshot,
+    doc: &mut PageDoc<'_>,
     values: &mut [Option<String>],
     range: std::ops::Range<usize>,
     deadline: Instant,
 ) -> Result<Flow, Stop> {
-    let mut doc: Option<Html> = None;
+    let snap: &PageSnapshot = doc.snap;
     let needs_page = range.clone().any(|i| {
         matches!(&recipe.steps[i], Step::Attr { .. } | Step::Json { .. } | Step::Re { css: Some(_), .. })
     });
     if needs_page {
-        if let Some(h) = snap.html.as_deref() {
-            if !prescan(h) {
-                return Err(Stop::Rejected("page too complex".to_string()));
-            }
-            let parsed = Html::parse_document(h);
-            let (depth, path_bytes) = dom_cost(&parsed, MAX_DOM_DEPTH, MAX_PATH_ATTR_BYTES);
-            if depth > MAX_DOM_DEPTH || path_bytes > MAX_PATH_ATTR_BYTES {
-                return Err(Stop::Rejected("page too complex".to_string()));
-            }
-            doc = Some(parsed);
-        }
+        doc.page()?;
     }
     for i in range {
         if Instant::now() > deadline {
@@ -815,12 +859,12 @@ fn eval_range(
             Step::Net { url_re, mime } => net_value(snap, url_re, mime.as_deref()),
             Step::Attr { css, attr } => (|| {
                 let sel = selector(css)?;
-                let el = page(&mut doc, snap)?.select(&sel).next()?;
+                let el = doc.page().ok().flatten()?.select(&sel).next()?;
                 el.value().attr(attr).map(|s| s.to_string())
             })(),
             Step::Json { css, ptr } => (|| {
                 let sel = selector(css)?;
-                let text: String = page(&mut doc, snap)?.select(&sel).next()?.text().collect();
+                let text: String = doc.page().ok().flatten()?.select(&sel).next()?.text().collect();
                 let v: Value = serde_json::from_str(text.trim()).ok()?;
                 json_string_at(&v, ptr)
             })(),
@@ -834,7 +878,7 @@ fn eval_range(
                 match css {
                     Some(css) => {
                         let sel = selector(css)?;
-                        re_in_elements(page(&mut doc, snap)?, &sel, &re, TEXT_BUDGET, deadline)
+                        re_in_elements(doc.page().ok().flatten()?, &sel, &re, TEXT_BUDGET, deadline)
                     }
                     None => snap.html.iter().chain(snap.scripts.iter()).find_map(|h| first_capture(&re, h)),
                 }
@@ -1128,7 +1172,7 @@ fn extract_fetched(mut body: String, ptr: Option<&str>, re: Option<&str>) -> Opt
 /// also checks the deadline itself, so it ends soon after.
 async fn eval_blocking(
     recipe: &Recipe,
-    snap: &PageSnapshot,
+    snap: &Arc<PageSnapshot>,
     values: &mut Vec<Option<String>>,
     range: std::ops::Range<usize>,
     deadline: Instant,
@@ -1136,11 +1180,13 @@ async fn eval_blocking(
     let Some(permit) = eval_permit(deadline).await else {
         return Err(Stop::Rejected("busy".to_string()));
     };
-    let (r, s) = (recipe.clone(), snap.clone());
+    let (r, s) = (recipe.clone(), Arc::clone(snap));
     let mut owned = std::mem::take(values);
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let flow = eval_range(&r, &s, &mut owned, range, deadline);
+        let mut doc = PageDoc::new(&s);
+        let flow = eval_range(&r, &mut doc, &mut owned, range, deadline);
+        drop(doc);
         (owned, flow)
     });
     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), job).await {
@@ -1198,10 +1244,169 @@ pub fn action_key(actions: &[LiveAction]) -> String {
 
 /// Run a recipe on a saved page. Pure apart from the fetcher and the deadline.
 pub async fn run(recipe: &Recipe, snap: &PageSnapshot, fetcher: &dyn Fetcher, deadline: Instant) -> RecipeOutcome {
-    if recipe.validate().is_ok() && recipe.steps.iter().any(|s| s.is_live()) {
-        return RecipeOutcome::NeedsLivePage;
+    match recipe.validate() {
+        Err(e) => RecipeOutcome::Rejected(format!("invalid recipe: {e}")),
+        Ok(()) if recipe.steps.iter().any(|s| s.is_live()) => RecipeOutcome::NeedsLivePage,
+        Ok(()) => eval_value_steps(recipe, snap, fetcher, deadline).await,
     }
-    run_value_steps(recipe, snap, fetcher, deadline).await
+}
+
+/// One recipe result from [`run_many`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeRun {
+    pub outcome: RecipeOutcome,
+    /// None: never started, the deadline had passed (outcome is Rejected("deadline exceeded")).
+    pub elapsed: Option<Duration>,
+}
+
+impl RecipeRun {
+    fn out_of_time() -> Self {
+        RecipeRun { outcome: RecipeOutcome::Rejected("deadline exceeded".to_string()), elapsed: None }
+    }
+}
+
+/// A recipe the batch thread evaluates: its steps before any `Fetch`.
+struct BatchItem {
+    index: usize,
+    recipe: Recipe,
+    end: usize,
+}
+
+/// What the batch thread sends for one recipe.
+struct BatchMsg {
+    index: usize,
+    flow: Result<Flow, Stop>,
+    values: Vec<Option<String>>,
+    /// The end of this recipe's slice; a `Fetch` that follows gets the rest of it.
+    slice_end: Instant,
+    /// None: not started, the deadline had passed.
+    elapsed: Option<Duration>,
+}
+
+/// The batch thread body: every item in order on one parse of the page, each
+/// with its own values and its own slice from the moment it starts. Stops
+/// before the next item once `stop` is set.
+fn eval_many(
+    items: &[BatchItem],
+    doc: &mut PageDoc<'_>,
+    slice: Duration,
+    deadline: Instant,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(BatchMsg),
+) {
+    for it in items {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let start = Instant::now();
+        if start >= deadline {
+            let flow = Err(Stop::Rejected("deadline exceeded".to_string()));
+            emit(BatchMsg { index: it.index, flow, values: Vec::new(), slice_end: deadline, elapsed: None });
+            continue;
+        }
+        let slice_end = (start + slice).min(deadline);
+        let mut values = vec![None; it.recipe.steps.len()];
+        // As on a thread of its own: a panic fails this recipe only.
+        let flow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eval_range(&it.recipe, doc, &mut values, 0..it.end, slice_end)
+        }))
+        .unwrap_or_else(|_| Err(Stop::Rejected("evaluation failed".to_string())));
+        // As `eval_blocking`, which abandons a result that comes after the slice.
+        let flow = if Instant::now() > slice_end { Err(Stop::Rejected("deadline exceeded".to_string())) } else { flow };
+        emit(BatchMsg { index: it.index, flow, values, slice_end, elapsed: Some(start.elapsed()) });
+    }
+}
+
+/// Sets the flag when the `run_many` future ends or is dropped (cancelled).
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// [`run`] for many recipes on one page: each outcome equals `run` with the
+/// recipe's own slice (`slice` from the moment it starts, at most `deadline`),
+/// but the page is parsed once and one evaluation permit is held for the whole
+/// batch. The permit is waited for until `deadline`, never "busy": a recipe
+/// that cannot start in time is `Rejected("deadline exceeded")` with no
+/// `elapsed`. A `Fetch` runs after the batch, on the rest of its recipe's slice.
+/// The results are in the order of `recipes`.
+pub async fn run_many(
+    recipes: &[&Recipe],
+    snap: Arc<PageSnapshot>,
+    fetcher: &dyn Fetcher,
+    slice: Duration,
+    deadline: Instant,
+) -> Vec<RecipeRun> {
+    let mut out: Vec<Option<RecipeRun>> = vec![None; recipes.len()];
+    let mut items = Vec::new();
+    for (i, r) in recipes.iter().enumerate() {
+        match r.validate() {
+            Err(e) => {
+                out[i] = Some(RecipeRun {
+                    outcome: RecipeOutcome::Rejected(format!("invalid recipe: {e}")),
+                    elapsed: Some(Duration::ZERO),
+                })
+            }
+            Ok(()) if r.steps.iter().any(|s| s.is_live()) => {
+                out[i] = Some(RecipeRun { outcome: RecipeOutcome::NeedsLivePage, elapsed: Some(Duration::ZERO) })
+            }
+            Ok(()) => {
+                let end = r.steps.iter().position(|s| matches!(s, Step::Fetch { .. })).unwrap_or(r.steps.len());
+                items.push(BatchItem { index: i, recipe: (*r).clone(), end });
+            }
+        }
+    }
+    let mut msgs: Vec<Option<BatchMsg>> = (0..recipes.len()).map(|_| None).collect();
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    if !items.is_empty() {
+        if let Ok(Ok(permit)) = tokio::time::timeout_at(tokio_deadline, eval_gate().acquire_owned()).await {
+            let stop = Arc::new(AtomicBool::new(false));
+            let _guard = StopOnDrop(Arc::clone(&stop));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BatchMsg>();
+            let (s, thread_stop) = (Arc::clone(&snap), Arc::clone(&stop));
+            drop(tokio::task::spawn_blocking(move || {
+                let mut doc = PageDoc::new(&s);
+                eval_many(&items, &mut doc, slice, deadline, &thread_stop, |m| {
+                    let _ = tx.send(m);
+                });
+                drop(doc);
+                // The permit goes before the channel closes: a fetch that follows never waits on it.
+                drop(permit);
+                drop(tx);
+            }));
+            while let Ok(Some(m)) = tokio::time::timeout_at(tokio_deadline, rx.recv()).await {
+                let i = m.index;
+                msgs[i] = Some(m);
+            }
+            // Done, or out of time: an abandoned thread ends after its current recipe.
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+    let mut runs = Vec::with_capacity(recipes.len());
+    for (i, r) in recipes.iter().enumerate() {
+        if let Some(done) = out[i].take() {
+            runs.push(done);
+            continue;
+        }
+        let Some(m) = msgs[i].take() else {
+            runs.push(RecipeRun::out_of_time());
+            continue;
+        };
+        let Some(elapsed) = m.elapsed else {
+            runs.push(RecipeRun::out_of_time());
+            continue;
+        };
+        let t = Instant::now();
+        let outcome = match m.flow {
+            Err(s) => stop_outcome(s),
+            Ok(flow) => finish_value_steps(r, &snap, fetcher, m.values, flow, m.slice_end).await,
+        };
+        runs.push(RecipeRun { outcome, elapsed: Some(elapsed + t.elapsed()) });
+    }
+    runs
 }
 
 /// `run` on a snapshot taken after the recipe's live steps were executed in
@@ -1222,13 +1427,34 @@ async fn run_value_steps(recipe: &Recipe, snap: &PageSnapshot, fetcher: &dyn Fet
     if let Err(e) = recipe.validate() {
         return RecipeOutcome::Rejected(format!("invalid recipe: {e}"));
     }
+    eval_value_steps(recipe, snap, fetcher, deadline).await
+}
+
+/// The value steps of a recipe already validated.
+async fn eval_value_steps(recipe: &Recipe, snap: &PageSnapshot, fetcher: &dyn Fetcher, deadline: Instant) -> RecipeOutcome {
+    let snap = Arc::new(snap.clone());
     let n = recipe.steps.len();
     let mut values: Vec<Option<String>> = vec![None; n];
     let fetch_at = recipe.steps.iter().position(|s| matches!(s, Step::Fetch { .. }));
-    let flow = match eval_blocking(recipe, snap, &mut values, 0..fetch_at.unwrap_or(n), deadline).await {
+    let flow = match eval_blocking(recipe, &snap, &mut values, 0..fetch_at.unwrap_or(n), deadline).await {
         Ok(f) => f,
         Err(s) => return stop_outcome(s),
     };
+    finish_value_steps(recipe, &snap, fetcher, values, flow, deadline).await
+}
+
+/// After the steps before any `Fetch`: the fetch, its extract and the steps
+/// after it, then the outcome.
+async fn finish_value_steps(
+    recipe: &Recipe,
+    snap: &Arc<PageSnapshot>,
+    fetcher: &dyn Fetcher,
+    mut values: Vec<Option<String>>,
+    flow: Flow,
+    deadline: Instant,
+) -> RecipeOutcome {
+    let n = recipe.steps.len();
+    let fetch_at = recipe.steps.iter().position(|s| matches!(s, Step::Fetch { .. }));
     let flow = match (flow, fetch_at) {
         (Flow::Continue, Some(f)) => {
             let Step::Fetch { from, ptr, re } = &recipe.steps[f] else {
@@ -1328,7 +1554,7 @@ mod tests {
         snap.html = Some("<div>x</div>".to_string());
         let mut values = vec![None; 2];
         let past = Instant::now() - Duration::from_millis(1);
-        assert!(matches!(eval_range(&r, &snap, &mut values, 0..2, past), Err(Stop::Rejected(_))));
+        assert!(matches!(eval_range(&r, &mut PageDoc::new(&snap), &mut values, 0..2, past), Err(Stop::Rejected(_))));
     }
 
     #[test]
@@ -1397,12 +1623,12 @@ mod tests {
         let deep = page_with(format!("{}<a href=\"https://cdn.example.gr/a.mp4\">x</a>", "<div>".repeat(400)));
         let mut values = vec![None; 2];
         let far = Instant::now() + Duration::from_secs(30);
-        match eval_range(&r, &deep, &mut values, 0..2, far) {
+        match eval_range(&r, &mut PageDoc::new(&deep), &mut values, 0..2, far) {
             Err(Stop::Rejected(m)) => assert_eq!(m, "page too complex"),
             _ => panic!("expected page too complex"),
         }
         let ok = page_with(format!("{}<a href=\"https://cdn.example.gr/a.mp4\">x</a>", "<div>".repeat(100)));
-        assert!(matches!(eval_range(&r, &ok, &mut values, 0..2, far), Ok(Flow::Media { .. })));
+        assert!(matches!(eval_range(&r, &mut PageDoc::new(&ok), &mut values, 0..2, far), Ok(Flow::Media { .. })));
     }
 
     #[tokio::test]
@@ -1591,5 +1817,145 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- one parse per batch (P17.36) ----
+
+    /// A page with the source of every shipped recipe.
+    fn every_source_page(body_prefix: &str) -> PageSnapshot {
+        let mut s = page_html(&format!(
+            r#"<html><head><meta property="og:video" content="https://cdn.example.gr/v/1.mp4"><meta property="og:video:url" content="https://cdn.example.gr/v/2.mp4"><meta property="og:video:secure_url" content="https://cdn.example.gr/v/3.mp4"></head><body>{body_prefix}<script id="__NEXT_DATA__" type="application/json">{{"v":"https:\/\/cdn.example.gr\/v\/4.m3u8"}}</script><script>window.__NUXT__={{v:"https://cdn.example.gr/v/5.mp4"}};jwplayer("p").setup({{sources:[{{file:"https://cdn.example.gr/v/6.m3u8"}}]}});</script><video><source src="/v/7.mp4"></video><video data-src="https://cdn.example.gr/v/8.mp4"></video><div data-hls="https://cdn.example.gr/v/9.m3u8"></div><div data-video-url="https://cdn.example.gr/v/10.mp4"></div></body></html>"#
+        ));
+        s.ld_json.push(r#"{"@type":"VideoObject","contentUrl":"https://cdn.example.gr/v/0.mp4"}"#.to_string());
+        s
+    }
+
+    fn needs_page(r: &Recipe) -> bool {
+        r.steps.iter().any(|s| matches!(s, Step::Attr { .. } | Step::Json { .. } | Step::Re { css: Some(_), .. }))
+    }
+
+    fn shipped_items() -> Vec<BatchItem> {
+        shipped()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, recipe))| BatchItem { index, end: recipe.steps.len(), recipe })
+            .collect()
+    }
+
+    /// `eval_many` on its own `PageDoc`: the messages and the parse count.
+    fn batch(snap: &PageSnapshot, items: &[BatchItem], stop: &AtomicBool) -> (Vec<BatchMsg>, usize) {
+        let mut doc = PageDoc::new(snap);
+        let mut msgs = Vec::new();
+        eval_many(items, &mut doc, Duration::from_secs(30), Instant::now() + Duration::from_secs(60), stop, |m| msgs.push(m));
+        (msgs, doc.parses)
+    }
+
+    #[test]
+    fn the_shipped_recipes_parse_the_page_once() {
+        let snap = every_source_page("");
+        let items = shipped_items();
+        assert_eq!(items.len(), 11);
+        assert_eq!(items.iter().filter(|it| needs_page(&it.recipe)).count(), 8, "8 shipped recipes need the page");
+        let (msgs, parses) = batch(&snap, &items, &AtomicBool::new(false));
+        assert_eq!(parses, 1, "one parse for the whole batch");
+        assert_eq!(msgs.len(), 11);
+        for (m, it) in msgs.iter().zip(&items) {
+            assert_eq!(m.index, it.index);
+            assert!(matches!(m.flow, Ok(Flow::Media { .. })), "recipe {} found its source", m.index);
+        }
+        // The per-recipe path, one PageDoc each: a parse for every recipe that needs the page.
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut each = 0;
+        for it in &items {
+            let mut doc = PageDoc::new(&snap);
+            let mut values = vec![None; it.recipe.steps.len()];
+            assert!(matches!(eval_range(&it.recipe, &mut doc, &mut values, 0..it.end, far), Ok(Flow::Media { .. })));
+            each += doc.parses;
+        }
+        assert_eq!(each, 8);
+    }
+
+    #[test]
+    fn a_page_too_complex_is_rejected_for_each_recipe_that_needs_it() {
+        for deep in [every_source_page(&"<div>".repeat(400)), {
+            // past the depth limit only after the parse (prescan lets it through):
+            // the path attribute bytes of 250 levels of 8000 bytes each
+            let mut h = String::new();
+            for _ in 0..250 {
+                h.push_str(&format!(r#"<div x="{}">"#, "v".repeat(8000)));
+            }
+            every_source_page(&h)
+        }] {
+            let items = shipped_items();
+            let (msgs, parses) = batch(&deep, &items, &AtomicBool::new(false));
+            assert!(parses <= 1, "{parses} parses");
+            assert_eq!(msgs.len(), 11);
+            for (m, it) in msgs.iter().zip(&items) {
+                if needs_page(&it.recipe) {
+                    match &m.flow {
+                        Err(Stop::Rejected(why)) => assert_eq!(why, "page too complex", "recipe {}", m.index),
+                        _ => panic!("recipe {} should be rejected as too complex", m.index),
+                    }
+                } else {
+                    assert!(matches!(m.flow, Ok(Flow::Media { .. })), "recipe {} runs without the page", m.index);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_batch_evaluates_nothing_more() {
+        let snap = every_source_page("");
+        let (msgs, parses) = batch(&snap, &shipped_items(), &AtomicBool::new(true));
+        assert_eq!(msgs.len(), 0);
+        assert_eq!(parses, 0);
+    }
+
+    fn ld_recipe(field: &str) -> Recipe {
+        Recipe::from_json(&format!(
+            r#"{{"dsl_version":1,"steps":[{{"op":"ldjson","field":"{field}"}},{{"op":"media","from":0,"referer":"page"}}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_many_waits_for_the_permit_until_the_deadline_not_the_slice() {
+        let mut snap = PageSnapshot::new("https://news.example.gr/a");
+        snap.ld_json.push(r#"{"contentUrl":"https://cdn.example.gr/v/a.mp4"}"#.to_string());
+        let (found, missing) = (ld_recipe("contentUrl"), ld_recipe("embedUrl"));
+        let held = eval_gate().acquire_owned().await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(held);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let runs = run_many(&[&found, &missing], Arc::new(snap), &NeverFetch, Duration::from_millis(50), deadline).await;
+        release.await.unwrap();
+        assert_eq!(runs[0].outcome, media("https://cdn.example.gr/v/a.mp4"));
+        assert_eq!(runs[1].outcome, RecipeOutcome::NoValue { at_step: 0 });
+        assert!(runs.iter().all(|r| r.elapsed.is_some()));
+    }
+
+    #[tokio::test]
+    async fn run_many_out_of_time_on_a_held_gate_is_deadline_exceeded() {
+        let mut snap = page_html(r#"<a href="https://cdn.example.gr/v/a.mp4">x</a>"#);
+        snap.ld_json.push(r#"{"contentUrl":"https://cdn.example.gr/v/a.mp4"}"#.to_string());
+        let ld = ld_recipe("contentUrl");
+        let attr = attr_recipe("a", "href");
+        let live = Recipe::from_json(
+            r#"{"dsl_version":1,"steps":[{"op":"click","css":"button"},{"op":"ldjson","field":"contentUrl"},{"op":"media","from":1,"referer":"page"}]}"#,
+        )
+        .unwrap();
+        let invalid = Recipe { dsl_version: 2, steps: ld.steps.clone() };
+        let held = eval_gate().acquire_owned().await.unwrap();
+        let t = Instant::now();
+        let runs = run_many(&[&ld, &live, &attr, &invalid], Arc::new(snap), &NeverFetch, Duration::from_secs(10), t + Duration::from_millis(300)).await;
+        drop(held);
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert_eq!(runs[0], RecipeRun::out_of_time());
+        assert_eq!(runs[1].outcome, RecipeOutcome::NeedsLivePage);
+        assert_eq!(runs[2], RecipeRun::out_of_time());
+        assert_eq!(runs[3].outcome, RecipeOutcome::Rejected(format!("invalid recipe: {}", RecipeError::Version(2))));
+        assert!(runs[1].elapsed.is_some() && runs[3].elapsed.is_some());
     }
 }

@@ -49,6 +49,22 @@ impl Fetcher for NoFetch {
     }
 }
 
+/// No network either, but runs its hook at every call first (a moment inside
+/// the recipe batch).
+#[derive(Default)]
+struct HookFetch {
+    hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+#[async_trait]
+impl Fetcher for HookFetch {
+    async fn get(&self, _url: &str, _deadline: Instant) -> Result<String> {
+        if let Some(h) = self.hook.lock().unwrap().as_ref() {
+            h();
+        }
+        Err(anyhow::anyhow!("no network in tests"))
+    }
+}
+
 /// Everything outside the ladder, scripted.
 struct Fake {
     diagnose_snap: Mutex<Option<PageSnapshot>>,
@@ -65,7 +81,7 @@ struct Fake {
     script: Mutex<VecDeque<std::result::Result<RunOutcome, ErrorCode>>>,
     /// Runs at every download call, before it answers (what the repair row says at that moment).
     at_download: Mutex<Option<Box<dyn Fn() + Send>>>,
-    fetch: NoFetch,
+    fetch: HookFetch,
     /// ffmpeg for the card evidence; `None` = the ladder gets no card tools.
     card_ffmpeg: Option<PathBuf>,
     card_cap: Option<Duration>,
@@ -177,7 +193,7 @@ impl Fake {
             downloads: Mutex::new(Vec::new()),
             script: Mutex::new(VecDeque::new()),
             at_download: Mutex::new(None),
-            fetch: NoFetch,
+            fetch: HookFetch::default(),
             card_ffmpeg: None,
             card_cap: None,
             pics: Pics::default(),
@@ -667,6 +683,42 @@ async fn a_lost_lease_ends_the_ladder_before_any_work_or_write() {
     assert!(r.fake.downloads().is_empty());
     assert_eq!(with_rows(&r), 0, "no recipe event for a job that is not ours");
     assert!(events(&r).iter().all(|m| !m.contains("επισκευή")), "{:?}", events(&r));
+}
+
+/// P17.36: the passive recipes run as one batch and their misses are recorded
+/// after it. A lease lost while the batch ran (here: during a site recipe's
+/// fetch) ends the ladder with no recipe event at all.
+#[tokio::test]
+async fn a_lease_lost_during_the_recipe_batch_writes_no_recipe_event() {
+    use omni_core::recipe_score::{InsertOutcome, NewRecipe, Origin, ScopeKind};
+    let r = rig(RepairMode::Hold);
+    let rec = Recipe::from_json(
+        r##"{"dsl_version":1,"steps":[{"op":"attr","css":"div#p","attr":"data-api"},{"op":"fetch","from":0,"ptr":"/u"},{"op":"media","from":1,"referer":"page"}]}"##,
+    )
+    .unwrap();
+    let new = NewRecipe {
+        scope_kind: ScopeKind::Site,
+        scope_key: DOMAIN.to_string(),
+        family: None,
+        recipe_json: rec.canonical_json(),
+        hash: recipe::scope_hash("site", DOMAIN, &rec),
+        steps_hash: recipe::steps_hash(&rec),
+        dsl_version: rec.dsl_version,
+        origin: Origin::Admin,
+    };
+    assert!(matches!(r.repo.insert_recipe(&new, Utc::now()).unwrap(), InsertOutcome::Inserted(_)));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let (repo, id, n) = (r.repo.clone(), r.job.id, fetches.clone());
+    *r.fake.fetch.hook.lock().unwrap() = Some(Box::new(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+        assert!(repo.finish(id, OWNER, JobStatus::AwaitingApproval, None, None, None).unwrap());
+    }));
+    let snap = page(r#"<html><body><p>no video yet</p><div id="p" data-api="https://cdn.news.example.gr/api/1"></div></body></html>"#);
+    let res = go(&r, Some(snap), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::Lost), "{res:?}");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "the lease was lost inside the batch");
+    assert_eq!(with_rows(&r), 0, "no recipe event after the lease was lost");
+    assert_eq!(r.fake.probes(), 0);
 }
 
 #[tokio::test]

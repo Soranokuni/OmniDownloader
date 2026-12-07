@@ -2,9 +2,12 @@
 //! All snapshots are invented.
 
 use async_trait::async_trait;
-use omni_browser::recipe::{action_key, live_actions, run, run_after_live, Fetcher, LiveAction, Recipe, RecipeError, RecipeOutcome};
+use omni_browser::recipe::{
+    action_key, live_actions, run, run_after_live, run_many, shipped, Fetcher, LiveAction, Recipe, RecipeError, RecipeOutcome,
+};
 use omni_browser::{NetworkEntry, PageSnapshot};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Fake {
@@ -394,10 +397,8 @@ fn synthetic_snapshot() -> PageSnapshot {
     s
 }
 
-#[tokio::test]
-async fn ten_thousand_generated_recipes_never_panic_and_run_fast() {
-    let page = synthetic_snapshot();
-    let mut rng = Lcg(0x5eed);
+/// One generated recipe text: a source, up to two transforms, a media step.
+fn generated_json(rng: &mut Lcg) -> String {
     let sources = [
         r#"{"op":"net","url_re":"m3u8"}"#,
         r#"{"op":"net","url_re":"(","mime":"video"}"#,
@@ -429,19 +430,30 @@ async fn ten_thousand_generated_recipes_never_panic_and_run_fast() {
         r#"{"op":"fetch","from":0}"#,
     ];
     let medias = [MEDIA1, r#"{"op":"media","from":1,"referer":"none"}"#, r#"{"op":"media","from":3,"referer":"page"}"#];
-    let fetcher = Fake::body(r#"{"a":"https://cdn.example.gr/f.mp4"}"#);
+    let n = 1 + (rng.next() % 3) as usize;
+    let mut steps: Vec<String> = Vec::new();
+    for k in 0..n {
+        let pool: &[&str] = if k == 0 { &sources } else { &transforms };
+        steps.push(rng.pick(pool).to_string());
+    }
+    steps.push(rng.pick(&medias).to_string());
+    format!(r#"{{"dsl_version":1,"steps":[{}]}}"#, steps.join(","))
+}
+
+fn generated_fetcher() -> Fake {
+    Fake::body(r#"{"a":"https://cdn.example.gr/f.mp4"}"#)
+}
+
+#[tokio::test]
+async fn ten_thousand_generated_recipes_never_panic_and_run_fast() {
+    let page = synthetic_snapshot();
+    let mut rng = Lcg(0x5eed);
+    let fetcher = generated_fetcher();
     let mut valid = 0;
     let mut max = Duration::ZERO;
     let mut slow = 0;
     for _ in 0..10_000 {
-        let n = 1 + (rng.next() % 3) as usize;
-        let mut steps: Vec<String> = Vec::new();
-        for k in 0..n {
-            let pool: &[&str] = if k == 0 { &sources } else { &transforms };
-            steps.push(rng.pick(pool).to_string());
-        }
-        steps.push(rng.pick(&medias).to_string());
-        let json = format!(r#"{{"dsl_version":1,"steps":[{}]}}"#, steps.join(","));
+        let json = generated_json(&mut rng);
         let Ok(r) = serde_json::from_str::<Recipe>(&json) else { continue };
         if r.validate().is_err() {
             continue;
@@ -461,6 +473,32 @@ async fn ten_thousand_generated_recipes_never_panic_and_run_fast() {
     // few slow runs are allowed and only a run over 5 s, or many slow ones, fail.
     assert!(max < Duration::from_secs(5), "slowest run took {max:?}");
     assert!(slow <= 5, "{slow} runs took 500 ms or more (slowest {max:?})");
+}
+
+#[tokio::test]
+async fn the_first_thousand_generated_recipes_give_the_same_outcomes_through_run_many() {
+    let page = synthetic_snapshot();
+    let shared = Arc::new(page.clone());
+    let mut rng = Lcg(0x5eed);
+    let fetcher = generated_fetcher();
+    let mut recipes: Vec<Recipe> = Vec::new();
+    while recipes.len() < 1000 {
+        if let Ok(r) = serde_json::from_str::<Recipe>(&generated_json(&mut rng)) {
+            recipes.push(r);
+        }
+    }
+    let mut compared = 0;
+    for chunk in recipes.chunks(11) {
+        let refs: Vec<&Recipe> = chunk.iter().collect();
+        let many = run_many(&refs, shared.clone(), &fetcher, Duration::from_secs(5), Instant::now() + Duration::from_secs(120)).await;
+        assert_eq!(many.len(), chunk.len());
+        for (r, got) in chunk.iter().zip(many) {
+            let want = run(r, &page, &fetcher, deadline()).await;
+            assert_eq!(got.outcome, want, "{}", r.canonical_json());
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 1000);
 }
 
 // ---- review fixes ----
@@ -754,4 +792,184 @@ async fn run_after_live_on_a_passive_recipe_equals_run() {
     let a = run(&r, &page, &f, deadline()).await;
     assert!(matches!(a, RecipeOutcome::Media { .. }));
     assert_eq!(a, run_after_live(&r, &page, &f, deadline()).await);
+}
+
+// ---- run_many (P17.36) ----
+
+/// Every snapshot this file builds, and one with no html.
+fn fixture_snapshots() -> Vec<(&'static str, PageSnapshot)> {
+    let mut out: Vec<(&'static str, PageSnapshot)> = vec![
+        (
+            "next data",
+            snap(
+                r#"<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"video":{"hls":"https://cdn.example.gr/a/index.m3u8"}}}}</script></body></html>"#,
+            ),
+        ),
+        ("next data empty", snap(r#"<script id="__NEXT_DATA__">{"props":{}}</script>"#)),
+        ("video source", snap(r#"<video><source src="/media/clip.mp4"></video>"#)),
+        ("empty video", snap("<video></video>")),
+        ("scoped script", snap(r#"<script>src=https://x.example.gr/no</script><script class="cfg">src=https://cdn.example.gr/yes.mp4</script>"#)),
+        ("video id", snap(r#"<div data-video-id="abc123"></div>"#)),
+        ("empty div", snap("<div></div>")),
+        ("api div", snap(r#"<div id="p" data-api="https://api.example.gr/v/1"></div>"#)),
+        ("data id", snap(r#"<div data-id="x1"></div>"#)),
+        ("file href", snap(r#"<a href="file:///C:/secret.mp4">x</a>"#)),
+        ("private href", snap(r#"<a href="http://192.168.1.10/api">x</a>"#)),
+        ("unseen href", snap(r#"<a href="https://unseen.example.org/api">x</a>"#)),
+        ("plain href", snap(r#"<a href="https://cdn.example.gr/a">x</a>"#)),
+        ("backslash href", snap(r#"<a href="http://cdn.example.gr\@10.0.0.1/a.mp4">x</a>"#)),
+        ("default port", snap(r#"<a href="https://cdn.example.gr:443/a.mp4">x</a>"#)),
+        ("synthetic", synthetic_snapshot()),
+        ("no html", PageSnapshot::new("https://news.example.gr/story/1")),
+    ];
+    let mut ld = snap("<p></p>");
+    ld.ld_json = vec![
+        r#"{"@type":"WebSite"}"#.to_string(),
+        r#"{"@graph":[{"@type":"Thing"},{"@type":"VideoObject","contentUrl":"https://cdn.example.gr/v.mp4"}]}"#.to_string(),
+    ];
+    out.push(("ld graph", ld));
+    let mut ld_bad = snap("<p></p>");
+    ld_bad.ld_json = vec![r#"{"@type":"WebSite"}"#.to_string(), "not json".to_string()];
+    out.push(("ld not json", ld_bad));
+    let mut net = snap("<p></p>");
+    for (url, status, mime) in [
+        ("https://cdn.example.gr/bad.m3u8", Some(404), "application/vnd.apple.mpegurl"),
+        ("https://cdn.example.gr/wrongmime.m3u8", Some(200), "text/html"),
+        ("https://cdn.example.gr/ok.m3u8", Some(206), "application/vnd.apple.mpegurl"),
+        ("https://news.example.gr/v/master.m3u8", Some(200), "application/vnd.apple.mpegurl"),
+    ] {
+        net.push_network(NetworkEntry { url: url.to_string(), status, mime: Some(mime.to_string()), ..Default::default() });
+    }
+    out.push(("network", net));
+    let mut scripts = snap("<p></p>");
+    scripts.scripts = vec![
+        "var x = 1;".to_string(),
+        r#"jwplayer("p").setup({file: "https://cdn.example.gr/live/a.m3u8"});"#.to_string(),
+        r#"u="https:\/\/cdn.example.gr\/a.mp4?k=1\u0026x=2&amp;y=3""#.to_string(),
+    ];
+    out.push(("scripts", scripts));
+    let mut private_net = snap("<p></p>");
+    private_net.push_network(NetworkEntry { url: "http://10.0.0.5/a.mp4".to_string(), ..Default::default() });
+    out.push(("private network", private_net));
+    let mut port = snap(r#"<a href="https://cdn.example.gr:8443/a.mp4">x</a>"#);
+    out.push(("port unseen", port.clone()));
+    port.push_network(NetworkEntry { url: "https://cdn.example.gr:8443/seg.ts".to_string(), ..Default::default() });
+    out.push(("port seen", port));
+    let mut observed = snap(r#"<a href="http://cdn.example.gr@10.0.0.1/">x</a>"#);
+    observed.push_network(NetworkEntry { url: "http://cdn.example.gr@10.0.0.1/".to_string(), ..Default::default() });
+    out.push(("observed private", observed));
+    // the deep DOM
+    let mut deep = String::from("<html><body>");
+    for _ in 0..3000 {
+        deep.push_str(&format!("<div>{}", "t".repeat(200)));
+    }
+    out.push(("deep dom", snap(&deep)));
+    // the hostile pages
+    out.push(("big attribute", snap(&format!(r#"<div x="{}"><p>a</p><p>b</p></div>"#, "q".repeat(1 << 20)))));
+    out.push(("class tokens", snap(&format!(r#"<div class="{}"><p>a</p></div>"#, "zz ".repeat(200_000)))));
+    out.push(("400k divs", snap(&"<div>".repeat(400_000))));
+    out.push(("many elements", snap(&"<p>x</p>".repeat(30_001))));
+    out.push(("65 classes", snap(&format!(r#"<div class="{}"></div>"#, "c ".repeat(65)))));
+    let mut path = String::new();
+    for _ in 0..250 {
+        path.push_str(&format!(r#"<div x="{}">"#, "v".repeat(8000)));
+    }
+    out.push(("path bytes", snap(&path)));
+    out.push(("stray end tags", snap(&format!("{}{}", "<div>".repeat(300), "</p>".repeat(300)))));
+    // the realistic pages
+    let mut html = String::from("<!DOCTYPE html><html><head><title>Story</title><meta charset=\"utf-8\"></head><body>");
+    for d in 0..40 {
+        html.push_str(&format!(r#"<div class="wrap w{d}" data-depth="{d}">"#));
+    }
+    for i in 0..1500 {
+        html.push_str(&format!(
+            r#"<article class="card c{} k"><img src="/i/{i}.jpg" srcset="/i/{i}-1.jpg 320w, /i/{i}-2.jpg 640w, /i/{i}-3.jpg 960w"><p>Paragraph {i}<br>text</p></article>"#,
+            i % 9
+        ));
+    }
+    html.push_str(&format!(
+        r#"<script id="__NEXT_DATA__" type="application/json">{{"pad":"{}","props":{{"video":{{"hls":"https://cdn.example.gr/news/index.m3u8"}}}}}}</script>"#,
+        "x".repeat(200 * 1024)
+    ));
+    for _ in 0..40 {
+        html.push_str("</div>");
+    }
+    html.push_str("</body></html>");
+    out.push(("realistic", snap(&html)));
+    out.push((
+        "unclosed li",
+        snap(&format!("<ul>{}</ul><video><source src=\"https://cdn.example.gr/v.mp4\"></video>", "<li>item".repeat(2000))),
+    ));
+    let url = format!("https://cdn.example.gr/a.mp4?cfg={}", "p".repeat(40 * 1024));
+    out.push((
+        "large data attribute",
+        snap(&format!(r#"<html><body><div class="wrap"><section><div data-player="{url}"></div></section></div></body></html>"#)),
+    ));
+    out
+}
+
+/// The 11 shipped recipes and every recipe the tests of this file use, with a
+/// live one, two with a `Fetch`, and one built by hand that does not validate.
+fn fixture_recipes() -> Vec<Recipe> {
+    let mut out: Vec<Recipe> = shipped().into_iter().map(|(_, r)| r).collect();
+    for step in [
+        r##"{"op":"json","css":"script#__NEXT_DATA__","ptr":"/props/pageProps/video/hls"}"##,
+        r#"{"op":"ldjson","field":"contentUrl"}"#,
+        r#"{"op":"net","url_re":"\\.m3u8","mime":"application/"}"#,
+        r#"{"op":"re","re":"file:\\s*\"([^\"]+\\.m3u8)\""}"#,
+        r#"{"op":"re","css":"script.cfg","re":"src=(\\S+)"}"#,
+        r#"{"op":"net","url_re":"\\.mp4"}"#,
+        r#"{"op":"attr","css":"a","attr":"href"}"#,
+        r#"{"op":"re","css":"div","re":"(zzz[0-9]+)"}"#,
+        r#"{"op":"attr","css":"div[x*=q] p","attr":"id"}"#,
+        r#"{"op":"attr","css":".zz p","attr":"id"}"#,
+        r#"{"op":"attr","css":"div","attr":"id"}"#,
+        r#"{"op":"attr","css":"p","attr":"id"}"#,
+        r##"{"op":"json","css":"script#__NEXT_DATA__","ptr":"/props/video/hls"}"##,
+        r#"{"op":"attr","css":"video source","attr":"src"}"#,
+        r#"{"op":"attr","css":"div[data-player]","attr":"data-player"}"#,
+    ] {
+        out.push(one(step));
+    }
+    for json in [
+        r#"{"dsl_version":1,"steps":[{"op":"attr","css":"video source","attr":"src"},{"op":"abs","from":0},{"op":"media","from":1,"referer":"none"}]}"#,
+        r#"{"dsl_version":1,"steps":[{"op":"attr","css":"div[data-video-id]","attr":"data-video-id"},{"op":"template","t":"https://cdn.example.gr/v/{0}/master.m3u8"},{"op":"media","from":1,"referer":"page"}]}"#,
+        r#"{"dsl_version":1,"steps":[{"op":"re","re":"u=\"([^\"]+)\""},{"op":"unescape","from":0},{"op":"media","from":1,"referer":"page"}]}"#,
+        r#"{"dsl_version":1,"steps":[{"op":"attr","css":"div#p","attr":"data-api"},{"op":"fetch","from":0,"ptr":"/data/url"},{"op":"media","from":1,"referer":"page"}]}"#,
+        r#"{"dsl_version":1,"steps":[{"op":"attr","css":"div#p","attr":"data-api"},{"op":"fetch","from":0,"re":"src=(\\S+)"},{"op":"media","from":1,"referer":"page"}]}"#,
+        r#"{"dsl_version":1,"steps":[{"op":"attr","css":"a","attr":"href"},{"op":"fetch","from":0,"ptr":"/u"},{"op":"media","from":1,"referer":"page"}]}"#,
+        r#"{"dsl_version":1,"steps":[{"op":"click","css":"button.play"},{"op":"wait","ms":500},{"op":"attr","css":"a","attr":"href"},{"op":"fetch","from":2,"ptr":"/u"},{"op":"media","from":3,"referer":"page"}]}"#,
+        r##"{"dsl_version":1,"steps":[{"op":"click","css":"#load"},{"op":"net","url_re":"master[.]m3u8"},{"op":"media","from":1,"referer":"page"}]}"##,
+        r#"{"dsl_version":1,"steps":[{"op":"attr","css":"a","attr":"href"},{"op":"template","t":"{0}"},{"op":"media","from":1,"referer":"page"}]}"#,
+    ] {
+        out.push(recipe(json));
+    }
+    for t in ["https://evil.example.org/{0}.m3u8", "https://cdn.news.example.gr/{0}.m3u8", "http://10.0.0.5/{0}.mp4", "file:///etc/{0}"] {
+        out.push(recipe(&format!(
+            r#"{{"dsl_version":1,"steps":[{{"op":"attr","css":"div","attr":"data-id"}},{{"op":"template","t":"{t}"}},{{"op":"media","from":1,"referer":"page"}}]}}"#
+        )));
+    }
+    out.push(Recipe { dsl_version: 9, steps: one(r#"{"op":"ldjson","field":"contentUrl"}"#).steps });
+    out
+}
+
+#[tokio::test]
+async fn run_many_equals_run_on_every_fixture() {
+    let recipes = fixture_recipes();
+    let refs: Vec<&Recipe> = recipes.iter().collect();
+    let fetcher = Fake::body(
+        r#"{"data":{"url":"https://cdn.example.gr/z.m3u8"},"u":"https://cdn.example.gr/a.mp4","s":"src=https://cdn.example.gr/q.mp4 end"}"#,
+    );
+    let mut media_seen = 0;
+    for (name, page) in fixture_snapshots() {
+        let many = run_many(&refs, Arc::new(page.clone()), &fetcher, Duration::from_secs(5), Instant::now() + Duration::from_secs(120)).await;
+        assert_eq!(many.len(), recipes.len(), "{name}");
+        for (i, (r, got)) in recipes.iter().zip(many).enumerate() {
+            let want = run(r, &page, &fetcher, deadline()).await;
+            assert_eq!(got.outcome, want, "{name}: recipe {i}");
+            media_seen += usize::from(matches!(want, RecipeOutcome::Media { .. }));
+        }
+    }
+    // the fixtures exercise real finds, not only misses
+    assert!(media_seen >= 20, "{media_seen} media outcomes");
 }
