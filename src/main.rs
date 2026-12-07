@@ -3542,7 +3542,6 @@ fn note_folder_build(bin_dir: &std::path::Path, installed: bool, now: chrono::Da
     }
 }
 
-/// Everything the maintenance tasks need, gathered once at start-up.
 /// Restrict `dirs` to SYSTEM, Administrators and the service account (P3.5).
 /// Does nothing unless `service_mode`. A failure is a warning and an amber
 /// health line; it never stops the service.
@@ -3593,6 +3592,7 @@ impl omni_web::state::CookieTester for CookieJarTester {
     }
 }
 
+/// Everything the maintenance tasks need, gathered once at start-up.
 struct MaintenanceContext {
     bin_dir: PathBuf,
     temp_path: PathBuf,
