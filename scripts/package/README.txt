@@ -131,6 +131,9 @@ GUIDES
   docs\ADMIN_GUIDE.md    docs\ADMIN_GUIDE.el.md   installation, configuration,
                                                   cookies, toolchain,
                                                   troubleshooting
+  docs\RELEASE_NOTES.md  docs\RELEASE_NOTES.el.md the features, the on-air
+                                                  format and the known
+                                                  limits of this version
 
 ---------------------------------------------------------------------------
 

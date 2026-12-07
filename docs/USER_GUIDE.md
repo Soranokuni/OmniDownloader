@@ -68,6 +68,10 @@ Open the panel in a browser at the address that your administrator gave you
 - To change your password, use **«Αλλαγή κωδικού»** (Change password) at the
   top of the page. A new password has a minimum of 12 characters.
 - To sign out, use **«Αποσύνδεση»** (Sign out).
+- On `/user`, **«Αποσύνδεση από όλες τις συσκευές»** (Sign out of all
+  devices) ends your sessions on all PCs and phones, also on this one. Use it
+  if you signed in on a shared PC, or if you think that a different person
+  uses your account. The page asks first. Then the sign-in page opens.
 
 **NOTE:** If the database of the system does not answer, the page shows «Η
 βάση δεδομένων δεν απαντά αυτή τη στιγμή· δοκιμάστε ξανά σε λίγο. Η σύνδεσή
@@ -98,6 +102,10 @@ https://x.com/.../status/...
 - The system ignores the links in your signature and the old links in quoted
   replies.
 - The system removes the Microsoft "Safe Links" wrapper from a link.
+- The system queues a maximum of 100 videos from one mail automatically. It
+  always queues the attached videos. MCR sees the links after that point and
+  can queue them one at a time. If you have more than 100 videos, send them
+  in two or more mails.
 - If you send the mail for a different person, write the name of that person
   in the subject or in the text (for example «για τον Γιώργο»).
 
@@ -252,6 +260,12 @@ is one card for each video. Below the cards:
 - **«Σύνδεσμοι που δεν κατέβηκαν · N»** (Links not downloaded · N) — the
   links that the system did not download, each with the reason. **«Λήψη και
   αυτού ως N»** (Download this too as N) downloads one.
+  - The system queues a maximum of 100 jobs from one mail automatically. The
+    links after that point have the reason «Το email είχε πάνω από 100
+    συνδέσμους: αυτός ήταν μετά τον 100ό και δεν μπήκε αυτόματα στην ουρά.».
+    The mail also has the note «N σύνδεσμοι μετά τον 100ό δεν μπήκαν αυτόματα
+    στην ουρά (όριο 100 ανά email). Βάλτε στην ουρά όσους χρειάζονται.». Queue
+    only the links that the newsroom needs.
 - **«Να διαβαστεί ξανά»** (Read again) — the system reads the mail again from
   the start (for example, after you corrected the roster).
 - **«Τεχνικές λεπτομέρειες»** (Technical details) — the technical data, for
@@ -334,6 +348,16 @@ job.
 | «Χρήση αυτού του συνδέσμου» («Χρήση» after «Άλλος σύνδεσμος…» on the «Εισερχόμενα» tab) | uses a link that you pasted instead of the link that the system found |
 | «Ιστορικό» | on a card in «Χρειάζονται έλεγχο»: the history of the job, step by step, with «Αυτόματη επανάληψη» (§4.10). On the «Εισερχόμενα» tab, the history shows below a selected card |
 | «Τώρα» | in the «Καθυστερούν» strip: try now, without a wait for the next retry (§4.9) |
+
+**NOTE:** «Δοκιμή ξανά», «Νέα λήψη» and «Χρήση αυτού του συνδέσμου» do not
+work when a different job has the same link and that job:
+
+- waits in the queue or is in progress;
+- was delivered in the last 24 hours; or
+- is in «Χρειάζονται έλεγχο», and its file can already be in Dalet.
+
+The desk then shows «Αυτός ο σύνδεσμος είναι ήδη η εργασία #N.», and the job
+does not change. This prevents a second copy on air. Look at job #N first.
 
 **Undo and confirmation.**
 
@@ -568,17 +592,21 @@ system delivers the video automatically, one time. This applies for all
 periods of time. You do not do anything. You cannot rename the video while it
 waits. The desk also shows «Πρόβλημα: Watchfolder — …».
 
-**"Check Dalet first".** A delivery can stop before the end (a restart, or an
-error during the copy). If the system cannot confirm that the file arrived,
-the job goes to «Χρειάζονται έλεγχο» with the code `DELIVERY_UNCONFIRMED` and
-the text «Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε. …».
+**"Check Dalet first".** A delivery can stop before the end (a restart, a
+crash, or an error during the copy). If the system cannot confirm that the
+file arrived, the job goes to «Χρειάζονται έλεγχο» with the code
+`DELIVERY_UNCONFIRMED` and the text «Η παράδοση διακόπηκε και δεν είναι
+βέβαιο αν το αρχείο έφτασε. …». The system never starts such a job again by
+itself, because Dalet can have the file already. Only you can do the check.
 
 **CAUTION:** A retry without a check in Dalet can put a second copy
 (`…_2.mxf`) on air. Do the check first.
 
-1. Look for the video in Dalet.
-2. If the video is in Dalet, push «Το έβαλα στο Dalet».
-3. If the video is not in Dalet, push «Δοκιμή ξανά».
+1. Get the file name of the job from the card or from «Ιστορικό» (for example
+   `3_PAPADAKI_FOTIA.mxf`).
+2. Look for that file name in Dalet.
+3. If the video is in Dalet, push «Το έβαλα στο Dalet».
+4. If the video is not in Dalet, push «Δοκιμή ξανά».
 
 **Second chance.** A job in «Χρειάζονται έλεγχο» goes back to the queue
 automatically when its cause is repaired. This occurs one time for each
@@ -642,6 +670,8 @@ The card always gives the reason in Greek. The usual reasons:
 | «Περιμένει τον φάκελο παράδοσης» | no action: the system delivers the video when the watchfolder answers (§4.10). If the wait is long, tell the administrator. |
 | «Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε…» | **CAUTION:** look in Dalet first. If the video is there, push «Το έβαλα στο Dalet». If it is not there, push «Δοκιμή ξανά» (§4.10). |
 | Failed the broadcast check | the system did *not* deliver the file. Push «Δοκιμή ξανά» one time. If it fails again, send the «Τεχνικές λεπτομέρειες» to support. |
+| «Απέτυχε η μετατροπή…» (the conversion failed) | the system already tried a second method one time. This also occurs when the system cannot measure the loudness of the sound. The system never sends a video with unmeasured loudness to Dalet. Push «Δοκιμή ξανά» one time. If it fails again, tell the administrator. |
+| «Το βίντεο διαρκεί πάνω από 3 ώρες…» | the system does not take a video longer than 3 hours. «Δοκιμή ξανά» does not help. Ask the journalist for the video in parts that are shorter than 3 hours. |
 | File locker (WeTransfer, MyAirBridge, TransferNow, SwissTransfer, Filemail, FEX, MEGA, kDrive, or a shared folder) | download the file manually, then push «Το έβαλα στο Dalet». See the notes below this table. |
 | «Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης» (on the «Εισερχόμενα» tab, no card) | a mail from a sender outside the newsroom (not the address or domain of a colleague) does not open links to sites that the system does not know. Newsletters and spam have many tracking links. YouTube, social video, known news sites and file lockers from such senders work as usual. If you need the link, push «Λήψη και αυτού» next to it. This does not apply to the mail of a colleague. |
 
@@ -693,6 +723,7 @@ there only when it is complete.
 | queue | ουρά | the jobs that wait for their turn |
 | recipe | συνταγή | a procedure of the repair route for one site |
 | retry | επανάληψη | one more try of a job |
+| loudness | ένταση ήχου | the level of the sound; the system corrects it to −23 LUFS |
 | review | έλεγχος | the work list «Χρειάζονται έλεγχο» |
 | roster | κατάλογος δημοσιογράφων | the list of journalists, addresses and aliases |
 | step | βήμα | one of the seven stages of a job |

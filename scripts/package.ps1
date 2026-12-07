@@ -219,9 +219,9 @@ try {
         foreach ($f in 'Install.cmd', 'Uninstall.cmd', 'README.txt') {
             Copy-Item (Join-Path $PSScriptRoot "package\$f") $stage
         }
-        # The operator and administrator guides travel with every release.
+        # The operator and administrator guides and the release notes travel with every release.
         New-Item -ItemType Directory -Force (Join-Path $stage 'docs') | Out-Null
-        foreach ($f in 'USER_GUIDE.md', 'ADMIN_GUIDE.md', 'USER_GUIDE.el.md', 'ADMIN_GUIDE.el.md') {
+        foreach ($f in 'USER_GUIDE.md', 'ADMIN_GUIDE.md', 'USER_GUIDE.el.md', 'ADMIN_GUIDE.el.md', 'RELEASE_NOTES.md', 'RELEASE_NOTES.el.md') {
             Copy-Item (Join-Path $root "docs\$f") (Join-Path $stage 'docs')
         }
 
