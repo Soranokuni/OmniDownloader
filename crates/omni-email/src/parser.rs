@@ -1863,7 +1863,7 @@ fn fold_stretched(t: &str) -> String {
         }
         let run = j - i;
         let keep = if run >= 3 && c.is_alphabetic() { 1 } else { run };
-        out.extend(std::iter::repeat(c).take(keep));
+        out.extend(std::iter::repeat_n(c, keep));
         i = j;
     }
     out
@@ -2821,6 +2821,119 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hooks for the LLM assist (plan P4.4). Everything the model proposes passes
+// through one of these; none of them can add a URL or an index.
+// ---------------------------------------------------------------------------
+
+/// The roster surname a proposed name refers to, under the same rules the
+/// parser uses (aliases, genitive prefixes, ambiguity).
+///
+/// Every word must name the same journalist: `PAPADAKI` and `Anna Papadaki`
+/// pass, `ANNA; DROP TABLE` does not — a roster name buried in other text is
+/// not an answer. `None` for nobody, several people, or `MCR`.
+pub fn resolve_name(roster: &[Journalist], name: &str) -> Option<String> {
+    let ix = Roster::new(roster);
+    let words: Vec<&str> = tokens(name).collect();
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for w in words {
+        let Lookup::One(s) = ix.lookup(w) else {
+            return None;
+        };
+        match &found {
+            Some(prev) if *prev != s => return None,
+            _ => found = Some(s),
+        }
+    }
+    found.filter(|s| s != "MCR")
+}
+
+static RE_KEYWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9]{2,20}$").unwrap());
+
+/// A keyword as the LLM proposed it, if it is one: transliterated, and then
+/// exactly `^[A-Z0-9]{2,20}$` — no spaces, no punctuation, nothing trimmed
+/// into shape.
+pub fn valid_keyword(raw: &str) -> Option<String> {
+    let k = translit(raw.trim());
+    // A model that has no keyword sometimes answers the word for "nothing"
+    // as a string; "NULL" would pass the pattern and name a file.
+    const NOTHING: &[&str] = &["NULL", "NONE", "NIL", "NA", "N/A", "UNDEFINED", "UNKNOWN", "EMPTY", "KEYWORD", "ASSET"];
+    // A keyword that is junk through and through (MP4, FILE382, a phone
+    // number, HASSENT) names no story, from the model either (P15.10).
+    (RE_KEYWORD.is_match(&k) && !STOPWORDS.contains(&k.as_str()) && !NOTHING.contains(&k.as_str()) && !is_junk_keyword(&k))
+        .then_some(k)
+}
+
+/// A video keyword as the LLM wrote it (P4.34), in Greek or Latin, one or
+/// two words: transliterated by this crate's ELOT 743 (so ΟΦΗ is OFI here
+/// as everywhere else, not the model's own "OFY"), spaces and punctuation
+/// dropped, at most 20 characters like every keyword, and refused when it
+/// is a placeholder or names nothing (TRAILER).
+pub fn keyword_from_model(raw: &str) -> Option<String> {
+    let joined: String = translit(raw.trim()).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let k: String = fold_stretched(&joined.to_ascii_uppercase()).chars().take(MAX_KEYWORD).collect();
+    valid_keyword(&k).filter(|k| !is_generic_keyword(k))
+}
+
+/// Adopt a journalist for a mail the parser left unresolved: the −0.2
+/// confidence penalty is taken back and every job's status recomputed.
+pub fn adopt_journalist(parsed: &mut ParsedEmail, surname: String, cfg: &ParserConfig) {
+    // Unresolved, or only the MCR desk by sender address (plan P4.26).
+    let was_unresolved = parsed.journalist.how == Resolution::Unresolved;
+    if !was_unresolved && parsed.journalist.surname != "MCR" {
+        return;
+    }
+    parsed.journalist = ResolvedJournalist {
+        surname,
+        how: Resolution::LlmAssist,
+    };
+    parsed
+        .warnings
+        .retain(|w| w.code != warnings::JOURNALIST_UNRESOLVED && w.code != warnings::JOURNALIST_AMBIGUOUS);
+    if !was_unresolved {
+        return; // no unresolved-journalist penalty was taken
+    }
+    for s in &mut parsed.sections {
+        for j in &mut s.jobs {
+            j.confidence = round2(j.confidence + 0.2);
+            j.status = status_for(j.tier, j.confidence, cfg);
+        }
+    }
+}
+
+/// Sections whose title produced no keyword, so their jobs fell back to a
+/// URL slug or `ASSET`: where a keyword from the LLM helps.
+pub fn sections_needing_keyword(parsed: &ParsedEmail) -> Vec<(String, String)> {
+    parsed
+        .sections
+        .iter()
+        .filter(|s| s.keyword.is_none() && !s.jobs.is_empty())
+        .filter_map(|s| s.title.clone().map(|t| (s.index_str.clone(), t)))
+        .collect()
+}
+
+/// Give a section a keyword. With `all_jobs` false only jobs that fell back
+/// to `ASSET` change; attachment jobs keep their file-name keyword.
+pub fn set_section_keyword(parsed: &mut ParsedEmail, index: &str, keyword: &str, all_jobs: bool) -> bool {
+    let Some(s) = parsed.sections.iter_mut().find(|s| s.index_str == index) else {
+        return false;
+    };
+    let mut changed = false;
+    for j in &mut s.jobs {
+        if j.tier != Tier::Attachment && (all_jobs || j.keyword == "ASSET") {
+            j.keyword = keyword.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        s.keyword = Some(keyword.to_string());
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3686,7 +3799,7 @@ https://youtu.be/sent-on";
         let prefix = "https://news.example/";
         let at_limit = format!("{prefix}{}", "a".repeat(MAX_URL_LEN - prefix.len()));
         assert_eq!(at_limit.len(), MAX_URL_LEN);
-        assert_eq!(urls(&at_limit), [at_limit.clone()]);
+        assert_eq!(urls(&at_limit), std::slice::from_ref(&at_limit));
         assert_eq!(urls(&format!("{at_limit}a")), Vec::<String>::new());
     }
 
@@ -4135,117 +4248,4 @@ https://youtu.be/sent-on";
         assert!(read.len() <= crate::mail::MAX_READABLE_BODY);
         assert!(read.ends_with("λεπτομέρειες."), "the cut ends a line: {:?}", read.chars().rev().take(40).collect::<String>());
     }
-}
-
-// ---------------------------------------------------------------------------
-// Hooks for the LLM assist (plan P4.4). Everything the model proposes passes
-// through one of these; none of them can add a URL or an index.
-// ---------------------------------------------------------------------------
-
-/// The roster surname a proposed name refers to, under the same rules the
-/// parser uses (aliases, genitive prefixes, ambiguity).
-///
-/// Every word must name the same journalist: `PAPADAKI` and `Anna Papadaki`
-/// pass, `ANNA; DROP TABLE` does not — a roster name buried in other text is
-/// not an answer. `None` for nobody, several people, or `MCR`.
-pub fn resolve_name(roster: &[Journalist], name: &str) -> Option<String> {
-    let ix = Roster::new(roster);
-    let words: Vec<&str> = tokens(name).collect();
-    if words.is_empty() || words.len() > 3 {
-        return None;
-    }
-    let mut found: Option<String> = None;
-    for w in words {
-        let Lookup::One(s) = ix.lookup(w) else {
-            return None;
-        };
-        match &found {
-            Some(prev) if *prev != s => return None,
-            _ => found = Some(s),
-        }
-    }
-    found.filter(|s| s != "MCR")
-}
-
-static RE_KEYWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9]{2,20}$").unwrap());
-
-/// A keyword as the LLM proposed it, if it is one: transliterated, and then
-/// exactly `^[A-Z0-9]{2,20}$` — no spaces, no punctuation, nothing trimmed
-/// into shape.
-pub fn valid_keyword(raw: &str) -> Option<String> {
-    let k = translit(raw.trim());
-    // A model that has no keyword sometimes answers the word for "nothing"
-    // as a string; "NULL" would pass the pattern and name a file.
-    const NOTHING: &[&str] = &["NULL", "NONE", "NIL", "NA", "N/A", "UNDEFINED", "UNKNOWN", "EMPTY", "KEYWORD", "ASSET"];
-    // A keyword that is junk through and through (MP4, FILE382, a phone
-    // number, HASSENT) names no story, from the model either (P15.10).
-    (RE_KEYWORD.is_match(&k) && !STOPWORDS.contains(&k.as_str()) && !NOTHING.contains(&k.as_str()) && !is_junk_keyword(&k))
-        .then_some(k)
-}
-
-/// A video keyword as the LLM wrote it (P4.34), in Greek or Latin, one or
-/// two words: transliterated by this crate's ELOT 743 (so ΟΦΗ is OFI here
-/// as everywhere else, not the model's own "OFY"), spaces and punctuation
-/// dropped, at most 20 characters like every keyword, and refused when it
-/// is a placeholder or names nothing (TRAILER).
-pub fn keyword_from_model(raw: &str) -> Option<String> {
-    let joined: String = translit(raw.trim()).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let k: String = fold_stretched(&joined.to_ascii_uppercase()).chars().take(MAX_KEYWORD).collect();
-    valid_keyword(&k).filter(|k| !is_generic_keyword(k))
-}
-
-/// Adopt a journalist for a mail the parser left unresolved: the −0.2
-/// confidence penalty is taken back and every job's status recomputed.
-pub fn adopt_journalist(parsed: &mut ParsedEmail, surname: String, cfg: &ParserConfig) {
-    // Unresolved, or only the MCR desk by sender address (plan P4.26).
-    let was_unresolved = parsed.journalist.how == Resolution::Unresolved;
-    if !was_unresolved && parsed.journalist.surname != "MCR" {
-        return;
-    }
-    parsed.journalist = ResolvedJournalist {
-        surname,
-        how: Resolution::LlmAssist,
-    };
-    parsed
-        .warnings
-        .retain(|w| w.code != warnings::JOURNALIST_UNRESOLVED && w.code != warnings::JOURNALIST_AMBIGUOUS);
-    if !was_unresolved {
-        return; // no unresolved-journalist penalty was taken
-    }
-    for s in &mut parsed.sections {
-        for j in &mut s.jobs {
-            j.confidence = round2(j.confidence + 0.2);
-            j.status = status_for(j.tier, j.confidence, cfg);
-        }
-    }
-}
-
-/// Sections whose title produced no keyword, so their jobs fell back to a
-/// URL slug or `ASSET`: where a keyword from the LLM helps.
-pub fn sections_needing_keyword(parsed: &ParsedEmail) -> Vec<(String, String)> {
-    parsed
-        .sections
-        .iter()
-        .filter(|s| s.keyword.is_none() && !s.jobs.is_empty())
-        .filter_map(|s| s.title.clone().map(|t| (s.index_str.clone(), t)))
-        .collect()
-}
-
-/// Give a section a keyword. With `all_jobs` false only jobs that fell back
-/// to `ASSET` change; attachment jobs keep their file-name keyword.
-pub fn set_section_keyword(parsed: &mut ParsedEmail, index: &str, keyword: &str, all_jobs: bool) -> bool {
-    let Some(s) = parsed.sections.iter_mut().find(|s| s.index_str == index) else {
-        return false;
-    };
-    let mut changed = false;
-    for j in &mut s.jobs {
-        if j.tier != Tier::Attachment && (all_jobs || j.keyword == "ASSET") {
-            j.keyword = keyword.to_string();
-            changed = true;
-        }
-    }
-    if changed {
-        s.keyword = Some(keyword.to_string());
-    }
-    changed
 }

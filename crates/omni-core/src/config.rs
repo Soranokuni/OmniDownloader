@@ -1821,7 +1821,7 @@ mod tests {
             reads.set(reads.get() + 1);
             Err(std::io::Error::other("The process cannot access the file because it is being used by another process."))
         };
-        let e = load_or_last_good_with(&path, &held, std::time::Duration::ZERO).err().expect("the copy was used for a file that is only held");
+        let e = load_or_last_good_with(&path, &held, std::time::Duration::ZERO).expect_err("the copy was used for a file that is only held");
         assert_eq!(reads.get(), CONFIG_READ_TRIES);
         assert!(format!("{e:#}").contains("Failed reading config file"), "{e:#}");
 
@@ -1861,7 +1861,7 @@ mod tests {
             std::fs::read(p)
         };
         std::fs::remove_file(last_good_path(&path).unwrap()).unwrap();
-        let e = load_or_last_good_with(&path, &counted, std::time::Duration::ZERO).err().expect("no copy: the error stands");
+        let e = load_or_last_good_with(&path, &counted, std::time::Duration::ZERO).expect_err("no copy: the error stands");
         assert!(format!("{e:#}").contains("is not valid UTF-8 text"), "{e:#}");
         assert_eq!(reads.get(), 1, "bytes that are not UTF-8 are not read again");
     }
@@ -1873,7 +1873,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let (_dir, path) = installed_with_copy(8089);
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let e = load_or_last_good(&path).err().expect("the copy was used for a file that is only held");
+        let e = load_or_last_good(&path).expect_err("the copy was used for a file that is only held");
         assert!(format!("{e:#}").contains("Failed reading config file"), "{e:#}");
         drop(lock);
         assert_eq!(load_or_last_good(&path).unwrap().config.web_port, 8089);

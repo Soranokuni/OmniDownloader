@@ -81,7 +81,7 @@ pub(crate) fn plan_canaries(
         let mut cands: Vec<(DateTime<Utc>, &str, Result<i64, i64>)> = Vec::new();
         for c in existing.iter().filter(|c| &c.domain == domain) {
             if c.is_gone() {
-                if c.added_at.map_or(false, |t| t >= marker_cutoff) {
+                if c.added_at.is_some_and(|t| t >= marker_cutoff) {
                     keep_ids.insert(c.id);
                 }
                 continue;
@@ -196,7 +196,7 @@ pub(crate) fn hosts_only(text: &str) -> String {
             .split("://")
             .nth(1)
             .unwrap_or("")
-            .split(|c| matches!(c, '/' | '?' | '#'))
+            .split(['/', '?', '#'])
             .next()
             .unwrap_or("");
         out.push_str(host);

@@ -893,7 +893,7 @@ async fn find_and_verify(
     // a. A page with its text. A sniff that found a stream which then
     // failed leaves none: look once more.
     let mut snap = snapshot;
-    if snap.as_ref().map_or(true, |s| s.html.is_none()) {
+    if snap.as_ref().is_none_or(|s| s.html.is_none()) {
         if lost(ctx, job.id, owner, cancel) {
             return Phase::Lost;
         }
@@ -906,7 +906,7 @@ async fn find_and_verify(
             r = tokio::time::timeout_at(tokio_deadline, env.diagnose(orig_url, secs)) => r.ok().flatten(),
             _ = cancel.cancelled() => return Phase::Lost,
         };
-        if seen.as_ref().map_or(false, |s| s.html.is_some()) {
+        if seen.as_ref().is_some_and(|s| s.html.is_some()) {
             snap = seen;
         }
     }

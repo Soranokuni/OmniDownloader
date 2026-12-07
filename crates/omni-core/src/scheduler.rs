@@ -356,7 +356,7 @@ mod tests {
         let from = local(2026, 6, 10, 9, 0);
         let next = cadence.next_after(from);
         let gap = (next - from).num_days();
-        assert!(gap >= 29 && gap <= 31, "gap was {gap} days");
+        assert!((29..=31).contains(&gap), "gap was {gap} days");
     }
 
     #[test]

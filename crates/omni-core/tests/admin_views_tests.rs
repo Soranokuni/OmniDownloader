@@ -208,7 +208,7 @@ impl Seed<'_> {
         self.n += 1;
         let job = self
             .repo
-            .enqueue(&NewJob::new(&format!("https://news.example/story-{}", self.n), &format!("{}_ANNA_TEST", self.n), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
+            .enqueue(&NewJob::new(format!("https://news.example/story-{}", self.n), format!("{}_ANNA_TEST", self.n), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
             .unwrap()
             .job_id();
         let id = self.repo.start_attempt(job, mode, at).unwrap();

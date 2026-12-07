@@ -185,7 +185,7 @@ fn recent_logs(dir: &Path, days: i64, now: DateTime<Utc>) -> Vec<(PathBuf, std::
             (md.is_file() && modified >= cutoff).then(|| (e.path(), modified))
         })
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|a| std::cmp::Reverse(a.1));
     out
 }
 
@@ -324,7 +324,7 @@ pub fn prune(dir: &Path, keep: usize) {
         })
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .collect();
-    zips.sort_by(|a, b| b.1.cmp(&a.1));
+    zips.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (path, _) in zips.into_iter().skip(keep) {
         let _ = std::fs::remove_file(path);
     }

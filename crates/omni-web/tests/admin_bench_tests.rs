@@ -23,9 +23,12 @@ use omni_web::state::{AppState, BenchRequest, BenchStartError, BenchmarkStarter}
 
 const PEER: &str = "127.0.0.1:50000";
 
+/// One start request as the fake saw it.
+type Asked = (Mode, Vec<i64>, u32, bool);
+
 struct FakeStarter {
     answer: Mutex<Result<i64, BenchStartError>>,
-    asked: Mutex<Vec<(Mode, Vec<i64>, u32, bool)>>,
+    asked: Mutex<Vec<Asked>>,
 }
 
 impl BenchmarkStarter for FakeStarter {

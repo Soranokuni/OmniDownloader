@@ -319,7 +319,7 @@ pub fn health_check(jars: &[CookieJarInfo], now: DateTime<Utc>) -> Check {
         }
         // A jar never tested counts from the day it was uploaded.
         let since = j.last_test_at.or(j.updated_at);
-        if since.map_or(true, |t| now - t > Duration::days(STALE_TEST_DAYS)) {
+        if since.is_none_or(|t| now - t > Duration::days(STALE_TEST_DAYS)) {
             why.push("not tested for 30 days");
         }
         if !why.is_empty() {

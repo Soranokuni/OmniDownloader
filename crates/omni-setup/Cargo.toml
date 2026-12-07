@@ -17,6 +17,9 @@ name = "OmniIngest-Setup"
 path = "src/main.rs"
 test = false
 
+[lints]
+workspace = true
+
 [dependencies]
 omni-cli = { path = "../omni-cli" }
 omni-core = { path = "../omni-core" }

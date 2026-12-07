@@ -420,7 +420,7 @@ mod tests {
             Ok(())
         }, &mut lines);
         assert_eq!(failed, 0, "{:?}", lines.0);
-        assert_eq!(sched, [running.clone()], "the running stub is scheduled, never deleted");
+        assert_eq!(sched, std::slice::from_ref(&running), "the running stub is scheduled, never deleted");
         assert!(running.exists());
         assert!(root.join("watchfolder").join("CLIP.mxf").exists(), "a delivered video is never removed");
         assert!(root.join("notes-by-admin.txt").exists(), "what the installer did not put there stays");

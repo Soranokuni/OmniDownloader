@@ -31,6 +31,9 @@ impl Drop for Root {
 
 const SECRET_STREAM: &str = "https://cdn.example.net/live/secret-path/master.m3u8?token=tok-8f31";
 
+/// A callback the fake runs with the target's number.
+type Hook = Box<dyn Fn(i64) + Send + Sync>;
+
 /// Stages that answer from a script and count what is going on.
 #[derive(Default)]
 struct Fake {
@@ -53,9 +56,9 @@ struct Fake {
     known_secs: Option<f64>,
     transcodes: AtomicUsize,
     /// Run after each download, with the target's number.
-    after_download: Mutex<Option<Box<dyn Fn(i64) + Send + Sync>>>,
+    after_download: Mutex<Option<Hook>>,
     /// Run while a target is being extracted, with the target's number.
-    during_extract: Mutex<Option<Box<dyn Fn(i64) + Send + Sync>>>,
+    during_extract: Mutex<Option<Hook>>,
     /// A gate to read the number of passes from while a download runs.
     watch_gate: Mutex<Option<UpdateGate>>,
     gate_active_at_download: AtomicUsize,

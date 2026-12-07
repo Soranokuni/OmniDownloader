@@ -30,7 +30,7 @@ impl Fixture {
     fn queue(&self, n: u32) -> i64 {
         self.repo
             .enqueue(
-                &NewJob::new(&format!("https://example.invalid/v{n}"), &format!("{n}_ANNA_TEST"), "ANNA"),
+                &NewJob::new(format!("https://example.invalid/v{n}"), format!("{n}_ANNA_TEST"), "ANNA"),
                 DEFAULT_DEDUP_WINDOW_HOURS,
             )
             .unwrap()
@@ -133,7 +133,7 @@ fn the_waiting_only_lease_never_takes_an_ordinary_job() {
     let ordinary = f.queue(1);
     let parked = {
         let id = f.queue(2);
-        assert_eq!(f.repo.lease_job_by_id(id, OWNER, 3600).unwrap(), true);
+        assert!(f.repo.lease_job_by_id(id, OWNER, 3600).unwrap());
         assert!(f.repo.park_for_delivery(id, OWNER, &f.ready_path(id), 4096, SHA, 1.0).unwrap());
         assert!(f.repo.requeue_waiting_delivery(id, OWNER, Duration::zero(), "waits").unwrap());
         id

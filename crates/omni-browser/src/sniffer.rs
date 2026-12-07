@@ -867,9 +867,8 @@ impl StreamSniffer {
 
         // Navigate now that everything is listening. The load may never finish on a page with a
         // live player; the polling below is what bounds it.
-        match tokio::time::timeout(Duration::from_secs(15), page.goto(target_url)).await {
-            Ok(Err(e)) => return Err(anyhow!("Failed opening page: {}", e)),
-            Ok(Ok(_)) | Err(_) => {}
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(15), page.goto(target_url)).await {
+            return Err(anyhow!("Failed opening page: {}", e));
         }
 
         // 3. Initial wait for page scripts and DOM initialization
@@ -1850,7 +1849,7 @@ fn final_candidates(
         .filter_map(|(_, u)| glomex::parse_embed(u))
         .map(|e| e.playlist_id)
         .collect();
-    list.retain(|(_, u)| glomex::clip_id_of_stream(u).map_or(true, |clip| !embedded.contains(&clip)));
+    list.retain(|(_, u)| glomex::clip_id_of_stream(u).is_none_or(|clip| !embedded.contains(&clip)));
     let contextual_player = list.iter().any(|(_, u)| dom_meta.get(u).is_some_and(|m| m.contextual));
     let mut meta = HashMap::new();
     for (_, u) in &list {

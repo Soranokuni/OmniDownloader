@@ -97,7 +97,7 @@ async fn a_second_browser_waits_for_the_first_and_a_full_house_is_busy() {
         assert!(took < Duration::from_secs(3), "the busy launch took {took:?}");
         assert!(after.is_subset(&before), "a waiting launch made a profile: {:?}", after.difference(&before).collect::<Vec<_>>());
         eprintln!("the busy launch gave up after {} ms: {err:#}", took.as_millis());
-        let err = sniffed.media.err().expect("a budgeted sniff with every slot held fails");
+        let err = sniffed.media.expect_err("a budgeted sniff with every slot held fails");
         assert!(err.downcast_ref::<BrowsersBusy>().is_some(), "not BrowsersBusy: {err:#}");
         assert!(sniff_took < Duration::from_secs(3), "the budgeted sniff took {sniff_took:?}");
         eprintln!("the budgeted sniff gave up after {} ms", sniff_took.as_millis());

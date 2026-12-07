@@ -4,6 +4,9 @@ version = "1.0.0"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 omni-core = { path = "../omni-core" }
 tokio = { version = "1", features = ["full"] }

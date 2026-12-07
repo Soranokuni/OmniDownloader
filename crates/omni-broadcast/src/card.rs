@@ -359,7 +359,7 @@ mod tests {
         let work = dir.path().join(WORK_DIR);
         std::fs::create_dir_all(&work).unwrap();
         // Opened without sharing: nothing can delete it while this handle lives.
-        let held = std::fs::OpenOptions::new().write(true).create(true).share_mode(0).open(work.join("x.raw")).unwrap();
+        let held = std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(work.join("x.raw")).unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(700));
             drop(held);

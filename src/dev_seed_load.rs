@@ -90,7 +90,7 @@ fn base62_11(mut x: u64) -> String {
 /// Link `k` of this run: YouTube and Vimeo in turn, both queued for a roster
 /// sender without the unknown-site rule (Tier 1 and Tier 2 in `parser.rs`).
 fn link(nonce: u64, k: u64) -> String {
-    if k % 2 == 0 {
+    if k.is_multiple_of(2) {
         format!("https://www.youtube.com/watch?v={}", base62_11(mix64(nonce ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15))))
     } else {
         format!("https://vimeo.com/{}{:08}", 100 + nonce % 900, k)
@@ -470,7 +470,7 @@ pub fn report(repo: &Repository, db_path: &Path) -> Result<()> {
     let mut largest: Option<(i64, usize)> = None;
     for u in repo.list_users()?.into_iter().filter(|u| u.email.starts_with("seed-user-")) {
         let n = repo.get_user_jobs(u.id)?.len();
-        if largest.map_or(true, |(_, m)| n > m) {
+        if largest.is_none_or(|(_, m)| n > m) {
             largest = Some((u.id, n));
         }
     }

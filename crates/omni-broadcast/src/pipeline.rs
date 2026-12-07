@@ -2047,6 +2047,8 @@ impl BroadcastEngine {
         let slug = job.slug.clone();
 
         // a. Did the interrupted delivery land after all?
+        // Delivery path: kept as written (P17.40), the `None` arm says "not landed, go on".
+        #[allow(clippy::single_match)]
         match self.earlier_rename(job_id, &slug).await? {
             Some(path) => {
                 if !self.repo.owns_lease(job_id, owner).unwrap_or(false) {

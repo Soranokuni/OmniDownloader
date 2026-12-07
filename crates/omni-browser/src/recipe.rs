@@ -769,7 +769,7 @@ fn net_value(snap: &PageSnapshot, url_re: &str, mime: Option<&str>) -> Option<St
     let want = mime.map(|m| m.to_ascii_lowercase());
     snap.network
         .iter()
-        .filter(|n| n.status.map_or(true, |s| (200..300).contains(&s)))
+        .filter(|n| n.status.is_none_or(|s| (200..300).contains(&s)))
         .filter(|n| match &want {
             Some(m) => n.mime.as_deref().is_some_and(|x| x.to_ascii_lowercase().starts_with(m.as_str())),
             None => true,
@@ -1559,7 +1559,7 @@ mod tests {
 
     #[test]
     fn fetched_body_is_truncated_before_it_is_read() {
-        let mut body = String::from("x".repeat(MAX_BODY));
+        let mut body = "x".repeat(MAX_BODY);
         body.push_str("src=https://cdn.example.gr/late.mp4");
         assert_eq!(extract_fetched(body, None, Some("src=([^ ]+)")), None);
         assert_eq!(
@@ -1577,7 +1577,7 @@ mod tests {
         for css in [
             "b * * * * * *".to_string(),
             "p > p > p > p > p > p > p".to_string(),
-            vec!["b *"; 4].join(", "),
+            ["b *"; 4].join(", "),
             "div:not(.x) * * * * * *".to_string(),
         ] {
             assert!(selector_allowed(&css), "{css}");
@@ -1604,8 +1604,8 @@ mod tests {
         assert!(selector_allowed("a b c d e f g"));
         assert!(!selector_allowed("a > b > c > d > e > f > g > h"));
         assert!(selector_allowed("a > b > c > d > e > f > g"));
-        assert!(selector_allowed(&vec!["a"; 4].join(",")));
-        assert!(!selector_allowed(&vec!["a"; 5].join(",")));
+        assert!(selector_allowed(&["a"; 4].join(",")));
+        assert!(!selector_allowed(&["a"; 5].join(",")));
     }
 
     fn page_with(html: String) -> PageSnapshot {

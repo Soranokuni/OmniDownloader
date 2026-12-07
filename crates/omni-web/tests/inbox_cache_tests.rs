@@ -219,7 +219,8 @@ async fn the_list_is_the_same_as_before() -> Result<()> {
 
     let entries = direct(r, 30);
     assert_eq!(entries.len(), 10);
-    let cases: Vec<(String, InboxFilter, &str, usize, usize, Option<String>)> = vec![
+    type Case<'a> = (String, InboxFilter, &'a str, usize, usize, Option<String>);
+    let cases: Vec<Case> = vec![
         ("/api/mails".into(), InboxFilter::All, "", 1, 20, None),
         ("/api/mails?filter=active".into(), InboxFilter::Active, "", 1, 20, None),
         ("/api/mails?filter=attention".into(), InboxFilter::Attention, "", 1, 20, None),

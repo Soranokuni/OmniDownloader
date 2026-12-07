@@ -56,10 +56,13 @@ impl Volume {
     }
 }
 
+/// One volume's last figure and when it was read.
+type Slot = Option<(u64, u64, Instant)>;
+
 /// The last figures of each volume. Clones share them. Readers never touch the disk.
 #[derive(Clone, Default)]
 pub struct DiskWatch {
-    slots: Arc<Mutex<[Option<(u64, u64, Instant)>; 3]>>,
+    slots: Arc<Mutex<[Slot; 3]>>,
 }
 
 impl DiskWatch {

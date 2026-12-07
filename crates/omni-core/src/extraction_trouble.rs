@@ -72,7 +72,7 @@ pub fn early_run_due(
     not_before: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> bool {
-    last_run.map_or(true, |t| now - t > GAP) && not_before.map_or(true, |t| now >= t)
+    last_run.is_none_or(|t| now - t > GAP) && not_before.is_none_or(|t| now >= t)
 }
 
 /// The next early request after one sent at `now`: [`GAP`] later.

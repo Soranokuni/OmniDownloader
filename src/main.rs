@@ -534,7 +534,7 @@ async fn dev_hold(
     let repo = Repository::new(&db_path)?;
     let temp_path = paths.resolve(&config.temp_path);
     let watchfolder_path = paths.resolve(&config.watchfolder_path);
-    let deps = DependencyManager::new(&paths.resolve(&config.bin_dir));
+    let deps = DependencyManager::new(paths.resolve(&config.bin_dir));
     let tool = |configured: &Option<String>, name: &str| {
         configured
             .as_ref()
@@ -681,7 +681,8 @@ fn dev_seed_repair(repo: &Repository) -> Result<()> {
     };
     let nonce = now.timestamp_nanos_opt().unwrap_or_default();
     // (domain, mode, outcome, decision, image distance, length ok, expected secs, ms, hours ago)
-    let runs: [(&str, &str, &str, Option<&str>, Option<i64>, bool, Option<f64>, i64, i64); 7] = [
+    type Run<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<i64>, bool, Option<f64>, i64, i64);
+    let runs: [Run; 7] = [
         ("broken.dev-seed.example", "hold", "held", Some("approved"), Some(3), true, Some(62.0), 41_000, 30),
         ("broken.dev-seed.example", "hold", "held", Some("rejected"), Some(31), false, Some(180.0), 52_000, 72),
         ("broken.dev-seed.example", "hold", "held", None, Some(8), true, Some(61.0), 38_000, 2),
@@ -2962,7 +2963,7 @@ async fn nightly_ytdl_update(
         dep_mgr.discard_staged_ytdl();
         info!("yt-dlp is already the latest release");
         // No update is waiting any more (P11.4).
-        selfcheck::note_postponed(&dep_mgr.get_bin_dir(), false);
+        selfcheck::note_postponed(dep_mgr.get_bin_dir(), false);
         return UpdateRun::new(TaskOutcome::Ok, "already the latest");
     }
     if reverify {
@@ -3052,7 +3053,7 @@ async fn nightly_ytdl_update(
         }
     }
     if let Some(postponed) = act.postponed_night {
-        selfcheck::note_postponed(&dep_mgr.get_bin_dir(), postponed);
+        selfcheck::note_postponed(dep_mgr.get_bin_dir(), postponed);
     }
     ytdl_second_chance(repo, &act);
     UpdateRun::new(act.outcome, verdict_reason(&verdict))
@@ -4371,7 +4372,7 @@ mod tests {
         let long = anyhow::anyhow!("Αποτυχία φόρτωσης ρυθμίσεων ".repeat(60));
         let text = super::service_failure_text(&long, None);
         assert_eq!(text.chars().count(), super::SERVICE_FAILURE_MAX_CHARS);
-        assert!(super::SERVICE_FAILURE_MAX_CHARS <= 600);
+        const { assert!(super::SERVICE_FAILURE_MAX_CHARS <= 600) };
     }
 
     /// P17.3: why the queue worker loop ended, from its join result.

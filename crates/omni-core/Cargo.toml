@@ -4,6 +4,9 @@ version = "1.0.0"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "backup", "functions"] }
 r2d2 = "0.8"

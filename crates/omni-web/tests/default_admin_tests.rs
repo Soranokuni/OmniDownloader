@@ -66,7 +66,7 @@ fn app_with(configure: impl FnOnce(&mut AppConfig), metrics: bool, default_inact
     config.security.login_rate_limit_per_5min = 10_000;
     config.security.login_rate_limit_per_account_hour = 10_000;
     configure(&mut config);
-    config.save_to_file(&dir.path().join("config.json"))?;
+    config.save_to_file(dir.path().join("config.json"))?;
     let mut state = AppState::new(repo.clone(), config, dir.path().join("config.json"))
         .with_secret_store(omni_core::secrets::SecretStore::new(dir.path().join("secrets.bin")));
     if metrics {

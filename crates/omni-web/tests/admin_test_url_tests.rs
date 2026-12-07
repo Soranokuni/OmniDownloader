@@ -123,7 +123,7 @@ async fn a_public_address_runs_the_test_and_passes_the_report_and_the_tick_on() 
     app.run("https://news.example/story/2", false).await?;
     let asked = t.asked.lock().unwrap().clone();
     assert_eq!(asked[0], ("https://news.example/story/secret-path?token=abc".to_string(), true));
-    assert_eq!(asked[1].1, false, "unticked stays unticked");
+    assert!(!asked[1].1, "unticked stays unticked");
     let audit = app.repo.get_recent_audit_logs(20)?.into_iter().map(|a| a.message).collect::<Vec<_>>().join("\n");
     assert!(audit.contains("Test URL on news.example"), "{audit}");
     assert!(!audit.contains("secret-path") && !audit.contains("token"), "the audit line names the host only: {audit}");

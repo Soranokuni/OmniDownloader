@@ -52,9 +52,8 @@ impl CookieFile {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let dir = base.join("cookies").join(format!("{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut file = Self::write(&dir, text).map_err(|e| {
+        let mut file = Self::write(&dir, text).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&dir);
-            e
         })?;
         file.own_dir = Some(dir);
         Ok(file)

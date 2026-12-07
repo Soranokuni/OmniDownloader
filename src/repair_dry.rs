@@ -260,7 +260,7 @@ fn without_site_furniture(
     url: &str,
     seen: &mut SniffSeen,
     normal: &mut Normal,
-    steps: &mut Vec<Step>,
+    steps: &mut [Step],
 ) -> Vec<omni_core::site_videos::Furniture> {
     let all: Vec<String> = if seen.all.is_empty() { seen.stream.iter().cloned().collect() } else { seen.all.clone() };
     if all.is_empty() {

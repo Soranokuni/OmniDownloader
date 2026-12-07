@@ -189,7 +189,7 @@ mod tests {
             (serde_json::json!({ "pacing_per_host_concurrency": 9 }), "pacing.per_host_concurrency = 9"),
             (serde_json::json!({ "graph_failed_folder": "  " }), "graph.failed_folder"),
         ] {
-            let e = apply(&cfg, &payload(doc)).err().expect("refused");
+            let e = apply(&cfg, &payload(doc)).expect_err("refused");
             assert!(e.message.contains(key), "{}", e.message);
         }
     }

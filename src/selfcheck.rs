@@ -297,7 +297,7 @@ pub fn summary(links: &[SelfcheckLink], now: DateTime<Utc>, postponed_nights: u3
         amber.push(format!("{} of {} not working: {}", failing.len(), checked.len(), failing.join(", ")));
     }
     let stale: Vec<Option<DateTime<Utc>>> =
-        checked.iter().map(|l| l.last_checked_at).filter(|at| at.map_or(true, |t| now - t > STALE_AFTER)).collect();
+        checked.iter().map(|l| l.last_checked_at).filter(|at| at.is_none_or(|t| now - t > STALE_AFTER)).collect();
     if !stale.is_empty() {
         let since = stale.iter().flatten().min().copied();
         // Neutral: a platform refusing the checks, the self-check switched

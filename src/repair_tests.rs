@@ -443,7 +443,7 @@ async fn shadow_records_what_it_would_use_and_never_downloads() {
     let hash = shipped_hash("next_data_media");
     let ev = events(&r);
     let want = format!("Η αυτόματη επισκευή θα χρησιμοποιούσε: cdn.news.example.gr (02:00, recipe:{})", &hash[..8]);
-    assert!(ev.iter().any(|m| *m == want), "{ev:?}");
+    assert!(ev.contains(&want), "{ev:?}");
     let at = r.repo.latest_attempt(r.job.id).unwrap().unwrap();
     assert_eq!((at.mode.as_str(), at.rung.as_deref(), at.outcome.as_deref()), ("shadow", Some("recipes"), Some("shadow_found")));
     assert_eq!(at.recipe_hash.as_deref(), Some(hash.as_str()), "the FULL recipe hash is recorded");
@@ -595,7 +595,7 @@ async fn a_recipe_whose_every_candidate_fails_the_gate_records_a_miss() {
 async fn a_candidate_the_gate_never_probed_gives_its_recipe_no_miss() {
     let r = rig(RepairMode::Shadow);
     let mut snap = three();
-    snap.html = Some(format!("{}{}", snap.html.unwrap(), format!(r#"<meta property="og:video:url" content="{D}">"#)));
+    snap.html = Some(format!(r#"{}<meta property="og:video:url" content="{D}">"#, snap.html.unwrap()));
     let res = go(&r, Some(snap), &Prior::default()).await;
     let LadderResult::ShadowFound { verified } = res else { panic!("expected a find, got {res:?}") };
     assert_eq!(verified.len(), 3);
@@ -2389,7 +2389,8 @@ async fn a_trusted_video_with_no_attempt_to_mark_is_held() {
 async fn a_trusted_delivery_is_marked_on_the_attempt_before_the_pipeline_runs() {
     let (r, id) = trusted_rig(5, 5);
     let db = r._dir.0.join("omni.db");
-    let seen: Arc<Mutex<Vec<(Option<String>, Option<i64>, Option<String>)>>> = Arc::default();
+    type Seen = Vec<(Option<String>, Option<i64>, Option<String>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
     let (job_id, seen2) = (r.job.id, seen.clone());
     *r.fake.at_download.lock().unwrap() = Some(Box::new(move || {
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2611,7 +2612,7 @@ async fn an_unconfirmed_trusted_delivery_in_review_says_nobody_approved_it() {
     // Job 2: the trusted recipe's delivery. Job 3: an ordinary one. Both cut at the rename.
     let mut jobs = Vec::new();
     for n in [2, 3] {
-        let new = NewJob::new(&format!("https://news.example.gr/story/{n}"), &format!("{n}_ANNA_TEST"), "ANNA");
+        let new = NewJob::new(format!("https://news.example.gr/story/{n}"), format!("{n}_ANNA_TEST"), "ANNA");
         let job_id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
         assert_eq!(r.repo.lease_job(HOST_OWNER, 600).unwrap().unwrap().id, job_id);
         if n == 2 {

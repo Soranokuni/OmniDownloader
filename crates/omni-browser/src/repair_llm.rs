@@ -616,7 +616,7 @@ async fn recipe_output(recipe: &Recipe, snap: &PageSnapshot, fetcher: &dyn Fetch
 /// `None` when there is nothing to change (no stem, or no digit or letter in it).
 pub fn mutate_for_check(url: &str) -> Option<(String, String)> {
     let parsed = reqwest::Url::parse(url).ok()?;
-    let last = parsed.path_segments()?.last()?.to_string();
+    let last = parsed.path_segments()?.next_back()?.to_string();
     let stem = match last.rsplit_once('.') {
         Some((st, _)) if !st.is_empty() => st.to_string(),
         _ => last,
@@ -643,7 +643,7 @@ pub fn mutate_for_check(url: &str) -> Option<(String, String)> {
 /// `url` with the stem of its last path segment replaced.
 fn replace_stem(url: &str, from: &str, to: &str) -> Option<String> {
     let mut parsed = reqwest::Url::parse(url).ok()?;
-    let last = parsed.path_segments()?.last()?.to_string();
+    let last = parsed.path_segments()?.next_back()?.to_string();
     let changed = last.replacen(from, to, 1);
     parsed.path_segments_mut().ok()?.pop().push(&changed);
     Some(parsed.to_string())

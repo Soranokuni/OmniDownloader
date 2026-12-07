@@ -1018,7 +1018,7 @@ async fn cancel_and_discard_fire_the_running_workers_token() -> Result<()> {
         let id = app
             .repo
             .enqueue(
-                &omni_core::models::NewJob::new(&format!("https://example.gr/kill{n}"), &format!("{n}_NIKOLAOU_KILL"), "NIKOLAOU"),
+                &omni_core::models::NewJob::new(format!("https://example.gr/kill{n}"), format!("{n}_NIKOLAOU_KILL"), "NIKOLAOU"),
                 omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
             )?
             .job_id();
@@ -1157,7 +1157,7 @@ fn held_job(app: &App, n: u32) -> Result<i64> {
     let id = app
         .repo
         .enqueue(
-            &omni_core::models::NewJob::new(&format!("https://example.gr/h{n}"), &format!("{n}_NIKOLAOU_HELD"), "NIKOLAOU"),
+            &omni_core::models::NewJob::new(format!("https://example.gr/h{n}"), format!("{n}_NIKOLAOU_HELD"), "NIKOLAOU"),
             omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
         )?
         .job_id();

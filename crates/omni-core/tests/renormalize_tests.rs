@@ -18,7 +18,7 @@ const AGAIN: &str = "https://www.facebook.com/watch/?v=99&mibextid=abc";
 const OLD_KEY: &str = "https://www.facebook.com/NewsPage/videos/99";
 
 fn queue(repo: &Repository, url: &str, n: u32) -> Enqueued {
-    repo.enqueue(&NewJob::new(url, &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap()
+    repo.enqueue(&NewJob::new(url, format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap()
 }
 
 /// The database as an older version left it: `ids` keep the old rule's key,

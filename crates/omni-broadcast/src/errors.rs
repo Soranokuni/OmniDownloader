@@ -1336,7 +1336,7 @@ mod tests {
         // A job retried twice with `code` by the policy, as `retry_by_policy` re-queues it.
         let retried = |n: u32, code: ErrorCode| -> i64 {
             let id = repo
-                .enqueue(&omni_core::models::NewJob::new(&format!("{yt}{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), 24)
+                .enqueue(&omni_core::models::NewJob::new(format!("{yt}{n}"), format!("{n}_ANNA_TEST"), "ANNA"), 24)
                 .unwrap()
                 .job_id();
             for _ in 0..2 {

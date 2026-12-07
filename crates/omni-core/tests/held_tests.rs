@@ -18,7 +18,7 @@ fn repo(dir: &TempDir) -> Repository {
 
 fn queue(repo: &Repository, n: u32) -> i64 {
     repo.enqueue(
-        &NewJob::new(&format!("https://example.gr/v{n}"), &format!("{n}_ANNA_TEST"), "ANNA"),
+        &NewJob::new(format!("https://example.gr/v{n}"), format!("{n}_ANNA_TEST"), "ANNA"),
         DEFAULT_DEDUP_WINDOW_HOURS,
     )
     .unwrap()

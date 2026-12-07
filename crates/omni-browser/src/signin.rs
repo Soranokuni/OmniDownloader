@@ -154,7 +154,7 @@ impl RawCookie {
             domain: c.domain.clone(),
             path: c.path.clone(),
             secure: c.secure,
-            expires: (!c.session && c.expires > 0.0).then(|| c.expires as i64),
+            expires: (!c.session && c.expires > 0.0).then_some(c.expires as i64),
             name: c.name.clone(),
             value: c.value.clone(),
         }

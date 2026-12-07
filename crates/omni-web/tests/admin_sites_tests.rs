@@ -336,7 +336,7 @@ async fn the_report_takes_one_to_ninety_days_and_counts_what_the_period_holds() 
     for (i, (ago, url)) in [(2, "https://cdn.example/a/secret.mp4?t=9"), (10, "https://cdn.example/b.mp4")].into_iter().enumerate() {
         let job = app
             .repo
-            .enqueue(&omni_core::models::NewJob::new(&format!("https://news.example/s{i}"), &format!("{i}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .enqueue(&omni_core::models::NewJob::new(format!("https://news.example/s{i}"), format!("{i}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
             .job_id();
         let at = now - chrono::Duration::days(ago);
         let id = app.repo.start_attempt(job, "hold", at)?;
@@ -357,7 +357,7 @@ async fn the_report_takes_one_to_ninety_days_and_counts_what_the_period_holds() 
 /// One repair run of a new job on `site`, `ago` days back, in `mode`, ending `outcome`.
 fn attempt(repo: &Repository, n: u32, site: &str, mode: &str, outcome: &str, ago: i64) -> Result<i64> {
     let job = repo
-        .enqueue(&omni_core::models::NewJob::new(&format!("https://{site}/story-{n}"), &format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+        .enqueue(&omni_core::models::NewJob::new(format!("https://{site}/story-{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
         .job_id();
     let at = chrono::Utc::now() - chrono::Duration::days(ago);
     let id = repo.start_attempt(job, mode, at)?;
@@ -457,7 +457,7 @@ async fn the_autonomy_report_has_its_shape_clamps_the_days_and_names_no_address(
     for (n, url) in ["https://www.portal.example/a/secret-story-one", "https://www.portal.example/b/secret-story-two"].iter().enumerate() {
         let id = app
             .repo
-            .enqueue(&omni_core::models::NewJob::new(*url, &format!("{n}_TESTOPOULOS_SECRETKEY"), "Testopoulos"), DEFAULT_DEDUP_WINDOW_HOURS)?
+            .enqueue(&omni_core::models::NewJob::new(*url, format!("{n}_TESTOPOULOS_SECRETKEY"), "Testopoulos"), DEFAULT_DEDUP_WINDOW_HOURS)?
             .job_id();
         assert!(app.repo.lease_job_by_id(id, owner, 180)?);
         ids.push(id);

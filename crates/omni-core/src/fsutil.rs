@@ -52,7 +52,7 @@ pub fn is_link(path: &Path) -> bool {
             return false;
         }
         // The tag cannot be read: treated as a link, the safe reading for an elevated writer.
-        reparse_tag(path).map_or(true, is_name_surrogate)
+        reparse_tag(path).is_none_or(is_name_surrogate)
     }
     #[cfg(not(windows))]
     {

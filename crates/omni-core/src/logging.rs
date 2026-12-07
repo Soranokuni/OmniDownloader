@@ -124,7 +124,7 @@ pub fn trim_logs(dir: &Path, max_total_bytes: u64) -> std::io::Result<Trimmed> {
         }
         files.push((date, name, meta.len()));
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by_key(|a| a.0);
     let mut out = Trimmed::default();
     let mut total: u64 = files.iter().map(|f| f.2).sum();
     // The newest is the file being written: never removed.
@@ -380,7 +380,7 @@ pub fn init(
     // `RUST_LOG` wins when set, so an engineer debugging on the box does not
     // have to edit config.json and restart twice.
     let filter = |cfg: &str| {
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg.to_string()))
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg))
     };
 
     let appender = tracing_appender::rolling::Builder::new()
@@ -450,7 +450,7 @@ pub fn init(
 /// prune the log file the running service is writing to.
 pub fn init_console_only(filter: &str) {
     let env = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(filter.to_string()));
+        .unwrap_or_else(|_| EnvFilter::new(filter));
     let _ = tracing_subscriber::fmt().with_env_filter(env).try_init();
 }
 
