@@ -258,7 +258,7 @@ impl ErrorCode {
             Self::ComplianceFailed => "Το αρχείο δεν πληροί τις προδιαγραφές εκπομπής και ΔΕΝ παραδόθηκε.",
             Self::DeliveryFailed => "Απέτυχε η παράδοση στον φάκελο του Dalet. Ελέγξτε το δίκτυο και τα δικαιώματα.",
             Self::LowDisk => "Ανεπαρκής χώρος στον δίσκο. Ενημερώστε τον διαχειριστή.",
-            Self::SourceTooLong => "Το βίντεο υπερβαίνει το επιτρεπτό όριο διάρκειας.",
+            Self::SourceTooLong => "Το βίντεο διαρκεί πάνω από 3 ώρες. Κόψτε το σε μικρότερα κομμάτια και στείλτε τα ξανά.",
             Self::ExtractTimeout | Self::DownloadTimeout => "Λήξη χρόνου κατά τη λήψη.",
             Self::TranscodeTimeout => "Λήξη χρόνου κατά τη μετατροπή.",
             Self::RewrapTimeout => "Λήξη χρόνου κατά την ενθυλάκωση.",
@@ -307,6 +307,11 @@ impl ErrorCode {
         // A platform refusing us for now (P11.4) refuses the browser's
         // requests too; the retry is what helps.
         if *self == Self::RateLimited {
+            return false;
+        }
+        // A source over 3 hours (P17.66) is the page's video: sniffing would
+        // fetch the same video again, or deliver another one from the page.
+        if *self == Self::SourceTooLong {
             return false;
         }
         // A page that does not exist has no player to find.
@@ -424,6 +429,8 @@ pub fn stopped_hint_el(
 /// attaches it, a job that has it is never sniffed and never reaches a stage,
 /// so no chain carries it with another code. IS_PHOTO (P15.5) likewise: the
 /// worker replaces the whole failure with it when the browser opened a photo.
+/// SOURCE_TOO_LONG (P17.66) too: the transcode stage raises it alone, right
+/// after the probe and before any tool that could add a code of its own.
 pub const CLASSIFIED: &[ErrorCode] = &[
     ErrorCode::ManualDownload,
     ErrorCode::HeldFileChanged,
@@ -447,12 +454,12 @@ pub const CLASSIFIED: &[ErrorCode] = &[
     ErrorCode::RewrapFailed,
     ErrorCode::RateLimited,
     ErrorCode::IsPhoto,
+    ErrorCode::SourceTooLong,
 ];
 
 /// Every other code, and why the text classifier does not look for it. A new
 /// code goes in one of the two lists, or a test fails.
 pub const NOT_CLASSIFIED: &[(ErrorCode, &str)] = &[
-    (ErrorCode::SourceTooLong, "set by the benchmark only; no job path raises it"),
     (ErrorCode::ExtractTimeout, "set by the benchmark only; no job path raises it"),
     (ErrorCode::DeliverTimeout, "nothing raises it; a failed delivery is DELIVERY_FAILED"),
     (ErrorCode::LeaseExpired, "set by the reaper in SQL; the engine's lost lease is recognised by type, not text"),
@@ -915,6 +922,18 @@ mod tests {
         ] {
             assert!(!terminal.is_retryable(), "{terminal} should not retry");
         }
+    }
+
+    /// P17.66: a source over 3 hours is never sniffed, on an article or a
+    /// platform: the page would only give the same video, or another one.
+    #[test]
+    fn a_source_too_long_is_never_sniffed() {
+        let c = ErrorCode::SourceTooLong;
+        for url in ["https://www.portal.example/story/1", "https://x.com/i/status/1", "https://www.youtube.com/watch?v=abc"] {
+            assert!(!c.should_sniff(url), "{url}");
+        }
+        assert!(!c.should_try_sniffer());
+        assert!(ErrorCode::PipelineFailed.should_sniff("https://www.portal.example/story/1"), "an article is still sniffed for others");
     }
 
     #[test]

@@ -1741,6 +1741,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "omni-broadcast",
  "omni-core",
  "regex",
  "serde",

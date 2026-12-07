@@ -104,6 +104,36 @@ impl SourceProbe {
     }
 }
 
+/// The longest source the station takes, in seconds: 3 hours (P17.66, owner
+/// question 7). Longer, it would only end TRANSCODE_TIMEOUT after 3 hours of work.
+pub const MAX_SOURCE_SECONDS: f64 = 10_800.0;
+
+/// Slack over the limit before a source is refused: a nominal 3:00:00 file
+/// probes a few hundredths of a second long (container rounding).
+const SOURCE_LENGTH_SLACK_SECS: f64 = 1.0;
+
+/// Refuse a source longer than [`MAX_SOURCE_SECONDS`] (plus one second of
+/// slack) as SOURCE_TOO_LONG, which is never retried. An unknown length (0,
+/// or not a number) passes: the transcode limit then follows the file's
+/// size, as before.
+pub fn check_source_length(duration_secs: f64) -> Result<()> {
+    check_source_length_against(duration_secs, MAX_SOURCE_SECONDS)
+}
+
+/// [`check_source_length`] with the limit given: the engine's, which only a
+/// test sets to anything but [`MAX_SOURCE_SECONDS`].
+pub fn check_source_length_against(duration_secs: f64, max_secs: f64) -> Result<()> {
+    if duration_secs.is_finite() && duration_secs > max_secs + SOURCE_LENGTH_SLACK_SECS {
+        return Err(anyhow!(
+            "the source is {:.1} s long; the limit is {:.0} s",
+            duration_secs,
+            max_secs
+        )
+        .context(crate::errors::ErrorCode::SourceTooLong.as_str()));
+    }
+    Ok(())
+}
+
 /// Containers that are really lists of other inputs (P2.11). A source file
 /// naming one is refused: following it could reach the network or other files.
 const PLAYLIST_CONTAINERS: [&str; 7] = ["hls", "applehttp", "dash", "concat", "lavfi", "avisynth", "vapoursynth"];
@@ -399,6 +429,32 @@ mod tests {
               "width":1280,"height":720,"r_frame_rate":"25/1"}}],
               "format":{{"format_name":"{name}","duration":"2.0","size":"100"}}}}"#
         )
+    }
+
+    /// P17.66: a source over 3 hours is SOURCE_TOO_LONG, never retried and
+    /// never sent down the second route; 3 hours with up to one second of
+    /// slack, and an unknown length, pass.
+    #[test]
+    fn a_source_over_three_hours_is_refused_as_source_too_long() {
+        use crate::errors::{code_in_text, ErrorCode};
+        assert_eq!(MAX_SOURCE_SECONDS, 10_800.0);
+        for ok in [60.0, 10_800.0, 10_800.04, 10_801.0] {
+            assert!(check_source_length(ok).is_ok(), "{ok} s must pass");
+        }
+        for unknown in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(check_source_length(unknown).is_ok(), "unknown length {unknown} must pass");
+        }
+        let e = check_source_length(10_801.5).expect_err("10801.5 s");
+        assert!(format!("{e:#}").contains("10801.5 s long"), "{e:#}");
+        assert!(check_source_length_against(50.0, 40.0).is_err());
+        assert!(check_source_length_against(50.0, 1e9).is_ok());
+        for long in [10_801.5, 4.0 * 3600.0] {
+            let e = check_source_length(long).expect_err("over 3 hours must fail");
+            let text = format!("{e:#}");
+            assert_eq!(code_in_text(&text), Some(ErrorCode::SourceTooLong), "{text}");
+            assert!(!ErrorCode::SourceTooLong.is_retryable());
+            assert_eq!(crate::second_route::applies(&e), None, "{text}");
+        }
     }
 
     #[test]
