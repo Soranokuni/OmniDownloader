@@ -3974,6 +3974,8 @@ async fn run_one_task(
             Ok(TaskOutcome::Ok)
         }
 
+        omni_core::scheduler::STAGING_SWEEP_TASK => Ok(sweep_watchfolder_staging(ctx.archive.watchfolder()).await),
+
         omni_core::scheduler::VACUUM_TASK => {
             // It holds a write lock, which is why it is monthly and at 04:30
             // rather than opportunistic; off the async threads (P11.13), and
@@ -4021,6 +4023,35 @@ async fn run_one_task(
         other => {
             warn!("Maintenance: no handler for task {other}");
             Ok(TaskOutcome::Skipped)
+        }
+    }
+}
+
+/// The nightly staging sweep (P17.62): the start-up sweep's one function, with
+/// its rules (only our own staging and probe names, top level, 10 minutes old,
+/// not in flight in this process, not open anywhere), waited for at most as
+/// long. A watchfolder that cannot be read or does not answer is logged and the
+/// run is skipped, never failed.
+async fn sweep_watchfolder_staging(watchfolder: PathBuf) -> omni_core::scheduler::TaskOutcome {
+    use omni_core::scheduler::TaskOutcome;
+    let wf = watchfolder.clone();
+    let swept = omni_core::selftest::on_blocking_thread(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, move || {
+        wf.is_dir().then(|| omni_broadcast::delivery::sweep_stale_staging(&wf))
+    })
+    .await;
+    match swept {
+        Some(Some(0)) => TaskOutcome::Ok,
+        Some(Some(n)) => {
+            info!("Removed {n} stale staging file(s) from the watchfolder.");
+            TaskOutcome::Ok
+        }
+        Some(None) => {
+            warn!("Maintenance [{}]: the watchfolder {watchfolder:?} could not be read; nothing swept", omni_core::scheduler::STAGING_SWEEP_TASK);
+            TaskOutcome::Skipped
+        }
+        None => {
+            warn!("Maintenance [{}]: the watchfolder did not answer within 15 s; the sweep goes on in the background", omni_core::scheduler::STAGING_SWEEP_TASK);
+            TaskOutcome::Skipped
         }
     }
 }
@@ -4242,6 +4273,10 @@ fn sweep_evidence_with(
     }
     (removed, stray)
 }
+
+#[cfg(test)]
+#[path = "staging_sweep_tests.rs"]
+mod staging_sweep_tests;
 
 #[cfg(test)]
 mod tests {
