@@ -112,6 +112,28 @@ const MANUAL: &[(&str, &str)] = &[
     ("mega.io", "MEGA"),
 ];
 
+/// Every file-locker host [`classify`] knows, each matching itself and its
+/// subdomains: the parser's locker tier and its scheme-less link pattern are
+/// built from this one list (P17.53).
+pub const HOSTS: &[&str] = &[
+    "wetransfer.com",
+    "we.tl",
+    "transfernow.net",
+    "swisstransfer.com",
+    "myairbridge.com",
+    "mab.to",
+    "filemail.com",
+    "fex.net",
+    "mega.nz",
+    "mega.io",
+    "kdrive.infomaniak.com",
+    "1drv.ms",
+    "onedrive.live.com",
+    "sharepoint.com",
+    "drive.google.com",
+    "dropbox.com",
+];
+
 /// Infomaniak's own pages in SwissTransfer mail (the apex, and these
 /// subdomains): never jobs. Its other hosts (the video players) stay links.
 const INFOMANIAK_SERVICE_HOSTS: &[&str] = &[
@@ -493,6 +515,17 @@ fn base64url(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_list_covers_every_locker_classify_knows() {
+        for (d, _) in MANUAL {
+            assert!(HOSTS.contains(d), "{d} is a manual locker but not in HOSTS");
+        }
+        for h in HOSTS {
+            let known = MANUAL.iter().any(|(d, _)| d == h) || is_transfer_service(&format!("https://{h}/"));
+            assert!(known, "{h} is in HOSTS but classify does not know it");
+        }
+    }
 
     fn direct(url: &str) -> String {
         match classify(url) {

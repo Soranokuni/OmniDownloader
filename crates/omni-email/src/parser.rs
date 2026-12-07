@@ -892,13 +892,17 @@ static RE_URL: LazyLock<Regex> =
 /// A link typed without `https://` or `www.` (plan P4.11), only for hosts
 /// that are nearly always a link to video or a transfer, and only with a
 /// path: `youtube.com/watch?v=…`, `fb.watch/…`, `we.tl/t-…`. A bare portal
-/// name in a sentence ("στο sigma.gr") is not one.
+/// name in a sentence ("στο sigma.gr") is not one. The lockers come from
+/// [`LOCKER_DOMAINS`] (P17.53).
 static RE_BARE_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r#"(?i)\b(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com|instagram\.com|facebook\.com"#,
-        r#"|fb\.watch|tiktok\.com|x\.com|twitter\.com|vimeo\.com|dailymotion\.com|dai\.ly"#,
-        r#"|wetransfer\.com|we\.tl|transfernow\.net|myairbridge\.com|filemail\.com|fex\.net|kdrive\.infomaniak\.com|1drv\.ms"#,
-        r#"|onedrive\.live\.com|drive\.google\.com|dropbox\.com)/[^\s<>"'«»\[\]{}|\\^`]+"#
+    let lockers: Vec<String> = LOCKER_DOMAINS.iter().map(|d| regex::escape(d)).collect();
+    Regex::new(&format!(
+        r#"(?i)\b(?:[a-z0-9-]+\.)*(?:{}|{})/[^\s<>"'«»\[\]{{}}|\\^`]+"#,
+        concat!(
+            r#"youtube\.com|youtu\.be|youtube-nocookie\.com|instagram\.com|facebook\.com"#,
+            r#"|fb\.watch|tiktok\.com|x\.com|twitter\.com|vimeo\.com|dailymotion\.com|dai\.ly"#,
+        ),
+        lockers.join("|")
     ))
     .unwrap()
 });
@@ -1586,22 +1590,8 @@ pub fn is_transfer_service_page(url: &str) -> bool {
     omni_core::locker::is_transfer_service(url) && !omni_core::locker::is_share_link(url)
 }
 
-const LOCKER_DOMAINS: &[&str] = &[
-    "wetransfer.com",
-    "we.tl",
-    "transfernow.net",
-    "swisstransfer.com",
-    "myairbridge.com",
-    "mab.to",
-    "filemail.com",
-    "fex.net",
-    "kdrive.infomaniak.com",
-    "1drv.ms",
-    "onedrive.live.com",
-    "sharepoint.com",
-    "drive.google.com",
-    "dropbox.com",
-];
+/// File-locker hosts: omni-core's one list (P17.53).
+const LOCKER_DOMAINS: &[&str] = omni_core::locker::HOSTS;
 
 const IMAGE_EXTENSIONS: &[&str] = &[".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic"];
 
@@ -4038,6 +4028,24 @@ https://youtu.be/sent-on";
         assert_eq!((jobs[0].tier, jobs[0].status), (Tier::Locker, JobStatus::ManualDownload), "{p:?}");
         assert!(!p.warnings.iter().any(|w| w.code == warnings::OUTSIDER_UNKNOWN_SITES), "{:?}", p.warnings);
         assert_eq!(classify("https://fex.net/s/abc1d2e", &ParserConfig::default()), Tier::Locker);
+    }
+
+    /// P17.53: every host on omni-core's locker list is a locker here, and
+    /// found when typed without a scheme (MEGA, SwissTransfer, mab.to and
+    /// SharePoint were missing from one list or the other).
+    #[test]
+    fn every_core_locker_host_is_a_locker_and_found_without_a_scheme() {
+        let c = ParserConfig::default();
+        for host in omni_core::locker::HOSTS {
+            let url = format!("https://{host}/s/Ab12Cd34");
+            assert_eq!(classify(&url, &c), Tier::Locker, "{url}");
+            let text = format!("Τα πλάνα: {host}/s/Ab12Cd34 ευχαριστώ");
+            let found: Vec<String> = find_urls(&text).into_iter().map(|(_, u)| u).collect();
+            assert_eq!(found, [url], "{text}");
+        }
+        assert_eq!(classify("https://mega.nz/file/Ab12Cd34#key", &c), Tier::Locker);
+        let found: Vec<String> = find_urls("δες contoso.sharepoint.com/:v:/s/news/Ab12").into_iter().map(|(_, u)| u).collect();
+        assert_eq!(found, ["https://contoso.sharepoint.com/:v:/s/news/Ab12"]);
     }
 
     /// P15.11 round 2: a kDrive share typed without `https://` is a link,
