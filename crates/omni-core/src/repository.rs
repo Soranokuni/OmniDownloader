@@ -1350,15 +1350,13 @@ impl Repository {
     // Job Queue Operations
     // ==========================================
 
-    /// Convenience wrapper around [`Repository::enqueue`].
+    /// Convenience wrapper around [`Repository::enqueue`], used by tests only.
     ///
-    /// Kept for the existing call sites (web form, email watcher) while Phase 4
-    /// moves them to `NewJob`. It routes through `enqueue`, so rows created this
-    /// way still get a `url_normalized` dedup key and the journalist's priority
-    /// floor -- a direct INSERT here would create jobs invisible to dedup.
+    /// It routes through `enqueue`, so rows created this way still get a
+    /// `url_normalized` dedup key and the journalist's priority floor.
     ///
     /// Returns the job id, which for a duplicate is the *existing* job's id.
-    /// Callers that need to tell the difference should use `enqueue` directly.
+    /// Callers that need to tell the difference use `enqueue` directly.
     pub fn add_job(
         &self,
         url: &str,
@@ -2617,13 +2615,6 @@ impl Repository {
         Ok(n.unwrap_or(0))
     }
 
-    /// May a video this recipe found on `domain` skip MCR's approval (P10.16a)?
-    /// Only when `min_approvals > 0`, the recipe is that exact one (ids are
-    /// reused, so the hash must match), is not retired, and on this domain is
-    /// Active with at least `min_approvals` MCR approvals, no rejection ever (the
-    /// site row's count, and no attempt of this recipe there that MCR rejected for
-    /// any reason: «Δεν είναι αξιοποιήσιμο» and «Άλλο» end the trust too) and its
-    /// steps not barred there.
     /// Whether MCR pressed «Νέα λήψη» on this job after a trusted recipe delivered it:
     /// its next run is held whatever the trust, so the same video cannot go on air twice
     /// unapproved (P10.16). Also after «Δοκιμή ξανά» on a waiting job whose
@@ -2641,6 +2632,13 @@ impl Repository {
         )?)
     }
 
+    /// May a video this recipe found on `domain` skip MCR's approval (P10.16a)?
+    /// Only when `min_approvals > 0`, the recipe is that exact one (ids are
+    /// reused, so the hash must match), is not retired, and on this domain is
+    /// Active with at least `min_approvals` MCR approvals, no rejection ever (the
+    /// site row's count, and no attempt of this recipe there that MCR rejected for
+    /// any reason: «Δεν είναι αξιοποιήσιμο» and «Άλλο» end the trust too) and its
+    /// steps not barred there.
     pub fn recipe_trusted_on(&self, recipe_id: i64, recipe_hash: &str, domain: &str, min_approvals: i64) -> Result<bool> {
         if min_approvals <= 0 || recipe_hash.is_empty() || domain.is_empty() {
             return Ok(false);
