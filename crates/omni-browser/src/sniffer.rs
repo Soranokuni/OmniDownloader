@@ -142,7 +142,6 @@ const LAZY_SCROLL_JS: &str = lazy_scroll_js!("window.scrollTo(0, 0);");
 const LAZY_SCROLL_KEEP_JS: &str = lazy_scroll_js!("if (els.length) { try { els[els.length - 1].scrollIntoView({ block: 'center' }); } catch (e) {} }");
 
 
-/// The whole live run is cut here whatever the caller's budget.
 /// A page that has shown nothing decisive this far into the sniff may be visited once at its canonical address.
 const CANONICAL_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// What a sniff may take beyond its polling time before it is cut (P17.16):
@@ -167,6 +166,7 @@ const CONSENT_ROUND_LIMIT: Duration = Duration::from_secs(8);
 const DIAG_SECOND_CONSENT_AFTER: Duration = Duration::from_secs(6);
 const CONSENT_ROUND_MIN: Duration = Duration::from_secs(1);
 
+/// The whole live run is cut here whatever the caller's budget.
 const LIVE_RUN_CAP_SECS: u64 = 40;
 
 /// What is left of `budget_secs` for the sniff after `waited` for a free
@@ -373,12 +373,6 @@ impl StreamSniffer {
         }
 
         0
-    }
-
-    /// Convenience wrapper returning only the highest quality stream URL.
-    pub async fn extract_video_stream(target_url: &str, timeout_secs: u64) -> Result<String> {
-        let media = Self::extract_media_bundle(target_url, timeout_secs).await?;
-        Ok(media.primary_stream)
     }
 
     /// Launch the browser and find the video on a built-in test page (an X

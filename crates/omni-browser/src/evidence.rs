@@ -321,6 +321,7 @@ impl NetworkLog {
         }
     }
 
+    #[cfg(test)]
     pub fn into_entries(self) -> Vec<NetworkEntry> {
         self.entries.into_iter().map(|(_, e)| e).collect()
     }

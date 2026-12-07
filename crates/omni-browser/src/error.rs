@@ -11,9 +11,6 @@ pub enum BrowserError {
     #[error("Browser launch failed: {0}")]
     LaunchFailed(String),
 
-    #[error("Navigation failed for {0}: {1}")]
-    NavigationFailed(String, String),
-
     #[error("No video stream found for URL: {0}")]
     NoStreamFound(String),
 
