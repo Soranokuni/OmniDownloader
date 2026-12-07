@@ -32,6 +32,7 @@ hyper = "1"
 hyper-util = { version = "0.1.20", features = ["server-auto", "tokio"] }
 
 [dev-dependencies]
+omni-core = { path = "../omni-core", features = ["test-support"] }
 tempfile = "3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }

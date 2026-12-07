@@ -1357,6 +1357,7 @@ impl Repository {
     ///
     /// Returns the job id, which for a duplicate is the *existing* job's id.
     /// Callers that need to tell the difference use `enqueue` directly.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn add_job(
         &self,
         url: &str,
@@ -2103,6 +2104,7 @@ impl Repository {
     /// (P10.5), and to jobs whose finished video waits for the watchfolder
     /// (P11.2a). Delivering such a job downloads and encodes nothing, so the
     /// worker loop may take one when every download slot is busy.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn lease_approved_held_job(&self, owner: &str, lease_secs: i64) -> Result<Option<Job>> {
         self.lease_approved_held_job_when(owner, lease_secs, true)
     }
@@ -2672,6 +2674,7 @@ impl Repository {
     }
 
     /// `shipped` | `admin` | `llm`, or `None` when the recipe is gone.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn recipe_origin(&self, recipe_id: i64) -> Result<Option<String>> {
         let conn = self.pool.get()?;
         Ok(conn
@@ -2790,6 +2793,7 @@ impl Repository {
         Ok(until.flatten().and_then(|t| timestamps::parse_opt(Some(t))).is_some_and(|t| t > now))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn close_llm_breaker(&self, domain: &str) -> Result<()> {
         let conn = self.pool.get()?;
         conn.execute(
@@ -3515,6 +3519,8 @@ impl Repository {
         Ok(DeliverySettled::Review)
     }
 
+    /// Tests only (P17.55): sets any status with no lease, event or outcome row.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_job_status(&self, id: i64, status: JobStatus, error_message: Option<&str>, file_path: Option<&str>, duration: Option<f64>) -> Result<()> {
         let conn = self.pool.get()?;
         conn.execute(
@@ -3721,6 +3727,7 @@ impl Repository {
         Ok(summary)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_jobs_by_status(&self, status: JobStatus) -> Result<Vec<Job>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare("SELECT * FROM queue WHERE status = ? ORDER BY priority DESC, created_at DESC")?;
@@ -4827,6 +4834,7 @@ impl Repository {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_session(&self, user_id: i64, token: &str, expires_in_days: i64) -> Result<()> {
         self.create_session_for(user_id, token, Duration::days(expires_in_days))
     }
@@ -5528,6 +5536,7 @@ impl Repository {
     /// (`2026-09-19 17:00:00`); SQLite compares those as text and `'T'` (0x54)
     /// sorts above `' '` (0x20), so any session expiring *earlier the same day*
     /// still authenticated.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_session_for(&self, user_id: i64, token: &str, lifetime: Duration) -> Result<()> {
         self.create_session_with_meta(user_id, token, lifetime, None, None)
     }
@@ -7097,6 +7106,7 @@ impl Repository {
 
     /// How many verified candidates MCR could still ask for after the held one
     /// of this job (the count behind «Επόμενη επιλογή (n)»).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn next_left(&self, job_id: i64, now: chrono::DateTime<Utc>) -> Result<usize> {
         let Some(hold) = self.latest_held_attempt(job_id)? else { return Ok(0) };
         self.next_left_of(&hold, now)

@@ -85,6 +85,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+omni-core = { path = "crates/omni-core", features = ["test-support"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 # Paused time in tests: the pacer's waits and cool-downs without real sleeps (P11.4).

@@ -7,6 +7,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Repository helpers only tests may call (P17.55); the release binary is built without it.
+test-support = []
+
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "backup", "functions"] }
 r2d2 = "0.8"
@@ -48,6 +52,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
+omni-core = { path = ".", features = ["test-support"] }
 tempfile = "3"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 

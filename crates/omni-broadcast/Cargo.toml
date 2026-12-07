@@ -22,6 +22,7 @@ async-trait = "0.1"
 url = "2"
 
 [dev-dependencies]
+omni-core = { path = "../omni-core", features = ["test-support"] }
 tempfile = "3"
 axum = "0.7"
 tokio = { version = "1", features = ["full", "test-util"] }
