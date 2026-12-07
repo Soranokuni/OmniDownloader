@@ -648,3 +648,17 @@ fn keyword_notes_say_what_was_named_from_titles_and_what_is_still_unsure() {
     let unsure = view.notes.iter().find(|n| n.text.starts_with("Λέξη-κλειδί αβέβαιη")).expect("uncertain note");
     assert!(unsure.text.contains("1B TREILER") && unsure.level == NoteLevel::Warn);
 }
+
+#[test]
+fn a_cut_body_tells_mcr_to_look_further_down() {
+    // P17.39: the parser read only the first 1 MiB; MCR checks the rest.
+    let (_d, repo) = repo();
+    let (mut row, jobs) = ingest(&repo, &mail("ΘΕΜΑΤΑ", "https://youtu.be/cutnote0001"));
+    let mut summary: serde_json::Value = serde_json::from_str(row.parse_json.as_deref().unwrap()).unwrap();
+    summary["warnings"] = serde_json::json!([{"code": "BODY_TRUNCATED"}]);
+    row.parse_json = Some(summary.to_string());
+    let view = build(&row, &jobs, &ParserConfig::default());
+    let note = view.notes.iter().find(|n| n.text.contains("ξεπερνούσε το 1 MB")).expect("cut note");
+    assert_eq!(note.level, NoteLevel::Warn);
+    assert!(note.text.contains("συνδέσμους πιο κάτω"));
+}

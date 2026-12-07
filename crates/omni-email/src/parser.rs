@@ -225,6 +225,10 @@ pub mod warnings {
     /// Keywords the meter still scores low after every source was tried
     /// (P4.34); detail `1A TREILER (generic, shared by 4 links), …`.
     pub const KEYWORD_UNCERTAIN: &str = "KEYWORD_UNCERTAIN";
+    /// The mail's text was longer than
+    /// [`MAX_READABLE_BODY`](crate::mail::MAX_READABLE_BODY): only its start
+    /// was read, links further down were not seen (P17.39).
+    pub const BODY_TRUNCATED: &str = "BODY_TRUNCATED";
 }
 
 // ---------------------------------------------------------------------------
@@ -2414,6 +2418,9 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
 
     // 1. Cleanup.
     let body = cleaned_body(mail);
+    if mail.body_was_cut() {
+        warnings.push(Warning { code: warnings::BODY_TRUNCATED.into(), detail: None });
+    }
 
     // A transfer service's mail about files the desk sent, or its other mail
     // (P15.1): every link is seen and none is queued.
@@ -3685,9 +3692,10 @@ https://youtu.be/sent-on";
 
     /// P17.1: a whole mail with a hostile chain in it is parsed, on a stack
     /// the size of a tokio worker's, and only the real link becomes a job.
+    /// About 870 KB, under the 1 MiB the parser reads (P17.39).
     #[test]
     fn a_mail_with_a_huge_wrapper_chain_still_parses_its_real_link() {
-        let body = "https://www.google.com/url?q=".repeat(100_000)
+        let body = "https://www.google.com/url?q=".repeat(30_000)
             + "https://youtu.be/x\nhttps://www.youtube.com/watch?v=abc";
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
@@ -4067,6 +4075,65 @@ https://youtu.be/sent-on";
         assert_eq!(p.jobs().next().unwrap().status, JobStatus::RequiresReview);
         let p = parse(&mail("x", "a.papadaki@example.gr", "https://example.org/story"), &roster(), &ParserConfig::default());
         assert_eq!(p.jobs().next().unwrap().status, JobStatus::Pending);
+    }
+
+    const NEAR_LINK: &str = "https://www.youtube.com/watch?v=nearlink001";
+    const FAR_LINK: &str = "https://www.youtube.com/watch?v=farlink0002";
+
+    /// About 3 MB of `filler` lines (each passed through `wrap`), the near
+    /// link at about 0.5 MB and the far one at about 2 MB.
+    fn huge_body(wrap: impl Fn(&str) -> String) -> String {
+        let filler = wrap(&"Συνεχίζεται το ρεπορτάζ για το λιμάνι με λεπτομέρειες. ".repeat(3));
+        let mut body = String::new();
+        for (until, link) in [(512 * 1024, Some(NEAR_LINK)), (2 * 1024 * 1024, Some(FAR_LINK)), (3 * 1024 * 1024, None)] {
+            while body.len() < until {
+                body.push_str(&filler);
+            }
+            if let Some(link) = link {
+                body.push_str(&wrap(link));
+            }
+        }
+        body
+    }
+
+    fn assert_only_the_near_link_is_read(p: &ParsedEmail) {
+        let urls: Vec<&str> = p.jobs().map(|j| j.url.as_str()).collect();
+        assert!(urls.contains(&NEAR_LINK), "{urls:?}");
+        assert!(!urls.contains(&FAR_LINK), "{urls:?}");
+        assert!(!p.ignored_urls.iter().any(|u| u == FAR_LINK));
+        assert!(p.has_warning(warnings::BODY_TRUNCATED));
+    }
+
+    /// P17.39: a text body past 1 MiB is read up to the last line before the
+    /// limit, and MCR is told.
+    #[test]
+    fn a_text_body_over_the_limit_is_cut_at_a_line_and_flagged() {
+        let body = huge_body(|l| format!("{l}\n"));
+        let m = mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body);
+        let p = parse(&m, &roster(), &ParserConfig::default());
+        assert_only_the_near_link_is_read(&p);
+        let read = m.readable_body();
+        assert!(read.len() <= crate::mail::MAX_READABLE_BODY);
+        assert!(body[read.len()..].starts_with('\n'), "the cut ends a line");
+        assert!(m.body_was_cut());
+    }
+
+    /// The same for an HTML-only mail: the cut applies to the converted text.
+    #[test]
+    fn an_html_body_over_the_limit_is_cut_after_conversion() {
+        let html = huge_body(|l| {
+            if l.starts_with("https://") {
+                format!("<p><a href=\"{l}\">Δείτε το βίντεο</a></p>\n")
+            } else {
+                format!("<p><span>{l}</span></p>\n")
+            }
+        });
+        let m = InboundMail { body_html: Some(html), ..mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", "") };
+        let p = parse(&m, &roster(), &ParserConfig::default());
+        assert_only_the_near_link_is_read(&p);
+        let read = m.readable_body();
+        assert!(read.len() <= crate::mail::MAX_READABLE_BODY);
+        assert!(read.ends_with("λεπτομέρειες."), "the cut ends a line: {:?}", read.chars().rev().take(40).collect::<String>());
     }
 }
 

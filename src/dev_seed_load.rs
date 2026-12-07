@@ -263,6 +263,7 @@ pub async fn seed(mut config: AppConfig, repo: &Repository, per_day: u32, days: 
                 body_text: body(&links, (d + n) as usize),
                 body_html: None,
                 attachments: Vec::new(),
+                ..Default::default()
             };
             watcher.ingest(&mail).await.with_context(|| format!("seeding mail {d}-{n}"))?;
             mails += 1;

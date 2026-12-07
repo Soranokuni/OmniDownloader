@@ -449,6 +449,7 @@ impl GraphMailSource {
             body_text,
             body_html,
             attachments,
+            ..Default::default()
         }
     }
 }
