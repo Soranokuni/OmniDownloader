@@ -1071,6 +1071,53 @@ async fn a_job_whose_worker_is_still_stopping_is_not_queued_again() -> Result<()
     Ok(())
 }
 
+/// P17.63: «Δοκιμή ξανά», «Χρήση αυτού του συνδέσμου» and «Νέα λήψη» on a job whose
+/// link another job already has answer 409 with the twin's number, and change nothing.
+#[tokio::test]
+async fn running_a_job_again_whose_link_has_a_twin_is_refused_with_its_number() -> Result<()> {
+    let app = App::new()?;
+    let queue = |url: &str, n: u32, status: JobStatus| -> Result<i64> {
+        let id = app
+            .repo
+            .enqueue(&omni_core::models::NewJob::new(url, format!("{n}_NIKOLAOU_TWIN"), "NIKOLAOU"), 0)?
+            .job_id();
+        app.repo.update_job_status(id, status, None, None, None)?;
+        Ok(id)
+    };
+    let review = queue("https://example.gr/twin/a", 1, JobStatus::RequiresReview)?;
+    let delivered = queue("https://example.gr/twin/b", 2, JobStatus::Completed)?;
+    let twin_a = queue("https://example.gr/twin/a", 3, JobStatus::Completed)?;
+    let twin_b = queue("https://example.gr/twin/b", 4, JobStatus::Pending)?;
+
+    for (uri, body, twin, id) in [
+        (format!("/api/jobs/{review}/retry"), None, twin_a, review),
+        (
+            format!("/api/jobs/{review}/override"),
+            Some(serde_json::json!({ "url": "https://example.gr/twin/b" })),
+            twin_b,
+            review,
+        ),
+        (format!("/api/jobs/{delivered}/redownload"), None, twin_b, delivered),
+    ] {
+        let before = app.repo.get_job(id)?.unwrap();
+        let (status, json) = app.send("POST", &uri, &app.mcr_token, body).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {json}");
+        assert_eq!(json["error"]["code"], "DUPLICATE_LINK", "{uri}");
+        assert_eq!(json["error"]["message"], format!("Αυτός ο σύνδεσμος είναι ήδη η εργασία #{twin}."), "{uri}");
+        let after = app.repo.get_job(id)?.unwrap();
+        assert_eq!((after.status, after.url), (before.status, before.url), "{uri}: the row changed");
+    }
+
+    // Without the twins the same actions work as before.
+    app.repo.update_job_status(twin_a, JobStatus::Failed, None, None, None)?;
+    app.repo.update_job_status(twin_b, JobStatus::Cancelled, None, None, None)?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/retry"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, json) = app.send("POST", &format!("/api/jobs/{delivered}/redownload"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcr_can_hide_old_review_videos_and_show_them_again() -> Result<()> {
     let app = App::new()?;

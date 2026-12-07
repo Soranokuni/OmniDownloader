@@ -142,23 +142,35 @@ fn a_crash_between_the_recorded_file_and_the_finish_is_still_a_delivery() {
     assert_eq!(fx.files_in_watchfolder(), 1);
 }
 
+/// P17.68: a marker whose file the watchfolder answers it does not have. The
+/// crash may have come before the rename, or after it with Dalet taking the file:
+/// nobody can tell, so the job goes to review for MCR to check Dalet, as the
+/// waited path does (P11.2a), and is never requeued into a second copy on air.
 #[test]
-fn a_marker_with_no_file_at_that_path_keeps_the_old_behaviour() {
+fn a_marker_with_no_file_at_that_path_goes_to_review_to_check_dalet_not_requeued() {
     let fx = Fixture::new();
     let id = fx.at_deliver(3);
-    // The crash came before the rename: only the staging file exists.
+    // Only the staging file is there (the rename did not happen, or Dalet took the file).
     std::fs::write(fx.watchfolder().join(".3_ANNA_TEST.mxf.tmp"), b"partial").unwrap();
     let target = fx.watchfolder().join("3_ANNA_TEST.mxf");
     assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&target), 4096).unwrap());
+    let attempts = fx.repo.get_job(id).unwrap().unwrap().attempts;
 
-    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 1);
+    let report = fx.repo.recover_on_startup_report(HOST).unwrap();
+    assert_eq!((report.found, report.requeued, report.reviewed, report.finished), (1, 0, 1, 0), "{report:?}");
 
     let job = fx.repo.get_job(id).unwrap().unwrap();
-    assert_eq!(job.status, JobStatus::Pending);
-    assert_eq!(job.stage, JobStage::Queued);
-    assert_eq!(job.file_path, None);
-    assert_eq!(fx.marker(id), (None, None));
-    assert!(fx.events(id).iter().any(|(_, m)| m == "Recovered after daemon restart; requeued"));
+    assert_eq!(job.status, JobStatus::RequiresReview, "requeued: a second copy could go on air");
+    assert_eq!(job.error_code.as_deref(), Some("DELIVERY_UNCONFIRMED"));
+    let msg = "The delivery of 3_ANNA_TEST.mxf was interrupted and the file is not in the watchfolder now. Check Dalet for 3_ANNA_TEST.mxf before retrying";
+    assert_eq!(job.error_message.as_deref(), Some(msg));
+    assert_eq!((job.lease_owner, job.attempts, job.file_path, job.delivery_wait), (None, attempts, None, false));
+    assert_eq!(fx.marker(id), (Some(path_str(&target)), Some(4096)), "the marker MCR needs was cleared");
+    let events = fx.events(id);
+    assert!(events.iter().any(|(l, m)| l == "ERROR" && m == msg), "{events:?}");
+    assert!(events.iter().all(|(_, m)| !m.contains("requeued")), "{events:?}");
+    assert_eq!(fx.audit_count("Job % the daemon restarted while delivering 3_ANNA_TEST.mxf; sent to review, not requeued"), 1);
+    assert!(fx.repo.lease_job("newsroom1:100:1", 60).unwrap().is_none(), "the job runs again on its own");
 }
 
 #[test]
@@ -259,17 +271,22 @@ fn the_held_delivery_crashed_after_its_record_is_recovered_too() {
     assert_eq!(fx.repo.get_held(id).unwrap().unwrap().decision.as_deref(), Some("delivered"));
 }
 
+/// P17.68: an approved held delivery cut with its file not in the watchfolder
+/// goes to review like any other, the held row untouched; neither the job nor
+/// the approved delivery runs again on its own.
 #[test]
-fn a_held_delivery_with_no_file_is_requeued_for_its_own_idempotent_path() {
+fn a_held_delivery_with_no_file_goes_to_review_with_its_approval_kept() {
     let fx = Fixture::new();
     let id = fx.approved_at_deliver(9);
     let target = fx.watchfolder().join("9_ANNA_TEST.mxf");
     assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&target), 3000).unwrap());
 
-    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 1);
+    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 0, "requeued");
 
-    assert_eq!(fx.repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")));
     assert_eq!(fx.repo.get_held(id).unwrap().unwrap().decision.as_deref(), Some("approved"));
+    assert!(fx.repo.lease_approved_held_job("newsroom1:100:1", 60).unwrap().is_none(), "delivered again on its own");
 }
 
 #[test]
@@ -315,16 +332,20 @@ fn the_reaper_finishes_a_job_by_marker_and_a_new_lease_clears_a_stale_one() {
     assert_eq!(job.file_path.as_deref(), Some(path_str(&file).as_str()));
     assert_eq!(fx.files_in_watchfolder(), 1);
 
-    // The marker's file is not there and the folder answers: requeued as before,
-    // and the next lease clears the stale marker.
+    // The marker's file is not there and the folder answers: Dalet may have taken it,
+    // so review for MCR to check Dalet, never a requeue (P17.68). After MCR's retry,
+    // the next lease clears the stale marker.
     let id = fx.queue(14);
     assert_eq!(fx.repo.lease_job(OWNER, -5).unwrap().expect("leased").id, id);
     let gone = fx.watchfolder().join("14_ANNA_TEST.mxf");
     assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&gone), 64).unwrap());
 
-    assert_eq!(fx.repo.reap_expired_leases().unwrap(), (1, 0));
-    assert_eq!(fx.repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
+    assert_eq!(fx.repo.reap_expired_leases().unwrap(), (0, 1));
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")));
+    assert!(fx.repo.lease_job("newsroom1:100:2", 60).unwrap().is_none(), "requeued by the reaper");
 
+    assert!(fx.repo.retry_job(id, None).unwrap());
     assert_eq!(fx.repo.lease_job("newsroom1:100:2", 60).unwrap().expect("leased again").id, id);
     assert_eq!(fx.marker(id), (None, None), "a stale marker survived a new lease");
 }
@@ -389,11 +410,14 @@ fn an_earlier_attempts_recorded_path_never_counts_for_a_later_attempt() {
     assert_eq!(fx.repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
 
     // Attempt 3: the marker is written for the very same path, then the crash comes
-    // before the rename. The old "recorded" state must not survive the new marker.
+    // before the rename. The old "recorded" state must not survive the new marker:
+    // not delivered, but review to check Dalet (P17.68), not a requeue.
     assert_eq!(fx.repo.lease_job(OWNER, 3600).unwrap().expect("leased").id, id);
     assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&file), 500).unwrap());
-    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 1, "an earlier attempt's record counted");
-    assert_eq!(fx.repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
+    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 0);
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::RequiresReview, "an earlier attempt's record counted");
+    assert_eq!(job.error_code.as_deref(), Some("DELIVERY_UNCONFIRMED"));
 }
 
 #[test]
@@ -403,8 +427,11 @@ fn recording_a_different_path_than_the_marker_does_not_count_as_recorded() {
     let target = fx.watchfolder().join("16_ANNA_TEST.mxf");
     assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&target), 100).unwrap());
     assert!(fx.repo.set_delivered_file(id, OWNER, "C:/elsewhere/16.mxf", 1.0).unwrap());
-    // No file at the marker's path: the old file check applies, and requeues.
-    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 1);
+    // No file at the marker's path: the file check applies; not delivered, so
+    // review to check Dalet (P17.68).
+    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 0);
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")));
 }
 
 #[test]

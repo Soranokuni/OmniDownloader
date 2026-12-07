@@ -726,6 +726,9 @@ pub struct Recovery {
     pub requeued: usize,
     /// Rows finished as delivered.
     pub finished: usize,
+    /// Rows sent to review for MCR to check Dalet: cut at delivery, their file not
+    /// in the watchfolder (P17.68).
+    pub reviewed: usize,
     /// Rows that changed while the watchfolder was asked (cancelled by MCR, or
     /// another marker written): nothing written, nothing to try again.
     pub skipped: usize,
@@ -737,6 +740,8 @@ pub struct Recovery {
 enum Recovered {
     Requeued,
     Finished,
+    /// Sent to review for MCR to check Dalet (P17.68).
+    Review,
     /// The row changed while the watchfolder was asked: nothing written.
     Skipped,
 }
@@ -900,6 +905,29 @@ pub enum OwnCancelOutcome {
 enum Duplicate {
     Active(i64),
     Recent(i64),
+}
+
+impl Duplicate {
+    fn job_id(&self) -> i64 {
+        match self {
+            Duplicate::Active(id) | Duplicate::Recent(id) => *id,
+        }
+    }
+}
+
+/// What an MCR action that runs a job again did (P17.63): «Δοκιμή ξανά»,
+/// «Χρήση αυτού του συνδέσμου» or «Νέα λήψη».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAgain {
+    /// The job is PENDING for a clean new run.
+    Queued,
+    /// The job is not in a state the action applies to: nothing changed.
+    NotAllowed,
+    /// Another job already has the link under `second_chance`'s duplicate
+    /// rules (queued, running, waiting for approval, or delivered recently for
+    /// any journalist), or a review row whose file may already be in Dalet:
+    /// nothing changed. Its id.
+    Twin(i64),
 }
 
 /// What the repair ladder in shadow mode would have fixed (P11.9).
@@ -1449,6 +1477,39 @@ impl Repository {
             )
             .optional()?;
         Ok(recent.map(Duplicate::Recent))
+    }
+
+    /// The twin of job `id` as its row now stands (P17.63): call it inside the
+    /// transaction that has just made the row PENDING again, after its link
+    /// and key were written. The rules are `second_chance`'s (`duplicate_of`
+    /// with a delivery for any journalist counting), the job itself left out.
+    fn twin_of_rerun(conn: &rusqlite::Connection, id: i64) -> Result<Option<i64>> {
+        let row: Option<(Option<String>, String)> = conn
+            .query_row("SELECT url_normalized, journalist FROM queue WHERE id = ?", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((Some(normalized), journalist)) = row else {
+            return Ok(None);
+        };
+        if let Some(twin) = Self::duplicate_of(conn, &normalized, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)? {
+            return Ok(Some(twin.job_id()));
+        }
+        // Also a review row whose file may already be in Dalet: a delivery cut and sent to
+        // "check Dalet" (P17.68), a marker kept, or a delivered file or time recorded (the
+        // columns `second_chance` reads as "may be on air already"). Ordinary review rows
+        // are not twins. MCR-only: `enqueue` and `second_chance` keep their rules.
+        Ok(conn
+            .query_row(
+                "SELECT id FROM queue
+                 WHERE url_normalized = ? AND id <> ? AND status = 'REQUIRES_REVIEW'
+                   AND (error_code = 'DELIVERY_UNCONFIRMED' OR delivering_to IS NOT NULL
+                        OR file_path IS NOT NULL OR delivered_at IS NOT NULL)
+                 ORDER BY id ASC LIMIT 1",
+                params![normalized, id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
 
@@ -3034,6 +3095,13 @@ impl Repository {
                 tx.commit()?;
                 return Ok(Reaped::Requeued);
             }
+            if let (Some(MarkerCheck::Missing), Some((path, _, _))) = (&check, &marker) {
+                // Dalet may already have taken the file (P17.68): review, never a requeue.
+                Self::review_missing_delivery(&tx, id, now, path, "the lease expired")?;
+                tx.commit()?;
+                count_finished(JobStatus::RequiresReview);
+                return Ok(Reaped::Review);
+            }
         }
         if attempts < max_attempts {
             tx.execute(
@@ -3111,6 +3179,37 @@ impl Repository {
         Ok(())
     }
 
+    /// A RUNNING row that does not wait, cut between its marker and the recorded
+    /// delivery, whose file the watchfolder answers it does not have (P17.68): the
+    /// rename may have landed and Dalet taken the file, so a requeue could put a
+    /// second copy on air. It goes to review as DELIVERY_UNCONFIRMED with the words
+    /// the waited path uses for the same state (`earlier_rename`, P11.2a), the
+    /// marker kept, for MCR to check Dalet; no new attempt. `cause` names what cut
+    /// the run in the audit row ("the daemon restarted").
+    fn review_missing_delivery(tx: &rusqlite::Connection, id: i64, now: &str, path: &str, cause: &str) -> Result<()> {
+        let name = marker_file_name(path);
+        let message = format!(
+            "The delivery of {name} was interrupted and the file is not in the watchfolder now. Check Dalet for {name} before retrying"
+        );
+        tx.execute(
+            "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
+             error_code='DELIVERY_UNCONFIRMED', first_error_code = COALESCE(first_error_code, 'DELIVERY_UNCONFIRMED'),
+             error_message=?, completed_at=?, updated_at=?
+             WHERE id=? AND status='RUNNING'",
+            params![message, now, now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'DELIVER', 'ERROR', ?)",
+            params![id, now, message],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'DELIVERY', ?, ?)",
+            params![format!("Job {id}: {cause} while delivering {name}; sent to review, not requeued"), now],
+        )?;
+        Self::close_waiting_auto_delivery(tx, id, now)?;
+        Ok(())
+    }
+
     /// Requeue jobs this host was running when it died (plan P1.1, defect D-02).
     ///
     /// Called once at start-up, before the worker pool starts. Without it, a
@@ -3165,6 +3264,7 @@ impl Repository {
             match Self::recover_one_on_startup(&mut conn, id, &prefix, &now, timeout, inspect) {
                 Ok(Recovered::Finished) => report.finished += 1,
                 Ok(Recovered::Requeued) => report.requeued += 1,
+                Ok(Recovered::Review) => report.reviewed += 1,
                 Ok(Recovered::Skipped) => report.skipped += 1,
                 Err(e) => {
                     let reason = format!("{e:#}");
@@ -3174,7 +3274,12 @@ impl Repository {
             }
         }
         if !ids.is_empty() {
-            let line = format!("Recovered {} orphaned job(s) after restart ({} requeued)", ids.len(), report.requeued);
+            let line = format!(
+                "Recovered {} orphaned job(s) after restart ({} requeued, {} to review)",
+                ids.len(),
+                report.requeued,
+                report.reviewed
+            );
             if let Err(e) = self.log_audit("WARN", "QUEUE", &line) {
                 warn!("Could not write the recovery audit line ({line}): {e:#}");
             }
@@ -3250,6 +3355,13 @@ impl Repository {
             Self::wait_for_the_watchfolder(&tx, id, now, path, reason, "The daemon restarted", "the restart")?;
             tx.commit()?;
             return Ok(Recovered::Requeued);
+        }
+        if let (Some(MarkerCheck::Missing), Some((path, _, _))) = (&check, &marker) {
+            // Dalet may already have taken the file (P17.68): review, never a requeue.
+            Self::review_missing_delivery(&tx, id, now, path, "the daemon restarted")?;
+            tx.commit()?;
+            count_finished(JobStatus::RequiresReview);
+            return Ok(Recovered::Review);
         }
         tx.execute(
             "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
@@ -4013,8 +4125,16 @@ impl Repository {
     /// is reset (the age limit on automatic retries counts from now,
     /// P11.3a); the new file is delivered next to the old one if that is
     /// still there (`_2`), never over it. `false` if the job is not a
-    /// delivered one.
+    /// delivered one, or its link has a twin ([`Self::redownload_job_outcome`]).
     pub fn redownload_job(&self, id: i64) -> Result<bool> {
+        Ok(self.redownload_job_outcome(id)? == RunAgain::Queued)
+    }
+
+    /// [`Self::redownload_job`], saying why nothing changed (P17.63): another
+    /// job that already has the link (queued, running, waiting for approval or
+    /// delivered recently) refuses it in the same transaction, or a second file
+    /// of the same video would go on air.
+    pub fn redownload_job_outcome(&self, id: i64) -> Result<RunAgain> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n = tx.execute(
@@ -4032,16 +4152,21 @@ impl Repository {
             "#,
             params![timestamps::now_string(), id],
         )?;
-        if n > 0 {
-            // The delivered file this run made is no longer this job's: no «Λάθος βίντεο» for it (P10.16a).
-            tx.execute(
-                "UPDATE repair_attempts SET mcr_decision = 'superseded'
-                 WHERE job_id = ? AND outcome IN ('auto_delivered','auto_delivering') AND mcr_decision IS NULL",
-                params![id],
-            )?;
+        if n == 0 {
+            return Ok(RunAgain::NotAllowed);
         }
+        if let Some(twin) = Self::twin_of_rerun(&tx, id)? {
+            tx.rollback()?;
+            return Ok(RunAgain::Twin(twin));
+        }
+        // The delivered file this run made is no longer this job's: no «Λάθος βίντεο» for it (P10.16a).
+        tx.execute(
+            "UPDATE repair_attempts SET mcr_decision = 'superseded'
+             WHERE job_id = ? AND outcome IN ('auto_delivered','auto_delivering') AND mcr_decision IS NULL",
+            params![id],
+        )?;
         tx.commit()?;
-        Ok(n > 0)
+        Ok(RunAgain::Queued)
     }
 
     /// MCR's «Δοκιμή ξανά» / «Χρήση αυτού του συνδέσμου»: the job starts a
@@ -4050,8 +4175,18 @@ impl Repository {
     /// `retry_from`, P11.3a). `cleared_at` is reset too (P7.21): a job tidied away
     /// from the review tab that comes back to life behaves normally. Refused (`false`) for a running or delivered job:
     /// a worker still holds the lease of the first, and the second has its
-    /// own action, `redownload_job`.
+    /// own action, `redownload_job`. Refused too when the link it would run
+    /// with has a twin ([`Self::retry_job_outcome`]).
     pub fn retry_job(&self, id: i64, new_url: Option<&str>) -> Result<bool> {
+        Ok(self.retry_job_outcome(id, new_url)? == RunAgain::Queued)
+    }
+
+    /// [`Self::retry_job`], saying why nothing changed (P17.63): another job
+    /// that already has the link the job would run with (queued, running,
+    /// waiting for approval or delivered recently, for any journalist) refuses
+    /// it in the same transaction, or a second file of the same video would go
+    /// on air.
+    pub fn retry_job_outcome(&self, id: i64, new_url: Option<&str>) -> Result<RunAgain> {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -4079,7 +4214,14 @@ impl Repository {
                 id
             ],
         )?;
-        if n > 0 {
+        if n == 0 {
+            return Ok(RunAgain::NotAllowed);
+        }
+        if let Some(twin) = Self::twin_of_rerun(&tx, id)? {
+            tx.rollback()?;
+            return Ok(RunAgain::Twin(twin));
+        }
+        {
             // A new run, possibly of another link: a file held (or approved
             // but not yet delivered) for the old run must not be delivered
             // for it (P10.5).
@@ -4123,10 +4265,8 @@ impl Repository {
             }
         }
         tx.commit()?;
-        if n > 0 {
-            self.log_audit("INFO", "QUEUE", &format!("Retried Job #{}", id))?;
-        }
-        Ok(n > 0)
+        self.log_audit("INFO", "QUEUE", &format!("Retried Job #{}", id))?;
+        Ok(RunAgain::Queued)
     }
 
     /// A second chance (P11.5): jobs waiting in review with one of `codes`, whose
@@ -9522,35 +9662,224 @@ mod tests {
         Ok(())
     }
 
-    /// P17.6 test 4: a marker the folder answers about without the file keeps the
-    /// reaper's old outcome; a row without a marker is never looked at.
+    /// P17.6 test 4: a foreign file at the marker keeps the reaper's old outcome;
+    /// a row without a marker is never looked at.
     #[test]
-    fn the_reaper_keeps_its_old_outcome_for_a_missing_or_foreign_file_and_no_marker() -> Result<()> {
+    fn the_reaper_keeps_its_old_outcome_for_a_foreign_file_and_no_marker() -> Result<()> {
         let temp_db = NamedTempFile::new()?;
         let repo = Repository::new(temp_db.path())?;
-        let missing: fn(String, u64) -> MarkerCheck = |_, _| MarkerCheck::Missing;
         let foreign: fn(String, u64) -> MarkerCheck = |path, _| MarkerCheck::WrongSize { path, found: 7, expected: 100 };
-        // A requeued row is set aside, so the next `p176_job` leases its own job.
-        let aside = |id: i64| repo.pool.get().unwrap().execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![id]).unwrap();
-        for (n, inspect) in [(71u32, missing), (72, foreign)] {
-            let id = p176_job(&repo, n, Some(&format!("X:/share/{n}_ANNA_TEST.mxf")), true, 1, 3)?;
-            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, inspect)?, (1, 0), "job {n}");
-            let job = repo.get_job(id)?.unwrap();
-            assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false), "job {n}");
-            assert!(p176_events(&repo, id).iter().any(|m| m == "Lease expired; requeued (attempt 1/3)"), "{:?}", p176_events(&repo, id));
-            aside(id);
+        let id = p176_job(&repo, 72, Some("X:/share/72_ANNA_TEST.mxf"), true, 1, 3)?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, foreign)?, (1, 0));
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
+        assert!(p176_events(&repo, id).iter().any(|m| m == "Lease expired; requeued (attempt 1/3)"), "{:?}", p176_events(&repo, id));
+        // The requeued row is set aside, so the next `p176_job` leases its own job.
+        repo.pool.get()?.execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![id])?;
 
-            let id = p176_job(&repo, n + 10, Some(&format!("X:/share/{}_ANNA_TEST.mxf", n + 10)), true, 3, 3)?;
-            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, inspect)?, (0, 1), "job {}", n + 10);
-            let job = repo.get_job(id)?.unwrap();
-            assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")));
-        }
+        let id = p176_job(&repo, 82, Some("X:/share/82_ANNA_TEST.mxf"), true, 3, 3)?;
+        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, foreign)?, (0, 1));
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")));
 
         // No marker: not looked at (a look would say delivered and finish it).
         let id = p176_job(&repo, 79, None, true, 1, 3)?;
         assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
+        Ok(())
+    }
+
+    /// P17.68: an expired row cut between its marker and the recorded delivery,
+    /// whose file the watchfolder answers it does not have, was requeued from its
+    /// link; if Dalet had taken the file, that put a second copy on air. It goes to
+    /// review for MCR to check Dalet, whatever its attempts, and is never leased again
+    /// on its own.
+    #[test]
+    fn the_reaper_sends_a_missing_marker_file_to_review_to_check_dalet() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let missing: fn(String, u64) -> MarkerCheck = |_, _| MarkerCheck::Missing;
+        for (n, attempts) in [(71u32, 1), (73, 3)] {
+            let path = format!("X:/share/{n}_ANNA_TEST.mxf");
+            let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
+            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, missing)?, (0, 1), "job {n}");
+            let job = repo.get_job(id)?.unwrap();
+            assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")), "job {n}");
+            let msg = format!(
+                "The delivery of {n}_ANNA_TEST.mxf was interrupted and the file is not in the watchfolder now. Check Dalet for {n}_ANNA_TEST.mxf before retrying"
+            );
+            assert_eq!(job.error_message.as_deref(), Some(msg.as_str()));
+            assert_eq!((job.lease_owner, job.attempts, job.delivery_wait), (None, attempts, false), "job {n}");
+            assert_eq!(repo.delivery_marker(id)?, Some((path.clone(), 100, false)), "job {n}: the marker was cleared");
+            let events = p176_events(&repo, id);
+            assert!(events.contains(&msg), "{events:?}");
+            assert!(events.iter().all(|m| !m.contains("requeued")), "{events:?}");
+            assert!(repo.lease_job("host:1:1", 60)?.is_none(), "job {n}: leased again after the reaper");
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------ P17.63: an MCR re-run of a link that has a twin
+
+    fn p1763_job(repo: &Repository, url: &str, n: u32, journalist: &str, status: JobStatus) -> Result<i64> {
+        let id = repo.enqueue(&NewJob::new(url, format!("{n}_{journalist}_TEST"), journalist), 0)?.job_id();
+        repo.update_job_status(id, status, None, None, None)?;
+        Ok(id)
+    }
+
+    /// The columns an MCR action changes, to prove a refusal changed nothing.
+    fn p1763_row(repo: &Repository, id: i64) -> Result<(String, String, Option<String>, bool, String)> {
+        Ok(repo.pool.get()?.query_row(
+            "SELECT status, url, url_normalized, human_touched, updated_at FROM queue WHERE id = ?",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?)
+    }
+
+    /// P17.63: job 1 waits in review; the link is re-sent, job 2 runs and delivers;
+    /// «Δοκιμή ξανά» on job 1 put a second file on air. Refused now, with job 2's id.
+    #[test]
+    fn a_retry_of_a_job_whose_link_has_a_twin_is_refused_with_the_twins_id() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let url = "https://example.invalid/p1763/a";
+        let first = p1763_job(&repo, url, 1, "ANNA", JobStatus::RequiresReview)?;
+        for (n, status) in [(2u32, JobStatus::Completed), (3, JobStatus::Pending), (4, JobStatus::Running), (5, JobStatus::CompletedManual)] {
+            let twin = p1763_job(&repo, url, n, "ANNA", status)?;
+            let before = p1763_row(&repo, first)?;
+            assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Twin(twin), "twin {}", status.as_str());
+            assert_eq!(p1763_row(&repo, first)?, before, "a refused retry changed job 1");
+            assert!(!repo.retry_job(first, None)?);
+            repo.update_job_status(twin, JobStatus::Failed, None, None, None)?;
+        }
+        // A delivery for another journalist counts too (the second-chance rule).
+        let other = p1763_job(&repo, url, 6, "BETA", JobStatus::Completed)?;
+        assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Twin(other));
+        // A delivery older than the window does not.
+        repo.pool.get()?.execute(
+            "UPDATE queue SET completed_at = '2000-01-01T00:00:00.000Z', updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+            params![other],
+        )?;
+        assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Queued);
+        assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Pending);
+        Ok(())
+    }
+
+    /// P17.63: jobs in a status the duplicate rule ignores do not block a retry,
+    /// and the job is never its own twin.
+    #[test]
+    fn a_retry_is_not_blocked_by_an_ignored_status_or_by_the_job_itself() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let url = "https://example.invalid/p1763/b";
+        let first = p1763_job(&repo, url, 1, "ANNA", JobStatus::Failed)?;
+        for (n, status) in [(2u32, JobStatus::Failed), (3, JobStatus::Cancelled), (4, JobStatus::RequiresReview), (5, JobStatus::ManualDownload)] {
+            p1763_job(&repo, url, n, "ANNA", status)?;
+        }
+        // An approval wait for another journalist is not a twin either (enqueue's rule).
+        p1763_job(&repo, url, 6, "BETA", JobStatus::AwaitingApproval)?;
+        assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Queued);
+        assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Pending);
+        // Retried again while PENDING itself: not its own twin.
+        assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Queued);
+        // A running job is refused as before, twin or not.
+        p1763_job(&repo, "https://example.invalid/p1763/c", 8, "ANNA", JobStatus::Completed)?;
+        let running = p1763_job(&repo, "https://example.invalid/p1763/c", 7, "ANNA", JobStatus::Running)?;
+        assert_eq!(repo.retry_job_outcome(running, None)?, RunAgain::NotAllowed);
+        Ok(())
+    }
+
+    /// P17.63: «Χρήση αυτού του συνδέσμου» with a link another job already has is
+    /// refused and the job keeps its own link; another link works as before.
+    #[test]
+    fn using_a_link_another_job_has_is_refused_and_the_old_link_is_kept() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let first = p1763_job(&repo, "https://example.invalid/p1763/old", 1, "ANNA", JobStatus::RequiresReview)?;
+        let twin = p1763_job(&repo, "https://example.invalid/p1763/new", 2, "ANNA", JobStatus::Completed)?;
+        let before = p1763_row(&repo, first)?;
+        assert_eq!(repo.retry_job_outcome(first, Some("https://example.invalid/p1763/new"))?, RunAgain::Twin(twin));
+        assert_eq!(p1763_row(&repo, first)?, before, "a refused override changed job 1");
+        assert_eq!(repo.retry_job_outcome(first, Some("https://example.invalid/p1763/other"))?, RunAgain::Queued);
+        let job = repo.get_job(first)?.unwrap();
+        assert_eq!((job.status, job.url.as_str()), (JobStatus::Pending, "https://example.invalid/p1763/other"));
+        Ok(())
+    }
+
+    /// P17.63: «Νέα λήψη» of a delivered job whose link another job has queued,
+    /// running or delivered is refused; without a twin it works, and the delivered
+    /// job is never its own twin.
+    #[test]
+    fn a_new_download_of_a_link_with_a_twin_is_refused_with_the_twins_id() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let url = "https://example.invalid/p1763/d";
+        let first = p1763_job(&repo, url, 1, "ANNA", JobStatus::Completed)?;
+        for (n, status) in [(2u32, JobStatus::Pending), (3, JobStatus::Running), (4, JobStatus::Completed)] {
+            let twin = p1763_job(&repo, url, n, "BETA", status)?;
+            let before = p1763_row(&repo, first)?;
+            assert_eq!(repo.redownload_job_outcome(first)?, RunAgain::Twin(twin), "twin {}", status.as_str());
+            assert_eq!(p1763_row(&repo, first)?, before, "a refused new download changed job 1");
+            assert!(!repo.redownload_job(first)?);
+            repo.update_job_status(twin, JobStatus::Cancelled, None, None, None)?;
+        }
+        assert_eq!(repo.redownload_job_outcome(first)?, RunAgain::Queued);
+        assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Pending);
+        assert_eq!(repo.redownload_job_outcome(first)?, RunAgain::NotAllowed, "not a delivered job any more");
+        Ok(())
+    }
+
+    /// P17.63 fold-in: job 2 was cut at DELIVER and Dalet took the file; recovery sent
+    /// it to "check Dalet". MCR retries job 1 (same link, in review for another reason):
+    /// refused with job 2's id. An ordinary review row is not a twin.
+    #[test]
+    fn a_retry_is_refused_while_a_twin_may_already_be_in_dalet() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let url = "https://example.invalid/p1763/dalet";
+        let first = p1763_job(&repo, url, 1, "ANNA", JobStatus::RequiresReview)?;
+        // An ordinary review row with the same link (no delivery attempted) does not block.
+        let plain = repo.enqueue(&NewJob::new(url, "3_ANNA_TEST", "ANNA"), 0)?.job_id();
+        assert_eq!(repo.lease_job(P176_OWNER, 3600)?.map(|j| j.id), Some(plain));
+        assert!(repo.finish(plain, P176_OWNER, JobStatus::RequiresReview, Some("NO_VIDEO_FOUND"), Some("none"), None)?);
+        assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Queued, "an ordinary review row blocked");
+        repo.update_job_status(first, JobStatus::RequiresReview, None, None, None)?;
+
+        let cut = repo.enqueue(&NewJob::new(url, "2_ANNA_TEST", "ANNA"), 0)?.job_id();
+        assert_eq!(repo.lease_job(P176_OWNER, 3600)?.map(|j| j.id), Some(cut));
+        assert!(repo.set_stage(cut, P176_OWNER, JobStage::Deliver)?);
+        assert!(repo.mark_delivering(cut, P176_OWNER, "X:/share/2_ANNA_TEST.mxf", 100)?);
+        repo.recover_on_startup_with("host", P176_LOOK, |_, _| MarkerCheck::Missing)?;
+        assert_eq!(repo.get_job(cut)?.unwrap().error_code.as_deref(), Some("DELIVERY_UNCONFIRMED"));
+
+        let before_refusal = p1763_row(&repo, first)?;
+        assert_eq!(repo.retry_job_outcome(first, None)?, RunAgain::Twin(cut));
+        assert_eq!(p1763_row(&repo, first)?, before_refusal, "a refused retry changed job 1");
+        // A review row with a delivered file recorded by an earlier attempt blocks too.
+        let delivered = p1763_job(&repo, "https://example.invalid/p1763/file", 4, "ANNA", JobStatus::Completed)?;
+        let earlier = p1763_job(&repo, "https://example.invalid/p1763/file", 5, "ANNA", JobStatus::RequiresReview)?;
+        repo.update_job_status(earlier, JobStatus::RequiresReview, None, Some("X:/share/5_ANNA_TEST.mxf"), None)?;
+        assert_eq!(repo.redownload_job_outcome(delivered)?, RunAgain::Twin(earlier));
+        Ok(())
+    }
+
+    /// P17.68: start-up recovery of a row that does not wait, whose marker file the
+    /// watchfolder answers it does not have: review to check Dalet, never PENDING.
+    #[test]
+    fn start_up_recovery_sends_a_missing_marker_file_to_review_to_check_dalet() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let path = "X:/share/75_ANNA_TEST.mxf";
+        let id = p176_job(&repo, 75, Some(path), false, 1, 3)?;
+        let attempts = repo.get_job(id)?.unwrap().attempts;
+        let report = repo.recover_on_startup_with("host", P176_LOOK, |_, _| MarkerCheck::Missing)?;
+        assert_eq!((report.found, report.requeued, report.reviewed, report.finished), (1, 0, 1, 0), "{report:?}");
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")));
+        assert_eq!((job.lease_owner, job.attempts, job.delivery_wait), (None, attempts, false));
+        assert_eq!(repo.delivery_marker(id)?, Some((path.to_string(), 100, false)));
+        assert!(repo.lease_job("host:1:1", 60)?.is_none(), "requeued after the restart");
         Ok(())
     }
 
