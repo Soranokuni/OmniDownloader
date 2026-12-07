@@ -1658,6 +1658,11 @@ and `--root <folder>` (the installation folder; default: the folder of
 | `omni-ingest benchmark run [--mode extract\|full] [--targets 1-65] [--parallel 2]` | Runs the benchmark corpus. Also `benchmark list` and `benchmark report <id>`. |
 | `omni-ingest adblock status\|update` | Shows or updates the blocklists. |
 
+Two PowerShell scripts are in the `scripts\` folder of the source code, not in the release folder:
+
+- `scripts\benchmark_corpus.ps1` starts `omni-ingest benchmark run` for the 65 corpus links and writes the report to `data\benchmarks\`.
+- `scripts\soak_feed.ps1` sends test mail into a test instance and checks each MXF that it delivers (the 14-day soak test).
+
 **Setup** (`OmniIngest-Setup.exe`, §2). You can write a switch as `/x`, `-x` or
 `--x`, in upper or lower case. Without `/quiet`, Setup shows its pages and asks
 for administrator rights itself. `OmniIngest-Setup.exe /?` prints this list.

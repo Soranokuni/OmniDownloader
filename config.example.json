@@ -75,7 +75,7 @@
   },
 
   "retry": {
-    "_comment": "Automatic retries of a failed job. No automatic retry for a job older than max_age_mins (30-360), counted from when it was queued or from MCR's last retry. The other three keys are read by later versions.",
+    "_comment": "Automatic retries of a failed job. No automatic retry for a job older than max_age_mins (30-360), counted from when it was queued or from MCR's last retry. late_after_mins (1-120): a job not delivered after this many minutes shows on the desk's late strip; late_after_urgent_mins (1-120) is the same for an urgent job. second_chance_window_mins (30-360): a job in review younger than this, counted the same way, is queued again once when its cause is fixed (a new yt-dlp, a cookie jar, a site that works again).",
     "max_age_mins": 120,
     "late_after_mins": 10,
     "late_after_urgent_mins": 5,
@@ -89,13 +89,49 @@
   },
 
   "log": {
-    "_comment": "Daily log files in logs\\ (secrets removed). retention_days: how many daily files are kept. max_total_mb: the old files together stay under this size, the oldest removed first by the nightly retention, never the file being written (0 = no size cap). The environment variable RUST_LOG, when set, replaces the filter; the service logs a warning at start when it does.",
+    "_comment": "Daily log files in logs\\ (secrets removed). filter: tracing filter directives. json: JSON lines instead of text. retention_days: how many daily files are kept. max_total_mb: the old files together stay under this size, the oldest removed first by the nightly retention, never the file being written (0 = no size cap). The environment variable RUST_LOG, when set, replaces the filter; the service logs a warning at start when it does.",
+    "filter": "info,chromiumoxide=off",
+    "json": false,
     "retention_days": 30,
     "max_total_mb": 2048
   },
 
+  "archive": {
+    "_comment": "The downloaded source of each delivered video is kept under path\\YYYY\\MM\\DD\\ with a JSON sidecar, for retention_days whole days. A relative path is under the install folder. The archive never writes in the watchfolder.",
+    "enabled": true,
+    "retention_days": 14,
+    "path": "archive"
+  },
+
+  "locker": {
+    "_comment": "File-locker links. direct_shares: a one-file share on Dropbox, Google Drive, OneDrive or SharePoint is downloaded from its direct address; off, every locker link waits for MCR. browser_capture: other lockers (WeTransfer and the like) are opened in the headless browser. max_file_gb: a larger file is not downloaded and waits for MCR (at least 1).",
+    "max_file_gb": 20,
+    "direct_shares": true,
+    "browser_capture": false
+  },
+
+  "alerts": {
+    "_comment": "A job that waits for a person (review, manual download, approval) longer than waiting_for_person_mins (1-1440) gets one Windows Event Log warning.",
+    "waiting_for_person_mins": 15
+  },
+
+  "metrics": {
+    "_comment": "GET /metrics for a monitoring system. Off: the route is a 404. allow_networks may read it without a session; an Admin session always may.",
+    "enabled": false,
+    "allow_networks": ["127.0.0.1/32", "::1/128"]
+  },
+
+  "retention_days": 7,
+  "mail_text_retention_days": 30,
+
   "ytdl_channel": "stable",
   "ytdl_auto_update_nightly": true,
+
+  "adblock_enabled": true,
+  "adblock_hagezi_enabled": true,
+  "adblock_greek_enabled": true,
+  "adblock_auto_update_nightly": true,
+  "adblock_ubol_extension_enabled": false,
 
   "ffmpeg_path": null,
   "ffprobe_path": null,

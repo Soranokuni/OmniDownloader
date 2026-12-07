@@ -2196,6 +2196,41 @@ mod tests {
         check(&back.retry, (200, 15, 7, 90));
     }
 
+    /// P17.56: the shipped example names every top-level setting the daemon
+    /// writes, except the short list below; its archive and log sections hold
+    /// the real defaults.
+    #[test]
+    fn the_example_names_every_top_level_setting() {
+        // Each with the reason it is left out of the example.
+        const NOT_IN_EXAMPLE: &[(&str, &str)] = &[
+            ("parser", "long built-in domain and keyword lists; a copy would stop a config getting new defaults"),
+            ("setup_test_url", "the wizard's built-in test link; the wizard sets it"),
+        ];
+        let example: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        let written = serde_json::to_value(AppConfig::default()).unwrap();
+        let missing: Vec<&String> = written
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| example.get(k.as_str()).is_none() && !NOT_IN_EXAMPLE.iter().any(|(n, _)| n == k))
+            .collect();
+        assert!(missing.is_empty(), "config.example.json lacks {missing:?}");
+        for (name, reason) in NOT_IN_EXAMPLE {
+            assert!(written.get(name).is_some(), "{name} is exempt ({reason}) but no longer written");
+        }
+        let defaults = AppConfig::default();
+        let back: AppConfig = serde_json::from_value(example).unwrap();
+        assert_eq!(
+            (back.archive.enabled, back.archive.retention_days, back.archive.path.as_str()),
+            (defaults.archive.enabled, defaults.archive.retention_days, defaults.archive.path.as_str())
+        );
+        assert_eq!(
+            (back.log.filter.as_str(), back.log.json, back.log.retention_days, back.log.max_total_mb),
+            (defaults.log.filter.as_str(), defaults.log.json, defaults.log.retention_days, defaults.log.max_total_mb)
+        );
+    }
+
     /// P11.4: one run per platform, 8 s apart, unless set; a config without
     /// the section loads; a key that is set is taken as written (clamped where used).
     #[test]
