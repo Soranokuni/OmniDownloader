@@ -1701,7 +1701,7 @@ impl BroadcastEngine {
                 error!("Job #{job_id}: {err_msg}");
                 let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Verify), &err_msg);
                 WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
-                return Err(e.context("COMPLIANCE_FAILED"));
+                return Err(verify_could_not_run(e));
             }
         };
 
@@ -2421,7 +2421,7 @@ impl BroadcastEngine {
                 let err_msg = format!("Compliance check could not run: {e}");
                 error!("Job #{job_id}: {err_msg}");
                 let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Verify), &err_msg);
-                return Err(e.context("COMPLIANCE_FAILED"));
+                return Err(verify_could_not_run(e));
             }
         };
         if let Ok(json) = serde_json::to_string(&report) {
@@ -2580,6 +2580,34 @@ impl BroadcastEngine {
         let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Verify), &err_msg);
         let _ = self.repo.log_audit("ERROR", "DELIVERY", &format!("Job #{job_id}: {err_msg}"));
         anyhow::anyhow!("{}: {err_msg}", ErrorCode::HeldFileChanged.as_str()).context(ErrorCode::HeldFileChanged.as_str())
+    }
+}
+
+/// The error for a compliance check that could not run at all: treated as a
+/// failure, so an unverifiable file never reaches the watchfolder.
+fn verify_could_not_run(e: anyhow::Error) -> anyhow::Error {
+    e.context(ErrorCode::ComplianceFailed.as_str())
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::*;
+    use crate::errors::code_in_text;
+
+    #[test]
+    fn a_compliance_check_that_could_not_run_reads_as_compliance_failed() {
+        let e = verify_could_not_run(anyhow::anyhow!("ffprobe exited with code Some(1)"));
+        assert_eq!(format!("{e}"), "COMPLIANCE_FAILED");
+        let text = format!("{e:#}");
+        assert_eq!(text, "COMPLIANCE_FAILED: ffprobe exited with code Some(1)");
+        assert_eq!(code_in_text(&text), Some(ErrorCode::ComplianceFailed));
+    }
+
+    #[test]
+    fn both_verify_sites_use_the_shared_error() {
+        let src = include_str!("pipeline.rs");
+        assert_eq!(src.matches(concat!("return Err(", "verify_could_not_run(e));")).count(), 2);
+        assert!(!src.contains(concat!(".context(\"", "COMPLIANCE_FAILED\")")));
     }
 }
 

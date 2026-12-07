@@ -67,6 +67,11 @@ pub fn truncation(source_secs: f64, output_secs: f64) -> Option<String> {
     })
 }
 
+/// The error for a transcode that `truncation` found cut short.
+fn cut_short(msg: &str) -> anyhow::Error {
+    anyhow!("{msg}").context(ErrorCode::TranscodeFailed.as_str())
+}
+
 /// loudnorm's upper bound for its `LRA` option.
 pub const MAX_LRA_OPTION: f64 = 50.0;
 
@@ -793,7 +798,7 @@ impl Transcoder {
             .map(|p| p.duration_secs)
             .unwrap_or(0.0);
         if let Some(msg) = truncation(duration, produced) {
-            return Err(anyhow!("{msg}").context("TRANSCODE_FAILED"));
+            return Err(cut_short(&msg));
         }
 
         Ok((intermediate_mxf, duration))
@@ -842,6 +847,19 @@ fn transcode_failure_code(timed_out: bool, text: &str) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_short_transcode_reads_as_transcode_failed() {
+        let msg = truncation(163.0, 160.2).expect("cut short");
+        let e = cut_short(&msg);
+        assert_eq!(format!("{e}"), "TRANSCODE_FAILED");
+        let text = format!("{e:#}");
+        assert_eq!(text, format!("TRANSCODE_FAILED: {msg}"));
+        assert_eq!(crate::errors::code_in_text(&text), Some(ErrorCode::TranscodeFailed));
+        let src = include_str!("transcoder.rs");
+        assert_eq!(src.matches(concat!("return Err(", "cut_short(&msg));")).count(), 1);
+        assert!(!src.contains(concat!(".context(\"", "TRANSCODE_FAILED\")")));
+    }
 
     #[test]
     fn a_failed_encode_names_why_it_failed() {
