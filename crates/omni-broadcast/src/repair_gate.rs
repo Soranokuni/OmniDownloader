@@ -43,8 +43,6 @@ const PROBE_TIMEOUT_DETAIL: &str = "Έληξε ο χρόνος ελέγχου";
 const RESOLVE_TIMEOUT_DETAIL: &str = "Λήξη χρόνου στην ανάλυση";
 /// The platform is limiting requests, or cooling down after it did (P11.4).
 const PROBE_RATE_LIMITED_DETAIL: &str = "Δεν κρίθηκε: η πλατφόρμα περιορίζει προσωρινά τους ελέγχους";
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -259,7 +257,7 @@ impl ToolProber {
             .map(|s| s.to_string())
             .collect();
         // Only the network protocols a web video needs: never a local file.
-        args.extend(["-protocol_whitelist", "http,https,tcp,tls,crypto", "-user_agent", USER_AGENT].map(String::from));
+        args.extend(["-protocol_whitelist", "http,https,tcp,tls,crypto", "-user_agent", omni_core::net::browser_user_agent()].map(String::from));
         if let Some(r) = cand.referer.as_deref().filter(|r| !r.contains(['\r', '\n'])) {
             args.push("-headers".into());
             args.push(format!("Referer: {r}\r\n"));

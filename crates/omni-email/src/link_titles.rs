@@ -32,9 +32,6 @@ const ADDRESS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 
-const UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-
 impl TitleSource {
     /// The titles found for `urls`, by URL. Missing: none found in time.
     pub async fn titles(&self, urls: &[String]) -> HashMap<String, String> {
@@ -62,7 +59,7 @@ impl TitleSource {
 
 /// The strict address rule (P2.12): the lookup and every redirect hop are checked; a refusal is no title.
 async fn get_public(url: &str) -> Option<reqwest::Response> {
-    let how = omni_core::net::PublicGet { timeout: LOOKUP_TIMEOUT, lookup: ADDRESS_CHECK_TIMEOUT, user_agent: UA };
+    let how = omni_core::net::PublicGet { timeout: LOOKUP_TIMEOUT, lookup: ADDRESS_CHECK_TIMEOUT, user_agent: omni_core::net::browser_user_agent() };
     omni_core::net::get_public(url, how).await
 }
 

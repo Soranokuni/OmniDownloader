@@ -129,13 +129,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// The page checks' requests: redirects are followed by `get_public`, one checked hop at a
 /// time, each pinned to the address that was checked.
 fn how(timeout: Duration) -> omni_core::net::PublicGet<'static> {
-    omni_core::net::PublicGet { timeout, lookup: CHECK_TIMEOUT, user_agent: PAGE_CHECK_UA }
+    // A desktop browser's identity: some portals answer a bare HTTP client
+    // with 403 whatever the address.
+    omni_core::net::PublicGet { timeout, lookup: CHECK_TIMEOUT, user_agent: crate::browser::current_user_agent() }
 }
-
-/// A desktop browser's identity: some portals answer a bare HTTP client
-/// with 403 whatever the address.
-const PAGE_CHECK_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 #[cfg(test)]
 mod tests {

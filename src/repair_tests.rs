@@ -1412,7 +1412,7 @@ impl Env for Local {
         mode: DeliveryMode,
     ) -> Result<RunOutcome> {
         job.url = job.url.replace(&format!("{FAKE_HOST}:{}", self.addr.port()), &self.addr.to_string());
-        self.engine.process_job_mode(job, owner, referer.as_deref(), Some(BROWSER_UA), None, Some(cancel.clone()), mode).await
+        self.engine.process_job_mode(job, owner, referer.as_deref(), Some(omni_browser::browser::current_user_agent()), None, Some(cancel.clone()), mode).await
     }
 }
 

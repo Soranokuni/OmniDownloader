@@ -27,8 +27,6 @@ const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 3;
 const FINAL_URL_REDIRECTS: usize = 10;
 const FINAL_URL_TIMEOUT: Duration = Duration::from_secs(10);
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 /// The address rule for one URL: http(s), no userinfo, never `localhost` or a
 /// private literal. Returns the parsed URL (use it, not the raw text), the
@@ -136,7 +134,7 @@ impl HttpFetcher {
             if left.is_zero() {
                 bail!("no time left");
             }
-            let mut builder = reqwest::Client::builder().redirect(Policy::none()).timeout(left).user_agent(USER_AGENT);
+            let mut builder = reqwest::Client::builder().redirect(Policy::none()).timeout(left).user_agent(crate::browser::current_user_agent());
             if host.parse::<std::net::IpAddr>().is_err() {
                 builder = builder.resolve_to_addrs(&host, &addrs);
             }
@@ -206,7 +204,7 @@ impl HttpFetcher {
             if left.is_zero() {
                 bail!("no time left");
             }
-            let mut builder = reqwest::Client::builder().redirect(Policy::none()).timeout(left).user_agent(USER_AGENT);
+            let mut builder = reqwest::Client::builder().redirect(Policy::none()).timeout(left).user_agent(crate::browser::current_user_agent());
             if host.parse::<std::net::IpAddr>().is_err() {
                 builder = builder.resolve_to_addrs(&host, &addrs);
             }

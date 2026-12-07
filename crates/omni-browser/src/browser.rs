@@ -226,6 +226,29 @@ pub fn desktop_user_agent(edge: bool, major: u32) -> String {
     }
 }
 
+/// Whether `exe` is Edge, and its installed major version (the fallback when
+/// it cannot be read): what a launch of `exe` presents as.
+fn identity(exe: Option<&Path>) -> (bool, u32) {
+    let edge = exe
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("msedge.exe"));
+    let major = exe.and_then(installed_major_version).unwrap_or(FALLBACK_MAJOR);
+    (edge, major)
+}
+
+/// The user agent a headless launch of `exe` sends.
+pub fn user_agent_for(exe: Option<&Path>) -> String {
+    let (edge, major) = identity(exe);
+    desktop_user_agent(edge, major)
+}
+
+/// The user agent the sniffer's browser sends (P17.51): the one browser
+/// identity for every request the daemon makes as a browser. Read once.
+pub fn current_user_agent() -> &'static str {
+    static UA: OnceLock<String> = OnceLock::new();
+    UA.get_or_init(|| user_agent_for(HeadlessBrowserManager::find_system_browser().as_deref()))
+}
+
 /// The flags every headless launch (sniffer and cookie export) adds to chromiumoxide's.
 /// Never `--no-sandbox` (P2.13): a renderer exploit on a mailed page must stay inside
 /// Chromium's sandbox, not run as the service account. A launch that fails sandboxed is
@@ -325,11 +348,7 @@ impl HeadlessBrowserManager {
         } else {
             info!("System browser not in default path. Letting chromiumoxide auto-detect browser.");
         }
-        let edge = exe
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("msedge.exe"));
-        let major = exe.as_deref().and_then(installed_major_version).unwrap_or(FALLBACK_MAJOR);
+        let (edge, major) = identity(exe.as_deref());
 
         let config = builder
             .args(headless_args(edge, major).into_iter().chain(extra_args))
@@ -382,6 +401,33 @@ mod tests {
         let chrome = desktop_user_agent(false, 141);
         assert!(chrome.contains("Chrome/141.0.0.0 Safari/537.36") && !chrome.contains("Headless") && !chrome.contains("Edg/"), "{chrome}");
         assert!(desktop_user_agent(true, 141).ends_with(" Edg/141.0.0.0"));
+    }
+
+    /// P17.51: the one user agent is read from the install folder, Edge's
+    /// with its own token, and the fallback when the folder says nothing.
+    #[test]
+    fn the_user_agent_is_read_from_a_fake_install_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["150.0.7500.12", "149.0.7400.3", "Locales"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+        }
+        let edge = dir.path().join("msedge.exe");
+        let chrome = dir.path().join("chrome.exe");
+        std::fs::write(&edge, b"").unwrap();
+        std::fs::write(&chrome, b"").unwrap();
+        let ua = user_agent_for(Some(&edge));
+        assert!(ua.contains(" Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0"), "{ua}");
+        let ua = user_agent_for(Some(&chrome));
+        assert!(ua.ends_with(" Chrome/150.0.0.0 Safari/537.36"), "{ua}");
+        // The launch flag carries the same string.
+        let (e, m) = identity(Some(&edge));
+        assert_eq!(headless_args(e, m)[4], format!("--user-agent={}", user_agent_for(Some(&edge))));
+
+        let empty = tempfile::tempdir().unwrap();
+        let none = user_agent_for(Some(&empty.path().join("chrome.exe")));
+        assert_eq!(none, desktop_user_agent(false, FALLBACK_MAJOR));
+        assert_eq!(user_agent_for(None), desktop_user_agent(false, FALLBACK_MAJOR));
+        assert!(current_user_agent().starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"));
     }
 
     #[test]

@@ -38,9 +38,6 @@ use omni_core::recipe_score::{Event, InsertOutcome, NewRecipe, Origin, RankedRec
 use omni_email::llm::{LlmClient, Usage};
 use omni_core::repository::{AttemptEnd, RepairAttempt, Repository};
 
-/// The browser user agent the download of a repaired video presents.
-const BROWSER_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 /// One recipe may not use more than this of the budget.
 const RECIPE_SLICE: Duration = Duration::from_secs(10);
 /// The page look the ladder may ask for when the sniff left no page text.
@@ -521,8 +518,9 @@ impl Env for RealEnv {
         cancel: &CancellationToken,
         mode: DeliveryMode,
     ) -> Result<RunOutcome> {
+        // The user agent the sniffer's browser used to find the address (P17.51).
         self.engine
-            .process_job_mode(job, owner, referer.as_deref(), Some(BROWSER_UA), None, Some(cancel.clone()), mode)
+            .process_job_mode(job, owner, referer.as_deref(), Some(omni_browser::browser::current_user_agent()), None, Some(cancel.clone()), mode)
             .await
     }
 }

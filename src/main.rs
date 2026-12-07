@@ -876,6 +876,8 @@ fn main() -> Result<()> {
 
 async fn cli_main() -> Result<()> {
     let cli = Cli::parse();
+    // One browser identity (P17.51): crates without omni-browser read it from omni-core.
+    omni_core::net::set_browser_user_agent(omni_browser::browser::current_user_agent());
 
     // The installer runs from a release folder, which is not an install:
     // nothing is created or logged next to it (plan P9).
