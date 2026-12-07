@@ -589,6 +589,47 @@ async fn a_recipe_whose_every_candidate_fails_the_gate_records_a_miss() {
     assert!(state("next_data_media").is_none(), "its candidate verified");
 }
 
+fn gate_cand(url: &str) -> Candidate {
+    Candidate { url: url.into(), referer: None, origin: "recipe:abcd1234".into(), position: None, in_article: None }
+}
+
+/// A conclusive verdict: the probe looked at the address and failed it.
+fn gate_rejected(url: &str) -> repair_gate::Rejected {
+    let failed = repair_gate::Check { name: "probe", ok: false, detail: "Ο έλεγχος του cdn.news.example.gr απέτυχε".into() };
+    repair_gate::Rejected { candidate: gate_cand(url), checks: vec![failed] }
+}
+
+fn gate_verified(url: &str) -> Verified {
+    Verified { candidate: gate_cand(url), duration_secs: 60.0, height: 1080, kind: ProbeKind::Direct, checks: Vec::new(), score: 0 }
+}
+
+/// The `NoCandidate` events the recipe has on the domain (one more is recorded to read them).
+fn misses_of(r: &Rig, id: i64) -> i64 {
+    let row = r.repo.recipe_event(id, DOMAIN, Event::NoCandidate, Utc::now()).unwrap();
+    row.consecutive_fail - 1
+}
+
+/// The job path decides per recipe, as the canary probe does: a recipe that
+/// gave one verified address has not failed, whatever its other address did.
+#[test]
+fn one_verified_and_one_rejected_address_record_no_miss() {
+    let r = rig(RepairMode::Shadow);
+    let id = r.repo.recipes_for_site(DOMAIN, None, Utc::now()).unwrap()[0].id;
+    let ran = vec![Ran { id, url: A.into() }, Ran { id, url: B.into() }];
+    record_misses(&r.ctx, &ran, &[gate_verified(A)], &[gate_rejected(B)], DOMAIN);
+    assert_eq!(misses_of(&r, id), 0, "a recipe with a verified address records no miss");
+}
+
+/// Two conclusively rejected addresses of one recipe are one miss, not two.
+#[test]
+fn two_rejected_addresses_record_one_miss() {
+    let r = rig(RepairMode::Shadow);
+    let id = r.repo.recipes_for_site(DOMAIN, None, Utc::now()).unwrap()[0].id;
+    let ran = vec![Ran { id, url: A.into() }, Ran { id, url: B.into() }];
+    record_misses(&r.ctx, &ran, &[], &[gate_rejected(A), gate_rejected(B)], DOMAIN);
+    assert_eq!(misses_of(&r, id), 1, "one miss per recipe");
+}
+
 /// A recipe whose candidate the gate never looked at (a better video was
 /// accepted first) has not failed: no miss is recorded for it.
 #[tokio::test]

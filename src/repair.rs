@@ -875,6 +875,26 @@ fn no_candidate(ctx: &RepairCtx, id: i64, domain: &str) {
     }
 }
 
+/// After the gate: at most one miss per recipe, as the canary probe decides it.
+/// A recipe misses only when every address it produced was looked at and
+/// conclusively failed; one verified, unprobed or timed-out address says
+/// nothing against it.
+fn record_misses(ctx: &RepairCtx, ran: &[Ran], verified: &[Verified], rejected: &[repair_gate::Rejected], domain: &str) {
+    let mut ids: Vec<i64> = Vec::new();
+    for r in ran {
+        if !ids.contains(&r.id) {
+            ids.push(r.id);
+        }
+    }
+    for id in ids {
+        let mine: Vec<&String> = ran.iter().filter(|r| r.id == id).map(|r| &r.url).collect();
+        let any_verified = mine.iter().any(|u| verified.iter().any(|v| &&v.candidate.url == u));
+        if !any_verified && mine.iter().all(|u| rejected.iter().find(|x| &&x.candidate.url == u).is_some_and(|x| x.is_conclusive())) {
+            no_candidate(ctx, id, domain);
+        }
+    }
+}
+
 /// Steps a-d: the page, the recipes, the gate.
 async fn find_and_verify(
     ctx: &RepairCtx,
@@ -1066,12 +1086,7 @@ async fn find_and_verify(
     if Instant::now() >= deadline {
         cut = true;
     }
-    for r in &ran {
-        let verdict = rejected.iter().find(|x| x.candidate.url == r.url);
-        if !verified.iter().any(|v| v.candidate.url == r.url) && verdict.is_some_and(|x| x.is_conclusive()) {
-            no_candidate(ctx, r.id, domain);
-        }
-    }
+    record_misses(ctx, &ran, &verified, &rejected, domain);
     Phase::Found { verified, recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried }
 }
 
