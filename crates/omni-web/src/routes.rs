@@ -16,7 +16,7 @@ use tokio_stream::StreamExt;
 use omni_core::auth::generate_session_token;
 use omni_core::dependencies::DependencyManager;
 use omni_core::models::{JobStatus, User, UserRole};
-use omni_core::repository::{DeskExtras, DEFAULT_ADMIN_LOGIN, DEFAULT_ADMIN_PASSWORD};
+use omni_core::repository::{DeskExtras, RunAgain, DEFAULT_ADMIN_LOGIN, DEFAULT_ADMIN_PASSWORD};
 
 use crate::assets::EmbeddedFile;
 use crate::auth::{
@@ -949,12 +949,14 @@ pub async fn api_override_job(
         return Err(ApiError::bad_request("Επικολλήστε έναν σύνδεσμο που αρχίζει με http:// ή https://."));
     }
     refuse_while_stopping(&state, job_id)?;
-    let retried = state
+    match state
         .repo
-        .retry_job(job_id, Some(payload.url.trim()))
-        .map_err(internal_error("Could not update the job."))?;
-    if !retried {
-        return Err(not_retryable());
+        .retry_job_outcome(job_id, Some(payload.url.trim()))
+        .map_err(internal_error("Could not update the job."))?
+    {
+        RunAgain::Queued => {}
+        RunAgain::NotAllowed => return Err(not_retryable()),
+        RunAgain::Twin(twin) => return Err(link_has_a_twin(twin)),
     }
 
     audit_action(&state, &principal, &format!("Job #{job_id}: URL overridden"));
@@ -1140,18 +1142,26 @@ fn not_retryable() -> ApiError {
     )
 }
 
+/// Another job already has the link (P17.63): running this one again would put
+/// a second file of the same video on air.
+fn link_has_a_twin(twin: i64) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "DUPLICATE_LINK", format!("Αυτός ο σύνδεσμος είναι ήδη η εργασία #{twin}."))
+}
+
 pub async fn api_retry_job(
     RequireMcr(principal): RequireMcr,
     AxumPath(job_id): AxumPath<i64>,
     State(state): State<AppState>,
 ) -> JsonResult {
     refuse_while_stopping(&state, job_id)?;
-    let retried = state
+    match state
         .repo
-        .retry_job(job_id, None)
-        .map_err(internal_error("Could not retry the job."))?;
-    if !retried {
-        return Err(not_retryable());
+        .retry_job_outcome(job_id, None)
+        .map_err(internal_error("Could not retry the job."))?
+    {
+        RunAgain::Queued => {}
+        RunAgain::NotAllowed => return Err(not_retryable()),
+        RunAgain::Twin(twin) => return Err(link_has_a_twin(twin)),
     }
 
     audit_action(&state, &principal, &format!("Job #{job_id}: retried"));
@@ -1395,14 +1405,18 @@ pub async fn api_redownload_job(
     State(state): State<AppState>,
 ) -> JsonResult {
     refuse_while_stopping(&state, job_id)?;
-    let done = state
+    match state
         .repo
-        .redownload_job(job_id)
-        .map_err(internal_error("Could not queue the job again."))?;
-    if !done {
-        return Err(ApiError::bad_request(
-            "Νέα λήψη γίνεται μόνο για βίντεο που έχει παραδοθεί. Για ένα που χρειάζεται έλεγχο, πατήστε «Δοκιμή ξανά».",
-        ));
+        .redownload_job_outcome(job_id)
+        .map_err(internal_error("Could not queue the job again."))?
+    {
+        RunAgain::Queued => {}
+        RunAgain::NotAllowed => {
+            return Err(ApiError::bad_request(
+                "Νέα λήψη γίνεται μόνο για βίντεο που έχει παραδοθεί. Για ένα που χρειάζεται έλεγχο, πατήστε «Δοκιμή ξανά».",
+            ))
+        }
+        RunAgain::Twin(twin) => return Err(link_has_a_twin(twin)),
     }
     let _ = state.repo.record_event(
         job_id,

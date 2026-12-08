@@ -42,6 +42,9 @@ pub struct MailParseSummary {
     pub warnings: Vec<Warning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored_urls: Vec<String>,
+    /// Links past [`parser::MAX_AUTO_JOBS_PER_MAIL`], not queued (P17.67).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over_limit: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SectionSummary>,
 }
@@ -70,6 +73,7 @@ impl MailParseSummary {
             outcome: parsed.outcome,
             warnings: parsed.warnings.clone(),
             ignored_urls: parsed.ignored_urls.clone(),
+            over_limit: parsed.over_limit.clone(),
             sections: parsed
                 .sections
                 .iter()
@@ -243,6 +247,8 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
     // the parser cut those off recorded "…-ΒΙΝΤΕΟ", the text now yields
     // "…", and the delivered videos showed as links nobody downloaded.
     let link_key = |u: &str| urlnorm::normalize(parser::without_annotation(u));
+    // Links past the per-mail limit (P17.67).
+    let over: HashSet<String> = summary.iter().flat_map(|s| s.over_limit.iter()).map(|u| link_key(u)).collect();
     let mut recorded: Vec<(String, i64)> = Vec::new();
     let mut by_attachment: HashMap<String, Vec<i64>> = HashMap::new();
     for q in &queued {
@@ -285,8 +291,10 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
                     segs.push(Segment::Text { t: line.text[at..range.start].to_string() });
                 }
                 let id = format!("l{}", links.len() + 1);
-                let (ids, removed) = filed_under(&link_key(url));
-                let skip = ids.is_empty().then(|| skip_for(url, line.role, removed, notice, outsider, cfg));
+                let key = link_key(url);
+                let (ids, removed) = filed_under(&key);
+                let over_limit = over.contains(&key);
+                let skip = ids.is_empty().then(|| skip_for(url, line.role, removed, over_limit, notice, outsider, cfg));
                 links.push(LinkView { id: id.clone(), url: url.clone(), role: line.role, jobs: ids, skip });
                 segs.push(Segment::Link { l: id, t: line.text[range.clone()].to_string() });
                 at = range.end;
@@ -301,6 +309,22 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
         }
         blocks
     });
+
+    // Links past the limit that the kept text does not show (cut at
+    // MAX_STORED_TEXT, or dropped after the retention period): listed after
+    // the text's links, so MCR can still queue them (P17.67).
+    if let Some(s) = &summary {
+        let mut shown: HashSet<String> = links.iter().map(|l| link_key(&l.url)).collect();
+        for url in &s.over_limit {
+            let key = link_key(url);
+            if !shown.insert(key.clone()) {
+                continue;
+            }
+            let (ids, removed) = filed_under(&key);
+            let skip = ids.is_empty().then(|| skip_for(url, LineRole::Read, removed, true, notice, outsider, cfg));
+            links.push(LinkView { id: format!("l{}", links.len() + 1), url: url.clone(), role: LineRole::Read, jobs: ids, skip });
+        }
+    }
 
     // Attachments.
     let metas: Vec<AttachmentMeta> =
@@ -413,11 +437,27 @@ fn next_index<'a>(queued: &[QueuedFromMail], own: impl Iterator<Item = &'a Job>)
 
 /// Why a link in the text became no job. `notice`: the mail is a transfer
 /// service's notice (P15.1). `outsider`: the mail came from outside the
-/// newsroom and its links to unknown sites were held (P15.2).
-fn skip_for(url: &str, role: LineRole, removed: bool, notice: bool, outsider: bool, cfg: &ParserConfig) -> Skip {
+/// newsroom and its links to unknown sites were held (P15.2). `over_limit`:
+/// the link came after the first [`parser::MAX_AUTO_JOBS_PER_MAIL`] (P17.67).
+fn skip_for(
+    url: &str,
+    role: LineRole,
+    removed: bool,
+    over_limit: bool,
+    notice: bool,
+    outsider: bool,
+    cfg: &ParserConfig,
+) -> Skip {
     let skip = |reason: &str, can_queue: bool| Skip { reason: reason.to_string(), can_queue };
     if removed {
         return skip("Αφαιρέθηκε από το MCR.", true);
+    }
+    if over_limit {
+        let max = parser::MAX_AUTO_JOBS_PER_MAIL;
+        return skip(
+            &format!("Το email είχε πάνω από {max} συνδέσμους: αυτός ήταν μετά τον {max}ό και δεν μπήκε αυτόματα στην ουρά."),
+            true,
+        );
     }
     if crate::decontaminate::is_mail_client_link(url) {
         return skip("Σύνδεσμος του προγράμματος email, όχι του αποστολέα.", false);
@@ -533,6 +573,13 @@ fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>, has_jobs: boo
                 "Το κείμενο του email ξεπερνούσε το 1 MB: διαβάστηκε μόνο η αρχή του. Ελέγξτε το email για συνδέσμους πιο κάτω."
                     .into(),
             ),
+            warnings::TOO_MANY_LINKS => {
+                let max = parser::MAX_AUTO_JOBS_PER_MAIL;
+                warn(format!(
+                    "{detail} σύνδεσμοι μετά τον {max}ό δεν μπήκαν αυτόματα στην ουρά (όριο {max} ανά email). \
+                     Βάλτε στην ουρά όσους χρειάζονται."
+                ))
+            }
             _ => continue,
         };
         out.push(note);

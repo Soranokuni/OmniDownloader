@@ -15,8 +15,8 @@
  */
 
 import { el } from '/static/app.js?v=8';
-import { t } from '/static/text.js?v=12';
-import { infoDialog, dialogOpen } from '/static/dialog.js?v=14';
+import { t } from '/static/text.js?v=13';
+import { infoDialog, dialogOpen } from '/static/dialog.js?v=15';
 
 const actions = new WeakMap();
 let scope = () => null;

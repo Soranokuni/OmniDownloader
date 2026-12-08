@@ -6,9 +6,9 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=8';
-import { sectionShown } from '/static/admin-common.js?v=9';
-import { confirmDialog } from '/static/dialog.js?v=14';
-import { t } from '/static/admin-text.js?v=8';
+import { sectionShown } from '/static/admin-common.js?v=10';
+import { confirmDialog } from '/static/dialog.js?v=15';
+import { t } from '/static/admin-text.js?v=9';
 
 /* ------------------------------------------------------------------ *
  * Dependencies

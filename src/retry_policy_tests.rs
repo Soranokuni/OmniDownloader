@@ -25,6 +25,11 @@ struct Rig {
     engine: Arc<BroadcastEngine>,
 }
 
+/// The source limit of these rigs' engines: above the three-year clip the
+/// LOW_DISK tests build, so the 3-hour limit (P17.66, SOURCE_TOO_LONG) does
+/// not stop it before the free space check those tests are about.
+const LONG_SOURCE_LIMIT_SECS: f64 = 1e10;
+
 /// A rig whose engine uses `ffmpeg`/`ffprobe` (made-up paths when `None`).
 fn rig_with(tools: Option<(PathBuf, PathBuf)>, stopping: bool) -> Rig {
     let dir = tempfile::tempdir().unwrap();
@@ -39,7 +44,8 @@ fn rig_with(tools: Option<(PathBuf, PathBuf)>, stopping: bool) -> Rig {
         root.join("no-bmx.exe"),
         root.join("temp"),
         root.join("watch"),
-    );
+    )
+    .with_max_source_secs(LONG_SOURCE_LIMIT_SECS);
     if stopping {
         engine.stop_new_deliveries();
     }
@@ -787,7 +793,8 @@ fn rig_locker_with(tools: Option<(PathBuf, PathBuf)>, settings: omni_core::locke
         r.root.join("temp"),
         r.root.join("watch"),
     )
-    .with_locker(settings);
+    .with_locker(settings)
+    .with_max_source_secs(LONG_SOURCE_LIMIT_SECS);
     engine.stop_new_deliveries();
     Rig { engine: Arc::new(engine), ..r }
 }

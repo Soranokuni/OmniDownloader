@@ -2098,18 +2098,19 @@ async fn run_daemon(
         .await;
         match recovery {
             Ok(r) => {
-                if r.requeued + r.finished + r.skipped == 0 && r.failed.is_empty() {
+                if r.requeued + r.finished + r.reviewed + r.skipped == 0 && r.failed.is_empty() {
                     info!("No orphaned jobs to recover.");
                 }
                 if r.skipped > 0 {
                     info!("{} orphaned job(s) changed while they were being recovered (cancelled, or taken up again); left as they are.", r.skipped);
                 }
-                if r.requeued + r.finished > 0 {
+                if r.requeued + r.finished + r.reviewed > 0 {
                     warn!(
-                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered.",
-                        r.requeued + r.finished,
+                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered, {} sent to review to check Dalet.",
+                        r.requeued + r.finished + r.reviewed,
                         r.requeued,
-                        r.finished
+                        r.finished,
+                        r.reviewed
                     );
                 }
                 if !r.failed.is_empty() {
@@ -2780,7 +2781,7 @@ fn joined<T>(r: Result<T, tokio::task::JoinError>) -> Result<T, tokio::task::Joi
 /// (P17.6), at most `tries` times with `pause` between, and no try starts once
 /// `budget` has passed since the first one started (a pause that would end after
 /// it is not taken). A later try sees only the rows still RUNNING, so trying
-/// again is safe. `requeued`, `finished` and `skipped` are summed over the tries,
+/// again is safe. `requeued`, `finished`, `reviewed` and `skipped` are summed over the tries,
 /// `found` is the first report's, `failed` the last try's; after the last try its
 /// result is returned as it is.
 async fn recover_with_retries<F, Fut>(
@@ -2795,16 +2796,17 @@ where
 {
     let tries = tries.max(1);
     let started = tokio::time::Instant::now();
-    let (mut requeued, mut finished, mut skipped, mut found) = (0usize, 0usize, 0usize, None);
+    let (mut requeued, mut finished, mut reviewed, mut skipped, mut found) = (0usize, 0usize, 0usize, 0usize, None);
     let mut tried = 0u32;
     loop {
         tried += 1;
         let result = attempt().await.map(|r| {
             requeued += r.requeued;
             finished += r.finished;
+            reviewed += r.reviewed;
             skipped += r.skipped;
             let found = *found.get_or_insert(r.found);
-            omni_core::repository::Recovery { found, requeued, finished, skipped, failed: r.failed }
+            omni_core::repository::Recovery { found, requeued, finished, reviewed, skipped, failed: r.failed }
         });
         match &result {
             Ok(r) if r.failed.is_empty() => return result,
@@ -3972,6 +3974,8 @@ async fn run_one_task(
             Ok(TaskOutcome::Ok)
         }
 
+        omni_core::scheduler::STAGING_SWEEP_TASK => Ok(sweep_watchfolder_staging(ctx.archive.watchfolder()).await),
+
         omni_core::scheduler::VACUUM_TASK => {
             // It holds a write lock, which is why it is monthly and at 04:30
             // rather than opportunistic; off the async threads (P11.13), and
@@ -4019,6 +4023,35 @@ async fn run_one_task(
         other => {
             warn!("Maintenance: no handler for task {other}");
             Ok(TaskOutcome::Skipped)
+        }
+    }
+}
+
+/// The nightly staging sweep (P17.62): the start-up sweep's one function, with
+/// its rules (only our own staging and probe names, top level, 10 minutes old,
+/// not in flight in this process, not open anywhere), waited for at most as
+/// long. A watchfolder that cannot be read or does not answer is logged and the
+/// run is skipped, never failed.
+async fn sweep_watchfolder_staging(watchfolder: PathBuf) -> omni_core::scheduler::TaskOutcome {
+    use omni_core::scheduler::TaskOutcome;
+    let wf = watchfolder.clone();
+    let swept = omni_core::selftest::on_blocking_thread(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, move || {
+        wf.is_dir().then(|| omni_broadcast::delivery::sweep_stale_staging(&wf))
+    })
+    .await;
+    match swept {
+        Some(Some(0)) => TaskOutcome::Ok,
+        Some(Some(n)) => {
+            info!("Removed {n} stale staging file(s) from the watchfolder.");
+            TaskOutcome::Ok
+        }
+        Some(None) => {
+            warn!("Maintenance [{}]: the watchfolder {watchfolder:?} could not be read; nothing swept", omni_core::scheduler::STAGING_SWEEP_TASK);
+            TaskOutcome::Skipped
+        }
+        None => {
+            warn!("Maintenance [{}]: the watchfolder did not answer within 15 s; the sweep goes on in the background", omni_core::scheduler::STAGING_SWEEP_TASK);
+            TaskOutcome::Skipped
         }
     }
 }
@@ -4240,6 +4273,10 @@ fn sweep_evidence_with(
     }
     (removed, stray)
 }
+
+#[cfg(test)]
+#[path = "staging_sweep_tests.rs"]
+mod staging_sweep_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4533,6 +4570,7 @@ mod tests {
             found: requeued + finished + failed.len(),
             requeued,
             finished,
+            reviewed: 0,
             skipped: 0,
             failed: failed.iter().map(|id| (*id, "database is locked".to_string())).collect(),
         };

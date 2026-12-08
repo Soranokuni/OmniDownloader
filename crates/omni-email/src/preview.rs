@@ -83,6 +83,12 @@ pub fn render(mail: &InboundMail, parsed: &ParsedEmail, seen: Option<&str>) -> S
             let _ = writeln!(out, "      {u}");
         }
     }
+    if !parsed.over_limit.is_empty() {
+        let _ = writeln!(out, "\n  Links past the per-mail limit (not queued):");
+        for u in &parsed.over_limit {
+            let _ = writeln!(out, "      {u}");
+        }
+    }
     if !parsed.warnings.is_empty() {
         let _ = writeln!(out, "\n  Warnings:");
         for w in &parsed.warnings {

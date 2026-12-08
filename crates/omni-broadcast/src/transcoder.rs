@@ -310,21 +310,41 @@ pub fn build_loudness_measure_args(
     ])
 }
 
-/// Parse the JSON object `loudnorm` prints to stderr on the measurement pass.
+/// What a measuring pass that ran to the end reported (P17.61).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoudnessReading {
+    Measured(LoudnessMeasurement),
+    /// The pass worked, but the audio has no loudness to correct: digital
+    /// silence, near-silence at the -70 LUFS gate floor, or audio too short
+    /// to gate. The clip is delivered without R128 correction.
+    Unmeasurable,
+}
+
+/// Read the JSON object `loudnorm` prints to stderr on the measurement pass.
 ///
 /// ffmpeg writes it after the usual banner and progress lines, so the object is
-/// located rather than parsed from the start of the stream.
-pub fn parse_loudness_measurement(stderr: &str) -> Option<LoudnessMeasurement> {
-    let start = stderr.rfind('{')?;
-    let end = stderr[start..].rfind('}')? + start + 1;
-    let v: serde_json::Value = serde_json::from_str(&stderr[start..end]).ok()?;
+/// located rather than parsed from the start of the stream. An error means the
+/// output is not a loudnorm report at all (no object, bad JSON, a missing key,
+/// a value that is not a number): the pass failed, it did not find silence.
+pub fn read_loudness_measurement(stderr: &str) -> Result<LoudnessReading> {
+    let start = stderr.rfind('{').ok_or_else(|| anyhow!("no loudnorm report in ffmpeg's output"))?;
+    let end = stderr[start..]
+        .rfind('}')
+        .ok_or_else(|| anyhow!("the loudnorm report in ffmpeg's output is cut off"))?
+        + start
+        + 1;
+    let v: serde_json::Value =
+        serde_json::from_str(&stderr[start..end]).context("the loudnorm report is not valid JSON")?;
 
-    let num = |k: &str| -> Option<f64> {
-        let raw = v.get(k)?.as_str()?;
-        // loudnorm reports "-inf" for digital silence and for audio too short
-        // to gate (under ~0.4 s); treat that as unusable rather than feeding
-        // -inf to pass two.
-        raw.parse::<f64>().ok().filter(|f| f.is_finite())
+    let num = |k: &str| -> Result<f64> {
+        let raw = v
+            .get(k)
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| anyhow!("the loudnorm report has no {k}"))?;
+        // "-inf" and "nan" parse, as non-finite values: see below.
+        raw.trim()
+            .parse::<f64>()
+            .map_err(|_| anyhow!("the loudnorm report's {k} is not a number: {raw:?}"))
     };
 
     let m = LoudnessMeasurement {
@@ -332,11 +352,76 @@ pub fn parse_loudness_measurement(stderr: &str) -> Option<LoudnessMeasurement> {
         input_lra: num("input_lra")?,
         input_tp: num("input_tp")?,
         input_thresh: num("input_thresh")?,
-        target_offset: num("target_offset").unwrap_or(0.0),
+        target_offset: num("target_offset").ok().filter(|f| f.is_finite()).unwrap_or(0.0),
     };
-    // A gating threshold at the -70 LUFS floor means nothing was above it:
-    // silence. loudnorm refuses linear mode for it and would go dynamic.
-    (m.input_thresh > -70.0).then_some(m)
+    // loudnorm reports "-inf" for digital silence and for audio too short to
+    // gate (under ~0.4 s); treat that as unusable rather than feeding -inf to
+    // pass two. A gating threshold at the -70 LUFS floor means nothing was
+    // above it: silence. loudnorm refuses linear mode for it and would go
+    // dynamic.
+    let finite = [m.input_i, m.input_lra, m.input_tp, m.input_thresh].iter().all(|f| f.is_finite());
+    if !finite || m.input_thresh <= -70.0 {
+        return Ok(LoudnessReading::Unmeasurable);
+    }
+    Ok(LoudnessReading::Measured(m))
+}
+
+/// The measurement in `stderr`, or `None` when there is none to use (silence,
+/// too short, or output that is not a loudnorm report).
+pub fn parse_loudness_measurement(stderr: &str) -> Option<LoudnessMeasurement> {
+    match read_loudness_measurement(stderr) {
+        Ok(LoudnessReading::Measured(m)) => Some(m),
+        _ => None,
+    }
+}
+
+/// The shortest limit the measuring pass gets.
+const LOUDNESS_MEASURE_MIN_SECS: f64 = 60.0;
+/// The measuring pass may take this many times the clip's length.
+const LOUDNESS_MEASURE_REALTIME_FACTOR: f64 = 2.0;
+/// The longest limit: twice the longest source taken (P17.61, P17.66), so a
+/// 3-hour clip can be measured.
+const LOUDNESS_MEASURE_MAX_SECS: f64 = LOUDNESS_MEASURE_REALTIME_FACTOR * crate::probe::MAX_SOURCE_SECONDS;
+
+/// How long the loudness measuring pass may run (P17.61): twice the clip's
+/// length, at least 60 s and at most 6 hours. The size stands in for the
+/// length when the length is unknown, as for [`transcode_timeout`].
+pub fn loudness_measure_timeout(duration_secs: f64, size_bytes: u64) -> StdDuration {
+    let secs = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        size_bytes as f64 / UNKNOWN_LENGTH_BYTES_PER_SEC
+    };
+    StdDuration::from_secs_f64(
+        (secs * LOUDNESS_MEASURE_REALTIME_FACTOR).clamp(LOUDNESS_MEASURE_MIN_SECS, LOUDNESS_MEASURE_MAX_SECS),
+    )
+}
+
+/// What to do with a finished measuring pass (P17.61).
+///
+/// - It measured: `Some`, and the encode corrects to R128.
+/// - It ran to the end and found silence or audio too short to gate: `None`,
+///   and the clip is delivered without correction, as before.
+/// - It was cancelled: an error with no code, so the pipeline reports the
+///   cancel (or the lost lease) and not a failure.
+/// - It could not start, failed, timed out, or printed no readable report:
+///   TRANSCODE_FAILED. Before, these were delivered uncorrected too, so a
+///   clip that may be far too loud went to air with a note that said silence.
+pub fn judge_loudness_pass(run: Result<omni_core::process::RunOutcome>) -> Result<Option<LoudnessMeasurement>> {
+    let failed = || ErrorCode::TranscodeFailed.as_str();
+    let out = run.context("loudness measurement: ffmpeg could not start").context(failed())?;
+    if out.cancelled {
+        return Err(anyhow!("loudness measurement: ffmpeg was cancelled"));
+    }
+    let out = out
+        .ok_or_err("ffmpeg")
+        .context("loudness measurement failed")
+        .context(failed())?;
+    match read_loudness_measurement(&out.stderr_tail) {
+        Ok(LoudnessReading::Measured(m)) => Ok(Some(m)),
+        Ok(LoudnessReading::Unmeasurable) => Ok(None),
+        Err(e) => Err(e.context("loudness measurement output unreadable").context(failed())),
+    }
 }
 
 /// Build the full ffmpeg argument vector for a transcode (plan P1.5).
@@ -348,7 +433,8 @@ pub fn parse_loudness_measurement(stderr: &str) -> Option<LoudnessMeasurement> {
 ///
 /// `measurement` is the result of the loudness measurement pass; `None` means
 /// either loudness is disabled or the measurement was unusable (silence, a
-/// clip too short to gate, a failed pass). Then normalisation is **skipped**
+/// clip too short to gate). A failed pass never gets here: it fails the job
+/// (P17.61, [`judge_loudness_pass`]). Then normalisation is **skipped**
 /// and the plan note says so: dynamic `loudnorm` is not a safe fallback in
 /// this graph (see [`LoudnessMeasurement`]).
 pub fn build_plan(
@@ -625,10 +711,12 @@ impl Transcoder {
 
     /// Measure programme loudness (pass one of EBU R128 normalisation).
     ///
-    /// Returns `None` -- not an error -- when loudness is disabled, the source
-    /// has no audio, or the measurement is unusable (digital silence, or audio
-    /// too short to gate, for which loudnorm reports `-inf`). The plan then
-    /// skips normalisation and records why.
+    /// Returns `Ok(None)` when loudness is disabled, the source has no audio,
+    /// or a pass that worked found the audio unmeasurable (digital silence, or
+    /// audio too short to gate, for which loudnorm reports `-inf`). The plan
+    /// then skips normalisation and records why. A pass that failed, timed out
+    /// or printed no report is TRANSCODE_FAILED; a cancelled one is an error
+    /// with no code (P17.61, [`judge_loudness_pass`]).
     ///
     /// Short clips are measured like any other: a 1 s clip gates fine, and
     /// skipping the measurement below 3 s is what used to send them down the
@@ -638,29 +726,27 @@ impl Transcoder {
         probe: &SourceProbe,
         target: &LoudnessTarget,
         source: &Path,
-    ) -> Option<LoudnessMeasurement> {
-        let args = build_loudness_measure_args(probe, target, source)?;
+        size_bytes: u64,
+    ) -> Result<Option<LoudnessMeasurement>> {
+        let Some(args) = build_loudness_measure_args(probe, target, source) else {
+            return Ok(None);
+        };
 
         // Generous but bounded: the measurement pass decodes audio only, so it
         // is fast, but a pathological source must not stall the stage.
-        let timeout = StdDuration::from_secs_f64((probe.duration_secs * 2.0).clamp(60.0, 900.0));
-        let out = omni_core::process::run(
+        let timeout = loudness_measure_timeout(probe.duration_secs, size_bytes);
+        let run = omni_core::process::run(
             &self.ffmpeg_path,
             &args,
             self.cancellable(RunOpts::new(timeout)),
         )
-        .await
-        .ok()?;
+        .await;
 
-        if !out.success {
-            warn!("Loudness measurement pass failed; normalisation skipped for this clip");
-            return None;
-        }
-        let measured = parse_loudness_measurement(&out.stderr_tail);
+        let measured = judge_loudness_pass(run)?;
         if measured.is_none() {
             warn!("Loudness measurement unusable (silence or too short); normalisation skipped for this clip");
         }
-        measured
+        Ok(measured)
     }
 
     /// Transcode to the intermediate Sony XDCAM HD422 MXF.
@@ -725,7 +811,11 @@ impl Transcoder {
         tokio::fs::create_dir_all(temp_dir).await?;
         let duration = probe.duration_secs;
 
-        let measurement = self.measure_loudness(probe, loudness, input_path).await;
+        let size = tokio::fs::metadata(input_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let measurement = self.measure_loudness(probe, loudness, input_path, size).await?;
 
         let intermediate_mxf = temp_dir.join(format!("{job_id}_transcode.mxf"));
         if intermediate_mxf.exists() {
@@ -739,10 +829,6 @@ impl Transcoder {
         // probed duration is an honest percentage, unlike scraping "time=" out
         // of the human-readable stderr.
         let total_us = (duration * 1_000_000.0).max(1.0);
-        let size = tokio::fs::metadata(input_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
         let timeout = transcode_timeout(duration, size);
         if !(duration.is_finite() && duration > 0.0) {
             info!(
@@ -859,6 +945,128 @@ mod tests {
         let src = include_str!("transcoder.rs");
         assert_eq!(src.matches(concat!("return Err(", "cut_short(&msg));")).count(), 1);
         assert!(!src.contains(concat!(".context(\"", "TRANSCODE_FAILED\")")));
+    }
+
+    fn measure_run(success: bool, timed_out: bool, cancelled: bool, stderr: &str) -> omni_core::process::RunOutcome {
+        omni_core::process::RunOutcome {
+            exit_code: if success { Some(0) } else if timed_out || cancelled { None } else { Some(1) },
+            success,
+            elapsed: StdDuration::from_secs(3),
+            stdout: String::new(),
+            stderr_tail: stderr.to_string(),
+            timed_out,
+            cancelled,
+            stalled: false,
+        }
+    }
+
+    const MEASURED: &str = r#"[Parsed_loudnorm_2 @ 000001]
+{
+	"input_i" : "-18.42",
+	"input_tp" : "-0.55",
+	"input_lra" : "9.10",
+	"input_thresh" : "-28.90",
+	"output_i" : "-23.01",
+	"target_offset" : "-0.30"
+}
+"#;
+    const SILENCE: &str = r#"{ "input_i" : "-inf", "input_tp" : "-inf", "input_lra" : "0.00",
+                      "input_thresh" : "-inf", "target_offset" : "inf" }"#;
+
+    fn code_of(e: &anyhow::Error) -> Option<ErrorCode> {
+        crate::errors::code_in_text(&format!("{e:#}"))
+    }
+
+    /// P17.61 (owner question 1): a measuring pass that failed, timed out,
+    /// could not start or printed no report fails the job TRANSCODE_FAILED;
+    /// before, the clip was encoded and delivered without R128 correction.
+    #[test]
+    fn a_failed_or_timed_out_loudness_pass_fails_the_job_as_transcode_failed() {
+        let failed = judge_loudness_pass(Ok(measure_run(false, false, false, "Invalid data found when processing input")))
+            .expect_err("a failed pass must not deliver uncorrected");
+        assert_eq!(code_of(&failed), Some(ErrorCode::TranscodeFailed), "{failed:#}");
+        assert!(format!("{failed:#}").contains("loudness measurement"), "{failed:#}");
+
+        let timed_out = judge_loudness_pass(Ok(measure_run(false, true, false, "size=N/A time=01:02:03")))
+            .expect_err("a timed-out pass must not deliver uncorrected");
+        assert_eq!(code_of(&timed_out), Some(ErrorCode::TranscodeFailed), "{timed_out:#}");
+
+        let no_start = judge_loudness_pass(Err(anyhow!("program not found"))).expect_err("could not start");
+        assert_eq!(code_of(&no_start), Some(ErrorCode::TranscodeFailed), "{no_start:#}");
+
+        // Exit 0 but no loudnorm report, or a broken one: not silence.
+        for stderr in ["", "frame=10 fps=0.0", "{ \"input_i\" : \"-18.0\" ", "{ \"input_i\" : \"loud\", \"input_tp\" : \"-1\", \"input_lra\" : \"3\", \"input_thresh\" : \"-30\" }", "{ \"input_tp\" : \"-1\", \"input_lra\" : \"3\", \"input_thresh\" : \"-30\" }"] {
+            let e = judge_loudness_pass(Ok(measure_run(true, false, false, stderr))).expect_err(stderr);
+            assert_eq!(code_of(&e), Some(ErrorCode::TranscodeFailed), "{stderr}: {e:#}");
+        }
+    }
+
+    /// A pass cancelled by MCR (or a lost lease) is a cancel: no code, so
+    /// the pipeline reports the cancel and never TRANSCODE_FAILED.
+    #[test]
+    fn a_cancelled_loudness_pass_is_a_cancel_not_a_failure() {
+        let e = judge_loudness_pass(Ok(measure_run(false, false, true, ""))).expect_err("cancelled");
+        assert_eq!(code_of(&e), None, "{e:#}");
+        // Cancelled and past its limit at once: still the cancel.
+        let e = judge_loudness_pass(Ok(measure_run(false, true, true, ""))).expect_err("cancelled");
+        assert_eq!(code_of(&e), None, "{e:#}");
+    }
+
+    /// Only a pass that worked and found silence or audio too short to gate
+    /// keeps the old path: no correction, and the plan's note says so.
+    #[test]
+    fn a_successful_pass_that_found_silence_delivers_without_correction() {
+        assert_eq!(judge_loudness_pass(Ok(measure_run(true, false, false, SILENCE))).unwrap(), None);
+        let floor = r#"{ "input_i" : "-68.20", "input_tp" : "-60.00", "input_lra" : "0.00",
+                         "input_thresh" : "-70.00", "target_offset" : "0.00" }"#;
+        assert_eq!(judge_loudness_pass(Ok(measure_run(true, false, false, floor))).unwrap(), None);
+        assert_eq!(read_loudness_measurement(SILENCE).unwrap(), LoudnessReading::Unmeasurable);
+
+        let m = judge_loudness_pass(Ok(measure_run(true, false, false, MEASURED))).unwrap().expect("measured");
+        assert_eq!((m.input_i, m.input_thresh, m.target_offset), (-18.42, -28.90, -0.30));
+
+        // The plan for an unmeasurable clip: no loudnorm, and the old note.
+        let probe: crate::probe::SourceProbe = crate::probe::parse(
+            r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"r_frame_rate":"25/1"},
+                {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"}],
+              "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"10.0","size":"1000"}}"#,
+        )
+        .unwrap();
+        let plan = build_plan(&probe, &LoudnessTarget::default(), None, Path::new("in.mp4"), Path::new("out.mxf"));
+        assert!(plan.note.contains("R128 skipped"), "{}", plan.note);
+        assert!(plan.note.contains("silence or too short"), "{}", plan.note);
+        assert!(!plan.args.iter().any(|a| a.contains("loudnorm")), "{:?}", plan.args);
+    }
+
+    /// P17.61: the measuring limit is twice the clip, at least 60 s, and at
+    /// most 6 hours, so a 3-hour clip (the longest taken, P17.66) is measured.
+    #[test]
+    fn the_loudness_measure_limit_scales_up_to_a_three_hour_clip() {
+        let s = StdDuration::from_secs;
+        assert_eq!(loudness_measure_timeout(60.0, 0), s(120));
+        assert_eq!(loudness_measure_timeout(2.0 * 3600.0, 0), s(14_400));
+        assert_eq!(loudness_measure_timeout(3.0 * 3600.0, 0), s(21_600));
+        assert_eq!(loudness_measure_timeout(5.0 * 3600.0, 0), s(21_600));
+        // The floor stays at 60 s.
+        assert_eq!(loudness_measure_timeout(5.0, 0), s(60));
+        // Unknown length: from the size, as the transcode limit does.
+        assert_eq!(loudness_measure_timeout(0.0, 0), s(60));
+        assert_eq!(loudness_measure_timeout(f64::NAN, 1_800_000_000), s(3_600));
+        // Source pin: the stage asks this function, not an inline clamp.
+        let src = include_str!("transcoder.rs");
+        let start = src.find(concat!("pub async fn ", "measure_loudness")).expect("fn");
+        let body = &src[start..start + src[start..].find("\n    }").expect("end")];
+        assert!(body.contains("loudness_measure_timeout(probe.duration_secs, size_bytes)"), "{body}");
+        assert!(body.contains("judge_loudness_pass(run)?"), "{body}");
+        // And its caller passes a failure on: nothing may turn it back into
+        // "no measurement" (an uncorrected delivery).
+        let start = src.find(concat!("pub async fn ", "transcode_with_probe")).expect("fn");
+        let body = &src[start..start + src[start..].find("\n    }").expect("end")];
+        let calls: Vec<_> = body.match_indices(concat!("self.", "measure_loudness(")).collect();
+        assert_eq!(calls.len(), 1, "{body}");
+        let call = &body[calls[0].0..];
+        let call = &call[..call.find(';').expect("statement")];
+        assert_eq!(call, concat!("self.", "measure_loudness(probe, loudness, input_path, size).await?"), "{body}");
     }
 
     #[test]

@@ -662,3 +662,78 @@ fn a_cut_body_tells_mcr_to_look_further_down() {
     assert_eq!(note.level, NoteLevel::Warn);
     assert!(note.text.contains("συνδέσμους πιο κάτω"));
 }
+
+/// P17.67: a mail with 105 video links and a front page.
+fn over_limit_mail() -> InboundMail {
+    let mut body: Vec<String> = (1..=105).map(|i| format!("https://www.youtube.com/watch?v=v{i:010}")).collect();
+    body.push("https://events.example/".into());
+    mail("ΘΕΜΑΤΑ", &body.join("\n"))
+}
+
+/// P17.67: the links past the limit say why and can be queued from the mail;
+/// the first 100 have their jobs, and a non-story link keeps its own reason.
+#[test]
+fn links_past_the_limit_say_why_and_can_be_queued() {
+    let (_d, repo) = repo();
+    let (row, jobs) = ingest(&repo, &over_limit_mail());
+    assert_eq!(jobs.len(), 100);
+    let view = build(&row, &jobs, &ParserConfig::default());
+    let videos: Vec<&mail_view::LinkView> = view.links.iter().filter(|l| l.url.contains("youtube")).collect();
+    assert_eq!(videos.len(), 105);
+    for l in &videos[..100] {
+        assert_eq!(l.jobs.len(), 1, "{l:?}");
+        assert!(l.skip.is_none(), "{l:?}");
+    }
+    for l in &videos[100..] {
+        assert!(l.jobs.is_empty());
+        let skip = l.skip.clone().expect("a reason");
+        assert!(skip.reason.contains("πάνω από 100 συνδέσμους") && skip.can_queue, "{skip:?}");
+    }
+    let front = view.links.iter().find(|l| l.url.contains("events.example")).unwrap().skip.clone().unwrap();
+    assert!(front.reason.contains("Δεν μοιάζει με σελίδα είδησης"), "{front:?}");
+    let note = view.notes.iter().find(|n| n.text.contains("όριο 100 ανά email")).expect("a note about the limit");
+    assert!(note.text.starts_with("5 σύνδεσμοι"), "{note:?}");
+    assert_eq!(note.level, NoteLevel::Warn);
+}
+
+/// P17.67: a summary stored before the limit (no `over_limit`) still reads,
+/// and no link is said to be past the limit.
+#[test]
+fn a_summary_stored_before_the_limit_still_reads() {
+    let (_d, repo) = repo();
+    let (mut row, jobs) = ingest(&repo, &over_limit_mail());
+    let mut v: serde_json::Value = serde_json::from_str(row.parse_json.as_deref().unwrap()).unwrap();
+    assert!(v.as_object_mut().unwrap().remove("over_limit").is_some(), "the field is stored");
+    v["warnings"] = serde_json::json!([]);
+    row.parse_json = Some(v.to_string());
+    assert!(MailParseSummary::stored(&row).is_some_and(|s| s.over_limit.is_empty()));
+    let view = build(&row, &jobs, &ParserConfig::default());
+    assert!(!view.links.iter().filter_map(|l| l.skip.as_ref()).any(|s| s.reason.contains("πάνω από 100")), "{:?}", view.links);
+    assert!(!view.notes.iter().any(|n| n.text.contains("όριο 100")));
+}
+
+/// P17.67: links past the limit that the kept text no longer shows (cut, or
+/// dropped after the retention period) are still listed and can be queued.
+#[test]
+fn links_past_the_limit_missing_from_the_kept_text_can_still_be_queued() {
+    let (_d, repo) = repo();
+    let (mut row, jobs) = ingest(&repo, &over_limit_mail());
+    let body = row.body_text.clone().unwrap();
+    let cut = body.find("\nhttps://www.youtube.com/watch?v=v0000000101").expect("link 101 is in the text");
+    row.body_text = Some(body[..cut].to_string());
+    for text in [row.body_text.clone(), None] {
+        row.body_text = text;
+        let view = build(&row, &jobs, &ParserConfig::default());
+        let waiting: Vec<&mail_view::LinkView> = view.links.iter().filter(|l| l.jobs.is_empty() && l.skip.is_some()).collect();
+        let urls: Vec<String> = waiting.iter().map(|l| l.url.clone()).filter(|u| u.contains("youtube")).collect();
+        let want: Vec<String> = (101..=105).map(|i| format!("https://www.youtube.com/watch?v=v{i:010}")).collect();
+        assert_eq!(urls, want, "text kept: {}", row.body_text.is_some());
+        for l in waiting.iter().filter(|l| l.url.contains("youtube")) {
+            let skip = l.skip.as_ref().unwrap();
+            assert!(skip.can_queue && skip.reason.contains("πάνω από 100"), "{skip:?}");
+            assert_eq!(l.role, LineRole::Read);
+        }
+        let ids: HashSet<&str> = view.links.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids.len(), view.links.len(), "link ids are unique");
+    }
+}

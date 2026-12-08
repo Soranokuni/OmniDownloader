@@ -226,6 +226,11 @@ pub const VACUUM_TASK: &str = "vacuum";
 /// again at this time the next night (P17.21).
 pub const VACUUM_AT: (u32, u32) = (4, 30);
 
+/// The nightly sweep of this program's own stale staging files in the
+/// watchfolder (`scheduled_tasks`, P17.62): the start-up sweep's rules, once a
+/// night, so a leftover too young at start-up does not stay until a restart.
+pub const STAGING_SWEEP_TASK: &str = "watchfolder_staging";
+
 /// The maintenance tasks this build knows about.
 ///
 /// Times are spread rather than stacked: the two that download run twenty
@@ -262,6 +267,12 @@ pub fn default_tasks() -> Vec<TaskSpec> {
             name: "retention",
             description: "Delete expired archive copies, orphaned temp files, old login records and the text of old mail",
             cadence: Cadence::DailyAt { hour: 4, minute: 0 },
+            jitter: Duration::ZERO,
+        },
+        TaskSpec {
+            name: STAGING_SWEEP_TASK,
+            description: "Remove this program's own unfinished copies (.name.mxf.tmp, 10 minutes old or more) from the top level of the watchfolder",
+            cadence: Cadence::DailyAt { hour: 4, minute: 15 },
             jitter: Duration::ZERO,
         },
         TaskSpec {

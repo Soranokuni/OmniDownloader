@@ -7,6 +7,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Engine settings only tests may change (P17.66); the release binary is built without it.
+test-support = []
+
 [dependencies]
 omni-core = { path = "../omni-core" }
 tokio = { version = "1", features = ["full"] }
@@ -23,6 +27,7 @@ url = "2"
 
 [dev-dependencies]
 omni-core = { path = "../omni-core", features = ["test-support"] }
+omni-broadcast = { path = ".", features = ["test-support"] }
 tempfile = "3"
 axum = "0.7"
 tokio = { version = "1", features = ["full", "test-util"] }

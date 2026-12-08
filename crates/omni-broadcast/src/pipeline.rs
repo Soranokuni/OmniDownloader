@@ -737,6 +737,9 @@ pub struct BroadcastEngine {
     /// second route before review (P11.6, [`crate::second_route`]). Off unless
     /// the daemon turns it on for its workers.
     second_route: bool,
+    /// The longest source taken, in seconds (P17.66): always
+    /// [`crate::probe::MAX_SOURCE_SECONDS`] outside tests.
+    max_source_secs: f64,
 }
 
 /// `retry.max_age_mins` when the daemon sets none: the owner's two hours.
@@ -1020,7 +1023,17 @@ impl BroadcastEngine {
             retry_max_age: chrono::Duration::minutes(DEFAULT_RETRY_MAX_AGE_MINS),
             pacer: crate::pacing::HostPacer::default(),
             second_route: false,
+            max_source_secs: crate::probe::MAX_SOURCE_SECONDS,
         }
+    }
+
+    /// Refuse sources longer than `secs` instead of the 3 hours (P17.66): for
+    /// tests that need a source longer than any disk holds to reach the free
+    /// space check.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_max_source_secs(mut self, secs: f64) -> Self {
+        self.max_source_secs = secs;
+        self
     }
 
     /// Give a source that failed probe, encode, wrap or the gate its second
@@ -1607,6 +1620,17 @@ impl BroadcastEngine {
         // The source is probed once, here, and the encode uses that probe
         // (P17.38); a failed probe is PROBE_FAILED below, with no room check.
         let probed = transcoder.probe_for_transcode(job_id, &downloaded_file).await;
+        // A source over 3 hours is refused here, before any encode (P17.66):
+        // it would only end TRANSCODE_TIMEOUT after 3 hours of work.
+        let max_secs = self.max_source_secs;
+        if let Some(Err(e)) = probed.as_ref().ok().map(|p| crate::probe::check_source_length_against(p.duration_secs, max_secs)) {
+            let why = format!("{e:#}");
+            warn!("Job #{job_id}: {why}");
+            let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Transcode), &why);
+            drop(encoder);
+            WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
+            return Err(e);
+        }
         if let Ok(probe) = &probed {
             let (d, t, w) = (probe.duration_secs, job_temp.clone(), self.watchfolder_dir());
             let limit = omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT;

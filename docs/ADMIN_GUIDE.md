@@ -847,21 +847,27 @@ update check. It does not contain the answer of the language model.
 - If a copy stops before the end, a hidden `.<name>.mxf.tmp` file stays (and
   possibly a `.omni-probe-<number>.tmp` file). The service removes such a file
   when it is older than 10 minutes and no program has it open. It does this at
-  start-up, and when it needs the name again. It never touches finished `.mxf`
-  files or other files.
+  start-up, each night at 04:15 (the `watchfolder_staging` task, §7), and when
+  it needs the name again. It never touches finished `.mxf` files or other
+  files.
 
 **No second delivery after a crash.** Just before the final rename, the job
-records the name of the file. Thus after a crash or a restart, the service
-never delivers a second time a video that is already in the watchfolder. The
-job ends as delivered ("Recovered after a restart").
+records the name of the file. After a crash, a restart or a lost lease, the
+service uses this record. The start-up recovery and the lease reaper apply the
+same rules:
 
-If the share does not answer at that time, the job waits for the watchfolder
-(§11.1) with that record. When the share answers:
-
-- If the file is there, the job ends without a second copy.
-- If the file is not there, the job goes to
-  review (`DELIVERY_UNCONFIRMED`). Check Dalet before you try again.
-- In all other conditions, the job runs again from its link.
+- If the file is in the watchfolder, the job ends as delivered ("Recovered
+  after a restart"). The service never delivers it a second time.
+- If the file is not in the watchfolder, the job goes to review
+  (`DELIVERY_UNCONFIRMED`). Possibly the rename did not occur, or possibly
+  Dalet took the file already. The service cannot know which. Thus it never
+  runs the job again from its link. The job history gives the file name.
+  Check Dalet for that name before you try again (§11.1).
+- If the share does not answer at that time, the job waits for the
+  watchfolder (§11.1) with that record. When the share answers, the two rules
+  above apply.
+- If the job has no record (it stopped before the final rename), the job runs
+  again from its link.
 
 ---
 
@@ -1027,6 +1033,20 @@ The service reads the mailbox every `mail.poll_interval_secs` seconds (default
 The deterministic parser processes each mail by itself. The service also
 processes mail from an address that is not in the roster. It names the files
 with a placeholder until you add the person (§6.3).
+
+**A maximum of 100 automatic jobs for each mail.** The limit is fixed. You
+cannot change it.
+
+- The service always queues video attachments. They count toward the limit.
+- The service queues the links in the order of the mail until the total is
+  100.
+- The service does not queue the links after that point. The desk shows them
+  as links not downloaded, each with the button that queues it («Λήψη και
+  αυτού ως N»). The mail also gets a note with the number of these links.
+- Links that the parser skips for a different reason (photos, repeated links,
+  action pages, links in a signature) do not count.
+- A second reading of the mail queues the same jobs. It never queues link 101
+  by itself.
 
 **A mail that the service cannot read.**
 
@@ -1526,6 +1546,7 @@ of shared folders and out of git.
 | `ytdl_update` | each day 03:00 | Checks, verifies and prepares a new yt-dlp. It also runs early when a platform starts to fail, with the note `early: …` (§3). |
 | `adblock_update` | each day 03:30 | Updates the blocklists. |
 | `retention` | each day 04:00 | Deletes expired archive copies, orphaned temp files, old login records, old mail text, old log files above `log.max_total_mb`, and the old database records below. |
+| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder: hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
 | `selfcheck` | each day 05:15 | Browser check and the check links of each site. |
 | `cookie_test` | each day 05:30 | Tests each cookie jar. |
 | `vacuum` | every 30 days, 04:30 | Compacts the database. See *The vacuum* below. |
@@ -1728,6 +1749,19 @@ one time for each job, with no person.
   file says (a clock that jumps).
 - A service that stops does not use the second route.
 
+**No second copy from an MCR action.** «Δοκιμή ξανά», «Χρήση αυτού του
+συνδέσμου» and «Νέα λήψη» put a job back in the queue. The service refuses
+these actions when a different job has the same link and one of these
+conditions is true:
+
+- The other job waits in the queue or runs.
+- The other job was delivered in the last 24 hours, for any journalist.
+- The other job is in review and its file can already be in Dalet (for
+  example `DELIVERY_UNCONFIRMED`).
+
+The desk then shows «Αυτός ο σύνδεσμος είναι ήδη η εργασία #N.». The job does
+not change. Look at job #N first.
+
 | Code | Auto | Meaning / action |
 |---|---|---|
 | `NETWORK` | yes | A network problem. Also used when no browser is free in time for a job. |
@@ -1745,10 +1779,10 @@ one time for each job, with no person.
 | `NO_STREAM_FOUND`, `NO_VIDEO_ON_PAGE` | no | No video on the page. |
 | `VIDEO_UNRESOLVED` | no | A video is on the page, but the service could not get it. Download it manually. |
 | `DRM_PROTECTED` | no | Copy-protected. Get the file from the source. |
-| `SOURCE_TOO_LONG` | no | Longer than the duration limit. |
+| `SOURCE_TOO_LONG` | no | The source is longer than 3 hours. The service refuses it immediately after the probe, before the encode. There is no second route, and the service does not look for a different video on the page. The desk shows «Το βίντεο διαρκεί πάνω από 3 ώρες. Κόψτε το σε μικρότερα κομμάτια και στείλτε τα ξανά.» Ask for the video in parts that are shorter than 3 hours. |
 | `MANUAL_DOWNLOAD` | no | A file-transfer link that a person must get (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder). Download it manually and mark it done. The service downloads one-file shares on Dropbox, Google Drive, OneDrive and SharePoint directly, with no account. |
 | `PROBE_FAILED` | no | The downloaded file is not readable, or is not an accepted video container. Accepted: MP4/MOV/3GP, MKV/WebM, MPEG-TS, MPEG-PS, AVI, WMV, FLV, MXF, DV, GXF, Ogg, raw H.264/HEVC/MPEG video and still images. The service always refuses playlists (HLS, DASH, concat) and scripts (AviSynth, VapourSynth). |
-| `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | The encode failed, or took longer than six times the length of the clip (minimum 10 minutes, maximum 3 hours). If the service cannot read the length, it calculates the length from the size at 1 MB for each second. Report it if it occurs again. |
+| `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | The encode failed, or took longer than six times the length of the clip (minimum 10 minutes, maximum 3 hours). If the service cannot read the length, it calculates the length from the size at 1 MB for each second. A loudness measurement (EBU R128) that fails, stops at its time limit or gives no result is also `TRANSCODE_FAILED`. Its time limit is two times the length of the clip (minimum 60 seconds, maximum 6 hours). The service never delivers such a clip without loudness correction. Only a clip with silent sound, or sound too short to measure, continues without correction. `TRANSCODE_FAILED` uses the second route (above) one time, then goes to review. Report it if it occurs again. |
 | `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | The MXF wrap failed, or took longer than the file size allows (2 minutes plus 1 second for each 20 MB, minimum 10 minutes). Report it if it occurs again. |
 | `COMPLIANCE_FAILED` | no | The result is not to broadcast specification. The service did **not deliver** it. |
 | `LEASE_EXPIRED` | no | Interrupted again and again (crash or restart). |
@@ -1757,7 +1791,7 @@ one time for each job, with no person.
 | `HELD_FILE_CHANGED` | no | The held file changed. The service did not deliver it. |
 | `REPAIR_EXHAUSTED` | no | Repair used all its time or tries. |
 | `NON_PUBLIC_ADDRESS` | no | The link, or a stream behind it, is an internal address. The service did not download it (see `egress_allow_networks`). |
-| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end. Check Dalet for the file before you try again. |
+| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end, and the service cannot confirm that the file arrived. The service never runs the job again by itself. Look in Dalet for the file name of the job (on the card or in the job history). If the file is there, click «Το έβαλα στο Dalet». If it is not there, click «Δοκιμή ξανά» (§11.1). |
 | `PIPELINE_FAILED` | no | An unexpected error. See the job history. |
 
 ---
@@ -1863,17 +1897,20 @@ program that agrees with it, because the database schema only moves forward.
 - A share that is down when the service starts does not stop the service. The
   service starts, the `watchfolder` health line is red, and finished videos
   wait as above.
-- A video whose delivery stopped (a restart or an error during the copy), and
-  whose arrival the service cannot confirm, goes to review with
-  `DELIVERY_UNCONFIRMED`.
+- A video whose delivery stopped (a restart, a crash or an error during the
+  copy), and whose arrival the service cannot confirm, goes to review with
+  `DELIVERY_UNCONFIRMED`. The service never puts it back in the queue by
+  itself, because Dalet can have the file already.
 
 CAUTION: Before you act on a `DELIVERY_UNCONFIRMED` video, check in Dalet if
 the file is already there. A retry of a delivered video puts a second copy on
 air.
 
-1. Look for the file in Dalet.
-2. If the file is there, click «Το έβαλα στο Dalet».
-3. If the file is not there, click «Δοκιμή ξανά».
+1. Get the file name of the job, from the card or the job history (for example
+   `3_PAPADAKI_FOTIA.mxf`).
+2. Look for that file name in Dalet.
+3. If the file is there, click «Το έβαλα στο Dalet».
+4. If the file is not there, click «Δοκιμή ξανά».
 
 You cannot rename a waiting video.
 
@@ -1928,3 +1965,6 @@ This guide uses these terms with one meaning each.
 | cookie jar | cookie jar | The stored cookies of one site. |
 | vacuum | συμπίεση (vacuum) | The compaction of the database. |
 | scheduled task | εργασία συντήρησης | One nightly task of §7 (not a download job). |
+| staging file | αρχείο προετοιμασίας | The hidden `.<name>.mxf.tmp` file that the service writes before the final rename. |
+| loudness measurement | μέτρηση έντασης ήχου | The first pass of the EBU R128 loudness correction. |
+| twin | δίδυμη εργασία | A different job with the same link. |

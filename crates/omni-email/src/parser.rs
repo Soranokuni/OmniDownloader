@@ -179,8 +179,17 @@ pub struct ParsedEmail {
     pub sections: Vec<Section>,
     /// Links seen but not queued (context links next to a video, images).
     pub ignored_urls: Vec<String>,
+    /// Links that would have been jobs but came after the first
+    /// [`MAX_AUTO_JOBS_PER_MAIL`]; MCR may queue them by hand (P17.67).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over_limit: Vec<String>,
     pub warnings: Vec<Warning>,
 }
+
+/// At most this many jobs are made from one mail (owner 2026-12-07, P17.67).
+/// Video attachments are always kept; the links after the limit go to
+/// [`ParsedEmail::over_limit`] and wait for MCR.
+pub const MAX_AUTO_JOBS_PER_MAIL: usize = 100;
 
 impl ParsedEmail {
     pub fn jobs(&self) -> impl Iterator<Item = &ParsedJob> {
@@ -229,6 +238,10 @@ pub mod warnings {
     /// [`MAX_READABLE_BODY`](crate::mail::MAX_READABLE_BODY): only its start
     /// was read, links further down were not seen (P17.39).
     pub const BODY_TRUNCATED: &str = "BODY_TRUNCATED";
+    /// The mail had more links than
+    /// [`MAX_AUTO_JOBS_PER_MAIL`](super::MAX_AUTO_JOBS_PER_MAIL); the detail
+    /// is how many were not queued (P17.67).
+    pub const TOO_MANY_LINKS: &str = "TOO_MANY_LINKS";
 }
 
 // ---------------------------------------------------------------------------
@@ -2780,6 +2793,13 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         }
     }
 
+    // P17.67: at most MAX_AUTO_JOBS_PER_MAIL jobs. Attachments are kept (no
+    // queue button exists for one); the links past the limit wait for MCR.
+    let over_limit = cap_link_jobs(&mut sections);
+    if !over_limit.is_empty() {
+        warnings.push(Warning::new(warnings::TOO_MANY_LINKS, Some(over_limit.len().to_string())));
+    }
+
     let job_count: usize = sections.iter().map(|s| s.jobs.len()).sum();
     if quiet {
         let detail = unrecognised_file_link.then(|| warnings::LOCKER_NOTICE_FILE_LINK.to_string());
@@ -2807,8 +2827,36 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         urgent,
         sections,
         ignored_urls,
+        over_limit,
         warnings,
     }
+}
+
+/// Keeps every attachment job and the first link jobs, in section then job
+/// order, up to [`MAX_AUTO_JOBS_PER_MAIL`]; returns the dropped links' URLs
+/// in order. Indexes are not renumbered (P17.67).
+fn cap_link_jobs(sections: &mut [Section]) -> Vec<String> {
+    let attachments = sections
+        .iter()
+        .flat_map(|s| s.jobs.iter())
+        .filter(|j| j.tier == Tier::Attachment)
+        .count();
+    let mut keep_links = MAX_AUTO_JOBS_PER_MAIL.saturating_sub(attachments);
+    let mut over = Vec::new();
+    for s in sections.iter_mut() {
+        let jobs = std::mem::take(&mut s.jobs);
+        for j in jobs {
+            if j.tier == Tier::Attachment {
+                s.jobs.push(j);
+            } else if keep_links > 0 {
+                keep_links -= 1;
+                s.jobs.push(j);
+            } else {
+                over.push(j.url);
+            }
+        }
+    }
+    over
 }
 
 // ---------------------------------------------------------------------------
@@ -4255,5 +4303,101 @@ https://youtu.be/sent-on";
         let read = m.readable_body();
         assert!(read.len() <= crate::mail::MAX_READABLE_BODY);
         assert!(read.ends_with("λεπτομέρειες."), "the cut ends a line: {:?}", read.chars().rev().take(40).collect::<String>());
+    }
+
+    // P17.67: at most MAX_AUTO_JOBS_PER_MAIL jobs per mail.
+
+    fn yt(i: usize) -> String {
+        format!("https://www.youtube.com/watch?v=v{i:010}")
+    }
+
+    fn yt_lines(range: std::ops::RangeInclusive<usize>) -> String {
+        range.map(yt).collect::<Vec<_>>().join("\n")
+    }
+
+    fn video_attachment(m: &mut InboundMail, i: usize) {
+        m.attachments.push(crate::mail::AttachmentMeta {
+            id: format!("att{i}"),
+            name: format!("clip{i}.mp4"),
+            content_type: "video/mp4".into(),
+            size: 1000,
+        });
+    }
+
+    #[test]
+    fn links_past_the_limit_are_not_queued_but_listed() {
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &yt_lines(1..=105)), &roster(), &ParserConfig::default());
+        assert_eq!(p.outcome, Outcome::Jobs);
+        let urls: Vec<String> = p.jobs().map(|j| j.url.clone()).collect();
+        assert_eq!(urls, (1..=100).map(yt).collect::<Vec<_>>());
+        assert_eq!(p.over_limit, (101..=105).map(yt).collect::<Vec<_>>());
+        let w: Vec<&Warning> = p.warnings.iter().filter(|w| w.code == warnings::TOO_MANY_LINKS).collect();
+        assert_eq!(w.len(), 1, "{:?}", p.warnings);
+        assert_eq!(w[0].detail.as_deref(), Some("5"));
+        assert!(p.over_limit.iter().all(|u| !p.ignored_urls.contains(u)), "not also ignored");
+    }
+
+    #[test]
+    fn exactly_the_limit_is_all_queued() {
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &yt_lines(1..=100)), &roster(), &ParserConfig::default());
+        assert_eq!(p.jobs().count(), MAX_AUTO_JOBS_PER_MAIL);
+        assert!(p.over_limit.is_empty());
+        assert!(!p.has_warning(warnings::TOO_MANY_LINKS));
+    }
+
+    #[test]
+    fn video_attachments_are_always_kept_and_count_toward_the_limit() {
+        let mut m = mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &yt_lines(1..=98));
+        for i in 1..=3 {
+            video_attachment(&mut m, i);
+        }
+        let p = parse(&m, &roster(), &ParserConfig::default());
+        assert_eq!(p.jobs().count(), 100);
+        assert_eq!(p.jobs().filter(|j| j.tier == Tier::Attachment).count(), 3, "every attachment is kept");
+        assert_eq!(p.jobs().filter(|j| j.tier != Tier::Attachment).count(), 97);
+        assert_eq!(p.over_limit, vec![yt(98)]);
+        let w = p.warnings.iter().find(|w| w.code == warnings::TOO_MANY_LINKS).expect("warned");
+        assert_eq!(w.detail.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn links_skipped_for_other_reasons_do_not_count() {
+        let mut body = yt_lines(1..=100);
+        for i in 1..=5 {
+            body.push_str(&format!("\nhttps://img.example.gr/photos/p{i}.jpg"));
+        }
+        body.push_str(&format!("\n{}\n{}", yt(7), yt(8)));
+        body.push_str("\nhttps://news.example.gr/unsubscribe?u=1\nhttps://lists.example.gr/optout/2");
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body), &roster(), &ParserConfig::default());
+        assert_eq!(p.jobs().count(), 100);
+        assert!(p.over_limit.is_empty(), "{:?}", p.over_limit);
+        assert!(!p.has_warning(warnings::TOO_MANY_LINKS));
+        assert!(p.ignored_urls.iter().filter(|u| u.ends_with(".jpg")).count() == 5, "{:?}", p.ignored_urls);
+
+        // An outsider: 100 platform links and 5 held unknown-site links.
+        let mut body = yt_lines(1..=100);
+        for i in 1..=5 {
+            body.push_str(&format!("\nhttps://www.unknown-news.example/2026/12/story-of-the-day-number-{i}"));
+        }
+        let p = parse(&mail("ΘΕΜΑΤΑ", "press@municipality.example", &body), &roster(), &ParserConfig::default());
+        assert!(p.has_warning(warnings::OUTSIDER_UNKNOWN_SITES), "the links were held: {:?}", p.warnings);
+        assert_eq!(p.jobs().count(), 100);
+        assert!(p.over_limit.is_empty());
+        assert!(!p.has_warning(warnings::TOO_MANY_LINKS));
+    }
+
+    #[test]
+    fn the_limit_cuts_in_section_order_and_keeps_indexes() {
+        let body = format!("1. ΠΡΩΤΟ ΘΕΜΑ\n{}\n\n2. ΔΕΥΤΕΡΟ ΘΕΜΑ\n{}", yt_lines(1..=60), yt_lines(61..=105));
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body), &roster(), &ParserConfig::default());
+        assert_eq!(p.sections.len(), 2);
+        assert_eq!(p.sections[0].jobs.len(), 60);
+        let second = &p.sections[1].jobs;
+        assert_eq!(second.len(), 40);
+        assert_eq!(second.iter().map(|j| j.url.clone()).collect::<Vec<_>>(), (61..=100).map(yt).collect::<Vec<_>>());
+        let expected: Vec<String> = (0..40).map(|i| format!("2{}", index_suffix(i))).collect();
+        assert_eq!(second.iter().map(|j| j.index_str.clone()).collect::<Vec<_>>(), expected, "not renumbered");
+        assert_eq!(p.over_limit, (101..=105).map(yt).collect::<Vec<_>>());
+        assert!(!p.has_warning(warnings::SECTION_WITHOUT_LINKS));
     }
 }
