@@ -46,6 +46,22 @@ on the MCR desk, and its card shows the reason.
 Each form (add a link, `/user`, rename) shows the name of the video while you
 type.
 
+**Day folders.** The administrator can set the system to put each file into a
+subfolder for each journalist and day. This setting is usually off. When it
+is on:
+
+- The file goes into `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`, for example
+  `PAPADAKI_2026-12-09\1A_PAPADAKI_FOTIA.mxf`.
+- The date is the local date at delivery. A video that is delivered after
+  midnight goes into the folder of the new day.
+- A video with no journalist goes into `MCR_<YYYY-MM-DD>`.
+- A second file with the same name gets `…_2.mxf` in the same folder.
+
+You can delete an old day folder when you do not need its files. Do not
+delete the folder of today while videos are delivered into it. If the system
+cannot confirm a delivery, the job goes to «Χρειάζονται έλεγχο» (§4.10,
+*"Check Dalet first"*).
+
 For a normal mail, you do not do anything. Look at the desk when a job needs
 a person.
 
@@ -234,6 +250,26 @@ These labels can show on a mail:
   nothing to download.
 - «Δεν διαβάστηκε» — the system could not read the mail. Open it to make the
   system read it again.
+- ««<όνομα>» ταιριάζει σε περισσότερους από έναν δημοσιογράφους: <persons>.
+  Ελέγξτε ποιος είναι.» (The name matches more than one journalist: … Check
+  who it is.) — two persons in the roster have this name, and the system
+  could not decide. The note gives the persons. Check the journalist of the
+  files, and set the correct one.
+
+**How the system finds the journalist and the stories.** These rules help
+you check a mail:
+
+- A name in the subject («ΘΕΜΑΤΑ <όνομα>») has priority. If two persons in
+  the roster have that first name, the system looks at the recipients in the
+  forwarded header.
+- A journalist can forward a mail that a different journalist of the roster
+  wrote. The files then get the name of the person who wrote the mail. This
+  applies only to a real forward: the subject starts with `Fw:` or `Πρ:`, or a
+  forward header is at the top of the mail. The system finds the writer by
+  the address or by the surname. A first name alone is not sufficient.
+- A numbered list in the text of a story («1. … 2. …») is part of the story.
+  It does not start new stories. An item with its own link is the exception.
+- «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ» points to the link above it.
 
 The state of a video has the same word, colour and mark in all locations:
 the badges of the desk, the small tags next to the links in the text of a
@@ -652,6 +688,32 @@ not answer in 15 seconds, or answers with a server error, a red line shows
 «Η υπηρεσία λήψης δεν απαντά». The persons who can open the desk can also open the board. On the wall
 screen, sign in one time with an MCR account, or use a PC on the MCR network.
 
+### 4.12 The tray icon on the server
+
+On the ingest server, a small icon next to the clock shows the state of the
+service. The icon starts when you sign in on the server.
+
+| Dot | Meaning |
+|---|---|
+| green | The service runs. |
+| grey | The service is stopped. No mail is read and no video is delivered. |
+| amber | The service starts or stops, or the icon cannot read the state. |
+
+Click the icon (left or right button) to open its menu:
+
+- «Άνοιγμα MCR» — opens the desk.
+- «Άνοιγμα Admin» — opens the admin page (administrators only).
+- «Εκκίνηση υπηρεσίας» — starts the service.
+- «Διακοπή υπηρεσίας» — stops the service. The icon asks first.
+- «Επανεκκίνηση υπηρεσίας» — stops and starts the service. The stop waits
+  for the deliveries in progress.
+- «Κλείσιμο εικονιδίου» — closes the icon. The service continues.
+
+**CAUTION:** «Διακοπή υπηρεσίας» stops all ingest. While the service is
+stopped, no video goes to Dalet. Stop the service only for a known reason.
+If the dot is grey and you did not stop the service, click
+«Εκκίνηση υπηρεσίας» and tell the administrator.
+
 ---
 
 ## 5. Usual reasons for a stopped job, and the action
@@ -707,6 +769,7 @@ there only when it is complete.
 | approval | έγκριση | the decision of MCR that a held video is correct («Έγκριση → Dalet») |
 | card | κάρτα | one job on the desk |
 | cookies | cookies | the sign-in data of the station for a site |
+| day folder | υποφάκελος ημέρας | a subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§1) |
 | delivery | παράδοση | the copy of a complete file into the watchfolder |
 | desk | γραφείο ελέγχου | the MCR page `/mcr` |
 | file locker | υπηρεσία αποστολής αρχείων | a file transfer site (WeTransfer, MEGA, …) |
@@ -729,5 +792,6 @@ there only when it is complete.
 | step | βήμα | one of the seven stages of a job |
 | story number | αριθμός θέματος | the number of the story in the bulletin |
 | tab | καρτέλα | one of the four lists of the desk |
+| tray icon | εικονίδιο ειδοποιήσεων | the icon of the service next to the clock of the server (§4.12) |
 | wall board | πίνακας τοίχου | the page `/board` |
 | watchfolder | watchfolder | the Dalet folder for delivered files (the screen says «φάκελος παράδοσης») |

@@ -1430,7 +1430,7 @@ async fn run_daemon(
     }
 
     info!("============================================================");
-    info!("   OMNIDOWNLOADER BROADCAST INGEST ENGINE v1.0.0            ");
+    info!("   OMNIDOWNLOADER BROADCAST INGEST ENGINE v1.1.0            ");
     info!("   Sony XDCAM HD422 PAL 1080i50 + RDD9 OP1a broadcast ingest   ");
     info!("============================================================");
 

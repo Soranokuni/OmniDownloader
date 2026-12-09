@@ -1,14 +1,173 @@
-# OmniDownloader 1.0.0 — Release notes
+# OmniDownloader — Release notes
 
-**Version:** 1.0.0  
-**Date:** 2026-12-07  
+**Latest version:** 1.1.0 (2026-12-09)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
+The newest version is first. The section of version 1.0.0 describes the full
+product.
+
 ---
 
-## 1. What the product does
+## Version 1.1.0
+
+**Version:** 1.1.0  
+**Date:** 2026-12-09
+
+The on-air output format did not change. To upgrade, run the new Setup on the
+server ([Administrator Guide](ADMIN_GUIDE.md) §2.2). Setup keeps the
+settings, the database and the service account.
+
+### 1. The tray icon
+
+- A new icon next to the clock of the server shows the state of the service:
+  - green: the service runs;
+  - grey: the service is stopped;
+  - amber: the service starts or stops, or the icon cannot read the state.
+- The icon starts at sign-in for each user. Setup adds the sign-in entry
+  `OmniIngest-Setup.exe --start-tray`. No console window opens.
+- The menu has «Άνοιγμα MCR», «Άνοιγμα Admin», «Εκκίνηση υπηρεσίας»,
+  «Διακοπή υπηρεσίας», «Επανεκκίνηση υπηρεσίας» and «Κλείσιμο εικονιδίου».
+  «Διακοπή υπηρεσίας» asks first.
+- Setup gives the signed-in (interactive) users of the server the right to
+  start, stop and query this one service. No UAC prompt opens. The owner of
+  the station decided this.
+
+**CAUTION:** Each person who signs in on the server can stop ingest. While
+the service is stopped, no video is delivered.
+
+- Setup closes the tray icons before an upgrade replaces the files.
+- Corrected: an upgrade added the service permission entries again each time.
+  After a change of the service account, the old account kept control of the
+  service. Setup now adds no duplicate entry, and it removes the entry of the
+  old account.
+
+Refer to the Administrator Guide §2.6 and the User Guide §4.12.
+
+### 2. Mail parsing
+
+- A name in the subject («ΘΕΜΑΤΑ <name>») has priority. If two persons in
+  the roster have that first name, the recipients in the forwarded header
+  decide.
+- A roster journalist can forward a mail that a different roster journalist
+  wrote. The files then get the name of the original writer. This applies
+  only to a real forward: a `Fw:` or `Πρ:` prefix, or a forward header at the
+  top of the mail. The service finds the writer by the address or by the
+  surname. A first name alone is not sufficient.
+- A numbered list in a story («1. … 2. …») is story text. It does not start
+  new stories, unless an item has its own link.
+- «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ» points to the link above it.
+- A name that two persons share no longer gets the false note «δεν είναι στη
+  λίστα». The new note gives the persons that the name can be.
+
+Refer to the User Guide §4.3.
+
+### 3. Day folders in the watchfolder
+
+- The **Watchfolder** card has a new switch, «Υποφάκελος ανά δημοσιογράφο και
+  ημέρα» (A subfolder per journalist and day). It is off by default.
+- When the switch is on, files go to
+  `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`. The date is the local date at
+  delivery. `MCR_<YYYY-MM-DD>` holds the jobs with no journalist.
+- Use the switch for a plain folder that persons open manually. Turn it off
+  when the path is the Dalet watchfolder.
+- With the switch on, **Test** also checks the right to make folders.
+- The nightly staging clean-up also looks into the day folders of the last 14
+  days.
+- If MCR deletes a day folder before the service confirms a delivery into it,
+  the job goes to review.
+
+Refer to the Administrator Guide §2.1a and the User Guide §1.
+
+### 4. Admin commands without administrator rights
+
+An admin command in a PowerShell without administrator rights now tells you
+to run it as administrator. Before, it showed a folder error that did not
+help (`os error 183`). Refer to the Administrator Guide §9.
+
+### 5. yt-dlp and Deno recover by themselves
+
+- If yt-dlp is missing, the service puts back the previous build or installs
+  yt-dlp again. This occurs at start-up, and after a job that did not find
+  yt-dlp.
+- A new yt-dlp build must answer `--version` before the service uses it.
+- Two failed update runs in a row make the `maintenance` health line red. The
+  line goes to the Event Log.
+- If the download of a new build fails, the service tries again after 2
+  hours, a maximum of 3 times.
+- A missing Deno makes the `deno` health line red.
+- After 3 failed repairs in a row, the service tries a repair a maximum of
+  one time each hour.
+
+Refer to the Administrator Guide §3.
+
+### 6. Adblock lists
+
+- The service refuses a downloaded list that is empty, that is HTML, that is
+  smaller than its minimum, or that has less than half of the rules in the
+  cache. The list in use stays.
+- A list that really became smaller is accepted when the cached copy is 7
+  days old.
+- New health line `adblock`: the age of each list and the reason for a
+  refusal. The line is green when the updates are off. It is amber before the
+  first update.
+
+Refer to the Administrator Guide §7 and §8.
+
+### 7. Edge and Chrome
+
+- If one browser does not start, the service tries the other brand one time,
+  with its own profile. It remembers the browser that started.
+- The `browser` health line names the browser in use.
+
+### 8. One try with the nightly yt-dlp
+
+- yt-dlp can fail to read a link (`NO_STREAM_FOUND`, `UNSUPPORTED_URL`,
+  `VIDEO_UNRESOLVED`). Such a job gets one more try with the nightly build of
+  yt-dlp.
+- The service downloads the nightly build when a job needs it, into
+  `bin\yt-dlp.nightly`, a maximum of one time in 6 hours. It verifies the
+  build first.
+- The live yt-dlp does not change.
+- The try is off when the automatic yt-dlp updates are off.
+- The audit log records «nightly yt-dlp used for <platform>».
+
+Refer to the Administrator Guide §3.
+
+### 9. No connection to the local network
+
+- The headless browser, yt-dlp (also its ffmpeg segment downloads), the
+  ffprobe of the repair gate and the cookie test reach mailed links only
+  through a local egress proxy.
+- The proxy refuses private and LAN addresses on each connection, also after
+  a redirect.
+- The headless browser also has WebRTC and preconnects locked.
+- If the proxy cannot start, the job tries again later. The service never
+  connects directly.
+- New health line `egress`.
+
+**NOTE:** A machine policy that forces a browser proxy (`ProxyMode` or
+`ProxyServer`) has priority over this protection. Ask IT to check it on the
+MCR server.
+
+Refer to the Administrator Guide §5.1.
+
+### 10. New in the Administrator Guide
+
+- §5.2 *Read a different mailbox*: the service can read a second mailbox, for
+  example the master mailbox of the desk, instead of a forward.
+- §11 *A forgotten administrator password*: the recovery with
+  `omni-ingest admin` in an elevated PowerShell.
+
+---
+
+## Version 1.0.0
+
+**Version:** 1.0.0  
+**Date:** 2026-12-07
+
+### 1. What the product does
 
 OmniDownloader is a media ingest service for a television newsroom.
 Journalists send links and video files by mail, or paste links into a web
@@ -18,7 +177,7 @@ into the Dalet playout watchfolder. MCR operators monitor all jobs on one
 desk page. The service is one program (`omni-ingest.exe`) and runs as a
 Windows service.
 
-## 2. The on-air output format
+### 2. The on-air output format
 
 Each delivered file has this format. You cannot change it in the settings.
 
@@ -36,7 +195,7 @@ Each delivered file has this format. You cannot change it in the settings.
 A compliance check examines each file before delivery. A file that does not
 agree with the format never goes into the watchfolder. It goes to review.
 
-## 3. Main features
+### 3. Main features
 
 **Mail ingest (Microsoft Graph).**
 
@@ -93,7 +252,7 @@ for 14 days, with a `.json` sidecar.
 **Maintenance.** Nightly tasks back up and check the database, update yt-dlp
 and the blocklists, remove old data, and test the sites and the cookies.
 
-## 4. Safety behaviours
+### 4. Safety behaviours
 
 These behaviours prevent a wrong file or a second copy on air.
 
@@ -125,7 +284,7 @@ These behaviours prevent a wrong file or a second copy on air.
 - **A share that does not answer.** Finished videos wait on the server and go
   to the watchfolder when the share answers again.
 
-## 5. System requirements
+### 5. System requirements
 
 - Windows 10/11 or Windows Server 2019 or later, 64-bit (x64). An ARM64
   build is also available.
@@ -140,7 +299,7 @@ These behaviours prevent a wrong file or a second copy on air.
 The release contains ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno and the C++
 runtime that they need. You do not install other software.
 
-## 6. Install and upgrade
+### 6. Install and upgrade
 
 Refer to the [Administrator Guide](ADMIN_GUIDE.md):
 
@@ -151,7 +310,7 @@ Refer to the [Administrator Guide](ADMIN_GUIDE.md):
 The daily work of MCR and the journalists is in the
 [User Guide](USER_GUIDE.md).
 
-## 7. Known limits
+### 7. Known limits
 
 - **Inline video attachments.** A phone mail client can mark a video in the
   mail body as inline. The service possibly drops such a video, because it
