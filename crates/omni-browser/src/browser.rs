@@ -77,9 +77,16 @@ pub struct BrowserSession {
     slot_wait: Duration,
     /// `shutdown` ran: `Drop` has nothing left to do.
     closed: bool,
+    /// Which browser started, and whether it was a fallback (P18.7).
+    in_use: BrowserInUse,
 }
 
 impl BrowserSession {
+    /// Which browser this session runs, and whether it was a fallback (P18.7).
+    pub fn in_use(&self) -> &BrowserInUse {
+        &self.in_use
+    }
+
     pub fn profile_dir(&self) -> &Path {
         &self.profile
     }
@@ -263,22 +270,115 @@ pub fn headless_args(edge: bool, major: u32) -> Vec<String> {
     ]
 }
 
-impl HeadlessBrowserManager {
-    pub fn find_system_browser() -> Option<PathBuf> {
-        let candidates = [
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        ];
+/// Where Edge and Chrome are installed, in the order they are preferred.
+const BROWSER_CANDIDATES: [&str; 4] = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+];
 
-        for c in candidates {
-            let p = Path::new(c);
-            if p.exists() {
-                return Some(p.to_path_buf());
-            }
+/// The installed browser that last started, for the life of the process
+/// (P18.7): a launch tries it first, so an Edge that does not start is not
+/// tried again before Chrome at every launch.
+fn preferred() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static PREFERRED: OnceLock<std::sync::Mutex<Option<PathBuf>>> = OnceLock::new();
+    PREFERRED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// `installed` with `preferred` first, when it is one of them; otherwise as it is.
+fn in_launch_order(installed: Vec<PathBuf>, preferred: Option<&Path>) -> Vec<PathBuf> {
+    let mut order = installed;
+    if let Some(i) = preferred.and_then(|p| order.iter().position(|c| c == p)) {
+        let first = order.remove(i);
+        order.insert(0, first);
+    }
+    order
+}
+
+/// The browser a launch uses and, when it is not the first one installed,
+/// the one it fell back from (P18.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserInUse {
+    pub exe: Option<PathBuf>,
+    pub fell_back_from: Option<PathBuf>,
+}
+
+impl BrowserInUse {
+    /// "msedge.exe", or "chrome.exe, used because msedge.exe did not start".
+    pub fn describe(&self) -> String {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let used = self.exe.as_deref().map(name).unwrap_or_else(|| "the browser chromiumoxide found".into());
+        match &self.fell_back_from {
+            Some(first) => format!("{used}, used because {} did not start", name(first)),
+            None => used,
         }
-        None
+    }
+}
+
+/// Whether `exe` is Edge (by its file name).
+fn is_edge(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("msedge.exe"))
+}
+
+/// The one fallback after `candidates[0]`: the first of the other brand (Edge ↔
+/// Chrome), since two installs of one brand usually fail together (an update
+/// that broke both); the next candidate only when no other brand is installed.
+fn fallback_for(candidates: &[PathBuf]) -> Option<&PathBuf> {
+    let first = candidates.first()?;
+    let rest = &candidates[1..];
+    rest.iter().find(|c| is_edge(c) != is_edge(first)).or_else(|| rest.first())
+}
+
+/// Launch with the first of `candidates`, then once with [`fallback_for`] when
+/// it failed to start (at most one fallback), never after [`BrowsersBusy`].
+/// The one that started is remembered in `remember`. `launch` starts one.
+async fn launch_falling_back<T, F, Fut>(candidates: &[PathBuf], remember: &std::sync::Mutex<Option<PathBuf>>, mut launch: F) -> Result<(T, BrowserInUse)>
+where
+    F: FnMut(Option<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let Some(first) = candidates.first() else {
+        // None installed where we look: chromiumoxide's own search, nothing to fall back to.
+        return launch(None).await.map(|t| (t, BrowserInUse { exe: None, fell_back_from: None }));
+    };
+    let first_err = match launch(Some(first.clone())).await {
+        Ok(t) => {
+            *remember.lock().unwrap_or_else(|p| p.into_inner()) = Some(first.clone());
+            return Ok((t, BrowserInUse { exe: Some(first.clone()), fell_back_from: None }));
+        }
+        Err(e) => e,
+    };
+    let busy = first_err.chain().any(|c| c.downcast_ref::<BrowsersBusy>().is_some());
+    let Some(next) = fallback_for(candidates).filter(|_| !busy) else {
+        return Err(first_err);
+    };
+    warn!("{first:?} did not start ({first_err:#}); trying {next:?}");
+    match launch(Some(next.clone())).await {
+        Ok(t) => {
+            *remember.lock().unwrap_or_else(|p| p.into_inner()) = Some(next.clone());
+            Ok((t, BrowserInUse { exe: Some(next.clone()), fell_back_from: Some(first.clone()) }))
+        }
+        Err(e) => Err(e.context(format!("{first:?} did not start either ({first_err:#})"))),
+    }
+}
+
+impl HeadlessBrowserManager {
+    /// Every installed Edge and Chrome, in the order they are preferred.
+    pub fn installed_browsers() -> Vec<PathBuf> {
+        BROWSER_CANDIDATES.iter().map(PathBuf::from).filter(|p| p.exists()).collect()
+    }
+
+    /// The installed browsers in the order a launch tries them: the one that
+    /// last started first (P18.7), then the usual order.
+    pub fn find_system_browsers() -> Vec<PathBuf> {
+        let remembered = preferred().lock().unwrap_or_else(|p| p.into_inner()).clone();
+        in_launch_order(Self::installed_browsers(), remembered.as_deref())
+    }
+
+    /// The browser a launch tries first.
+    pub fn find_system_browser() -> Option<PathBuf> {
+        Self::find_system_browsers().into_iter().next()
     }
 
     /// Launch on a fresh profile, waiting up to [`SLOT_WAIT`] for a free browser.
@@ -293,13 +393,14 @@ impl HeadlessBrowserManager {
         sweep_stale_profiles(&root, Duration::from_secs(3600));
         // Created only once a slot is held: no empty profile while waiting.
         let profile = unique_profile_dir(&root);
-        Self::launch_in(Self::find_system_browser(), profile, false, slot_by).await
+        Self::launch_in(Self::find_system_browsers(), profile, false, slot_by).await
     }
 
     /// Launch headless on a persistent profile (the sign-in profile) with the
     /// debugging port, to read its cookies. The profile is kept on shutdown.
+    /// That browser only: its profile is its own, so no fallback.
     pub async fn launch_persistent(exe: &Path, profile: &Path) -> Result<BrowserSession> {
-        Self::launch_in(Some(exe.to_path_buf()), profile.to_path_buf(), true, Instant::now() + SLOT_WAIT).await
+        Self::launch_in(vec![exe.to_path_buf()], profile.to_path_buf(), true, Instant::now() + SLOT_WAIT).await
     }
 
     /// Launch headless on `profile` (removed on shutdown) with `extra_args`
@@ -307,15 +408,17 @@ impl HeadlessBrowserManager {
     /// profile lives in the job's workspace. Waits for a free browser until
     /// `slot_by`.
     pub async fn launch_with(profile: PathBuf, extra_args: Vec<String>, slot_by: Instant) -> Result<BrowserSession> {
-        Self::launch_in_with(Self::find_system_browser(), profile, false, extra_args, slot_by).await
+        Self::launch_in_with(Self::find_system_browsers(), profile, false, extra_args, slot_by).await
     }
 
-    async fn launch_in(exe: Option<PathBuf>, profile: PathBuf, keep_profile: bool, slot_by: Instant) -> Result<BrowserSession> {
-        Self::launch_in_with(exe, profile, keep_profile, Vec::new(), slot_by).await
+    async fn launch_in(exes: Vec<PathBuf>, profile: PathBuf, keep_profile: bool, slot_by: Instant) -> Result<BrowserSession> {
+        Self::launch_in_with(exes, profile, keep_profile, Vec::new(), slot_by).await
     }
 
+    /// Launch the first of `exes` that starts, falling back once (P18.7); with
+    /// none, chromiumoxide's own search.
     async fn launch_in_with(
-        exe: Option<PathBuf>,
+        exes: Vec<PathBuf>,
         profile: PathBuf,
         keep_profile: bool,
         extra_args: Vec<String>,
@@ -340,23 +443,33 @@ impl HeadlessBrowserManager {
         let slot_wait = started.elapsed();
         std::fs::create_dir_all(&profile).with_context(|| format!("Failed creating browser profile {profile:?}"))?;
 
-        let mut builder = BrowserConfig::builder().user_data_dir(&profile);
-
-        if let Some(edge_or_chrome) = &exe {
-            info!("Found host system browser for CDP automation: {:?}", edge_or_chrome);
-            builder = builder.chrome_executable(edge_or_chrome);
-        } else {
-            info!("System browser not in default path. Letting chromiumoxide auto-detect browser.");
-        }
-        let (edge, major) = identity(exe.as_deref());
-
-        let config = builder
-            .args(headless_args(edge, major).into_iter().chain(extra_args))
-            .build()
-            .map_err(|e| anyhow::anyhow!("Failed building BrowserConfig: {}", e))?;
-
-        let launched = within_launch(LAUNCH, async { Browser::launch(config).await.map_err(anyhow::Error::from) }).await;
-        let (browser, mut handler) = match launched {
+        let mut tries = 0;
+        // The sign-in profile's browser is the admin's choice, not what a sniff should try first.
+        let not_remembered = std::sync::Mutex::new(None);
+        let remember = if keep_profile { &not_remembered } else { preferred() };
+        let launched = launch_falling_back(&exes, remember, |exe| {
+            // A fallback starts on a clean profile, not on what the first browser left.
+            if tries > 0 && !keep_profile {
+                let _ = std::fs::remove_dir_all(&profile);
+                let _ = std::fs::create_dir_all(&profile);
+            }
+            tries += 1;
+            let mut builder = BrowserConfig::builder().user_data_dir(&profile);
+            if let Some(edge_or_chrome) = &exe {
+                info!("Found host system browser for CDP automation: {:?}", edge_or_chrome);
+                builder = builder.chrome_executable(edge_or_chrome);
+            } else {
+                info!("System browser not in default path. Letting chromiumoxide auto-detect browser.");
+            }
+            let (edge, major) = identity(exe.as_deref());
+            let config = builder
+                .args(headless_args(edge, major).into_iter().chain(extra_args.iter().cloned()))
+                .build()
+                .map_err(|e| anyhow::anyhow!("Failed building BrowserConfig: {}", e));
+            async move { within_launch(LAUNCH, async { Browser::launch(config?).await.map_err(anyhow::Error::from) }).await }
+        })
+        .await;
+        let ((browser, mut handler), mut in_use) = match launched {
             Ok(launched) => launched,
             Err(e) => {
                 if !keep_profile {
@@ -365,6 +478,11 @@ impl HeadlessBrowserManager {
                 return Err(e).context("Failed launching Chromium via CDP");
             }
         };
+        // A remembered fallback still says which browser it stands in for.
+        let first_installed = Self::installed_browsers().into_iter().next();
+        if in_use.fell_back_from.is_none() && in_use.exe.is_some() && in_use.exe != first_installed {
+            in_use.fell_back_from = first_installed.filter(|_| !keep_profile);
+        }
 
         let handler = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
@@ -372,7 +490,7 @@ impl HeadlessBrowserManager {
             }
         });
 
-        Ok(BrowserSession { browser, handler, profile, keep_profile, _slot: slot, slot_wait, closed: false })
+        Ok(BrowserSession { browser, handler, profile, keep_profile, _slot: slot, slot_wait, closed: false, in_use })
     }
 }
 
@@ -509,6 +627,88 @@ mod tests {
         let kill = drop.find("start_kill()").expect("the drop kills the browser");
         let remove = drop.find("remove_dir_all").expect("the drop removes the profile");
         assert!(kill < remove, "the browser is killed before its profile is removed");
+    }
+
+    /// What each fake launch was asked to start, and which ones fail.
+    struct FakeLaunches {
+        asked: std::sync::Mutex<Vec<PathBuf>>,
+        failing: Vec<PathBuf>,
+        busy: bool,
+    }
+
+    impl FakeLaunches {
+        fn launch(&self, exe: Option<PathBuf>) -> impl std::future::Future<Output = Result<PathBuf>> {
+            let exe = exe.expect("a candidate");
+            self.asked.lock().unwrap().push(exe.clone());
+            let result = if self.busy {
+                Err(anyhow::Error::new(BrowsersBusy { waited_secs: 1, limit: 3 }))
+            } else if self.failing.contains(&exe) {
+                Err(anyhow::anyhow!("the browser process exited before giving its DevTools address"))
+            } else {
+                Ok(exe)
+            };
+            async move { result }
+        }
+        fn asked(&self) -> Vec<PathBuf> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    /// P18.7: Edge does not start, Chrome is used, remembered, and tried first
+    /// next time; the `browser` line says it is a fallback.
+    #[tokio::test]
+    async fn a_browser_that_does_not_start_falls_back_to_the_next_and_is_remembered() {
+        let (a, b) = (PathBuf::from(r"C:\fake\msedge.exe"), PathBuf::from(r"C:\fake\chrome.exe"));
+        let remember = std::sync::Mutex::new(None);
+        let fake = FakeLaunches { asked: Default::default(), failing: vec![a.clone()], busy: false };
+        let cands = in_launch_order(vec![a.clone(), b.clone()], remember.lock().unwrap().as_deref());
+        let (got, in_use) = launch_falling_back(&cands, &remember, |e| fake.launch(e)).await.unwrap();
+        assert_eq!(got, b);
+        assert_eq!(fake.asked(), vec![a.clone(), b.clone()]);
+        assert_eq!(in_use, BrowserInUse { exe: Some(b.clone()), fell_back_from: Some(a.clone()) });
+        assert_eq!(in_use.describe(), "chrome.exe, used because msedge.exe did not start");
+        assert_eq!(remember.lock().unwrap().as_deref(), Some(b.as_path()));
+
+        // The next launch starts with the one that worked.
+        let next = in_launch_order(vec![a.clone(), b.clone()], remember.lock().unwrap().as_deref());
+        assert_eq!(next, vec![b.clone(), a.clone()]);
+        let fake = FakeLaunches { asked: Default::default(), failing: vec![a.clone()], busy: false };
+        launch_falling_back(&next, &remember, |e| fake.launch(e)).await.unwrap();
+        assert_eq!(fake.asked(), vec![b.clone()], "the broken one was tried again first");
+
+        // Both fail: the error names both, and only one fallback is made.
+        let fake = FakeLaunches { asked: Default::default(), failing: vec![a.clone(), b.clone()], busy: false };
+        let e = launch_falling_back(&[a.clone(), b.clone(), a.clone()], &std::sync::Mutex::new(None), |e| fake.launch(e)).await.unwrap_err();
+        assert_eq!(fake.asked().len(), 2);
+        assert!(format!("{e:#}").contains("did not start either"), "{e:#}");
+        // Two Edge installs and Chrome: the fallback is Chrome, not the other Edge.
+        let edge_b = PathBuf::from(r"C:\fake2\msedge.exe");
+        let fake = FakeLaunches { asked: Default::default(), failing: vec![a.clone(), edge_b.clone()], busy: false };
+        let (got, in_use) =
+            launch_falling_back(&[a.clone(), edge_b.clone(), b.clone()], &std::sync::Mutex::new(None), |e| fake.launch(e)).await.unwrap();
+        assert_eq!(got, b, "the second Edge was tried instead of Chrome");
+        assert_eq!(fake.asked(), vec![a.clone(), b.clone()]);
+        assert_eq!(in_use.fell_back_from.as_deref(), Some(a.as_path()));
+        // Only one brand installed: the next candidate.
+        assert_eq!(fallback_for(&[a.clone(), edge_b.clone()]), Some(&edge_b));
+        assert_eq!(fallback_for(&[b.clone(), a.clone(), edge_b.clone()]), Some(&a));
+        assert_eq!(fallback_for(std::slice::from_ref(&a)), None);
+        // The first one works: no fallback, and nothing to say.
+        let fake = FakeLaunches { asked: Default::default(), failing: vec![], busy: false };
+        let (_, in_use) = launch_falling_back(&[a.clone(), b.clone()], &std::sync::Mutex::new(None), |e| fake.launch(e)).await.unwrap();
+        assert_eq!(in_use.describe(), "msedge.exe");
+    }
+
+    /// P18.7: every browser busy is not a launch failure: no fallback.
+    #[tokio::test]
+    async fn browsers_busy_does_not_fall_back() {
+        let (a, b) = (PathBuf::from(r"C:\fake\msedge.exe"), PathBuf::from(r"C:\fake\chrome.exe"));
+        let remember = std::sync::Mutex::new(None);
+        let fake = FakeLaunches { asked: Default::default(), failing: vec![], busy: true };
+        let e = launch_falling_back(&[a.clone(), b], &remember, |e| fake.launch(e)).await.unwrap_err();
+        assert!(e.downcast_ref::<BrowsersBusy>().is_some(), "{e:#}");
+        assert_eq!(fake.asked(), vec![a]);
+        assert!(remember.lock().unwrap().is_none());
     }
 
     #[test]
