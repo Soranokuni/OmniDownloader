@@ -535,9 +535,14 @@ fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>, has_jobs: boo
             warnings::JOURNALIST_UNRESOLVED => {
                 warn("Δεν βρέθηκε δημοσιογράφος: τα αρχεία πήραν το όνομα MCR.".into())
             }
-            warnings::JOURNALIST_AMBIGUOUS => {
-                warn("Το όνομα ταιριάζει σε περισσότερους από έναν δημοσιογράφους· ελέγξτε ποιος είναι.".into())
-            }
+            // P18.2: the subject's name and who it matches, when the parser
+            // says («ΑΝΤΩΝΗ: Αντώνης Μαρκάκης, Αντώνης Τζανάκης»).
+            warnings::JOURNALIST_AMBIGUOUS => match detail.split_once(": ") {
+                Some((name, people)) => warn(format!(
+                    "«{name}» ταιριάζει σε περισσότερους από έναν δημοσιογράφους: {people}. Ελέγξτε ποιος είναι."
+                )),
+                None => warn("Το όνομα ταιριάζει σε περισσότερους από έναν δημοσιογράφους· ελέγξτε ποιος είναι.".into()),
+            },
             warnings::JOURNALIST_OVERRIDE_UNKNOWN => warn(format!(
                 "Το «ΣΤΟ ΟΝΟΜΑ» αναφέρει «{detail}», που δεν είναι στη λίστα δημοσιογράφων."
             )),

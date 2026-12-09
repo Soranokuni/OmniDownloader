@@ -61,7 +61,8 @@ pub enum Resolution {
     LockerSender,
     /// The mail came from the MCR desk (or an address not on the roster)
     /// passing on a journalist's mail: the forwarded `From:`/`Από:` line in
-    /// the body names someone on the roster.
+    /// the body names someone on the roster. Also (P18.2, D2) a roster
+    /// journalist forwarding another roster journalist's mail.
     Forwarded,
     /// Nobody matched; the jobs go to `MCR`. A mail *from* the MCR desk
     /// that names nobody ends here too: MCR passes mail on, it is never the
@@ -521,6 +522,27 @@ impl<'a> Roster<'a> {
             .map(|j| j.surname.clone())
     }
 
+    /// The one person whose surname and one of whose first names are both
+    /// in `name` («Αντώνης Μαρκάκης»); a single word is not enough (P18.2).
+    fn by_full_name(&self, name: &str) -> Option<String> {
+        let words: Vec<String> = tokens(name).map(latin_key).filter(|k| k.len() >= 3).collect();
+        let has = |surname: &str, kind: KeyKind| {
+            self.keys
+                .iter()
+                .filter(|k| k.surname == surname && k.kind == kind)
+                .any(|k| words.iter().any(|w| *w == k.key || inflected(&k.key, w)))
+        };
+        let mut found: Vec<String> = self
+            .journalists
+            .iter()
+            .map(|j| j.surname.clone())
+            .filter(|s| has(s, KeyKind::Surname) && has(s, KeyKind::FirstName))
+            .collect();
+        found.sort();
+        found.dedup();
+        (found.len() == 1).then(|| found.remove(0))
+    }
+
     /// The one person a display name ("Δανάη Λαμπράκη") refers to: every
     /// word that names someone names the same person.
     fn by_display_name(&self, name: &str) -> Option<String> {
@@ -547,18 +569,66 @@ struct QuotedPeople {
     senders: Vec<String>,
     /// Everyone on any of those From/To/Cc lines, and on the mail's own To/Cc.
     everyone: HashSet<String>,
+    /// The roster person on the `From:`/`Από:` line of the newest forwarded
+    /// block (a block the parser reads as passed on, not as a quoted reply),
+    /// if that line names one (P18.2).
+    forwarded_author: Option<String>,
+}
+
+/// The name written with an address in a header party («Name <addr>»).
+fn name_beside(party: &str, address: &str) -> String {
+    let name = party.replace(address, "");
+    name.trim_matches(|c: char| c.is_whitespace() || "<>\"'()[]".contains(c)).to_string()
+}
+
+/// A recipient by its address; when the address is not on the roster, by
+/// the full name written with it, first name and surname of one person
+/// (P18.2: «Προς: Αντώνης Μαρκάκης <…>» with an address the roster does not
+/// list still names him for the tiebreak; «Κατερίνα Μαρκάκη <…>» does not).
+fn recipient(party: &str, roster: &Roster) -> Option<String> {
+    match RE_ADDRESS.find(party) {
+        Some(m) => roster.by_sender(m.as_str()).or_else(|| roster.by_full_name(&name_beside(party, m.as_str()))),
+        None => roster.by_display_name(party),
+    }
+}
+
+/// The author on a forward's `From:` line, for D2: by address, else by
+/// surname or full name, never by a first name alone (P18.2).
+fn forward_author(parties: &str, roster: &Roster) -> Option<String> {
+    let party = parties.split([';', ',']).next()?;
+    match RE_ADDRESS.find(party) {
+        Some(m) => roster.by_sender(m.as_str()).or_else(|| roster.by_full_or_surname(&name_beside(party, m.as_str()))),
+        None => roster.by_full_or_surname(party),
+    }
 }
 
 fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
     let mut senders = Vec::new();
     let mut everyone: HashSet<String> = HashSet::new();
-    for addr in mail.to.iter().chain(&mail.cc) {
-        if let Some(s) = RE_ADDRESS.find(addr).and_then(|m| roster.by_sender(m.as_str())) {
+    for party in mail.to.iter().chain(&mail.cc) {
+        if let Some(s) = recipient(party, roster) {
             everyone.insert(s);
         }
     }
     let body = mail.readable_body().replace(INVISIBLE, "");
-    for line in body.lines() {
+    let body = RE_CID_PLACEHOLDER.replace_all(&body, "");
+    let lines: Vec<&str> = body.lines().collect();
+    // The same roles the parser gives the lines: a `From:` line read as the
+    // header of a forward (not of a quoted reply) names the forward's author.
+    let roles = line_roles(&lines, is_forward(&mail.subject));
+    // D2 needs a real forward: a forward prefix on the subject, the client's
+    // «Forwarded message» marker, or a forwarded header block with nothing
+    // written above it. A reply with text above a colleague's quoted mail
+    // (Re:/ΑΠ:) keeps its sender.
+    let block_at_top = lines
+        .iter()
+        .zip(&roles)
+        .position(|(l, r)| *r == LineRole::Forwarded && RE_HEADER_FROM.is_match(l.trim()))
+        .is_some_and(|i| lines[..i].iter().all(|l| l.trim().is_empty()));
+    let forwarded =
+        is_forward(&mail.subject) || block_at_top || lines.iter().any(|l| RE_FORWARD_MARKER.is_match(l.trim()));
+    let mut forwarded_author: Option<Option<String>> = None;
+    for (line, role) in lines.iter().zip(roles) {
         let Some(c) = RE_QUOTED_PARTIES.captures(line.trim()) else {
             continue;
         };
@@ -566,19 +636,26 @@ fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
         let parties = &c[2];
         // Each party by its address; Exchange shows colleagues by name only
         // ("Από: Λαμπράκη Δανάη"), and then the name is all there is.
-        let people: Vec<String> = parties
-            .split([';', ','])
-            .filter_map(|party| match RE_ADDRESS.find(party) {
-                Some(m) => roster.by_sender(m.as_str()),
-                None => roster.by_display_name(party),
-            })
-            .collect();
+        let people: Vec<String> = if is_from {
+            parties
+                .split([';', ','])
+                .filter_map(|party| match RE_ADDRESS.find(party) {
+                    Some(m) => roster.by_sender(m.as_str()),
+                    None => roster.by_display_name(party),
+                })
+                .collect()
+        } else {
+            parties.split([';', ',']).filter_map(|party| recipient(party, roster)).collect()
+        };
         if is_from {
+            if forwarded && forwarded_author.is_none() && role == LineRole::Forwarded {
+                forwarded_author = Some(forward_author(parties, roster));
+            }
             senders.extend(people.iter().cloned());
         }
         everyone.extend(people);
     }
-    QuotedPeople { senders, everyone }
+    QuotedPeople { senders, everyone, forwarded_author: forwarded_author.flatten() }
 }
 
 /// The one of `candidates` the mail's headers name, when exactly one is.
@@ -683,6 +760,14 @@ fn resolve_journalist(
     // b. Subject patterns.
     let subject = subject_without_prefixes(&translit(&mail.subject));
     let mut unknown_recipient: Option<String> = None;
+    // The subject's name that stayed ambiguous, for MCR's note (P18.2):
+    // «ΑΝΤΩΝΗ: Αντώνης Μαρκάκης, Αντώνης Τζανάκης».
+    let mut ambiguous_detail: Option<String> = None;
+    // D1 (owner 2026-12-09): "a name in the subject wins over the sender and
+    // over the forwarded author. When X matches more than one roster person,
+    // the recipients of the mail decide: the outer To/Cc, and the
+    // Προς:/Κοιν.:/To:/Cc: lines of a forwarded header block. This applies
+    // only when exactly one candidate appears there."
     if let Some(c) = RE_SUBJECT_NAME.captures(&subject) {
         let words = tokens_with_next(&c[2]);
         // The sender, when the subject's name could be them: a mail is rarely
@@ -709,7 +794,19 @@ fn resolve_journalist(
                             how: Resolution::Subject,
                         }
                     }
-                    None => ambiguous = true,
+                    None => {
+                        ambiguous = true;
+                        if ambiguous_detail.is_none() {
+                            let key = latin_key(t);
+                            let word = tokens(&mail.subject).find(|w| latin_key(w) == key).unwrap_or(t);
+                            let names: Vec<&str> = all
+                                .iter()
+                                .filter_map(|s| roster.journalists.iter().find(|j| j.surname == *s))
+                                .map(|j| if j.full_name.trim().is_empty() { j.surname.as_str() } else { j.full_name.as_str() })
+                                .collect();
+                            ambiguous_detail = Some(format!("{word}: {}", names.join(", ")));
+                        }
+                    }
                 },
                 Lookup::None => {}
             }
@@ -746,9 +843,24 @@ fn resolve_journalist(
         };
     }
 
+    // c0. D2 (owner 2026-12-09): "when a journalist ON the roster forwards a
+    // mail whose original author (the Από:/From: line of the forwarded
+    // header) is a DIFFERENT roster journalist, the files take the original
+    // author's name." An author not on the roster (a press office, an
+    // outsider) leaves the name to the forwarder, as before.
+    let sender = roster.by_sender(&mail.from_address).filter(|s| s != "MCR");
+    if let (Some(from), Some(author)) = (&sender, &quoted.forwarded_author) {
+        if author != from && author != "MCR" {
+            return ResolvedJournalist {
+                surname: author.clone(),
+                how: Resolution::Forwarded,
+            };
+        }
+    }
+
     // c. Sender address. The MCR desk is never the journalist: it passes on
     // what a journalist sent it (owner, 2026-10-05).
-    if let Some(s)= roster.by_sender(&mail.from_address).filter(|s| s != "MCR") {
+    if let Some(s) = sender {
         return ResolvedJournalist {
             surname: s,
             how: Resolution::Sender,
@@ -767,7 +879,7 @@ fn resolve_journalist(
 
     // d. MCR.
     if ambiguous {
-        warnings.push(Warning::new(warnings::JOURNALIST_AMBIGUOUS, None));
+        warnings.push(Warning::new(warnings::JOURNALIST_AMBIGUOUS, ambiguous_detail));
     }
     warnings.push(Warning::new(warnings::JOURNALIST_UNRESOLVED, None));
     ResolvedJournalist {
@@ -1025,6 +1137,10 @@ fn lettered(line: &str, expected_next: u32) -> Option<(u32, String)> {
 static RE_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:GIA\s+PLANA|PLANA|VIDEO|VINTEO)\s*(?::|\s+(?:HTTP|WWW))").unwrap()
 });
+/// A marker that points back at the link above it: «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ
+/// ΒΙΝΤΕΟ», «… ΑΠΟ ΠΑΝΩ», «… ΕΠΑΝΩ» (P18.2), in ELOT 743 Latin.
+static RE_MARKER_ABOVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:PARAPANO|APO\s+PANO|EPANO)\b").unwrap());
 static RE_MARKER_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(?:για\s+πλάνα|gia\s+plana|πλάνα|plana|video|βίντεο|vinteo)\s*:?").unwrap());
 
@@ -2155,7 +2271,11 @@ fn split_sections(lines: &[Line], warnings: &mut Vec<Warning>) -> (Vec<Line>, Ve
     let letters = !digits
         && lines.iter().any(|l| lettered(&l.text, 1).is_some())
         && lines.iter().any(|l| lettered(&l.text, 2).is_some());
-    for line in lines {
+    // D3 (owner 2026-12-09): a numbered list inside a story («ΚΑΡΤΑ: 1. …
+    // 2. … 8. …», «1. Όνομα — ρόλος 2. …») is that story's text: no new
+    // section, no warning. The next number the open inner list expects.
+    let mut inner_next: Option<u32> = None;
+    for (i, line) in lines.iter().enumerate() {
         let numbered_line = numbered(&line.text, expected).or_else(|| {
             if letters {
                 lettered(&line.text, expected)
@@ -2164,6 +2284,19 @@ fn split_sections(lines: &[Line], warnings: &mut Vec<Warning>) -> (Vec<Line>, Ve
             }
         });
         if let Some((n, rest)) = numbered_line {
+            // Only a delimited `N.` / `N)` at the line start can be a list
+            // item: «3 ΣΥΛΛΗΨΕΙΣ» is a story's title.
+            let list_item = list_item_number(&line.text) == Some(n);
+            if list_item
+                && !sections.is_empty()
+                && is_inner_item(n, expected, &mut inner_next, line, &rest, &lines[i + 1..])
+            {
+                if let Some(s) = sections.last_mut() {
+                    s.lines.push(line.clone());
+                }
+                continue;
+            }
+            inner_next = None;
             let index = n.to_string();
             if !seen.insert(index.clone()) {
                 warnings.push(Warning::new(warnings::DUPLICATE_SECTION_NUMBER, Some(index.clone())));
@@ -2188,6 +2321,130 @@ fn split_sections(lines: &[Line], warnings: &mut Vec<Warning>) -> (Vec<Line>, Ve
     (preamble, sections)
 }
 
+/// Whether numbered line `n` (its text after the number: `rest`) is an item
+/// of a list inside the current story rather than a story of its own
+/// (P18.2, D3; the rule is the lead's decision of 2026-12-09):
+/// - with no list open, a number below the next story number starts a list
+///   only if it is `1`. The cost, accepted by the lead on 2026-12-09: a
+///   story number `1.` written twice by mistake is read as a list, so the
+///   second one's links join story 1 (1A, 1B) with no warning. Any other
+///   repeated number is still a section of its own and still warns;
+/// - an open list keeps its next number, except when that number is also
+///   the next story's and does not appear again at a line start before the
+///   next `1.` (`later`): then the story is that line;
+/// - a `1.` while a list is open starts the list again;
+/// - anything else (the next story, a gap, a repeated number ≥ 2) closes
+///   the list and is handled as before;
+/// - an item with a link of its own (on its line, or below it before the
+///   next numbered line; a «ΓΙΑ ΠΛΑΝΑ:» link is the story's, see
+///   [`has_own_link`]) is not a list item: it stays a section as before
+///   P18.2, with the duplicate warning (lead, review of 2026-12-09). Outlook's
+///   text of an interrupted story list restarts at `1.` («1. … 4. … 1. 2.
+///   3.»), and absorbing those stories could lose their links to the
+///   story's «ΓΙΑ ΠΛΑΝΑ:». Exception: a line holding several items
+///   («1. Α — ρόλος 2. Β — ρόλος») and no link of its own is a list
+///   whatever follows it; no story list is written that way.
+///
+/// Only delimited `N.` / `N)` lines reach here (see [`list_item_number`]).
+/// `inner_next` is updated: the number the list expects after this line,
+/// past any `2. … 3. …` written on the same line.
+fn is_inner_item(n: u32, expected: u32, inner_next: &mut Option<u32>, line: &Line, rest: &str, later: &[Line]) -> bool {
+    let continues_list = match *inner_next {
+        Some(k) if n == k => n != expected || appears_before_next_list(n, later),
+        _ => n == 1 && n < expected,
+    };
+    if !continues_list {
+        return false;
+    }
+    let next = inline_items_end(n + 1, rest);
+    // Several items on one line are a list, unless the line itself holds a
+    // link («1. https://… 2. https://…»): those are videos, kept as before.
+    let links_on_the_line = !line.urls.is_empty() && !line.is_marker();
+    let several_on_the_line = next > n + 1 && !links_on_the_line;
+    // A «ΓΙΑ ΠΛΑΝΑ:» link is the story's only below an item that continues
+    // an open list (n ≥ 2). Below the `1.` that would open one, it is that
+    // item's own: Outlook's restarted story list («4. … 1. ΠΕΜΠΤΟ / ΓΙΑ
+    // ΠΛΑΝΑ: …») must keep it as a story, or story 4's marker drops it.
+    if !several_on_the_line && has_own_link(line, later, n >= 2) {
+        return false;
+    }
+    *inner_next = Some(next);
+    true
+}
+
+/// `N.` or `N)` at the start of `text`, followed by a space or the end.
+static RE_LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d{1,3})[.)](?:\s|$)").unwrap());
+
+fn list_item_number(text: &str) -> Option<u32> {
+    RE_LIST_ITEM.captures(text).and_then(|c| c[1].parse().ok())
+}
+
+/// Whether the numbered `line`, or a line below it before the next
+/// numbered line, holds a link. With `markers_are_the_storys` (an item that
+/// continues an open list), the links of a «ΓΙΑ ΠΛΑΝΑ:» marker (on its line
+/// and the link-only lines right after it) are the story's, not the item's:
+/// the marker is an instruction for the whole story, and it keeps them when
+/// the item is read as text.
+fn has_own_link(line: &Line, later: &[Line], markers_are_the_storys: bool) -> bool {
+    let spans = || later.iter().take_while(|l| list_item_number(&l.text).is_none() && numbered(&l.text, 0).is_none());
+    if !markers_are_the_storys {
+        return !line.urls.is_empty() || spans().any(|l| !l.urls.is_empty());
+    }
+    if !line.urls.is_empty() && !line.is_marker() {
+        return true;
+    }
+    let mut after_marker = line.is_marker();
+    for l in spans() {
+        if l.is_marker() {
+            after_marker = true;
+            continue;
+        }
+        if after_marker && l.url_only {
+            continue;
+        }
+        after_marker = false;
+        if !l.urls.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether number `n` starts one of `lines` (as `N.` / `N)`) before a line
+/// numbered `1`.
+fn appears_before_next_list(n: u32, lines: &[Line]) -> bool {
+    for l in lines {
+        match list_item_number(&l.text) {
+            Some(1) => return false,
+            Some(m) if m == n => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The number after the last of `k.`, `k+1.`, … written in order inside
+/// `text` («Α — ρόλος 2. Β — ρόλος 3. Γ»): each must stand alone, a space or
+/// the start before it and a space or the end after it, so `4.2` is not one.
+fn inline_items_end(mut k: u32, text: &str) -> u32 {
+    let mut from = 0;
+    loop {
+        let item = format!("{k}.");
+        let found = text[from..].match_indices(&item).map(|(p, _)| from + p).find(|&p| {
+            let before = text[..p].chars().next_back();
+            let after = text[p + item.len()..].chars().next();
+            before.is_none_or(char::is_whitespace) && after.is_none_or(char::is_whitespace)
+        });
+        match found {
+            Some(p) => {
+                from = p + item.len();
+                k += 1;
+            }
+            None => return k,
+        }
+    }
+}
+
 fn section_title(s: &RawSection) -> Option<String> {
     if let Some(t) = s.header.as_ref().and_then(|h| h.title_text()) {
         return Some(t);
@@ -2209,7 +2466,11 @@ fn marked_urls(lines: &[Line], warnings: &mut Vec<Warning>, index: &str) -> Hash
                 marked.extend(lines[j].urls.iter().cloned());
                 j += 1;
             }
-            if marked.len() == before {
+            // «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ» under the story's link names the
+            // link above (P18.2): no warning. It marks nothing, so the links
+            // taken are the same as for a marker with no link.
+            let points_above = RE_MARKER_ABOVE.is_match(&lines[i].latin) && lines[..i].iter().any(|l| !l.urls.is_empty());
+            if marked.len() == before && !points_above {
                 warnings.push(Warning::new(warnings::MARKER_WITHOUT_URL, Some(index.to_string())));
             }
             i = j;
@@ -3247,9 +3508,17 @@ mod tests {
         let m = mail("Πρ: VIRAL", "flow@example.gr", &format!("Από: Νικολάου Giorgos\nΣτάλθηκε: Τετάρτη\nΘέμα: VIRAL\n{link}"));
         assert_eq!(resolved(&m, &desk_roster()), ("NIKOLAOU".into(), Resolution::Forwarded));
 
-        // A journalist writing in person is still the journalist, whoever
-        // they quote.
+        // A journalist forwarding a colleague's mail: the colleague's (D2,
+        // owner 2026-12-09; before P18.2 it was the forwarder's).
         let m = mail("Πρ: VIRAL", "a.papadaki@example.gr", &format!("From: Giorgos Nikolaou <g.nikolaou@example.gr>\nSent: Wednesday\n{link}"));
+        assert_eq!(resolved(&m, &desk_roster()), ("NIKOLAOU".into(), Resolution::Forwarded));
+        // A journalist replying with links of her own is still the journalist,
+        // whoever she quotes.
+        let m = mail(
+            "Re: VIRAL",
+            "a.papadaki@example.gr",
+            &format!("https://www.youtube.com/watch?v=zyxwvutsrqp\nFrom: Giorgos Nikolaou <g.nikolaou@example.gr>\nSent: Wednesday\n{link}"),
+        );
         assert_eq!(resolved(&m, &desk_roster()), ("PAPADAKI".into(), Resolution::Sender));
     }
 
@@ -4399,5 +4668,370 @@ https://youtu.be/sent-on";
         assert_eq!(second.iter().map(|j| j.index_str.clone()).collect::<Vec<_>>(), expected, "not renumbered");
         assert_eq!(p.over_limit, (101..=105).map(yt).collect::<Vec<_>>());
         assert!(!p.has_warning(warnings::SECTION_WITHOUT_LINKS));
+    }
+
+    /// P18.2: two staff called Antonis, a writer, a forwarder and the desk.
+    /// Invented.
+    fn p18_roster() -> Vec<Journalist> {
+        let mut r = desk_roster();
+        let j = |surname: &str, full: &str, email: &str| Journalist {
+            id: 0,
+            surname: surname.into(),
+            full_name: full.into(),
+            emails: vec![email.into()],
+            default_priority: 0,
+            aliases: vec![],
+            groups: vec![],
+            created_at: None,
+        };
+        r.push(j("MARKAKIS", "Αντώνης Μαρκάκης", "antonis.markakis@example.gr"));
+        r.push(j("TZANAKIS", "Αντώνης Τζανάκης", "a.tzanakis@example.gr"));
+        r.push(j("PSARROU", "Ελένη Ψαρρού", "e.psarrou@example.gr"));
+        r.push(j("VLACHOU", "Μαρία Βλάχου", "m.vlachou@example.gr"));
+        r.push(j("DASKALAKIS", "Κώστας Δασκαλάκης", "k.daskalakis@example.gr"));
+        r
+    }
+
+    /// The forwarded header of the desk's mail (P18.2), as Outlook in Greek
+    /// writes it.
+    const P18_HEADER: &str = "Από: Ελένη Ψαρρού <e.psarrou@example.gr>\n\
+        Στάλθηκε: Τρίτη, 8 Δεκεμβρίου 2026 12:43 μμ\n\
+        Προς: Αντώνης Μαρκάκης <antonis.markakis@example.gr>; Master <master@example.gr>; Γραφικά <graphics@example.gr>; Μαρία Βλάχου <m.vlachou@example.gr>\n\
+        Κοιν.: Κώστας Δασκαλάκης <k.daskalakis@example.gr>\n\
+        Θέμα: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ\n";
+
+    /// D1 (owner 2026-12-09): the name in the subject wins over the desk and
+    /// the forwarded writer; two Antonis are told apart by the recipients.
+    #[test]
+    fn p18_the_subjects_name_is_settled_by_the_forwarded_recipients() {
+        let body = format!("{P18_HEADER}\n1.\nΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=abcdefghijk\n");
+        let m = mail("Πρ: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ", "master@example.gr", &body);
+        assert_eq!(resolved(&m, &p18_roster()), ("MARKAKIS".into(), Resolution::Subject));
+        // The same, sent as HTML (Graph's body), and by names only (Exchange).
+        let html = format!("<html><body><p>{}</p></body></html>", body.replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>"));
+        let mut h = mail("Πρ: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ", "master@example.gr", "");
+        h.body_html = Some(html);
+        assert_eq!(resolved(&h, &p18_roster()), ("MARKAKIS".into(), Resolution::Subject));
+        let m = mail("Πρ: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ", "master@example.gr", &body.replace(" <antonis.markakis@example.gr>", ""));
+        assert_eq!(resolved(&m, &p18_roster()), ("MARKAKIS".into(), Resolution::Subject));
+    }
+
+    /// P18.2: the recipient's address in the forwarded header is not the one
+    /// the roster lists; the name written with it still decides the tie, and
+    /// the subject still beats the forwarded writer (D1).
+    #[test]
+    fn p18_a_recipient_with_an_unlisted_address_is_known_by_name() {
+        let header = P18_HEADER.replace("antonis.markakis@example.gr", "a.markakis@other.example");
+        let body = format!("{header}\n1.\nΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=abcdefghijk\n");
+        let m = mail("Πρ: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ", "master@example.gr", &body);
+        assert_eq!(resolved(&m, &p18_roster()), ("MARKAKIS".into(), Resolution::Subject));
+        // The outer To line, too.
+        let mut m = mail("ΘΕΜΑΤΑ ΑΝΤΩΝΗ", "master@example.gr", "1.\nΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=abcdefghijk");
+        m.to = vec!["Αντώνης Τζανάκης <tzanakis@other.example>".into()];
+        assert_eq!(resolved(&m, &p18_roster()), ("TZANAKIS".into(), Resolution::Subject));
+    }
+
+    /// P18.2: an unlisted address is known by a full name only. An outsider
+    /// who shares a surname («Κατερίνα Μαρκάκη», no Katerina on the roster)
+    /// is not Antonis Markakis, and the tie stays open.
+    #[test]
+    fn p18_an_outsider_sharing_a_surname_does_not_break_the_tie() {
+        let header = "Από: Γραφείο Τύπου <press@municipality.example>\n\
+            Στάλθηκε: Τρίτη, 8 Δεκεμβρίου 2026 12:43 μμ\n\
+            Προς: Κατερίνα Μαρκάκη <k@dimos.example>; Master <master@example.gr>\n\
+            Θέμα: ΑΝΑΚΟΙΝΩΣΗ\n";
+        let body = format!("{header}\n1.\nΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=abcdefghijk\n");
+        let p = parse(&mail("Πρ: ΓΙΑ ΑΝΤΩΝΗ", "master@example.gr", &body), &p18_roster(), &ParserConfig::default());
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("MCR", Resolution::Unresolved));
+        assert!(p.has_warning(warnings::JOURNALIST_AMBIGUOUS), "{:?}", p.warnings);
+    }
+
+    /// P18.2: both Antonis among the recipients, or neither: the subject
+    /// names nobody, and the note says who the name could be (not that the
+    /// name is missing from the roster).
+    #[test]
+    fn p18_an_open_tie_names_nobody_and_says_who_it_could_be() {
+        // The writer is outside the roster, as in the desk's mail.
+        let outsider = P18_HEADER.replace("Ελένη Ψαρρού <e.psarrou@example.gr>", "Γραφείο Τύπου <press@municipality.example>");
+        let both = outsider.replace("Κώστας Δασκαλάκης <k.daskalakis@example.gr>", "Αντώνης Τζανάκης <a.tzanakis@example.gr>");
+        let neither = outsider.replace("Αντώνης Μαρκάκης <antonis.markakis@example.gr>; ", "");
+        for header in [both, neither] {
+            let body = format!("{header}\n1.\nΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=abcdefghijk\n");
+            let p = parse(&mail("Πρ: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ", "master@example.gr", &body), &p18_roster(), &ParserConfig::default());
+            assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("MCR", Resolution::Unresolved), "{header}");
+            let note = p.warnings.iter().find(|w| w.code == warnings::JOURNALIST_AMBIGUOUS).expect("ambiguity note");
+            assert_eq!(note.detail.as_deref(), Some("ΑΝΤΩΝΗ: Αντώνης Μαρκάκης, Αντώνης Τζανάκης"));
+            assert!(!p.has_warning(warnings::JOURNALIST_SUGGESTED), "{:?}", p.warnings);
+        }
+    }
+
+    /// D2 (owner 2026-12-09): a roster journalist forwarding another roster
+    /// journalist's mail: the files are the writer's.
+    #[test]
+    fn p18_a_journalists_forward_of_a_colleagues_mail_is_the_colleagues() {
+        let link = "https://www.youtube.com/watch?v=abcdefghijk";
+        let fwd = |from: &str| {
+            format!("Από: {from}\nΣτάλθηκε: Τρίτη, 8 Δεκεμβρίου 2026 12:43 μμ\nΠρος: Μαρία Βλάχου <m.vlachou@example.gr>\nΘέμα: ΑΓΡΟΤΕΣ\n\n{link}")
+        };
+        let r = p18_roster();
+        // C forwards A's mail.
+        let m = mail("Πρ: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &fwd("Ελένη Ψαρρού <e.psarrou@example.gr>"));
+        assert_eq!(resolved(&m, &r), ("PSARROU".into(), Resolution::Forwarded));
+        // With the prefix deleted, the client's forward marker, or the
+        // header block at the top of the body, still makes it a forward.
+        let marked = format!("---------- Προωθημένο μήνυμα ---------\n{}", fwd("Ελένη Ψαρρού <e.psarrou@example.gr>"));
+        let m = mail("ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &marked);
+        assert_eq!(resolved(&m, &r), ("PSARROU".into(), Resolution::Forwarded));
+        let m = mail("ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &format!("\n{}", fwd("Ελένη Ψαρρού <e.psarrou@example.gr>")));
+        assert_eq!(resolved(&m, &r), ("PSARROU".into(), Resolution::Forwarded));
+        // Text above the block, no prefix, no marker: a reply; C keeps it.
+        let m = mail("ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &format!("Δες από κάτω.\n{}", fwd("Ελένη Ψαρρού <e.psarrou@example.gr>")));
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        // A reply with only text above the colleague's quoted mail: C's.
+        let m = mail("Re: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &format!("Δες από κάτω.\n\n{}", fwd("Ελένη Ψαρρού <e.psarrou@example.gr>")));
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        let m = mail("ΑΠ: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &format!("Δες από κάτω.\n\n{}", fwd("Ελένη Ψαρρού <e.psarrou@example.gr>")));
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        // A forward's author written by first name and an unknown surname
+        // («Γιώργος Σταματάκης», one Giorgos on the roster) is not that
+        // Giorgos: C keeps it.
+        let m = mail("Πρ: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &fwd("Γιώργος Σταματάκης"));
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        // By surname, with no address, it is the colleague.
+        let m = mail("Πρ: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &fwd("Γιώργος Νικολάου"));
+        assert_eq!(resolved(&m, &r), ("NIKOLAOU".into(), Resolution::Forwarded));
+        // C forwards a press office's mail: C keeps the name.
+        let m = mail("Πρ: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &fwd("Γραφείο Τύπου <press@municipality.example>"));
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        // C forwards her own mail: hers.
+        let m = mail("Πρ: ΑΓΡΟΤΕΣ", "m.vlachou@example.gr", &fwd("Μαρία Βλάχου <m.vlachou@example.gr>"));
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        // The desk forwards A's mail: A, as before.
+        let m = mail("Πρ: ΑΓΡΟΤΕΣ", "master@example.gr", &fwd("Ελένη Ψαρρού <e.psarrou@example.gr>"));
+        assert_eq!(resolved(&m, &r), ("PSARROU".into(), Resolution::Forwarded));
+        // C replies with links of her own above A's quoted mail: a reply, not
+        // a forward; C's.
+        let m = mail(
+            "Re: ΑΓΡΟΤΕΣ",
+            "m.vlachou@example.gr",
+            &format!("https://www.youtube.com/watch?v=zyxwvutsrqp\n\n{}", fwd("Ελένη Ψαρρού <e.psarrou@example.gr>")),
+        );
+        assert_eq!(resolved(&m, &r), ("VLACHOU".into(), Resolution::Sender));
+        // A name in the subject still wins over the forwarded writer (D1).
+        let m = mail("Πρ: ΘΕΜΑΤΑ ΔΑΣΚΑΛΑΚΗ", "m.vlachou@example.gr", &fwd("Ελένη Ψαρρού <e.psarrou@example.gr>"));
+        assert_eq!(resolved(&m, &r), ("DASKALAKIS".into(), Resolution::Subject));
+    }
+
+    fn indexes(p: &ParsedEmail) -> (Vec<String>, Vec<String>) {
+        (p.sections.iter().map(|s| s.index_str.clone()).collect(), p.jobs().map(|j| j.index_str.clone()).collect())
+    }
+
+    /// The desk's mail of 2026-12-09 (P18.2), invented: seven stories, a
+    /// one-line list of speakers in story 1, a list of eight sweets in
+    /// story 5, and story 3's marker pointing at the link above it.
+    const P18_STORIES: &str = "1.\n\
+        ΣΥΝΕΔΡΙΟ ΤΟΥΡΙΣΜΟΥ ΣΤΟ ΗΡΑΚΛΕΙΟ\n\
+        1. Πέτρος Λαγός — πρόεδρος 2. Νίκη Σταυρίδου — αντιδήμαρχος 3. Λευτέρης Κρασάς — ομιλητής\n\
+        https://www.example-news.gr/article/synedrio-tourismou\n\
+        ΓΙΑ ΠΛΑΝΑ: https://www.youtube.com/watch?v=p18story001\n\
+        \n\
+        2.\n\
+        ΚΑΚΟΚΑΙΡΙΑ ΣΤΑ ΧΑΝΙΑ\n\
+        https://www.example-news.gr/article/kakokairia\n\
+        ΓΙΑ ΠΛΑΝΑ: https://www.youtube.com/watch?v=p18story002\n\
+        \n\
+        3.\n\
+        ΑΓΩΝΑΣ ΜΠΑΣΚΕΤ\n\
+        https://www.youtube.com/shorts/p18story003\n\
+        ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ\n\
+        \n\
+        4.\n\
+        ΕΚΘΕΣΗ ΖΩΓΡΑΦΙΚΗΣ\n\
+        https://www.example-news.gr/article/ekthesi\n\
+        ΓΙΑ ΠΛΑΝΑ:\n\
+        https://www.youtube.com/watch?v=p18story04a\n\
+        https://www.youtube.com/watch?v=p18story04b\n\
+        \n\
+        5.\n\
+        ΔΙΑΓΩΝΙΣΜΟΣ ΓΛΥΚΩΝ\n\
+        https://www.example-news.gr/article/glyka\n\
+        ΚΑΡΤΑ\n\
+        1.\n\
+        Kardemommeboller – Σουηδία: 4,2/5\n\
+        2. Pan de coco – Βραζιλία: 4,1/5\n\
+        3. Μπακλαβάς – Τουρκία: 4,1/5\n\
+        4. Πανετόνε – Ιταλία: 4,0/5\n\
+        5. Στρούντελ – Αυστρία: 4,0/5\n\
+        6. Τσουρέκι – Κύπρος: 4,0/5\n\
+        7. Μακαρόν – Γαλλία: 4,0/5\n\
+        8.\n\
+        Βασιλόπιτα – Ελλάδα: 4,0/5\n\
+        ΓΙΑ ΠΛΑΝΑ: https://www.youtube.com/watch?v=p18story005\n\
+        \n\
+        6. ΡΕΘΥΜΝΟ: ΝΕΟ ΛΙΜΑΝΙ\n\
+        https://www.example-news.gr/article/limani\n\
+        ΓΙΑ ΠΛΑΝΑ: https://www.youtube.com/watch?v=p18story006\n\
+        \n\
+        7.\n\
+        ΣΥΝΑΥΛΙΑ ΣΤΗ ΣΗΤΕΙΑ\n\
+        ΓΙΑ ΠΛΑΝΑ: https://www.youtube.com/watch?v=p18story007\n";
+
+    /// P18.2 fixture A: the right journalist, the seven stories and their
+    /// jobs, and none of the false notes (D1, D3, the «ΠΑΡΑΠΑΝΩ» marker).
+    #[test]
+    fn p18_the_desks_story_list_reads_as_seven_stories() {
+        let m = mail("Πρ: ΘΕΜΑΤΑ ΑΝΤΩΝΗ Α' ΜΕΡΟΣ", "master@example.gr", &format!("{P18_HEADER}\n{P18_STORIES}"));
+        let p = parse(&m, &p18_roster(), &ParserConfig::default());
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("MARKAKIS", Resolution::Subject));
+        let (sections, jobs) = indexes(&p);
+        assert_eq!(sections, ["1", "2", "3", "4", "5", "6", "7"]);
+        assert_eq!(jobs, ["1", "2", "3", "4A", "4B", "5", "6", "7"]);
+        let urls: Vec<&str> = p.jobs().map(|j| j.url.as_str()).collect();
+        assert!(urls[0].ends_with("p18story001") && urls[2].ends_with("p18story003") && urls[5].ends_with("p18story005"), "{urls:?}");
+        for code in [warnings::DUPLICATE_SECTION_NUMBER, warnings::SECTION_WITHOUT_LINKS, warnings::MARKER_WITHOUT_URL] {
+            assert!(!p.has_warning(code), "{code}: {:?}", p.warnings);
+        }
+    }
+
+    /// D3: a list inside story 2 is its text; story 3 follows.
+    #[test]
+    fn p18_a_list_inside_a_story_is_its_text() {
+        let body = "1. ΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18inner001\n\
+                    2. ΔΕΥΤΕΡΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18inner002\nΟι ομιλητές:\n1. Πρόεδρος\n2. Γραμματέας\n3. Ταμίας\n\
+                    3. ΤΡΙΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18inner003";
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p), (vec!["1".into(), "2".into(), "3".into()], vec!["1".into(), "2".into(), "3".into()]));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+
+    /// D3 keeps a skipped story number a story, as before.
+    #[test]
+    fn p18_a_skipped_story_number_is_still_a_story() {
+        let body = "1. ΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18gap00001\n\
+                    2. ΔΕΥΤΕΡΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18gap00002\n\
+                    4. ΤΕΤΑΡΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18gap00004";
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p).0, ["1", "2", "4"]);
+        assert!(!p.has_warning(warnings::DUPLICATE_SECTION_NUMBER), "{:?}", p.warnings);
+    }
+
+    /// A story number ≥ 2 written twice is still two sections and a warning
+    /// (only a repeated `1.` reads as a list, the lead's decision 2026-12-09).
+    #[test]
+    fn a_story_number_written_twice_is_reported() {
+        let body = "1. ΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18dup00001\n\
+                    2. ΔΕΥΤΕΡΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18dup00002\n\
+                    2. ΑΛΛΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18dup00003\n\
+                    3. ΤΡΙΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18dup00004";
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p).0, ["1", "2", "2", "3"]);
+        let dup: Vec<Option<&str>> =
+            p.warnings.iter().filter(|w| w.code == warnings::DUPLICATE_SECTION_NUMBER).map(|w| w.detail.as_deref()).collect();
+        assert_eq!(dup, [Some("2")]);
+    }
+
+    /// P18.2 review: «3 ΣΥΛΛΗΨΕΙΣ» under story 4 is a title, not item 3 of
+    /// the list in story 2; stories 3 and 4 keep their links.
+    #[test]
+    fn p18_a_title_starting_with_a_number_does_not_extend_a_list() {
+        let yt = |i: u32| format!("https://www.youtube.com/watch?v=p18title{i:03}");
+        let body = format!(
+            "1. ΣΥΝΕΔΡΙΟ\nΓΙΑ ΠΛΑΝΑ: {}\n\
+             2. ΔΗΜΟΤΙΚΟ ΣΥΜΒΟΥΛΙΟ\n1. Προϋπολογισμός\n2. Ύδρευση\nΓΙΑ ΠΛΑΝΑ: {}\n\
+             3. ΤΡΟΧΑΙΟ ΣΤΗ ΒΙΑΝΝΟ\n{}\n\
+             4.\n3 ΣΥΛΛΗΨΕΙΣ ΓΙΑ ΚΛΟΠΕΣ\n{}",
+            yt(1),
+            yt(2),
+            yt(3),
+            yt(4)
+        );
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p).0, ["1", "2", "3", "4"]);
+        assert_eq!(p.jobs().map(|j| j.url.clone()).collect::<Vec<_>>(), (1..=4).map(yt).collect::<Vec<_>>());
+        assert!(!p.has_warning(warnings::DUPLICATE_SECTION_NUMBER), "{:?}", p.warnings);
+    }
+
+    /// P18.2 review: Outlook's text of an interrupted story list restarts at
+    /// `1.`. Items with links of their own are stories, as before P18.2
+    /// (with the duplicate warning): none of their links is lost to story
+    /// 4's «ΓΙΑ ΠΛΑΝΑ:».
+    #[test]
+    fn p18_restarted_numbers_with_their_own_links_stay_stories() {
+        let yt = |i: u32| format!("https://www.youtube.com/watch?v=p18restr{i:03}");
+        let body = format!(
+            "1. ΠΡΩΤΟ\n{}\n2. ΔΕΥΤΕΡΟ\n{}\n3. ΤΡΙΤΟ\n{}\n\
+             4. ΤΕΤΑΡΤΟ\nhttps://www.example-news.gr/article/tetarto\nΓΙΑ ΠΛΑΝΑ: {}\n\
+             1. ΠΕΜΠΤΟ\n{}\n2. ΕΚΤΟ\n{}\n3. ΕΒΔΟΜΟ\n{}",
+            yt(1),
+            yt(2),
+            yt(3),
+            yt(4),
+            yt(5),
+            yt(6),
+            yt(7)
+        );
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p).0, ["1", "2", "3", "4", "1", "2", "3"]);
+        assert_eq!(p.jobs().map(|j| j.url.clone()).collect::<Vec<_>>(), (1..=7).map(yt).collect::<Vec<_>>());
+        assert!(p.has_warning(warnings::DUPLICATE_SECTION_NUMBER), "{:?}", p.warnings);
+    }
+
+    /// P18.2 review: the restarted list with each story's link on its own
+    /// «ΓΙΑ ΠΛΑΝΑ:» line. The `1.` that would open a list owns its marker's
+    /// link: it stays a story, and no link is lost to story 4.
+    #[test]
+    fn p18_a_restart_whose_links_are_on_marker_lines_stays_stories() {
+        let body = "3. ΤΡΙΤΟ\nhttps://youtu.be/p18mark003\n4. ΤΕΤΑΡΤΟ\nhttps://youtu.be/p18mark004\n\
+                    1. ΠΕΜΠΤΟ\nΓΙΑ ΠΛΑΝΑ: https://youtu.be/p18mark005\n2. ΕΚΤΟ\nΓΙΑ ΠΛΑΝΑ: https://youtu.be/p18mark006";
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p).0, ["3", "4", "1", "2"]);
+        let urls: Vec<String> = p.jobs().map(|j| j.url.clone()).collect();
+        for id in ["p18mark004", "p18mark005", "p18mark006"] {
+            assert!(urls.iter().any(|u| u.contains(id)), "{id}: {urls:?}");
+        }
+    }
+
+    /// P18.2 review: several numbers on a line that holds links are videos,
+    /// not a list: a, b (and story 3's c) are all queued.
+    #[test]
+    fn p18_numbered_links_on_one_line_are_not_a_list() {
+        let body = "1. ΠΡΩΤΟ\nhttps://www.youtube.com/watch?v=p18line0001\n2. ΔΕΥΤΕΡΟ\nhttps://www.youtube.com/watch?v=p18line0002\n\
+                    3. ΤΡΙΤΟ\nΓΙΑ ΠΛΑΝΑ: https://youtu.be/p18linec\n1. https://youtu.be/p18linea 2. https://youtu.be/p18lineb";
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", body), &roster(), &ParserConfig::default());
+        let urls: Vec<String> = p.jobs().map(|j| j.url.clone()).collect();
+        for id in ["p18linea", "p18lineb", "p18linec"] {
+            assert!(urls.iter().any(|u| u.contains(id)), "{id}: {urls:?}");
+        }
+    }
+
+    /// Known gap, lead 2026-12-09: noise, no job lost. A list whose last item
+    /// is followed by the story's plain link reads that item as a section
+    /// (story 3 here, holding story 2's link) and the real story 3 as a
+    /// duplicate, as before P18.2. Every link is still queued.
+    #[test]
+    fn p18_known_gap_a_list_followed_by_the_storys_plain_link() {
+        let body = "1. ΠΡΩΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18inner001\n\
+                    2. ΔΕΥΤΕΡΟ ΘΕΜΑ\nΟι ομιλητές:\n1. Πρόεδρος\n2. Γραμματέας\n3. Ταμίας\nhttps://www.youtube.com/watch?v=p18inner002\n\
+                    3. ΤΡΙΤΟ ΘΕΜΑ\nhttps://www.youtube.com/watch?v=p18inner003";
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", body), &roster(), &ParserConfig::default());
+        assert_eq!(indexes(&p).0, ["1", "2", "3", "3"]);
+        let urls: Vec<String> = p.jobs().map(|j| j.url.clone()).collect();
+        assert_eq!(urls, (1..=3).map(|i| format!("https://www.youtube.com/watch?v=p18inner00{i}")).collect::<Vec<_>>());
+        assert!(p.has_warning(warnings::DUPLICATE_SECTION_NUMBER), "{:?}", p.warnings);
+    }
+
+    /// P18.2: «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ» under the story's link is that
+    /// link, not a marker without one; the links taken do not change.
+    #[test]
+    fn p18_a_marker_pointing_above_is_not_without_a_link() {
+        for marker in ["ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ", "Για πλάνα: το παραπάνω", "ΓΙΑ ΠΛΑΝΑ: ΑΠΟ ΠΑΝΩ", "για πλάνα: επάνω"] {
+            let body = format!("1. ΑΓΩΝΑΣ\nhttps://www.youtube.com/shorts/p18above001\n{marker}");
+            let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", &body), &roster(), &ParserConfig::default());
+            assert!(!p.has_warning(warnings::MARKER_WITHOUT_URL), "{marker}: {:?}", p.warnings);
+            assert_eq!(indexes(&p).1, ["1"], "{marker}");
+        }
+        // With no link above, it is still a marker without one.
+        let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", "1. ΑΓΩΝΑΣ\nΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ\n\n2. ΑΛΛΟ\nhttps://www.youtube.com/watch?v=p18above002"), &roster(), &ParserConfig::default());
+        assert!(p.has_warning(warnings::MARKER_WITHOUT_URL), "{:?}", p.warnings);
     }
 }
