@@ -35,6 +35,7 @@ mod repair;
 mod report_cli;
 mod selfcheck;
 mod site_memory;
+mod tray;
 mod worker;
 
 use selfcheck::UpdateVerdict;
@@ -119,6 +120,9 @@ enum Commands {
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
+    /// The notification-area icon: shows the service's state, starts, stops
+    /// and restarts it (Setup starts it at every sign-in; no admin rights)
+    Tray,
     /// Manage the Windows Service (install, uninstall, start, stop, status)
     Service {
         #[command(subcommand)]
@@ -876,6 +880,15 @@ fn main() -> Result<()> {
 
 async fn cli_main() -> Result<()> {
     let cli = Cli::parse();
+    // The tray icon (P18.1) runs as any signed-in user: it creates no folder
+    // and opens no log (the service owns both), so it goes before all of that.
+    if matches!(cli.command, Some(Commands::Tray)) {
+        let paths = match &cli.root {
+            Some(root) => AppPaths::with_root(root, &cli.config),
+            None => AppPaths::discover(&cli.config),
+        };
+        return tokio::task::spawn_blocking(move || tray::run(&paths)).await.context("The tray icon stopped")?;
+    }
     // One browser identity (P17.51): crates without omni-browser read it from omni-core.
     omni_core::net::set_browser_user_agent(omni_browser::browser::current_user_agent());
 
@@ -969,7 +982,7 @@ async fn cli_main() -> Result<()> {
                 println!("{line}");
             }
         }
-        Some(Commands::Install { .. } | Commands::Uninstall { .. }) => unreachable!("handled before paths"),
+        Some(Commands::Install { .. } | Commands::Uninstall { .. } | Commands::Tray) => unreachable!("handled before paths"),
         Some(Commands::Service { action: ServiceAction::RestartSelf }) => restart_self(&paths)?,
         Some(Commands::Service { action }) => {
             let sub = match action {

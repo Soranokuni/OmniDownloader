@@ -518,7 +518,8 @@ pub fn detached_command_line(program: &Path, args: &[&str]) -> Result<String> {
 /// [`run`] (P13.2). Only for our own executable's `service restart-self` helper,
 /// which must outlive this process: [`run`] puts every child in a job object
 /// whose close kills it, and the helper's whole job is to start the service
-/// again after this process has stopped.
+/// again after this process has stopped. Setup's unelevated half uses it too,
+/// to start the installed executable's tray icon (P18.1), which outlives Setup.
 ///
 /// `program` must be a full path (no search, no shell). The child gets no
 /// window and no console, breaks away from our job object, and inherits no

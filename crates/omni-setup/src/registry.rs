@@ -31,6 +31,52 @@ pub fn uninstall_values(dir: &Path, version: &str, install_date: &str) -> Vec<(&
     ]
 }
 
+/// The key whose values Windows starts at every user's sign-in (P18.1).
+pub const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+
+/// The value of [`RUN_KEY`] that starts the tray icon.
+pub const RUN_VALUE: &str = "OmniIngestTray";
+
+/// Setup's switch that only starts the tray icon of its own folder (P18.1).
+pub const START_TRAY: &str = "--start-tray";
+
+/// The command Windows runs at sign-in for an installation in `dir`. With
+/// Setup's stub in the folder (`setup_present`): `"<dir>\OmniIngest-Setup.exe"
+/// --start-tray`, a windowed program, so no console window flashes; it starts
+/// `omni-ingest.exe tray` detached. Without: `"<dir>\omni-ingest.exe" tray`.
+pub fn tray_command(dir: &Path, setup_present: bool) -> String {
+    if setup_present {
+        format!("\"{}\" {START_TRAY}", dir.join(SETUP_EXE).display())
+    } else {
+        format!("\"{}\" {}", dir.join("omni-ingest.exe").display(), omni_service::tray_quit::TRAY_ARG)
+    }
+}
+
+/// Whether the sign-in command `value` belongs to the installation in `dir`.
+pub fn tray_command_is_in(value: &str, dir: &Path, same: &dyn Fn(&Path, &Path) -> bool) -> bool {
+    omni_service::exe_of_service_command(value).parent().is_some_and(|d| same(d, dir))
+}
+
+/// The installation folder a sign-in command (either form) starts the tray of.
+pub fn tray_folder(value: &str) -> Option<std::path::PathBuf> {
+    omni_service::exe_of_service_command(value).parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
+}
+
+/// Start the tray icon of the installation in `dir` at every user's sign-in.
+pub fn write_run_value(dir: &Path) -> anyhow::Result<()> {
+    sys::write_value(RUN_KEY, RUN_VALUE, &tray_command(dir, dir.join(SETUP_EXE).is_file()))
+}
+
+/// The tray's command line at sign-in; `None` when there is none.
+pub fn read_run_value() -> Option<String> {
+    sys::read(RUN_KEY, RUN_VALUE)
+}
+
+/// Remove the tray's start at sign-in; a missing value is fine.
+pub fn remove_run_value() -> anyhow::Result<()> {
+    sys::delete_value(RUN_KEY, RUN_VALUE)
+}
+
 /// Write (replace) the entry. Administrator only.
 pub fn write_entry(values: &[(&'static str, RegValue)]) -> anyhow::Result<()> {
     sys::write(values)
@@ -43,12 +89,12 @@ pub fn remove_entry() -> anyhow::Result<()> {
 
 /// The entry's `InstallLocation`; `None` when the entry or the value is missing.
 pub fn read_install_location() -> Option<std::path::PathBuf> {
-    sys::read_value("InstallLocation").map(std::path::PathBuf::from)
+    sys::read(UNINSTALL_KEY, "InstallLocation").map(std::path::PathBuf::from)
 }
 
 /// The entry's `DisplayVersion` (the version Setup installed); `None` when missing.
 pub fn read_display_version() -> Option<String> {
-    sys::read_value("DisplayVersion")
+    sys::read(UNINSTALL_KEY, "DisplayVersion")
 }
 
 #[cfg(windows)]
@@ -104,9 +150,59 @@ mod sys {
         }
     }
 
-    pub fn read_value(value: &str) -> Option<String> {
+    /// Write the string `data` as `name` in `HKLM\<key>` (64-bit view).
+    pub fn write_value(key_path: &str, name: &str, data: &str) -> Result<()> {
+        let path = wide(key_path);
+        let n = wide(name);
+        let w = wide(data);
+        // SAFETY: the strings outlive the calls; the key is closed once.
+        unsafe {
+            let mut key = HKEY::default();
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(path.as_ptr()),
+                0,
+                PWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE | KEY_WOW64_64KEY,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            .with_context(|| format!("Cannot open HKLM\\{key_path} (needs administrator)"))?;
+            let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
+            let rc = RegSetValueExW(key, PCWSTR(n.as_ptr()), 0, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(key);
+            rc.ok().with_context(|| format!("Cannot write {name} in HKLM\\{key_path}"))
+        }
+    }
+
+    /// Delete `name` from `HKLM\<key>` (64-bit view); a missing one is fine.
+    pub fn delete_value(key_path: &str, name: &str) -> Result<()> {
+        use windows::Win32::System::Registry::{RegDeleteValueW, RegOpenKeyExW, KEY_SET_VALUE};
+        let path = wide(key_path);
+        let n = wide(name);
+        // SAFETY: the strings outlive the calls; the key is closed once.
+        unsafe {
+            let mut key = HKEY::default();
+            let rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(path.as_ptr()), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut key);
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            rc.ok().with_context(|| format!("Cannot open HKLM\\{key_path}"))?;
+            let rc = RegDeleteValueW(key, PCWSTR(n.as_ptr()));
+            let _ = RegCloseKey(key);
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            rc.ok().with_context(|| format!("Cannot remove {name} from HKLM\\{key_path}"))
+        }
+    }
+
+    pub fn read(key_path: &str, value: &str) -> Option<String> {
         use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
-        let path = wide(UNINSTALL_KEY);
+        let path = wide(key_path);
         let name = wide(value);
         let mut buf = vec![0u16; 1024];
         let mut bytes = (buf.len() * 2) as u32;
@@ -152,8 +248,16 @@ mod sys {
         Ok(())
     }
 
-    pub fn read_value(_value: &str) -> Option<String> {
+    pub fn read(_key: &str, _value: &str) -> Option<String> {
         None
+    }
+
+    pub fn write_value(_key: &str, _name: &str, _data: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn delete_value(_key: &str, _name: &str) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -180,5 +284,32 @@ mod tests {
         ];
         assert_eq!(got, want);
         assert!(got.iter().all(|(n, _)| *n != "NoModify"));
+    }
+
+    /// P18.1: the sign-in start of the tray is the quoted executable and `tray`,
+    /// so a folder with spaces is one path; it reads back as that folder's.
+    #[test]
+    fn the_tray_starts_at_sign_in_with_the_quoted_executable_and_tray() {
+        assert_eq!(tray_command(Path::new(r"C:\OmniIngest"), false), r#""C:\OmniIngest\omni-ingest.exe" tray"#);
+        let spaced = Path::new(r"C:\Program Files\Omni Ingest");
+        let command = tray_command(spaced, false);
+        assert_eq!(command, r#""C:\Program Files\Omni Ingest\omni-ingest.exe" tray"#);
+        assert!(omni_service::tray_quit::is_tray_command_line(&command));
+        assert_eq!(RUN_KEY, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
+        assert_eq!(RUN_VALUE, "OmniIngestTray");
+        let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+        assert!(tray_command_is_in(&command, spaced, &same));
+        assert!(!tray_command_is_in(&command, Path::new(r"C:\Program Files"), &same));
+        assert!(!tray_command_is_in(&tray_command(Path::new(r"D:\Other"), false), spaced, &same));
+        // With Setup's stub in the folder: the windowed Setup starts it (no console flash).
+        let via_setup = tray_command(spaced, true);
+        assert_eq!(via_setup, r#""C:\Program Files\Omni Ingest\OmniIngest-Setup.exe" --start-tray"#);
+        assert_eq!(tray_folder(&via_setup), Some(spaced.to_path_buf()));
+        assert_eq!(tray_folder(&command), Some(spaced.to_path_buf()));
+        assert!(tray_command_is_in(&via_setup, spaced, &same));
+        assert_eq!(
+            tray_command(Path::new(r"C:\OmniIngest"), true),
+            r#""C:\OmniIngest\OmniIngest-Setup.exe" --start-tray"#
+        );
     }
 }

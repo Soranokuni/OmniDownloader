@@ -51,6 +51,10 @@ pub async fn handle_service_command(cmd: ServiceSubcommand) -> Result<()> {
             // The same rights as the installer: without them the new account
             // cannot open data\ and temp\ if they were locked for LocalSystem.
             install::apply_acls(&paths, &config, account.as_ref(), previous.as_deref(), &current_exe).await;
+            // The tray icon's start and stop for every signed-in user (P18.1).
+            if let Err(e) = omni_service::tray_control::allow_interactive_control(omni_service::SERVICE_NAME) {
+                println!("! Signed-in users were not allowed to start and stop the service ({e:#}); the tray icon cannot control it.");
+            }
 
             println!("✓ Windows Service 'OmniIngestService' installed successfully!");
             print_privilege_checklist(account.as_ref(), Some(watchfolder.as_str()));

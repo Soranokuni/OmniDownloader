@@ -13,6 +13,8 @@ pub const PRESHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub mod account;
 pub mod eventlog;
 pub mod self_control;
+pub mod tray_control;
+pub mod tray_quit;
 pub use account::{check_service_logon, grant_service_logon_right, logon_check_from_error, split_account, LogonCheck};
 pub const SERVICE_NAME: &str = "OmniIngestService";
 pub const SERVICE_DISPLAY_NAME: &str = "OmniDownloader Broadcast Ingest Engine";
