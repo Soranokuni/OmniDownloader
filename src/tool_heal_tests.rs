@@ -11,6 +11,8 @@ struct FakeStore {
     live: Mutex<bool>,
     previous_starts: bool,
     install_ok: bool,
+    previous_exists: bool,
+    latest_rejected: bool,
     probed: AtomicUsize,
     restored: AtomicUsize,
     installed: AtomicUsize,
@@ -33,6 +35,13 @@ impl YtdlStore for FakeStore {
         self.probed.fetch_add(1, Ordering::SeqCst);
         let ok = self.previous_starts;
         Box::pin(async move { ok })
+    }
+    fn previous_exists(&self) -> bool {
+        self.previous_exists
+    }
+    fn latest_rejected(&self) -> BoxFut<'_, bool> {
+        let rejected = self.latest_rejected;
+        Box::pin(async move { rejected })
     }
     fn restore_previous(&self) -> Result<()> {
         self.restored.fetch_add(1, Ordering::SeqCst);
@@ -132,13 +141,59 @@ fn a_job_asks_for_the_repair_at_most_once_per_ten_minutes() {
     assert!(rx.try_recv().is_ok());
 }
 
+/// P18.5b: after three failed repairs in a row, a job asks for one at most once
+/// an hour; one that works brings back the 10 minutes.
+#[tokio::test]
+async fn three_failed_repairs_slow_the_requests_to_once_an_hour() {
+    let (_db, repo) = crate::site_memory::tests::repo();
+    let gate = UpdateGate::new();
+    let bin = tempfile::tempdir().unwrap();
+    let (healer, mut rx) = YtdlHealer::new(bin.path().to_path_buf());
+    let offline = FakeStore { install_ok: false, ..FakeStore::missing(false) };
+    let t0 = Instant::now();
+    let eleven = Duration::from_secs(11 * 60);
+    for n in 0..HEAL_FAILURES_BEFORE_BACKOFF {
+        assert!(healer.nudge(t0 + eleven * n), "request {n} within the normal pace was refused");
+        rx.try_recv().unwrap();
+        assert!(matches!(healer.repair(&offline, &gate, &repo, true).await, Restored::Failed(_)));
+    }
+    let after = t0 + eleven * HEAL_FAILURES_BEFORE_BACKOFF;
+    assert!(!healer.nudge(after), "a fourth download 11 minutes after the third failed one");
+    assert!(!healer.nudge(after + Duration::from_secs(40 * 60)));
+    let hour_on = t0 + eleven * (HEAL_FAILURES_BEFORE_BACKOFF - 1) + HEAL_BACKOFF + Duration::from_secs(1);
+    assert!(healer.nudge(hour_on), "an hour later it is tried again");
+    rx.try_recv().unwrap();
+    assert_eq!(offline.calls().2, 3, "only the three repairs downloaded");
+
+    // A repair that works ends the slow pace.
+    let works = FakeStore::missing(true);
+    assert_eq!(healer.repair(&works, &gate, &repo, true).await, Restored::Previous);
+    assert!(healer.nudge(hour_on + eleven));
+}
+
+/// P18.5b: a latest release already on the rejected list is not downloaded
+/// again; a previous build that did not answer is put back if there is one,
+/// else the repair only says so.
+#[tokio::test]
+async fn a_rejected_latest_release_is_never_downloaded_again() {
+    let (_db, repo) = crate::site_memory::tests::repo();
+    let gate = UpdateGate::new();
+    let with_prev = FakeStore { latest_rejected: true, previous_exists: true, ..FakeStore::missing(false) };
+    assert_eq!(restore_missing_ytdl(&with_prev, &gate, &repo, true, false).await, Restored::Previous);
+    assert_eq!(with_prev.calls(), (1, 1, 0), "the rejected release was downloaded");
+    let none = FakeStore { latest_rejected: true, ..FakeStore::missing(false) };
+    assert!(matches!(restore_missing_ytdl(&none, &gate, &repo, true, false).await, Restored::Failed(m) if m.contains("rejected before")));
+    assert_eq!(none.calls(), (1, 0, 0), "the rejected release was downloaded");
+    assert!(!none.live_present());
+}
+
 /// G1 source pin: the daemon runs the repair at start-up and after each job.
 #[test]
 fn the_daemon_repairs_yt_dlp_at_start_up_and_after_jobs() {
     let src = include_str!("main.rs");
     assert!(src.contains("start_healer.at_start(&store, &gate, &repo, auto)"), "no start-up repair of a missing yt-dlp");
     assert!(src.contains("healer.after_job();"), "jobs do not ask for the repair");
-    assert!(src.contains("tool_heal::restore_missing_ytdl(&store, &gate, &repo, auto, false)"), "a job's request is never served");
+    assert!(src.contains("start_healer.repair(&store, &gate, &repo, auto)"), "a job's request is never served");
 }
 
 /// G5: a missing Deno is red, whether updates are off or the download failed.

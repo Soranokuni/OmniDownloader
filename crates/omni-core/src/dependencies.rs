@@ -234,21 +234,18 @@ impl DependencyManager {
         self.stage_ytdl_release(channel, None).await
     }
 
-    /// [`Self::stage_ytdl`] for release `tag` (`None`: the latest).
-    pub async fn stage_ytdl_release(&self, channel: &str, tag: Option<&str>) -> Result<StagedTool> {
+    /// Where release `tag` (`None`: the latest) of `channel` is downloaded from.
+    fn ytdl_release_base(channel: &str, tag: Option<&str>) -> String {
         let repo = if channel == "nightly" { "yt-dlp/yt-dlp-nightly-builds" } else { "yt-dlp/yt-dlp" };
-        let base = match tag {
+        match tag {
             Some(t) => format!("https://github.com/{repo}/releases/download/{t}"),
             None => format!("https://github.com/{repo}/releases/latest/download"),
-        };
-        let zip_url = format!("{base}/{YTDL_ZIP}");
+        }
+    }
+
+    /// The release's `SHA2-256SUMS` entry for [`YTDL_ZIP`], read from `base`.
+    async fn ytdl_release_sha256(client: &reqwest::Client, base: &str) -> Result<String> {
         let sums_url = format!("{base}/SHA2-256SUMS");
-
-        let client = reqwest::Client::builder()
-            .user_agent("OmniDownloader-Rust/1.0")
-            .timeout(std::time::Duration::from_secs(300))
-            .build()?;
-
         info!("Fetching yt-dlp checksums from {}", sums_url);
         let sums = client
             .get(&sums_url)
@@ -264,12 +261,43 @@ impl DependencyManager {
             .map_err(|e| e.without_url())
             .context("reading SHA2-256SUMS failed")?;
 
-        let expected = expected_sha256(&sums, YTDL_ZIP).ok_or_else(|| {
+        expected_sha256(&sums, YTDL_ZIP).ok_or_else(|| {
             anyhow::anyhow!(
                 "SHA2-256SUMS from the yt-dlp release has no entry for {YTDL_ZIP}; refusing to \
                  install an unverified build"
             )
-        })?;
+        })
+    }
+
+    /// The hash of the latest release of `channel`, from its `SHA2-256SUMS`
+    /// only (a few kB, not the build): whether it is the rejected one (P18.5b).
+    pub async fn latest_ytdl_sha256(&self, channel: &str) -> Result<String> {
+        let client = lookup_client(LOOKUP_TIMEOUT)?;
+        Self::ytdl_release_sha256(&client, &Self::ytdl_release_base(channel, None)).await
+    }
+
+    /// The hash on the rejected list ([`YTDL_REJECTED_MARKER`]), if any.
+    pub fn ytdl_rejected_sha256(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.bin_dir.join(YTDL_REJECTED_MARKER)).ok()?;
+        Some(text.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// A previous folder build (`yt-dlp.prev`) is there, whether it starts or not.
+    pub fn ytdl_previous_exists(&self) -> bool {
+        self.ytdl_dir_previous().join("yt-dlp.exe").is_file()
+    }
+
+    /// [`Self::stage_ytdl`] for release `tag` (`None`: the latest).
+    pub async fn stage_ytdl_release(&self, channel: &str, tag: Option<&str>) -> Result<StagedTool> {
+        let base = Self::ytdl_release_base(channel, tag);
+        let zip_url = format!("{base}/{YTDL_ZIP}");
+
+        let client = reqwest::Client::builder()
+            .user_agent("OmniDownloader-Rust/1.0")
+            .timeout(std::time::Duration::from_secs(300))
+            .build()?;
+
+        let expected = Self::ytdl_release_sha256(&client, &base).await?;
 
         info!("Downloading yt-dlp from {}", zip_url);
         let bytes = client
@@ -301,7 +329,9 @@ impl DependencyManager {
     /// The verified zip (`bytes`, hash `sha256`) unpacked as the staged build,
     /// which must then start (P18.5 G3): its `--version` runs within
     /// [`STAGED_PROBE_TIMEOUT`] and prints a version, the release `tag`'s when
-    /// one is given. A build that does not is rejected: its hash goes into
+    /// one is given. A build that ran and answered without that version is
+    /// rejected ([`judge_staged_probe`]; one that never answered only fails
+    /// this run, P18.5b): its hash goes into
     /// [`YTDL_REJECTED_MARKER`] (the nightly update never tries it again), the
     /// staged folder is removed, nothing is swapped, and the error is a
     /// [`StagedBuildRejected`].
@@ -323,9 +353,17 @@ impl DependencyManager {
         .context("yt-dlp unpack task")??;
 
         let staged = self.ytdl_staged();
-        let version = match self.staged_ytdl_version(&staged, tag).await {
+        let opts = crate::process::RunOpts::new(STAGED_PROBE_TIMEOUT).capture_stdout().with_current_dir(&self.bin_dir);
+        let version = match judge_staged_probe(crate::process::run(&staged, ["--version"], opts).await, tag) {
             Ok(v) => v,
-            Err(why) => {
+            // It never answered (it did not start, or Defender held the freshly
+            // unpacked exe past the limit): this run fails, the build is not
+            // judged, and the next run may take it (P18.5b).
+            Err(StagedProbe::NotRun(why)) => {
+                self.discard_staged_ytdl();
+                anyhow::bail!("the downloaded yt-dlp (sha256 {}) could not be checked: {why}. Nothing was installed", &sha256[..16]);
+            }
+            Err(StagedProbe::Bad(why)) => {
                 self.discard_staged_ytdl();
                 let marker = self.bin_dir.join(YTDL_REJECTED_MARKER);
                 if let Err(e) = std::fs::write(&marker, &sha256) {
@@ -340,18 +378,6 @@ impl DependencyManager {
             sha256,
             bytes: dir_size(&staged_dir),
         })
-    }
-
-    /// The staged yt-dlp's `--version`, run through the process runner with
-    /// its cwd in `bin/` (P18.5 G3); `Err` says why the build does not count.
-    async fn staged_ytdl_version(&self, exe: &Path, tag: Option<&str>) -> std::result::Result<String, String> {
-        let opts = crate::process::RunOpts::new(STAGED_PROBE_TIMEOUT).capture_stdout().with_current_dir(&self.bin_dir);
-        match crate::process::run(exe, ["--version"], opts).await {
-            Ok(o) if o.timed_out => Err(format!("its --version did not answer within {} s", STAGED_PROBE_TIMEOUT.as_secs())),
-            Ok(o) if !o.success => Err(format!("its --version failed: {}", o.stderr_tail.lines().last().unwrap_or("").trim())),
-            Ok(o) => staged_version_ok(&o.stdout, tag),
-            Err(e) => Err(format!("it does not start: {e:#}")),
-        }
     }
 
     /// Swap a staged yt-dlp into place, keeping the old one as `.prev`.
@@ -882,6 +908,29 @@ impl std::fmt::Display for StagedBuildRejected {
 }
 
 impl std::error::Error for StagedBuildRejected {}
+
+/// Why a staged yt-dlp's `--version` did not give its version (P18.5b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedProbe {
+    /// It never answered: it could not be started, or did not finish within the
+    /// limit (an antivirus scan can hold a freshly unpacked exe). Says nothing
+    /// about the build: not rejected, and a later run tries it again.
+    NotRun(String),
+    /// It ran and exited without printing the right version: the build is bad.
+    Bad(String),
+}
+
+/// The staged yt-dlp's `--version` run (`probe`) judged against release `tag`.
+pub fn judge_staged_probe(probe: Result<crate::process::RunOutcome>, tag: Option<&str>) -> std::result::Result<String, StagedProbe> {
+    match probe {
+        Err(e) => Err(StagedProbe::NotRun(format!("it could not be started: {e:#}"))),
+        Ok(o) if o.timed_out || o.cancelled => {
+            Err(StagedProbe::NotRun(format!("its --version did not answer within {} s", STAGED_PROBE_TIMEOUT.as_secs())))
+        }
+        Ok(o) if !o.success => Err(StagedProbe::Bad(format!("its --version failed: {}", o.stderr_tail.lines().last().unwrap_or("").trim()))),
+        Ok(o) => staged_version_ok(&o.stdout, tag).map_err(StagedProbe::Bad),
+    }
+}
 
 /// Whether `stdout` of a staged yt-dlp's `--version` names a version: its first
 /// line is digits and dots ("2026.11.30", a nightly's "2026.11.30.232530"), and
@@ -2773,11 +2822,12 @@ mod pinned_tests {
         buf.into_inner()
     }
 
-    /// P18.5 G3: a verified yt-dlp that does not start is rejected at staging:
-    /// its hash goes on the rejected list, nothing stays staged, the live build
-    /// is untouched and an apply has nothing to swap in.
+    /// P18.5b: a verified yt-dlp that cannot be started (here, not a program;
+    /// in the field, an antivirus holding the fresh exe) fails this run only:
+    /// not on the rejected list, not a rejection (so the +2 h retry applies),
+    /// nothing stays staged and the live build is untouched.
     #[tokio::test]
-    async fn a_staged_yt_dlp_that_does_not_start_is_rejected_and_never_swapped() {
+    async fn a_staged_yt_dlp_that_cannot_be_started_fails_the_run_but_is_not_rejected() {
         let dir = TempDir::new().unwrap();
         let mgr = DependencyManager::new(dir.path());
         std::fs::create_dir_all(mgr.ytdl_dir()).unwrap();
@@ -2786,13 +2836,39 @@ mod pinned_tests {
         let sha = "c".repeat(64);
         let zip = zip_of(&[("yt-dlp.exe", b"not a program"), ("_internal/python312.dll", b"dll")]);
         let err = mgr.stage_verified_ytdl(zip, sha.clone(), Some("2026.11.30")).await.unwrap_err();
-        let rejected = err.downcast_ref::<StagedBuildRejected>().unwrap_or_else(|| panic!("not a rejection: {err:#}"));
-        assert_eq!(rejected.sha16, sha[..16]);
-        assert!(err.to_string().contains("Nothing was installed"), "{err}");
-        assert_eq!(std::fs::read_to_string(dir.path().join(YTDL_REJECTED_MARKER)).unwrap(), sha);
-        assert!(!mgr.ytdl_dir_staged().exists(), "the rejected build stayed staged");
-        assert!(mgr.apply_staged_ytdl().is_err(), "a rejected build could be swapped in");
+        assert!(err.downcast_ref::<StagedBuildRejected>().is_none(), "a build that never ran was judged: {err:#}");
+        assert!(err.to_string().contains("could not be checked") && err.to_string().contains("Nothing was installed"), "{err}");
+        assert!(!dir.path().join(YTDL_REJECTED_MARKER).exists(), "a build that never ran went on the rejected list");
+        assert_eq!(mgr.ytdl_rejected_sha256(), None);
+        assert!(!mgr.ytdl_dir_staged().exists(), "the build stayed staged");
+        assert!(mgr.apply_staged_ytdl().is_err(), "the unchecked build could be swapped in");
         assert_eq!(std::fs::read(mgr.ytdl_live()).unwrap(), b"old build");
+    }
+
+    fn outcome(success: bool, stdout: &str, timed_out: bool) -> crate::process::RunOutcome {
+        crate::process::RunOutcome {
+            exit_code: Some(if success { 0 } else { 1 }),
+            success,
+            elapsed: Duration::from_secs(1),
+            stdout: stdout.into(),
+            stderr_tail: "ImportError: DLL load failed".into(),
+            timed_out,
+            cancelled: false,
+            stalled: false,
+        }
+    }
+
+    /// P18.5b: only a probe that ran and answered wrongly judges the build bad;
+    /// one that could not start or did not answer in time does not.
+    #[test]
+    fn only_a_probe_that_ran_judges_the_staged_build() {
+        let tag = Some("2026.11.30");
+        assert_eq!(judge_staged_probe(Ok(outcome(true, "2026.11.30\n", false)), tag), Ok("2026.11.30".into()));
+        assert!(matches!(judge_staged_probe(Ok(outcome(true, "2026.11.29\n", false)), tag), Err(StagedProbe::Bad(_))));
+        assert!(matches!(judge_staged_probe(Ok(outcome(true, "", false)), tag), Err(StagedProbe::Bad(_))));
+        assert!(matches!(judge_staged_probe(Ok(outcome(false, "", false)), tag), Err(StagedProbe::Bad(w)) if w.contains("DLL load failed")));
+        assert!(matches!(judge_staged_probe(Ok(outcome(false, "", true)), tag), Err(StagedProbe::NotRun(_))));
+        assert!(matches!(judge_staged_probe(Err(anyhow::anyhow!("Failed to spawn")), tag), Err(StagedProbe::NotRun(_))));
     }
 
     /// P18.5 G3: what a staged build's `--version` must print.

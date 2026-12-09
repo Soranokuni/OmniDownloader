@@ -1816,7 +1816,7 @@ async fn run_daemon(
                             if asked.is_none() {
                                 break;
                             }
-                            guarded(&faults, &health, "yt-dlp repair", tool_heal::restore_missing_ytdl(&store, &gate, &repo, auto, false)).await;
+                            guarded(&faults, &health, "yt-dlp repair", start_healer.repair(&store, &gate, &repo, auto)).await;
                         }
                     }
                 }
