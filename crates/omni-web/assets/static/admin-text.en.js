@@ -148,6 +148,8 @@ export default {
   'admin.wf.title': 'Watchfolder',
   'admin.wf.path': 'Watchfolder path (\\\\server\\share, never a mapped drive letter)',
   'admin.wf.about': 'Test creates the folder if it is missing and writes, renames and deletes a probe file as the service account. Save needs a passing test; the new folder is used between jobs.',
+  'admin.wf.per_day': 'A subfolder per journalist and day',
+  'admin.wf.per_day_note': 'For example C:\\FolderTest\\PAPADAKI_2026-12-09\\. Turn it off when the folder is the folder Dalet watches.',
   'admin.wf.testing': 'Testing (up to 15 seconds)…',
   'admin.wf.saved_pending': 'Saved; it is used once the videos being made now have finished.',
   'admin.wf.in_use': 'In use now: {path}',

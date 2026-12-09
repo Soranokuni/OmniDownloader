@@ -453,3 +453,43 @@ fn the_held_sweep_removes_the_directory_of_a_job_recovered_as_delivered() {
     assert!(!held.exists(), "the existing sweep left the held directory of a delivered job");
     assert_eq!(report.dirs_removed, 1);
 }
+
+/// P18.3: a video delivered into a per-journalist day folder is found by the
+/// restart's marker check at the full path it was renamed to, and the job
+/// finishes with that path (the desk's «Άνοιγμα» and «check Dalet» read it).
+#[test]
+fn a_crash_after_the_rename_into_a_day_folder_finishes_the_job_with_the_full_path() {
+    let fx = Fixture::new();
+    let id = fx.at_deliver(18);
+    let day = fx.watchfolder().join("ANNA_2026-12-09");
+    std::fs::create_dir_all(&day).unwrap();
+    let file = day.join("18_ANNA_TEST.mxf");
+    std::fs::write(&file, vec![7u8; 512]).unwrap();
+    assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&file), 512).unwrap());
+
+    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 0, "a video in a day folder was requeued");
+
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(job.file_path.as_deref(), Some(path_str(&file).as_str()));
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 512, "the delivered file was touched");
+}
+
+/// P18.3: MCR moved the files to Dalet by hand and removed the empty day
+/// folder. The watchfolder above it answers, so the file is gone, not the share
+/// down: review to check Dalet, never an endless wait for a share that is up.
+/// A missing folder that is not a day folder still reads as a share that is down
+/// (`an_unreachable_watchfolder_at_start_up_makes_the_job_wait_for_it_with_its_marker`).
+#[test]
+fn a_removed_day_folder_reads_as_a_missing_file_not_a_share_that_is_down() {
+    let fx = Fixture::new();
+    let id = fx.at_deliver(19);
+    let gone = fx.watchfolder().join("ANNA_2026-12-09").join("19_ANNA_TEST.mxf");
+    assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&gone), 4096).unwrap());
+
+    let report = fx.repo.recover_on_startup_report(HOST).unwrap();
+    assert_eq!((report.requeued, report.reviewed), (0, 1), "{report:?}");
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")));
+    assert!(!job.delivery_wait, "it waits for a watchfolder that answers");
+}

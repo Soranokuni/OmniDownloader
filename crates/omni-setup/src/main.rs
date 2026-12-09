@@ -22,6 +22,12 @@ fn main() {
     // from the folder Setup was downloaded to.
     omni_deploy::elevate::restrict_dll_search();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // P18.1: the sign-in start of the tray icon. Before any page, mark or
+    // elevation: it only starts `omni-ingest.exe tray` from this folder.
+    if omni_deploy::run::is_start_tray(&args) {
+        omni_deploy::run::start_tray_here();
+        std::process::exit(0);
+    }
     let command = match parse_args(&args) {
         Ok(c) => c,
         Err(e) => {

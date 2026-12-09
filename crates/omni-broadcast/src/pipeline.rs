@@ -163,6 +163,17 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// Whether `folder` (a delivery marker's parent) is `watchfolder` itself or one
+/// of its per-journalist day folders (P18.3), whatever the switch says now: a
+/// video delivered before the switch was turned either way is still in it.
+pub fn in_watchfolder(folder: &Path, watchfolder: &Path) -> bool {
+    if same_folder(folder, watchfolder) {
+        return true;
+    }
+    let day = folder.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| crate::delivery::is_day_folder_name(&n));
+    day && folder.parent().is_some_and(|p| same_folder(p, watchfolder))
+}
+
 /// The cause when `e` is a watchfolder that could not be written (P11.2a).
 fn unreachable_cause(e: &anyhow::Error) -> Option<String> {
     match e.downcast_ref::<DeliveryError>() {
@@ -178,6 +189,10 @@ struct SourceContext<'a> {
     referer: Option<&'a str>,
     user_agent: Option<&'a str>,
     cookies: Option<&'a str>,
+    /// This run's own yt-dlp in place of the live build (P18.8, the nightly
+    /// build's one try): carried by the run itself, so no other run of the
+    /// job (a reaped lease's new owner) and no other job ever sees it.
+    ytdl: Option<&'a Path>,
 }
 
 fn is_cancelled(cancel: &Option<CancellationToken>) -> bool {
@@ -368,6 +383,19 @@ mod waiting_rule_tests {
         assert!(!same_folder(Path::new(r"\\fileserver\dalet\watch\sub"), Path::new(r"\\fileserver\dalet\watch")));
     }
 
+    /// P18.3: a marker in a day folder of the watchfolder is in the watchfolder;
+    /// any other subfolder, or a day folder of another folder, is not.
+    #[test]
+    fn a_day_folder_of_the_watchfolder_counts_as_the_watchfolder() {
+        let wf = Path::new(r"\\fileserver\dalet\watch");
+        assert!(in_watchfolder(wf, wf));
+        assert!(in_watchfolder(&wf.join("ANNA_2026-12-09"), wf));
+        assert!(in_watchfolder(Path::new(r"\\fileserver\dalet\watch\ANNA_2026-12-09\"), wf));
+        assert!(!in_watchfolder(&wf.join("sub"), wf));
+        assert!(!in_watchfolder(&wf.join("ANNA_2026-12-09").join("ANNA_2026-12-09"), wf));
+        assert!(!in_watchfolder(Path::new(r"\\fileserver\dalet\watch-old\ANNA_2026-12-09"), wf));
+    }
+
     /// B2 of P11.2a: 30 s, 60 s, 2 min, then 5 min for every later wait.
     #[test]
     fn repeated_waits_back_off_to_five_minutes() {
@@ -418,6 +446,46 @@ mod waiting_rule_tests {
         // No live bin (a `ytdl_path` in config.json): the fixed path.
         let fixed = engine.with_live_ytdl(None);
         assert_eq!(fixed.downloader_for(4, JobStage::Download).ytdl(), legacy);
+    }
+
+    /// P18.8: a run given its own yt-dlp (the nightly build's one try) uses it
+    /// for that run only. The path travels with the run, so another run of the
+    /// same job (a reaped lease's new owner) started meanwhile, a later run, and
+    /// other jobs take the live build; without the override nothing changes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_runs_own_yt_dlp_is_that_runs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let bin = p("bin");
+        std::fs::create_dir_all(bin.join("yt-dlp")).unwrap();
+        // Neither starts: each run's error names the yt-dlp it tried.
+        let live = bin.join("yt-dlp").join("yt-dlp.exe");
+        std::fs::write(&live, b"live").unwrap();
+        let nightly = bin.join("yt-dlp.nightly").join("yt-dlp.exe");
+        let engine = BroadcastEngine::new(repo.clone(), p("y"), p("f"), p("p"), p("b"), p("temp"), p("watch")).with_live_ytdl(Some(bin.clone()));
+        assert_eq!(engine.downloader_for(5, JobStage::Download).ytdl(), live, "no override: the live build");
+        assert_eq!(engine.downloader_with(5, JobStage::Download, None).ytdl(), live);
+        assert_eq!(engine.downloader_with(5, JobStage::Download, Some(&nightly)).ytdl(), nightly);
+
+        let id = repo
+            .enqueue(&omni_core::models::NewJob::new("https://news.example/story-5", "5_ANNA_TEST", "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        let job = repo.get_job(id).unwrap().unwrap();
+        let tried = |r: Result<RunOutcome>| format!("{:#}", r.expect_err("yt-dlp cannot start here"));
+
+        // The nightly run and, interleaved with it, another run of the same job without the override.
+        let (with, without) = tokio::join!(
+            engine.process_job_with_ytdl(&nightly, job.clone(), "w1", None, None, None, None, DeliveryMode::Deliver),
+            engine.process_job_mode(job.clone(), "w2", None, None, None, None, DeliveryMode::Deliver),
+        );
+        let (with, without) = (tried(with), tried(without));
+        assert!(with.contains("yt-dlp.nightly"), "the run did not use its own yt-dlp: {with}");
+        assert!(!without.contains("yt-dlp.nightly"), "another run of the job took the nightly build: {without}");
+        // A later run.
+        let later = tried(engine.process_job_mode(job, "w3", None, None, None, None, DeliveryMode::Deliver).await);
+        assert!(!later.contains("yt-dlp.nightly"), "the override stayed on for a later run: {later}");
     }
 
     /// P11.3a: the age limit on automatic retries is two hours unless set,
@@ -574,11 +642,26 @@ pub struct DeliveryTargets {
     /// As configured, conflict and all; [`DeliveryPaths::archive_writing`] is
     /// what the engine keeps sources in.
     pub archive: Option<omni_core::archive::ArchiveSettings>,
+    /// Each video into `{TOKEN}_{YYYY-MM-DD}` inside the watchfolder (P18.3).
+    pub per_journalist_day: bool,
 }
 
 impl DeliveryPaths {
     pub fn new(watchfolder: PathBuf, archive: Option<omni_core::archive::ArchiveSettings>) -> Self {
-        Self(Arc::new(std::sync::RwLock::new(DeliveryTargets { watchfolder, archive })))
+        Self(Arc::new(std::sync::RwLock::new(DeliveryTargets { watchfolder, archive, per_journalist_day: false })))
+    }
+
+    /// The day-folder switch (P18.3) takes effect at once: the next delivery
+    /// picks its folder with it. A delivery under way keeps the folder it chose.
+    pub fn set_per_journalist_day(&self, on: bool) {
+        self.0.write().unwrap_or_else(|p| p.into_inner()).per_journalist_day = on;
+    }
+
+    /// Where a video of `journalist` delivered now goes: the watchfolder, or
+    /// its day folder for the server's local date (P18.3).
+    pub fn delivery_dir(&self, journalist: &str) -> PathBuf {
+        let t = self.current();
+        crate::delivery::delivery_dir(&t.watchfolder, t.per_journalist_day, journalist, chrono::Local::now().date_naive())
     }
 
     pub fn current(&self) -> DeliveryTargets {
@@ -683,6 +766,9 @@ pub struct BroadcastEngine {
     /// When set, every yt-dlp run takes the live build of this `bin\` as it
     /// starts, not `ytdl_path` (P17.20c, [`Self::with_live_ytdl`]).
     ytdl_live_bin: Option<PathBuf>,
+    /// A job yt-dlp could not read may get one try with the nightly build
+    /// (P18.8): `ytdl_auto_update_nightly`, read at start-up. Off: never.
+    nightly_ytdl_try: bool,
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     bmxtranswrap_path: PathBuf,
@@ -785,8 +871,17 @@ impl BroadcastEngine {
 
     /// A downloader on this engine's pacer, its waits written to job `job_id`'s history.
     fn downloader_for(&self, job_id: i64, stage: JobStage) -> Downloader {
-        Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer)
-            .resolving_live_in(self.ytdl_live_bin.as_deref())
+        self.downloader_with(job_id, stage, None)
+    }
+
+    /// [`Self::downloader_for`] with `ytdl`, when given, in place of the live
+    /// build: a run's own yt-dlp ([`Self::process_job_with_ytdl`], P18.8).
+    fn downloader_with(&self, job_id: i64, stage: JobStage, ytdl: Option<&Path>) -> Downloader {
+        let downloader = match ytdl {
+            Some(own) => Downloader::new(own, Some(&self.ffmpeg_path), &self.pacer),
+            None => Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer).resolving_live_in(self.ytdl_live_bin.as_deref()),
+        };
+        downloader
             .for_a_job()
             .on_pace_wait(self.pace_note(job_id, stage))
     }
@@ -799,6 +894,19 @@ impl BroadcastEngine {
     pub fn with_live_ytdl(mut self, bin_dir: Option<PathBuf>) -> Self {
         self.ytdl_live_bin = bin_dir;
         self
+    }
+
+    /// Whether a job yt-dlp could not read may get one try with the nightly
+    /// build (P18.8). Off (the default) when automatic yt-dlp updates are off:
+    /// the operator wants a fixed yt-dlp, so none is downloaded or run.
+    pub fn with_nightly_ytdl_try(mut self, on: bool) -> Self {
+        self.nightly_ytdl_try = on;
+        self
+    }
+
+    /// See [`Self::with_nightly_ytdl_try`].
+    pub fn nightly_ytdl_try(&self) -> bool {
+        self.nightly_ytdl_try
     }
 
     /// The `bin\` whose live yt-dlp every run takes, when set ([`Self::with_live_ytdl`]).
@@ -1003,6 +1111,7 @@ impl BroadcastEngine {
             repo,
             ytdl_path,
             ytdl_live_bin: None,
+            nightly_ytdl_try: false,
             ffmpeg_path,
             ffprobe_path,
             bmxtranswrap_path,
@@ -1146,18 +1255,20 @@ impl BroadcastEngine {
         }
     }
 
-    /// Copy `source` into the watchfolder, recording the destination on the job right
-    /// before the rename (P1.22). A job that is no longer ours at that moment delivers
-    /// nothing: no `.mxf`, no `.tmp`, and the error is [`LeaseLost`].
+    /// Copy `source` into `dir` (the watchfolder or its day folder,
+    /// [`DeliveryPaths::delivery_dir`]), recording the full destination on the
+    /// job right before the rename (P1.22). A job that is no longer ours at that
+    /// moment delivers nothing: no `.mxf`, no `.tmp`, and the error is [`LeaseLost`].
     async fn deliver_to_watchfolder(
         &self,
         job_id: i64,
         owner: &str,
         source: &Path,
+        dir: &Path,
         slug: &str,
         job_temp: &Path,
     ) -> Result<crate::delivery::Delivered> {
-        match WatchfolderDelivery::deliver_with(source, &self.watchfolder_dir(), slug, |to, bytes| {
+        match WatchfolderDelivery::deliver_with(source, dir, slug, |to, bytes| {
             self.record_delivering(job_id, owner, to, bytes)
         })
         .await
@@ -1240,6 +1351,25 @@ impl BroadcastEngine {
             .map(|_| ())
     }
 
+    /// [`Self::process_job_mode`] with `ytdl` as this one run's yt-dlp in place
+    /// of the live build (P18.8: a job's one try with the nightly build). Only
+    /// the program changes, never an argument; the override is the run's own
+    /// and is gone when it returns, on every way out (a later run of the job,
+    /// and every other job, take the live build).
+    pub async fn process_job_with_ytdl(
+        &self,
+        ytdl: &Path,
+        job: Job,
+        owner: &str,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+        cookies: Option<&str>,
+        cancel: Option<CancellationToken>,
+        delivery: DeliveryMode,
+    ) -> Result<RunOutcome> {
+        self.run_with(job, owner, SourceContext { referer, user_agent, cookies, ytdl: Some(ytdl) }, cancel, delivery).await
+    }
+
     /// [`Self::process_job_cancellable`] with what to do with the finished
     /// file (P10.5). `Hold` stops after the compliance gate, keeps the file
     /// and returns `Ok`; the worker then parks the job as AWAITING_APPROVAL
@@ -1251,6 +1381,19 @@ impl BroadcastEngine {
         referer: Option<&str>,
         user_agent: Option<&str>,
         cookies: Option<&str>,
+        cancel: Option<CancellationToken>,
+        delivery: DeliveryMode,
+    ) -> Result<RunOutcome> {
+        self.run_with(job, owner, SourceContext { referer, user_agent, cookies, ytdl: None }, cancel, delivery).await
+    }
+
+    /// One run of a job, its downloads sent with `run_context` (and with its
+    /// own yt-dlp when that names one).
+    async fn run_with(
+        &self,
+        job: Job,
+        owner: &str,
+        run_context: SourceContext<'_>,
         cancel: Option<CancellationToken>,
         delivery: DeliveryMode,
     ) -> Result<RunOutcome> {
@@ -1290,13 +1433,13 @@ impl BroadcastEngine {
             };
             let _ = self.repo.record_event(job_id, "INFO", Some(JobStage::Download), said);
             let first = self.finish_from_source(job.clone(), owner, source, job_temp.clone(), cancel.clone(), delivery).await;
-            let context = SourceContext { referer, user_agent, cookies };
+            let context = run_context;
             return self.or_second_route(first, job, owner, context, cancel, delivery, job_temp).await;
         }
 
         // 1. Download stage
         let raw_download_res =
-            self.download_source(job_id, owner, &url, &job_temp, SourceContext { referer, user_agent, cookies }, &cancel, FormatRoute::Usual).await;
+            self.download_source(job_id, owner, &url, &job_temp, run_context, &cancel, FormatRoute::Usual).await;
 
         let downloaded_file = match raw_download_res {
             Ok(path) => path,
@@ -1323,7 +1466,7 @@ impl BroadcastEngine {
         };
 
         let first = self.finish_from_source(job.clone(), owner, downloaded_file, job_temp.clone(), cancel.clone(), delivery).await;
-        self.or_second_route(first, job, owner, SourceContext { referer, user_agent, cookies }, cancel, delivery, job_temp).await
+        self.or_second_route(first, job, owner, run_context, cancel, delivery, job_temp).await
     }
 
     /// Download job `job_id`'s link `url` into its workspace with `formats`.
@@ -1339,7 +1482,7 @@ impl BroadcastEngine {
         cancel: &Option<CancellationToken>,
         formats: FormatRoute,
     ) -> Result<PathBuf> {
-        let downloader = self.downloader_for(job_id, JobStage::Download);
+        let downloader = self.downloader_with(job_id, JobStage::Download, context.ytdl);
         let login_site = self.login_sites.lock().unwrap_or_else(|p| p.into_inner()).get(&job_id).cloned();
         let jar_urls: Vec<&str> = std::iter::once(url).chain(login_site.as_deref()).collect();
         let cookie_file = crate::cookie_file::for_urls(&self.repo, &jar_urls, job_temp, false);
@@ -1765,7 +1908,8 @@ impl BroadcastEngine {
 
         // 5. Atomic Delivery to Dalet Watchfolder
         self.enter_stage(job_id, owner, JobStage::Deliver, &job_temp).await?;
-        let delivered = match self.deliver_to_watchfolder(job_id, owner, &final_temp_mxf, &slug, &job_temp).await {
+        let dir = self.delivery.delivery_dir(&job.journalist);
+        let delivered = match self.deliver_to_watchfolder(job_id, owner, &final_temp_mxf, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Err(e),
             // The share does not answer (P11.2a): the verified file waits in its
@@ -1993,7 +2137,7 @@ impl BroadcastEngine {
         };
         let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
         let folder = Path::new(&path).parent().map(Path::to_path_buf).unwrap_or_default();
-        if !recorded && !same_folder(&folder, &self.watchfolder_dir()) {
+        if !recorded && !in_watchfolder(&folder, &self.watchfolder_dir()) {
             // An old folder may be a share that is gone for good: not asked, not waited for.
             return Err(self.needs_check(
                 job_id,
@@ -2023,8 +2167,8 @@ impl BroadcastEngine {
     /// from an attempt the share cut goes, if it was there before this run
     /// began (`run_started`) and is not in use
     /// ([`crate::delivery::reclaim_own_staging`]). Off the async threads.
-    async fn reclaim_own_staging(&self, job_id: i64, slug: &str, run_started: std::time::SystemTime) {
-        let (dir, name) = (self.watchfolder_dir(), format!("{slug}.mxf"));
+    async fn reclaim_own_staging(&self, job_id: i64, dir: &Path, slug: &str, run_started: std::time::SystemTime) {
+        let (dir, name) = (dir.to_path_buf(), format!("{slug}.mxf"));
         let ran = tokio::time::timeout(
             omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT,
             tokio::task::spawn_blocking(move || crate::delivery::reclaim_own_staging(&dir, &name, run_started)),
@@ -2156,8 +2300,9 @@ impl BroadcastEngine {
             drop(guard);
             return Err(e);
         }
-        self.reclaim_own_staging(job_id, &slug, run_started).await;
-        let delivered = match self.deliver_to_watchfolder(job_id, owner, &ready, &slug, &job_temp).await {
+        let dir = self.delivery.delivery_dir(&job.journalist);
+        self.reclaim_own_staging(job_id, &dir, &slug, run_started).await;
+        let delivered = match self.deliver_to_watchfolder(job_id, owner, &ready, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => {
                 drop(guard);
@@ -2485,15 +2630,16 @@ impl BroadcastEngine {
             return Err(self.held_changed(job_id, "its SHA-256 is not the one that was approved"));
         }
         // An approved video that waited, and a share that answers but has no room for it (P11.2a).
+        let dir = self.delivery.delivery_dir(&job.journalist);
         if job.delivery_wait {
             if let Err(e) = self.room_in_watchfolder(job_id, &slug, held.bytes.max(0) as u64).await {
                 drop(guard);
                 return Err(e);
             }
-            self.reclaim_own_staging(job_id, &slug, run_started).await;
+            self.reclaim_own_staging(job_id, &dir, &slug, run_started).await;
         }
 
-        let delivered = match self.deliver_to_watchfolder(job_id, owner, &path, &slug, &job_temp).await {
+        let delivered = match self.deliver_to_watchfolder(job_id, owner, &path, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => {
                 drop(guard);
@@ -2730,7 +2876,7 @@ mod stopping_tests {
         let before = repo.get_job(id).unwrap().unwrap();
 
         let err = engine
-            .deliver_to_watchfolder(id, "host:1:0", &source, "2_PAPADAKI_LIMANI", &job_temp)
+            .deliver_to_watchfolder(id, "host:1:0", &source, &watchfolder, "2_PAPADAKI_LIMANI", &job_temp)
             .await
             .expect_err("a job that is not ours delivers nothing");
 
@@ -2750,7 +2896,7 @@ mod stopping_tests {
         let job_temp = dir.path().join("temp").join("jobs").join(id.to_string());
 
         let delivered = engine
-            .deliver_to_watchfolder(id, "host:1:0", &source, "2_PAPADAKI_LIMANI", &job_temp)
+            .deliver_to_watchfolder(id, "host:1:0", &source, &watchfolder, "2_PAPADAKI_LIMANI", &job_temp)
             .await
             .expect("delivers");
         assert_eq!(listing(&watchfolder), vec!["2_PAPADAKI_LIMANI.mxf".to_string()]);
@@ -2762,5 +2908,44 @@ mod stopping_tests {
         assert_eq!(job.status, omni_core::models::JobStatus::Completed);
         assert_eq!(job.file_path.as_deref(), Some(delivered.path.to_string_lossy().as_ref()));
         assert_eq!(listing(&watchfolder).len(), 1);
+    }
+
+    /// P18.3: with the switch on, the engine delivers into the journalist's
+    /// folder for the server's local date at delivery (the job was made
+    /// earlier; no job or mail date is read), records the full path as its
+    /// marker, and a waiting video's marker check finds it there instead of
+    /// taking the day folder for a changed watchfolder.
+    #[tokio::test]
+    async fn with_the_switch_on_the_engine_delivers_into_todays_folder_and_finds_it_again() {
+        let (dir, repo, engine, id, source, watchfolder) = marker_rig();
+        let job_temp = dir.path().join("temp").join("jobs").join(id.to_string());
+        engine.delivery.set_per_journalist_day(true);
+        let job = repo.get_job(id).unwrap().unwrap();
+        let before = chrono::Local::now().date_naive();
+
+        let target = engine.delivery.delivery_dir(&job.journalist);
+        let delivered = engine
+            .deliver_to_watchfolder(id, "host:1:0", &source, &target, "2_PAPADAKI_LIMANI", &job_temp)
+            .await
+            .expect("delivers");
+
+        let after = chrono::Local::now().date_naive();
+        let folder = delivered.path.parent().unwrap().to_path_buf();
+        assert!(
+            [before, after].iter().any(|d| folder == watchfolder.join(format!("PAPADAKI_{}", d.format("%Y-%m-%d")))),
+            "not today's folder: {folder:?}"
+        );
+        assert_eq!(delivered.path, folder.join("2_PAPADAKI_LIMANI.mxf"));
+        assert_eq!(listing(&folder), vec!["2_PAPADAKI_LIMANI.mxf".to_string()]);
+        let marker = repo.delivery_marker(id).unwrap().expect("marker written");
+        assert_eq!(marker.0, delivered.path.to_string_lossy(), "the marker is not the full path");
+
+        // A later attempt of the same job asks the marker first: delivered, not «check Dalet».
+        let found = engine.earlier_rename(id, "2_PAPADAKI_LIMANI").await.expect("found, not sent to review");
+        assert_eq!(found.as_deref(), Some(delivered.path.to_string_lossy().as_ref()));
+
+        // The switch off again: the next delivery goes to the root, as before.
+        engine.delivery.set_per_journalist_day(false);
+        assert_eq!(engine.delivery.delivery_dir(&job.journalist), watchfolder);
     }
 }

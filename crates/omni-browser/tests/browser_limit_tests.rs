@@ -11,6 +11,8 @@ use omni_browser::sniffer::StreamSniffer;
 use omni_browser::HeadlessBrowserManager;
 
 fn browser_installed() -> bool {
+    // The pages here are served on this machine: the sniffer's egress proxy (P18.9) admits loopback for them.
+    omni_core::egress_proxy::set_allow(omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string(), "::1/128".to_string()]).unwrap());
     [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",

@@ -4,9 +4,9 @@
  */
 
 import { api, el, render, toast } from '/static/app.js?v=8';
-import { runWizard } from '/static/wizard.js?v=20';
-import { confirmDialog } from '/static/dialog.js?v=15';
-import { t } from '/static/admin-text.js?v=9';
+import { runWizard } from '/static/wizard.js?v=23';
+import { confirmDialog } from '/static/dialog.js?v=17';
+import { t } from '/static/admin-text.js?v=12';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -350,27 +350,41 @@ document.getElementById('test-mail-btn').addEventListener('click', async () => {
 
 const wf = (id) => document.getElementById(id);
 let wfTested = null;
+// The saved path and day-folder switch (P18.3): turning the switch alone saves
+// it with the saved path, which the server tests again.
+let wfSaved = { path: '', perDay: false };
 
 function showWf(message, ok) {
   wf('wf-result').textContent = message;
   wf('wf-result').className = ok ? 'note ok' : 'note bad';
 }
 
-wf('wf-path').addEventListener('input', () => { wfTested = null; wf('wf-save').disabled = true; });
+/** Save is open after a passing test, or when only the switch changed. */
+function wfSavable() {
+  const switchOnly = wf('wf-path').value === wfSaved.path && wf('wf-per-day').checked !== wfSaved.perDay;
+  wf('wf-save').disabled = wfTested === null && !switchOnly;
+}
+
+wf('wf-path').addEventListener('input', () => { wfTested = null; wfSavable(); });
+wf('wf-per-day').addEventListener('change', wfSavable);
 wf('wf-test').addEventListener('click', async () => {
   const path = wf('wf-path').value;
   showWf(t('admin.wf.testing'), true);
   try {
-    const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path } });
+    const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path, per_journalist_day: wf('wf-per-day').checked } });
     showWf(r.message, r.ok === true);
     wfTested = r.ok === true ? path : null;
   } catch (e) { showWf(e.message, false); wfTested = null; }
-  wf('wf-save').disabled = wfTested === null;
+  wfSavable();
 });
 wf('wf-save').addEventListener('click', async () => {
+  const path = wfTested ?? wfSaved.path;
+  const perDay = wf('wf-per-day').checked;
   try {
-    const r = await api('/api/admin/settings/watchfolder', { method: 'POST', body: { path: wfTested } });
+    const r = await api('/api/admin/settings/watchfolder', { method: 'POST', body: { path, per_journalist_day: perDay } });
     showWf(r.message || (r.pending ? t('admin.wf.saved_pending') : t('admin.saved_in_use')), true);
+    wfSaved = { path: wf('wf-path').value, perDay };
+    wfTested = null;
     wf('wf-save').disabled = true;
   } catch (e) { showWf(e.message, false); }
 });
@@ -462,6 +476,8 @@ export function init() {
   loadLlm();
   if (setupState) {
     wf('wf-path').value = setupState.watchfolder_path || '';
+    wf('wf-per-day').checked = !!setupState.watchfolder_per_journalist_day;
+    wfSaved = { path: wf('wf-path').value, perDay: wf('wf-per-day').checked };
     wf('wf-in-use').textContent = setupState.watchfolder_in_use ? t('admin.wf.in_use', { path: setupState.watchfolder_in_use }) : '';
     fillNetwork(setupState);
     if (setupState.operation) fillOperation(setupState.operation);

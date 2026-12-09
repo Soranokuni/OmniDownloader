@@ -9,7 +9,7 @@
 //!   download is cancelled), at most [`MAX_CLICKS`] clicks;
 //! * every connection the browser opens (a page, a popup or tab, a worker, a
 //!   WebSocket, a preconnect) goes through the capture's own proxy
-//!   ([`proxy`]), which applies the egress rule before it connects and then
+//!   ([`omni_core::egress_proxy`]), which applies the egress rule before it connects and then
 //!   connects to the address it checked: the browser's own resolver is never
 //!   used, so a name cannot answer public to the rule and internal to the
 //!   browser (DNS rebinding) (P11.15b2);
@@ -51,7 +51,7 @@ use omni_core::urlnorm::site_for_log;
 
 use crate::browser::HeadlessBrowserManager;
 
-mod proxy;
+use omni_core::egress_proxy::{self as proxy, ProxyOptions};
 
 /// Clicks on «download» / «agree» controls one capture may make.
 pub const MAX_CLICKS: usize = 8;
@@ -81,23 +81,9 @@ const KILL: Duration = Duration::from_secs(3);
 /// [`RUN_OVERRUN`] + [`SHUTDOWN`] + [`KILL`].
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 
-/// The browser predicts, prefetches and preconnects nothing: a preconnect
-/// opens a connection no request (and so no egress check) goes with. WebRTC
-/// sends no UDP the proxy does not carry, which is none (P11.15b3): STUN and
-/// ICE would otherwise reach any address, inside the network too.
-///
-/// chromiumoxide puts its own `--disable-features=TranslateUI` before these;
-/// Chrome keeps the last one, so this one names TranslateUI as well.
-const QUIET_FLAGS: &[&str] = &[
-    "--dns-prefetch-disable",
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--disable-features=TranslateUI,NetworkPrediction,Prerender2,SpeculationRulesPrefetchProxy,PreloadingHeuristics,LoadingPredictorUseLocalPredictions",
-];
-
-/// The same, in the profile: `network_prediction_options` 2 is «never». The
-/// WebRTC policy here is the one that holds (measured: with the flag above
-/// alone, ICE still sent UDP; with this alone, none); the flag stays as well.
-const QUIET_PREFERENCES: &str = r#"{"net":{"network_prediction_options":2},"webrtc":{"ip_handling_policy":"disable_non_proxied_udp"}}"#;
+// The browser's lock-down against connections no request goes with (WebRTC
+// UDP, preconnects): [`crate::browser::QUIET_FLAGS`] and [`QUIET_PREFERENCES`].
+use crate::browser::{QUIET_FLAGS, QUIET_PREFERENCES};
 
 /// Finds the first visible control that says «download» (or «agree»,
 /// «accept», in English and Greek) and was not clicked yet, marks it and
@@ -161,9 +147,9 @@ where
 {
     let files = dir.join("files");
     let profile = dir.join("profile");
-    let made = std::fs::create_dir_all(&files)
-        .and_then(|_| std::fs::create_dir_all(profile.join("Default")))
-        .and_then(|_| std::fs::write(profile.join("Default").join("Preferences"), QUIET_PREFERENCES));
+    // The profile, and its lock-down preferences, are made by the launch for
+    // each try, the fallback's own folder included (P18.9 with P18.7).
+    let made = std::fs::create_dir_all(&files);
     if let Err(e) = made {
         let _ = std::fs::remove_dir_all(dir);
         return Err(format!("the capture folder could not be made: {e}"));
@@ -171,7 +157,7 @@ where
     let deadline = Instant::now() + options.limits.budget;
     // The sent link's own port, when it is not 80 or 443, is the one other port the proxy reaches.
     let own_port = reqwest::Url::parse(url).ok().and_then(|u| u.port_or_known_default());
-    let mut proxy = match proxy::start(options.allow.clone(), resolve.clone(), LOOKUP, own_port).await {
+    let mut proxy = match proxy::start(ProxyOptions::capture(options.allow.clone(), LOOKUP, own_port), resolve.clone()).await {
         Ok(p) => p,
         Err(e) => {
             let _ = std::fs::remove_dir_all(dir);
@@ -181,12 +167,11 @@ where
     let mut extra: Vec<String> = QUIET_FLAGS.iter().map(|f| f.to_string()).collect();
     // Every connection through the proxy, loopback included (Chrome skips the
     // proxy for loopback unless told otherwise).
-    extra.push(format!("--proxy-server=http://{}", proxy.addr));
-    extra.push("--proxy-bypass-list=<-loopback>".to_string());
+    extra.extend(crate::browser::egress_proxy_args(proxy.addr));
     if let Some(rules) = &options.host_rules {
         extra.push(format!("--host-resolver-rules={rules}"));
     }
-    let mut session = match HeadlessBrowserManager::launch_with(profile.clone(), extra, tokio::time::Instant::from_std(deadline)).await {
+    let mut session = match HeadlessBrowserManager::launch_with(profile.clone(), extra, Some(QUIET_PREFERENCES), tokio::time::Instant::from_std(deadline)).await {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_dir_all(dir);
@@ -363,7 +348,7 @@ where
     let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel::<String>();
     let page = browser.new_page("about:blank").await.map_err(|e| format!("no page: {e}"))?;
     let proxy_addr = proxy.addr;
-    let proxy_password = proxy.password.clone();
+    let proxy_password = proxy.password.clone().unwrap_or_default();
     let proxy_refused = &mut proxy.refused;
     watch(&page, &options.allow, proxy_addr, &reached_tx).await;
     let mut watched: HashSet<TargetId> = HashSet::from([page.target_id().clone()]);

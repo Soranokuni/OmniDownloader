@@ -33,6 +33,75 @@ pub fn dacl_granting_self_control(dacl: &str, sid: &str) -> Result<String> {
     if !sid.starts_with("S-1-") || !sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-') {
         anyhow::bail!("not a SID: {sid:?}");
     }
+    let parts = dacl_parts(dacl)?;
+    let mut out: Vec<String> = parts.aces.into_iter().filter(|a| !is_self_control_ace(a)).map(String::from).collect();
+    out.push(self_control_ace(sid));
+    Ok(format!("{}{}{}{}", parts.head, parts.flags, out.concat(), parts.tail))
+}
+
+/// SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS.
+const SELF_CONTROL_MASK: u32 = 0x0010 | 0x0020 | 0x0004;
+
+/// Whether `ace` is an entry this module added, for any account: a plain
+/// allow entry with exactly start, stop and query status, in whatever order
+/// Windows writes the rights back (`LCRPWP`), for anyone but Interactive
+/// Users (the tray's entry, P18.1, is never this module's).
+fn is_self_control_ace(ace: &str) -> bool {
+    matches!(plain_allow(ace), Some((mask, sid)) if mask == SELF_CONTROL_MASK && sid != "IU")
+}
+
+/// A plain allow entry (no flags, no object types) as (access mask, trustee);
+/// `None` for any other entry, or rights this module cannot read.
+pub(crate) fn plain_allow(ace: &str) -> Option<(u32, &str)> {
+    let inner = ace.strip_prefix('(')?.strip_suffix(')')?;
+    match inner.split(';').collect::<Vec<_>>().as_slice() {
+        ["A", "", rights, "", "", sid] => Some((rights_mask(rights)?, sid)),
+        _ => None,
+    }
+}
+
+/// The access mask of an SDDL rights string (`RPWPLC…` or `0x…`) on a
+/// service; `None` for a right not listed here.
+pub(crate) fn rights_mask(rights: &str) -> Option<u32> {
+    if let Some(hex) = rights.strip_prefix("0x").or_else(|| rights.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if !rights.len().is_multiple_of(2) || !rights.is_ascii() {
+        return None;
+    }
+    let mut mask = 0u32;
+    for i in (0..rights.len()).step_by(2) {
+        mask |= match &rights[i..i + 2] {
+            "CC" => 0x0001,
+            "DC" => 0x0002,
+            "LC" => 0x0004,
+            "SW" => 0x0008,
+            "RP" => 0x0010,
+            "WP" => 0x0020,
+            "DT" => 0x0040,
+            "LO" => 0x0080,
+            "CR" => 0x0100,
+            "SD" => 0x0001_0000,
+            "RC" => 0x0002_0000,
+            "WD" => 0x0004_0000,
+            "WO" => 0x0008_0000,
+            _ => return None,
+        };
+    }
+    Some(mask)
+}
+
+/// An SDDL string cut around its DACL: everything up to and with `D:`, the
+/// DACL's flags, its entries in order, and everything after (a SACL part).
+pub(crate) struct DaclParts<'a> {
+    pub(crate) head: &'a str,
+    pub(crate) flags: &'a str,
+    pub(crate) aces: Vec<&'a str>,
+    pub(crate) tail: &'a str,
+}
+
+/// `dacl` cut into [`DaclParts`]; text that is not an entry is refused.
+pub(crate) fn dacl_parts(dacl: &str) -> Result<DaclParts<'_>> {
     let start = dacl.find("D:").context("the security descriptor has no DACL (D:)")? + 2;
     let end = dacl[start..].find("S:").map_or(dacl.len(), |i| start + i);
     let body = &dacl[start..end];
@@ -47,10 +116,7 @@ pub fn dacl_granting_self_control(dacl: &str, sid: &str) -> Result<String> {
         aces.push(&rest[..=close]);
         rest = &rest[close + 1..];
     }
-    let ours = format!("(A;;{SELF_CONTROL_RIGHTS};;;");
-    let mut out: Vec<String> = aces.into_iter().filter(|a| !a.starts_with(&ours)).map(String::from).collect();
-    out.push(self_control_ace(sid));
-    Ok(format!("{}{}{}{}", &dacl[..start], flags, out.concat(), &dacl[end..]))
+    Ok(DaclParts { head: &dacl[..start], flags, aces, tail: &dacl[end..] })
 }
 
 /// Whether `account` needs the grant: LocalSystem already controls every service.
@@ -259,6 +325,32 @@ mod tests {
         }
         for a in [crate::DEFAULT_SERVICE_ACCOUNT, "NEWSROOM\\svc_ingest", ".\\svc-test"] {
             assert_eq!(grantee("OmniIngestService", a), a, "{a}");
+        }
+    }
+
+    /// Windows writes the rights back in its own order (`LCRPWP`): the entry
+    /// read back is still this module's, so an upgrade does not add a second
+    /// one, and an account change removes the old account's.
+    #[test]
+    fn the_entry_as_windows_writes_it_back_is_recognised() {
+        let read_back = format!("{DEFAULT}(A;;LCRPWP;;;{SID_A})");
+        assert_eq!(dacl_granting_self_control(&read_back, SID_A).unwrap(), format!("{DEFAULT}(A;;RPWPLC;;;{SID_A})"), "no duplicate");
+        let changed = dacl_granting_self_control(&read_back, SID_B).unwrap();
+        assert!(!changed.contains(SID_A), "the old account keeps no control: {changed}");
+        assert_eq!(changed, format!("{DEFAULT}(A;;RPWPLC;;;{SID_B})"));
+        let hex = format!("{DEFAULT}(A;;0x34;;;{SID_A})");
+        assert!(!dacl_granting_self_control(&hex, SID_B).unwrap().contains(SID_A));
+    }
+
+    /// The tray's entry for Interactive Users (P18.1) is never taken for this
+    /// module's, whatever its rights; nor is an entry with other rights.
+    #[test]
+    fn the_interactive_users_entry_and_other_entries_are_never_removed() {
+        let tray = crate::tray_control::TRAY_CONTROL_ACE;
+        for kept in [tray, "(A;;LCRPWP;;;IU)", "(A;;RPWPLCLO;;;S-1-5-21-1-2-3-500)", "(A;CI;RPWPLC;;;S-1-5-21-1-2-3-501)"] {
+            let with = format!("{DEFAULT}{kept}(A;;LCRPWP;;;{SID_A})");
+            let out = dacl_granting_self_control(&with, SID_B).unwrap();
+            assert_eq!(out, format!("{DEFAULT}{kept}(A;;RPWPLC;;;{SID_B})"), "{kept}");
         }
     }
 

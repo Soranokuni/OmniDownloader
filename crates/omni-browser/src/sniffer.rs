@@ -397,6 +397,8 @@ impl StreamSniffer {
             .await
             .map(|v| v.product.replace("HeadlessChrome", "Chrome"))
             .unwrap_or_else(|_| "unknown version".into());
+        // The `browser` line names the browser in use and says when it is a fallback (P18.7).
+        let version = format!("{version} ({})", session.in_use().describe());
         let result = Self::sniff(&session.browser, PAGE, 10).await.media;
         session.shutdown().await;
         let media = result.context("the browser could not read its test page")?;
@@ -416,7 +418,7 @@ impl StreamSniffer {
     pub async fn extract_with_evidence(target_url: &str, timeout_secs: u64) -> Sniffed {
         info!("StreamSniffer: Starting browser extraction for {}", log_addr(target_url));
 
-        let mut session = match HeadlessBrowserManager::launch().await {
+        let mut session = match HeadlessBrowserManager::launch_guarded_by(tokio::time::Instant::now() + crate::browser::SLOT_WAIT).await {
             Ok(s) => s,
             Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
         };
@@ -433,7 +435,7 @@ impl StreamSniffer {
     pub async fn extract_within(target_url: &str, budget_secs: u64) -> Sniffed {
         info!("StreamSniffer: Starting browser extraction for {}", log_addr(target_url));
         let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
-        let mut session = match HeadlessBrowserManager::launch_by(slot_by).await {
+        let mut session = match HeadlessBrowserManager::launch_guarded_by(slot_by).await {
             Ok(s) => s,
             Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
         };
@@ -457,7 +459,7 @@ impl StreamSniffer {
     pub async fn diagnose(target_url: &str, budget_secs: u64) -> (PageSnapshot, Diagnostic) {
         // A wait for a free browser counts against the budget (P17.18).
         let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
-        Self::diagnose_with(HeadlessBrowserManager::launch_by(slot_by).await, target_url, budget_secs, &[]).await
+        Self::diagnose_with(HeadlessBrowserManager::launch_guarded_by(slot_by).await, target_url, budget_secs, &[]).await
     }
 
     /// `diagnose` that also performs a recipe's live actions (click, wait,
@@ -467,7 +469,7 @@ impl StreamSniffer {
     /// asked for. Cut at `min(budget_secs, 40)` seconds.
     pub async fn diagnose_live(target_url: &str, budget_secs: u64, actions: &[LiveAction]) -> (PageSnapshot, Diagnostic) {
         let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs.min(LIVE_RUN_CAP_SECS));
-        Self::diagnose_with(HeadlessBrowserManager::launch_by(slot_by).await, target_url, budget_secs, actions).await
+        Self::diagnose_with(HeadlessBrowserManager::launch_guarded_by(slot_by).await, target_url, budget_secs, actions).await
     }
 
     /// `diagnose` on an already attempted launch (a failed one is a run that

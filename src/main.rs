@@ -30,11 +30,14 @@ mod cookies_cli;
 mod dev_seed_load;
 mod early_update;
 mod egress;
+mod nightly_rung;
 mod panics;
 mod repair;
 mod report_cli;
 mod selfcheck;
 mod site_memory;
+mod tool_heal;
+mod tray;
 mod worker;
 
 use selfcheck::UpdateVerdict;
@@ -119,6 +122,9 @@ enum Commands {
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
+    /// The notification-area icon: shows the service's state, starts, stops
+    /// and restarts it (Setup starts it at every sign-in; no admin rights)
+    Tray,
     /// Manage the Windows Service (install, uninstall, start, stop, status)
     Service {
         #[command(subcommand)]
@@ -876,6 +882,15 @@ fn main() -> Result<()> {
 
 async fn cli_main() -> Result<()> {
     let cli = Cli::parse();
+    // The tray icon (P18.1) runs as any signed-in user: it creates no folder
+    // and opens no log (the service owns both), so it goes before all of that.
+    if matches!(cli.command, Some(Commands::Tray)) {
+        let paths = match &cli.root {
+            Some(root) => AppPaths::with_root(root, &cli.config),
+            None => AppPaths::discover(&cli.config),
+        };
+        return tokio::task::spawn_blocking(move || tray::run(&paths)).await.context("The tray icon stopped")?;
+    }
     // One browser identity (P17.51): crates without omni-browser read it from omni-core.
     omni_core::net::set_browser_user_agent(omni_browser::browser::current_user_agent());
 
@@ -907,9 +922,16 @@ async fn cli_main() -> Result<()> {
         Some(root) => AppPaths::with_root(root, &cli.config),
         None => AppPaths::discover(&cli.config),
     };
-    paths
-        .ensure_dirs()
-        .with_context(|| format!("Failed creating the directory tree under {:?}", paths.root))?;
+    if let Err(e) = paths.ensure_dirs() {
+        // A locked `data\` in a PowerShell that is not elevated (P18.4): say
+        // what to do instead of "already exists" (os error 183).
+        let (dir, exists) = denied_folder(&paths);
+        if let Some(hint) = run_as_admin_hint(&e, &dir, exists, process_is_elevated()) {
+            eprintln!("{hint}");
+            std::process::exit(1);
+        }
+        return Err(anyhow::Error::new(e).context(format!("Failed creating the directory tree under {:?}", paths.root)));
+    }
 
     // Logging is set up *after* paths, because the log directory is one of
     // them, and only the long-running commands write files: a `secrets list`
@@ -926,6 +948,12 @@ async fn cli_main() -> Result<()> {
 
     // The adblock cache must be absolute before any sniff can run.
     omni_browser::UnifiedAdBlocker::init(paths.data.join("adblock"));
+    // The internal networks the egress proxy of every sniff, yt-dlp and ffprobe
+    // run admits (P18.9), for every command; the daemon sets its own config's.
+    // An unreadable config.json admits none, the strictest rule.
+    if let Ok(config) = AppConfig::load_from_file(&paths.config) {
+        omni_core::egress_proxy::set_allow(config.security.egress_allow_networks());
+    }
 
     match cli.command {
         None | Some(Commands::Run) => {
@@ -969,7 +997,7 @@ async fn cli_main() -> Result<()> {
                 println!("{line}");
             }
         }
-        Some(Commands::Install { .. } | Commands::Uninstall { .. }) => unreachable!("handled before paths"),
+        Some(Commands::Install { .. } | Commands::Uninstall { .. } | Commands::Tray) => unreachable!("handled before paths"),
         Some(Commands::Service { action: ServiceAction::RestartSelf }) => restart_self(&paths)?,
         Some(Commands::Service { action }) => {
             let sub = match action {
@@ -1252,6 +1280,88 @@ fn one_safe_line(text: &str, redactions: Option<&Redactions>) -> String {
     clean.chars().take(SERVICE_FAILURE_MAX_CHARS).collect()
 }
 
+/// ERROR_ACCESS_DENIED and ERROR_ALREADY_EXISTS.
+const OS_ACCESS_DENIED: i32 = 5;
+const OS_ALREADY_EXISTS: i32 = 183;
+
+/// What to tell a person whose command could not create the install's
+/// folders (P18.4). On an installed system `data\` is open only to the service
+/// account and Administrators: in a PowerShell that is not elevated,
+/// `create_dir_all` cannot read the folder and answers "already exists" (183),
+/// or access denied (5). Then the hint, English first, then Greek. An elevated
+/// process, or any other error, keeps the error as it is (`None`).
+fn run_as_admin_hint(err: &std::io::Error, dir: &std::path::Path, dir_exists: bool, elevated: bool) -> Option<String> {
+    if elevated {
+        return None;
+    }
+    let raw = err.raw_os_error();
+    let denied = raw == Some(OS_ACCESS_DENIED) || err.kind() == std::io::ErrorKind::PermissionDenied;
+    let exists_unreadable = (raw == Some(OS_ALREADY_EXISTS) || err.kind() == std::io::ErrorKind::AlreadyExists) && dir_exists;
+    if !denied && !exists_unreadable {
+        return None;
+    }
+    let dir = dir.display();
+    Some(format!(
+        "Access to {dir} is denied. Run this command in PowerShell opened with 'Run as administrator'.\n\
+         Δεν επιτρέπεται η πρόσβαση στο {dir}. Τρέξτε την εντολή σε PowerShell που ανοίξατε με \"Εκτέλεση ως διαχειριστής\"."
+    ))
+}
+
+/// The first install folder that is there but cannot be read, and whether it
+/// is there; else the install root. Whether it is there is read from its
+/// parent's listing, since the folder itself cannot be read.
+fn denied_folder(paths: &AppPaths) -> (PathBuf, bool) {
+    let listed = |p: &std::path::Path| {
+        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+            return false;
+        };
+        let name = name.to_string_lossy();
+        std::fs::read_dir(parent)
+            .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&name)))
+            .unwrap_or(false)
+    };
+    for dir in [&paths.data, &paths.temp, &paths.logs, &paths.archive] {
+        if std::fs::read_dir(dir).is_err() && listed(dir) {
+            return (dir.clone(), true);
+        }
+    }
+    (paths.root.clone(), paths.root.exists())
+}
+
+/// Whether this process runs elevated (its token's TokenElevation). `false`
+/// when it cannot be told, so the hint is shown rather than hidden.
+#[cfg(windows)]
+fn process_is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo-handle of this process; `token` is closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION of exactly the size passed.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    // SAFETY: opened above, closed once.
+    let _ = unsafe { CloseHandle(token) };
+    read.is_ok() && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+fn process_is_elevated() -> bool {
+    false
+}
+
 /// The folders the daemon works in (P17.2). Temp and bin are its own and must
 /// exist: a failure is fatal and names the folder. The watchfolder is usually
 /// a share on another machine; one that is down at start-up must not keep the
@@ -1320,7 +1430,7 @@ async fn run_daemon(
     }
 
     info!("============================================================");
-    info!("   OMNIDOWNLOADER BROADCAST INGEST ENGINE v1.0.0            ");
+    info!("   OMNIDOWNLOADER BROADCAST INGEST ENGINE v1.1.0            ");
     info!("   Sony XDCAM HD422 PAL 1080i50 + RDD9 OP1a broadcast ingest   ");
     info!("============================================================");
 
@@ -1671,6 +1781,8 @@ async fn run_daemon(
         let watchfolder_state = omni_core::selftest::WatchfolderState::default();
         // The watchfolder and the archive, which the admin panel swaps between jobs (P13.2).
         let delivery_paths = omni_broadcast::pipeline::DeliveryPaths::new(watchfolder_path.clone(), Some(archive_settings.clone()));
+        // Per-journalist day folders (P18.3); the settings panel changes it live.
+        delivery_paths.set_per_journalist_day(config.watchfolder_per_journalist_day);
         let broadcast_engine = Arc::new(BroadcastEngine::new(
             repo.clone(),
             ytdl_path.clone(),
@@ -1703,6 +1815,9 @@ async fn run_daemon(
         // build installed in the background and every nightly update reach them
         // without a restart (P17.20c). A `ytdl_path` in config.json stays fixed.
         .with_live_ytdl(config.ytdl_path.is_none().then(|| bin_dir.clone()))
+        // A job yt-dlp could not read gets one try with the nightly build (P18.8),
+        // unless automatic yt-dlp updates are off: then the operator wants a fixed yt-dlp.
+        .with_nightly_ytdl_try(config.ytdl_auto_update_nightly)
         // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
         .with_second_route(true));
 
@@ -1721,6 +1836,12 @@ async fn run_daemon(
         // under `guarded`, which catches a panic, logs it and keeps the loop going.
         let faults = TaskFaults::new();
         health.set(omni_core::health::checks::TASKS, faults.check(chrono::Utc::now()));
+        // The egress proxy every sniff and tool run goes through (P18.9): this
+        // config's networks, and one trial start so a proxy that cannot start
+        // is red before the first job needs it.
+        omni_core::egress_proxy::set_allow(config.security.egress_allow_networks());
+        drop(omni_core::egress_proxy::start_open(omni_core::egress_proxy::allow()).await);
+        health.set(omni_core::health::checks::EGRESS, omni_core::egress_proxy::check(chrono::Utc::now()));
 
         // Everything the self-test finds used to surface as a *job* failure,
         // attributed to whatever link happened to be at the front of the queue —
@@ -1792,16 +1913,38 @@ async fn run_daemon(
         // The yt-dlp folder build, in the background so the panel does not wait on
         // the download (P17.20). Jobs and the repair ladder take the live yt-dlp at
         // each run, so the next run after the install uses it (P17.20c).
-        if config.ytdl_path.is_none() {
+        // First, a yt-dlp missing from bin\ is put back (P18.5 G1): the previous
+        // build, else the latest release; then, until the stop, each repair a job
+        // asks for when it finds yt-dlp missing (at most one per 10 minutes).
+        let ytdl_healer = if config.ytdl_path.is_none() {
+            let (healer, mut heal_rx) = tool_heal::YtdlHealer::new(bin_dir.clone());
             let (health, faults) = (health.clone(), faults.clone());
             let bin_dir = bin_dir.clone();
             let channel = config.ytdl_channel.clone();
             let auto = config.ytdl_auto_update_nightly;
             let gate = update_gate.clone();
+            let (repo, start_healer) = (repo.clone(), healer.clone());
+            let mut heal_stop = shutdown_tx.subscribe();
             tokio::spawn(async move {
-                guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&DependencyManager::new(&bin_dir), &channel, auto, &gate)).await;
+                let store = tool_heal::BinYtdl { dep: DependencyManager::new(&bin_dir), channel: channel.clone() };
+                guarded(&faults, &health, "yt-dlp repair", start_healer.at_start(&store, &gate, &repo, auto)).await;
+                guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&store.dep, &channel, auto, &gate)).await;
+                loop {
+                    tokio::select! {
+                        _ = heal_stop.recv() => break,
+                        asked = heal_rx.recv() => {
+                            if asked.is_none() {
+                                break;
+                            }
+                            guarded(&faults, &health, "yt-dlp repair", start_healer.repair(&store, &gate, &repo, auto)).await;
+                        }
+                    }
+                }
             });
-        }
+            Some(healer)
+        } else {
+            None
+        };
 
         // The self-check's last results, and a browser launch in the background:
         // a broken browser is reported now, not when the first article fails.
@@ -2031,11 +2174,12 @@ async fn run_daemon(
         // person, a silent mailbox, written to the Event Log once per transition. A console
         // run writes them to the file log only.
         {
-            let (repo_alerts, health_alerts) = (repo.clone(), health.clone());
+            let (repo_alerts, health_alerts, bin_alerts) = (repo.clone(), health.clone(), bin_dir.clone());
             let mut alerts_rx = shutdown_tx.subscribe();
             let event_log = service_mode;
             let mut alerter = alerts::Alerter::new(config.alerts.waiting_for_person_mins).with_redactions(log_redactions.clone());
             let alerts_faults = faults.clone();
+            let adblock_auto = config.adblock_auto_update_nightly;
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
                 loop {
@@ -2044,9 +2188,15 @@ async fn run_daemon(
                         _ = tick.tick() => {
                             // Outside the guarded body, so faults age out even while it fails.
                             health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
+                            health_alerts.set_if_changed(omni_core::health::checks::EGRESS, omni_core::egress_proxy::check(chrono::Utc::now()));
                             guarded(&alerts_faults, &health_alerts, "alerts", async {
                                 // Here, not in the scheduler loop, so a stuck scheduler still turns an overdue task amber (P17.21).
-                                omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts);
+                                omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts, &bin_alerts);
+                                // The blocklists' age (P18.6): two file dates, so a list that goes stale shows without a restart.
+                                health_alerts.set_if_changed(
+                                    omni_core::health::checks::ADBLOCK,
+                                    adblock_line(&repo_alerts, adblock_auto, false),
+                                );
                                 let waiting = match repo_alerts.jobs_waiting_for_person() {
                                     Ok(w) => Some(w),
                                     Err(e) => {
@@ -2136,7 +2286,7 @@ async fn run_daemon(
             repo.ensure_scheduled_tasks(&specs)
                 .context("Failed registering the maintenance tasks")?;
             // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
-            omni_core::maintenance::refresh_health(&repo, &health);
+            omni_core::maintenance::refresh_health(&repo, &health, &bin_dir);
 
             let repo_sched = repo.clone();
             let mut sched_rx = shutdown_tx.subscribe();
@@ -2619,6 +2769,7 @@ async fn run_daemon(
                 let job_health = worker_health.clone();
                 let job_canary = worker_canary.clone();
                 let job_repair = worker_repair.clone();
+                let job_healer = ytdl_healer.clone();
                 let (job_slot, download_slot) = permit;
                 let leased = worker::LeasedJob {
                     job_id: job.id,
@@ -2634,6 +2785,10 @@ async fn run_daemon(
                         run_job(&rep, &eng, &owner, job, cancel, &evidence_dir, &job_repair, &job_health, &job_canary).await
                     })
                     .await;
+                    // A job that ran with yt-dlp gone from bin\ asks for it back (P18.5 G1).
+                    if let Some(healer) = &job_healer {
+                        healer.after_job();
+                    }
                 });
             }
         });
@@ -2940,13 +3095,19 @@ async fn nightly_ytdl_update(
             // would have installed silently.
             warn!("Nightly yt-dlp update not installed: {e:#}");
             let _ = repo.log_audit("WARN", "SYSTEM", &format!("yt-dlp update skipped: {e}"));
-            return UpdateRun::new(TaskOutcome::Failed, "not downloaded or not verified");
+            // A build that was fetched and does not start (P18.5 G3) is not
+            // fetched again 2 h later; a download that failed is (G5).
+            return if e.downcast_ref::<omni_core::dependencies::StagedBuildRejected>().is_some() {
+                UpdateRun::failed("the new build does not start", early_update::UpdateFailure::Rejected)
+            } else {
+                UpdateRun::failed("not downloaded or not verified", early_update::UpdateFailure::Download)
+            };
         }
     };
 
     // A build the self-check already rolled back is not tried again every
     // night; the next release is.
-    let rejected_marker = dep_mgr.get_bin_dir().join("yt-dlp.exe.rejected");
+    let rejected_marker = dep_mgr.get_bin_dir().join(omni_core::dependencies::YTDL_REJECTED_MARKER);
     let rejected = std::fs::read_to_string(&rejected_marker).unwrap_or_default();
     if rejected.trim() == staged.sha256 {
         dep_mgr.discard_staged_ytdl();
@@ -3060,7 +3221,11 @@ async fn nightly_ytdl_update(
         selfcheck::note_postponed(dep_mgr.get_bin_dir(), postponed);
     }
     ytdl_second_chance(repo, &act);
-    UpdateRun::new(act.outcome, verdict_reason(&verdict))
+    match verdict {
+        // The previous build is back and works: amber, never a red streak (P18.5 G5).
+        UpdateVerdict::RolledBack { .. } => UpdateRun::failed(verdict_reason(&verdict), early_update::UpdateFailure::RolledBack),
+        _ => UpdateRun::new(act.outcome, verdict_reason(&verdict)),
+    }
 }
 
 /// What the yt-dlp update does with the release it staged (P11.7b2).
@@ -3200,13 +3365,13 @@ async fn ensure_deno(dep_mgr: &DependencyManager, health: &HealthState, auto: bo
     if !auto {
         health.set(
             checks::DENO,
-            Check::degraded(
+            Check::down(
                 "deno.exe is missing from bin/: YouTube downloads fail. Automatic updates are off; put deno.exe in bin/ or turn them on",
             ),
         );
         return false;
     }
-    health.set(checks::DENO, Check::degraded("deno.exe is missing: downloading it now; YouTube downloads may fail until it is in place"));
+    health.set(checks::DENO, Check::down("deno.exe is missing: downloading it now; YouTube downloads may fail until it is in place"));
     match dep_mgr.install_deno().await {
         Ok(v) => {
             info!("Deno {v} installed for yt-dlp's YouTube support");
@@ -3217,7 +3382,7 @@ async fn ensure_deno(dep_mgr: &DependencyManager, health: &HealthState, auto: bo
             warn!("Deno could not be installed: {e:#}");
             health.set(
                 checks::DENO,
-                Check::degraded(format!("deno.exe is missing and could not be downloaded ({e:#}): YouTube downloads fail; it is tried again tonight")),
+                Check::down(format!("deno.exe is missing and could not be downloaded ({e:#}): YouTube downloads fail; it is tried again tonight")),
             );
             false
         }
@@ -3623,6 +3788,28 @@ struct MaintenanceContext {
     mail: omni_email::watcher::LiveMail,
 }
 
+/// How the blocklists are updated, for the `adblock` line (P18.6): off when
+/// `adblock_auto_update_nightly` (`enabled`) is off or the task is disabled
+/// (never stuck amber or red then); otherwise whether an update has been tried,
+/// this run (`ran_now`) included. Before the first one a fresh install's line is amber, not red.
+fn adblock_updates(tasks: &[omni_core::scheduler::TaskStatus], enabled: bool, ran_now: bool) -> omni_browser::adblock::ListUpdates {
+    use omni_browser::adblock::ListUpdates;
+    let task = tasks.iter().find(|t| t.name == "adblock_update");
+    if !enabled || task.is_some_and(|t| !t.enabled) {
+        ListUpdates::Off
+    } else if ran_now || task.is_some_and(|t| t.last_run.is_some()) {
+        ListUpdates::Ran
+    } else {
+        ListUpdates::NotYetRun
+    }
+}
+
+/// The `adblock` line now, the task read from the database (unreadable: as not yet run).
+fn adblock_line(repo: &Repository, enabled: bool, ran_now: bool) -> omni_core::health::Check {
+    let tasks = repo.list_scheduled_tasks(&omni_core::scheduler::default_tasks()).unwrap_or_default();
+    omni_browser::UnifiedAdBlocker::global().health_check(std::time::SystemTime::now(), adblock_updates(&tasks, enabled, ran_now))
+}
+
 /// A new yt-dlp build was kept: a tool update, for the failed mail's one more reading (P11.11b).
 fn ytdl_kept(run: &early_update::UpdateRun) -> bool {
     run.reason == verdict_reason(&UpdateVerdict::Kept { checked: 0 })
@@ -3637,6 +3824,11 @@ async fn early_ytdl_update(repo: &Repository, ctx: &MaintenanceContext, drain: D
         nightly_ytdl_update(&dep_mgr, &ctx.ytdl_channel, &ctx.gate, repo, &ctx.canary.pacer(), ffmpeg.as_deref(), drain).await
     })
     .await;
+    // A run the busy pool postponed swapped nothing and is not counted (P18.5 G5).
+    if !run.drain_postponed {
+        tool_heal::after_ytdl_run(repo, &ctx.bin_dir, &run, chrono::Utc::now());
+        omni_core::maintenance::refresh_health(repo, &ctx.health, &ctx.bin_dir);
+    }
     selfcheck::refresh_health(repo, &ctx.health, &ctx.bin_dir);
     if ytdl_kept(&run) {
         ctx.mail.arm_failed_retry(omni_email::watcher::RETRY_AFTER_TOOL_UPDATE);
@@ -3720,7 +3912,7 @@ async fn run_due_tasks(
         };
         let _ = repo.record_task_run(&name, outcome, error.as_deref(), elapsed_ms);
         // A failed task turns the `maintenance` line amber and names it; the next good run clears it (P11.13).
-        omni_core::maintenance::refresh_health(repo, &ctx.health);
+        omni_core::maintenance::refresh_health(repo, &ctx.health, &ctx.bin_dir);
     }
 }
 
@@ -3748,9 +3940,12 @@ async fn run_one_task(
                     ctx.mail.arm_failed_retry(omni_email::watcher::RETRY_AFTER_TOOL_UPDATE);
                 }
                 let deno = nightly_deno_update(&dep_mgr, &ctx.gate, repo, &ctx.health, &ctx.canary.pacer(), ffmpeg.as_deref(), &ctx.mail).await;
-                (ytdl.outcome, deno)
+                (ytdl, deno)
             })
             .await;
+            // The run of failures for the `maintenance` line, and a failed download tried again in 2 h (P18.5 G5).
+            tool_heal::after_ytdl_run(repo, &ctx.bin_dir, &ytdl, chrono::Utc::now());
+            let ytdl = ytdl.outcome;
             selfcheck::refresh_health(repo, &ctx.health, &ctx.bin_dir);
             // The worse of the two is what the maintenance panel shows.
             Ok(match (ytdl, deno) {
@@ -3814,10 +4009,10 @@ async fn run_one_task(
                 return Ok(TaskOutcome::Skipped);
             }
             let blocker = omni_browser::UnifiedAdBlocker::global();
-            let stats = blocker
-                .update_blocklists()
-                .await
-                .context("Blocklist update failed")?;
+            let updated = blocker.update_blocklists().await;
+            // The lists' age, whether this run refreshed them or not (P18.6).
+            ctx.health.set(omni_core::health::checks::ADBLOCK, adblock_line(repo, ctx.adblock_enabled, true));
+            let stats = updated.context("Blocklist update failed")?;
             info!("Blocklists updated ({} active domains)", stats.total_domains);
             Ok(TaskOutcome::Ok)
         }
@@ -4028,7 +4223,7 @@ async fn run_one_task(
 }
 
 /// The nightly staging sweep (P17.62): the start-up sweep's one function, with
-/// its rules (only our own staging and probe names, top level, 10 minutes old,
+/// its rules (only our own staging and probe names, top level and the day folders one level down (P18.3), 10 minutes old,
 /// not in flight in this process, not open anywhere), waited for at most as
 /// long. A watchfolder that cannot be read or does not answer is logged and the
 /// run is skipped, never failed.
@@ -4280,6 +4475,44 @@ mod staging_sweep_tests;
 
 #[cfg(test)]
 mod tests {
+    /// P18.6 review: the `adblock` line is never stuck red or amber when the
+    /// automatic update is off or its task disabled, and a fresh install with
+    /// no list yet is amber (not red, which alerts and fails /api/health) until
+    /// the first update has been tried.
+    #[test]
+    fn the_adblock_line_follows_the_update_setting_and_the_first_run() {
+        use omni_browser::adblock::ListUpdates;
+        use omni_core::health::Health;
+        let task = |enabled: bool, ran: bool| omni_core::scheduler::TaskStatus {
+            name: "adblock_update".into(),
+            description: String::new(),
+            enabled,
+            next_run: None,
+            last_run: ran.then(chrono::Utc::now),
+            last_outcome: ran.then(|| "failed".into()),
+            last_error: None,
+            last_ms: None,
+        };
+        assert_eq!(super::adblock_updates(&[task(true, true)], false, false), ListUpdates::Off, "config off");
+        assert_eq!(super::adblock_updates(&[task(false, true)], true, false), ListUpdates::Off, "task disabled");
+        assert_eq!(super::adblock_updates(&[task(true, false)], true, false), ListUpdates::NotYetRun);
+        assert_eq!(super::adblock_updates(&[], true, false), ListUpdates::NotYetRun, "no task row yet");
+        assert_eq!(super::adblock_updates(&[task(true, false)], true, true), ListUpdates::Ran, "this run");
+        assert_eq!(super::adblock_updates(&[task(true, true)], true, false), ListUpdates::Ran);
+
+        // Through the lines: no list file at all.
+        let none = [("HaGeZi Light", None), ("Greek AdBlock", None)];
+        let line = |u| omni_browser::adblock::lists_check(&none, u, &[]).state;
+        assert_eq!(line(super::adblock_updates(&[task(true, true)], false, false)), Health::Ok, "off, yet not green");
+        assert_eq!(line(super::adblock_updates(&[task(false, true)], true, false)), Health::Ok, "disabled, yet not green");
+        assert_eq!(line(super::adblock_updates(&[task(true, false)], true, false)), Health::Degraded, "a fresh install is red");
+        assert_eq!(line(super::adblock_updates(&[task(true, true)], true, false)), Health::Down);
+        // Both places that set the line take the setting.
+        let src = include_str!("main.rs");
+        assert!(src.contains("adblock_line(&repo_alerts, adblock_auto, false)"));
+        assert!(src.contains("adblock_line(repo, ctx.adblock_enabled, true)"));
+    }
+
     #[tokio::test]
     async fn the_banner_names_deno_even_when_it_is_missing() {
         // An empty bin dir that need not exist: nothing is written.
@@ -4334,6 +4567,48 @@ mod tests {
         let health = HealthState::new();
         lock_down_install(false, &[dir], &health).await;
         assert!(health.get(checks::LOCKDOWN).is_none(), "a console run must not touch permissions or report on it");
+    }
+
+    /// P18.4: a folder the process cannot read, when it is not elevated, gives
+    /// the "run as administrator" hint in English then Greek; an elevated
+    /// process and any other error keep the error as it is.
+    #[test]
+    fn a_locked_folder_says_run_as_administrator_only_when_not_elevated() {
+        let dir = std::path::Path::new(r"C:\OmniIngest\data");
+        let os = std::io::Error::from_raw_os_error;
+
+        let hint = run_as_admin_hint(&os(183), dir, true, false).expect("183 on a folder that is there, not elevated");
+        let lines: Vec<&str> = hint.lines().collect();
+        assert_eq!(lines.len(), 2, "{hint}");
+        assert_eq!(lines[0], r"Access to C:\OmniIngest\data is denied. Run this command in PowerShell opened with 'Run as administrator'.");
+        assert_eq!(
+            lines[1],
+            r#"Δεν επιτρέπεται η πρόσβαση στο C:\OmniIngest\data. Τρέξτε την εντολή σε PowerShell που ανοίξατε με "Εκτέλεση ως διαχειριστής"."#
+        );
+        assert!(run_as_admin_hint(&os(5), dir, true, false).is_some(), "5, not elevated");
+        assert!(run_as_admin_hint(&os(5), dir, false, false).is_some(), "5 on a folder not listed, not elevated");
+        assert!(run_as_admin_hint(&std::io::Error::from(std::io::ErrorKind::PermissionDenied), dir, true, false).is_some());
+
+        // Elevated: today's error and its cause, never the hint.
+        assert_eq!(run_as_admin_hint(&os(183), dir, true, true), None, "183, elevated");
+        assert_eq!(run_as_admin_hint(&os(5), dir, true, true), None, "5, elevated");
+        // 183 for a folder that is not there is not a locked folder.
+        assert_eq!(run_as_admin_hint(&os(183), dir, false, false), None);
+        // Any other error: kept.
+        for other in [2, 3, 32, 112] {
+            assert_eq!(run_as_admin_hint(&os(other), dir, true, false), None, "os error {other}");
+        }
+        assert_eq!(run_as_admin_hint(&std::io::Error::other("disk"), dir, true, false), None);
+    }
+
+    /// P18.4: the folder named is one that is there and cannot be read; the
+    /// root when every folder reads.
+    #[test]
+    fn the_hint_names_the_install_root_when_every_folder_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(root.path(), "config.json");
+        paths.ensure_dirs().unwrap();
+        assert_eq!(denied_folder(&paths), (paths.root.clone(), true));
     }
 
     /// P17.2: a watchfolder share that is down at start-up let the daemon exit;

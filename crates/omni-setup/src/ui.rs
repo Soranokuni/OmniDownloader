@@ -555,13 +555,15 @@ pub fn render_finished(page: &FinishedPage, lang: Lang, version: &str) -> Dialog
         FinishedPage::Installed { admin_url, kept_database } => {
             let key = if *kept_database { T::FinInstalledKeptContent } else { T::FinInstalledContent };
             let mut c = tr(lang, key).to_string();
+            c.push_str("\n\n");
+            c.push_str(tr(lang, T::FinTray));
             if let Some(url) = admin_url {
                 c.push_str("\n\n");
                 c.push_str(&fmt(lang, T::FinAddress, &[url]));
             }
             (Icon::Info, tr(lang, T::FinInstalledMain).to_string(), c)
         }
-        FinishedPage::Upgraded { version } => (Icon::Info, fmt(lang, T::FinUpgraded, &[version]), String::new()),
+        FinishedPage::Upgraded { version } => (Icon::Info, fmt(lang, T::FinUpgraded, &[version]), tr(lang, T::FinTray).into()),
         FinishedPage::AccountChanged { account } => (Icon::Info, fmt(lang, T::FinAccount, &[account]), String::new()),
         FinishedPage::Removed { sentence } => (Icon::Info, tr(lang, T::FinRemovedMain).into(), plain(sentence)),
         FinishedPage::RolledBack { message, running: true } => (Icon::Warning, tr(lang, T::FinRolledBackMain).into(), message.clone()),
@@ -661,6 +663,10 @@ mod tests {
         assert_eq!(d.content, "OmniIngest was removed.");
         let d = render_finished(&FinishedPage::Installed { admin_url: Some("http://127.0.0.1:8080/admin".into()), kept_database: false }, Lang::En, "1.0.0");
         assert!(d.content.contains("Admin / Admin") && d.content.ends_with("Admin page: http://127.0.0.1:8080/admin"));
+        // P18.1: a new installation and an upgrade both tell about the tray icon.
+        assert!(d.content.contains(T::FinTray.en()), "{}", d.content);
+        let d = render_finished(&FinishedPage::Upgraded { version: "1.0.0".into() }, Lang::El, "1.0.0");
+        assert_eq!(d.content, T::FinTray.el());
     }
 
     #[test]

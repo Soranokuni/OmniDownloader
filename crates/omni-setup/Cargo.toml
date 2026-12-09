@@ -1,6 +1,6 @@
 [package]
 name = "omni-setup"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 publish = false
 description = "OmniIngest-Setup.exe: the release folder in one executable that installs, upgrades and removes OmniIngest"

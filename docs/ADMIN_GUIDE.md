@@ -232,6 +232,36 @@ Share permissions:
 - MCR and Dalet need **Modify** to move files out of the share.
 - No other person needs access.
 
+**Day folders.** The **Watchfolder** card has the switch **A subfolder per
+journalist and day** («Υποφάκελος ανά δημοσιογράφο και ημέρα»,
+`watchfolder_per_journalist_day` in `config.json`). It is off by default.
+
+- When the switch is on, each file goes into a subfolder
+  `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`, for example
+  `\\nas01\ingest\PAPADAKI_2026-12-09\`. The journalist part is the same as
+  in the file name.
+- The date is the local date of the server at delivery.
+- A job with no journalist goes into `MCR_<YYYY-MM-DD>`.
+- The service makes the folder when it needs it. The hidden `.tmp` file and
+  the rename stay in that folder. A second file with the same name gets `_2`
+  in the same folder. The service never puts the file into the top level
+  instead.
+- If the service cannot make the folder, the job waits as for a watchfolder
+  that does not answer (§11.1).
+- The change applies to the next delivery. You do not restart the service.
+
+CAUTION: Keep the switch off when the path is the Dalet watchfolder. Use day
+folders only for a plain folder that persons open manually.
+
+- With the switch on, **Test** also makes and removes a test subfolder. If
+  the service account cannot make folders, the test tells you.
+- The nightly task `watchfolder_staging` (§7) also looks into the day folders
+  of the last 14 days. It does not look deeper.
+- A person can delete a day folder while the service does not yet know if a
+  delivery into it arrived (for example after a restart). The service then
+  reads the file as missing. The job goes to review with
+  `DELIVERY_UNCONFIRMED` (§11.1).
+
 ### 2.1b The first-setup wizard
 
 You configure a new installation in the browser.
@@ -510,6 +540,9 @@ permissions. It tells you this under **Read these notes before you continue:** o
 Setup then does these steps:
 
 - It stops the service.
+- It closes the tray icons of this installation, for all users (§2.6). The
+  tray of your own session starts again when Setup ends. The trays of other
+  users start again at their next sign-in.
 - It replaces the program and the broadcast tools. It replaces yt-dlp and Deno
   only when they are missing, because they update themselves.
 - It applies the service registration again: description, delayed start,
@@ -561,6 +594,10 @@ it is running.*, exit code 7).
 
 For an unattended change to an account without a password, use:
 `OmniIngest-Setup.exe /change-account /account default /quiet`.
+
+The service account has the right to control its own service (for the
+restart from the panel). After an account change, Setup removes this right
+from the old account. An older Setup did not remove it.
 
 ### 2.3 Uninstall
 
@@ -719,6 +756,54 @@ To uninstall, run `Uninstall.cmd`. It removes the service and the firewall
 rule. The installation folder (database, configuration, logs) stays. Delete it
 manually if you want.
 
+### 2.6 The tray icon and the service rights
+
+Setup adds a small icon to the notification area of the server (the tray,
+next to the clock).
+The icon starts at the sign-in of each user. The sign-in entry is
+`OmniIngest-Setup.exe --start-tray` (registry value `OmniIngestTray`). This
+entry starts `omni-ingest.exe tray` from the installation folder. No console
+window opens.
+
+The dot on the icon shows the state of the service:
+
+| Dot | State |
+|---|---|
+| green | The service runs. |
+| grey | The service is stopped. |
+| amber | The service starts or stops, or the icon cannot read the state. |
+
+The menu of the icon:
+
+| Item | What it does |
+|---|---|
+| «Άνοιγμα MCR» | Opens the MCR desk in the browser. |
+| «Άνοιγμα Admin» | Opens the Admin page in the browser. |
+| «Εκκίνηση υπηρεσίας» | Starts the service. |
+| «Διακοπή υπηρεσίας» | Stops the service. The icon asks first. |
+| «Επανεκκίνηση υπηρεσίας» | Stops and starts the service. The stop waits for the deliveries in progress, a maximum of 3 minutes. |
+| «Κλείσιμο εικονιδίου» | Closes the icon. The service continues. The icon starts again at the next sign-in. |
+
+**The service rights.** Setup gives the signed-in (interactive) users of the
+server the right to start, stop and query this one service. Thus the icon
+needs no UAC prompt. The right applies only to `OmniIngestService`. It does
+not apply to other services. The owner of the station decided this.
+
+CAUTION: Each person who signs in on the server, also through Remote
+Desktop, can stop ingest. While the service is stopped, no mail is read and
+no video is delivered. Give sign-in rights on the server only to persons who
+must have them.
+
+If a command of the icon fails with "access denied", the icon tells you that
+your account does not have the right. Run Setup again (§2.2). Setup gives the
+right again.
+
+Setup also does these steps:
+
+- An upgrade compares the rights. It does not add a second entry for a right
+  that exists. An older Setup added duplicate entries at each upgrade.
+- An uninstall removes the sign-in entry.
+
 ---
 
 ## 3. The tools
@@ -764,6 +849,41 @@ are still busy, it tries again later. The service records it as a run of
 `ytdl_update` with the note `early: …` (§7). The 03:00 run also occurs. When the
 service keeps the new build, the jobs in review that wait for it get their
 second chance (§5.3, `retry.second_chance_window_mins`).
+
+**A missing yt-dlp or Deno.** The service does not wait for 03:00.
+
+- If `yt-dlp.exe` is missing, the service puts back the previous build
+  (`yt-dlp.exe.prev`). If there is no previous build, it installs yt-dlp
+  again. This occurs at start-up, and after a job that did not find yt-dlp.
+- After 3 failed repairs in a row, the service tries a repair a maximum of
+  one time each hour.
+- If Deno is missing, the `deno` health line is red (§8).
+
+**Checks of a new yt-dlp build.**
+
+- A new build must answer `--version` before the service uses it. If it does
+  not answer, the service keeps the current build.
+- If the download of a new build fails, the service tries again after 2
+  hours, a maximum of 3 times.
+- The service does not download a release again that it already refused.
+- Two failed `ytdl_update` runs in a row make the `maintenance` health line
+  red. A red line goes to the Event Log (§5.3, *Event Log entries*).
+
+**One try with the nightly yt-dlp.** Some links fail because the stable
+yt-dlp cannot read them yet. The nightly build of yt-dlp can sometimes read
+them.
+
+- A job gets this try when the usual retries ended with one of these codes:
+  `NO_STREAM_FOUND`, `UNSUPPORTED_URL` or `VIDEO_UNRESOLVED`.
+- The service downloads the nightly build only when a job needs it, into
+  `bin\yt-dlp.nightly`. It does this a maximum of one time in 6 hours. It
+  checks the SHA-256 of the build, and the build must answer `--version`.
+- Each job gets one try with the nightly build. The live `yt-dlp.exe` does
+  not change.
+- When the try gives a video, the audit log records `Job #<id>: nightly
+  yt-dlp used for <platform>`.
+- The try is off when the automatic yt-dlp updates are off
+  (`ytdl_auto_update_nightly`). The service reads this setting at start-up.
 
 **How the service starts yt-dlp.** The service always starts yt-dlp with
 `--ignore-config`, `--no-plugin-dirs`, `--encoding utf-8` and
@@ -977,7 +1097,7 @@ make the `config` health line amber.
 | `mcr_open_networks` | `["127.0.0.1/32", "::1/128"]` | Networks whose PCs open `/mcr` **without** a sign-in, for example `["10.20.0.0/16"]`. If the list is empty, all persons sign in. |
 | `trust_proxy_header`, `trusted_proxies` | off | Use only behind a reverse proxy. The service then reads the client address from `X-Forwarded-For`, **from the right**. It skips the entries from a peer in `trusted_proxies`. The first different address is the client. Thus the service never believes a forged entry on the left. If an entry is not an address (or a header line is not plain ASCII), the client is **unknown**. An unknown client is on no allowlist, and the service never thinks that it is the proxy. If a trusted proxy sends `X-Forwarded-Host`, that header must also name an allowed host (see `allowed_hosts`). |
 | `allowed_hosts` | `[]` | More names for the panel, for example a DNS alias or the name of the reverse proxy (syntax example only: `["mcr.example.net"]`). See the text below the table. |
-| `egress_allow_networks` | `[]` | Internal networks (loopback, private, link-local, reserved) that jobs can connect to. If the list is empty, the service never downloads a link to an internal address. Addresses in these networks pass the internal-address rule. Syntax example only: `["10.0.0.0/8"]`. After the check, yt-dlp and ffprobe still follow redirects by themselves. |
+| `egress_allow_networks` | `[]` | Internal networks (loopback, private, link-local, reserved) that jobs can connect to. If the list is empty, the service never downloads a link to an internal address. Addresses in these networks pass the internal-address rule. Syntax example only: `["10.0.0.0/8"]`. The egress proxy applies this rule to each connection, also after a redirect (see *The egress proxy* below). |
 | `session_hours_admin` / `session_hours_user` / `session_days_mcr` | 8 / 12 / 30 | The length of a session. |
 | `session_idle_hours` | 12 | The service signs a person out after this idle time. |
 | `login_rate_limit_per_5min`, `login_rate_limit_per_account_hour` | 5, 10 | The sign-in lockout. |
@@ -1008,6 +1128,25 @@ the text «Η βάση δεδομένων δεν απαντά αυτή τη στ
 
 **HTTPS.** Set `tls.cert_path` to a `.pfx` file. Keep its passphrase with
 `omni-ingest secrets set web.tls_password`.
+
+**The egress proxy.** A mailed link can point, directly or after a redirect,
+to an address on the station network. The service does not let a job
+connect there.
+
+- The headless browser, yt-dlp (also the segment downloads of its ffmpeg),
+  the ffprobe of the repair gate and the cookie test connect to mailed links
+  only through a local egress proxy on `127.0.0.1`.
+- The proxy checks each connection. It refuses private and LAN addresses,
+  also after a redirect. Only the networks in `egress_allow_networks` pass.
+- The headless browser also has WebRTC and preconnects locked.
+- If the proxy cannot start, the job fails with a network error and tries
+  again later. The service never connects directly.
+- The `egress` health line shows the state of the proxy (§8).
+
+NOTE: A machine policy that forces a browser proxy (`ProxyMode` or
+`ProxyServer` in the Edge or Chrome policies) has priority over the egress
+proxy. Ask IT to check the browser policies on the server that runs the
+service.
 
 ### 5.2 Mailbox (`graph`)
 
@@ -1089,6 +1228,26 @@ These limits apply:
 
 If the mail fails again, it stays failed. **Recent mail** marks it **needs a
 person**. The service does not try it again by itself.
+
+**Read a different mailbox.** The service can read a different mailbox
+directly, for example the master mailbox of the desk. Then the desk does not
+forward mail to the ingest mailbox. Do these steps:
+
+1. In Exchange Online PowerShell, let the app read the mailbox:
+
+   ```powershell
+   New-ApplicationAccessPolicy -AppId <client id> `
+       -PolicyScopeGroupId desk@example.gr -AccessRight RestrictAccess
+   ```
+
+2. Run `Test-ApplicationAccessPolicy -Identity desk@example.gr -AppId <client
+   id>`. The result must be `Granted`. After that, Graph can need up to
+   approximately one hour before it gives access.
+3. In **Admin → Settings → Mailbox**, type the mailbox. Click **Test
+   mailbox**, then **Save**. Keep `write_access` off: the service must not
+   change the mailbox of the desk.
+4. Disable each forward or Bcc rule that sends the same mail to the service.
+   Thus each mail arrives one time.
 
 ### 5.3 Processing
 
@@ -1365,7 +1524,7 @@ The action button tells you what it does.
 | **Needs the administrator** | The items that need the administrator now: incomplete setup (with **Continue the setup wizard**), a pending watchfolder, each amber or red health line. Each item has a button to the section that corrects it. |
 | **Health** | Each health line (§8) with its detail. |
 | **Repair in shadow** | What the repair route can have done while `repair.mode` is `shadow`: the runs and the jobs that it can have fixed, for each site, and the latest such jobs. It shows **Switch repair to hold** when the condition is met (§5.5). |
-| **Watchfolder** | Test and save the watchfolder (the same rules as the wizard). The service applies it between jobs. |
+| **Watchfolder** | Test and save the watchfolder (the same rules as the wizard). The service applies it between jobs. The switch **A subfolder per journalist and day** puts each file into a day folder (§2.1a). |
 | **Network, TLS and archive** | Web port, MCR open networks, TLS certificate and passphrase, trusted proxies, allowed host names, archive on/off and days. |
 | **Operation** | Repair mode, downloads and encodes at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows. The card refuses a value outside its range, and gives the name and the range. The late strip and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
 | **Setup** | If the setup wizard is complete. **Run setup wizard again** (§2.1b). A pending watchfolder. **Restart the service**. |
@@ -1544,9 +1703,9 @@ of shared folders and out of git.
 | `db_backup` | each day 02:30 | Backs up the database into `data\backups\omni-YYYY-MM-DD.db` while the service runs. The service checks the copy before it counts. It keeps the 7 newest copies, and one for each of the 4 weeks before them. |
 | `db_check` | every 7 days, 02:45 | Integrity check of the database (`PRAGMA quick_check`). |
 | `ytdl_update` | each day 03:00 | Checks, verifies and prepares a new yt-dlp. It also runs early when a platform starts to fail, with the note `early: …` (§3). |
-| `adblock_update` | each day 03:30 | Updates the blocklists. |
+| `adblock_update` | each day 03:30 | Updates the blocklists. It checks each list before it replaces the list in use (see *The adblock lists* below). |
 | `retention` | each day 04:00 | Deletes expired archive copies, orphaned temp files, old login records, old mail text, old log files above `log.max_total_mb`, and the old database records below. |
-| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder: hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
+| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder, and from the day folders of the last 14 days (§2.1a): hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
 | `selfcheck` | each day 05:15 | Browser check and the check links of each site. |
 | `cookie_test` | each day 05:30 | Tests each cookie jar. |
 | `vacuum` | every 30 days, 04:30 | Compacts the database. See *The vacuum* below. |
@@ -1566,6 +1725,20 @@ of shared folders and out of git.
 **maintenance** health line becomes amber and gives the task. This also occurs
 when a task did not run for more than two times its interval (for example a
 daily task that did not run for two days). The next good run clears the line.
+Two failed `ytdl_update` runs in a row make the line red (§3).
+
+**The adblock lists.** The `adblock_update` task checks each downloaded list.
+It refuses a list in these conditions, and keeps the list in use:
+
+- The download is empty.
+- The download is an HTML page, not a list.
+- The list has fewer rules than the minimum for that list.
+- The list has less than half of the rules of the copy in use.
+
+A list can really become smaller. The service accepts a smaller list when the
+copy in use is 7 days old or more. If the task accepts no list, the run fails.
+The `adblock` health line (§8) gives the age of each list and the reason for a
+refusal.
 
 **A run that a stop cut short.** The service runs the task again after it
 starts, when all of these conditions are true:
@@ -1627,22 +1800,24 @@ Green = ok, amber = degraded, red = down.
 | `pinned_tools` | A tool is missing, or it is not the pinned build. Use **Admin → Maintenance → Toolchain → Install / Repair**. If the tool was missing, restart the service. |
 | `encoder` | The encoder self-test failed. |
 | `watchfolder` | The service cannot write to the watchfolder (red), or the watchfolder did not answer in 15 seconds. |
-| `browser` | Amber: Edge/Chrome failed its test page. Red "sandboxed launch failed": the browser does not start. The browser always runs with the Chromium sandbox, which the service never switches off. Check the service account and the browser installation. Amber "no browser was free": all browsers were busy for 3 minutes. The test runs again later. |
+| `browser` | Amber: Edge/Chrome failed its test page. Red "sandboxed launch failed": the browser does not start. The browser always runs with the Chromium sandbox, which the service never switches off. Check the service account and the browser installation. Amber "no browser was free": all browsers were busy for 3 minutes. The test runs again later. The line names the browser in use. If Edge (or Chrome) does not start, the service tries the other brand one time, with its own profile, and remembers the browser that started. The line then also names this fallback. |
 | `disk` | Low space (amber). Almost full: no new job starts (red). The service reads the figures every 15 seconds. A volume that does not answer for one minute (a share that hangs) shows as unknown, and does not stop jobs. |
 | `queue` | Jobs wait or run for an unusually long time. |
 | `selfcheck` | A daily check link failed. |
-| `deno` | Deno is missing. |
+| `deno` | Red: Deno is missing. yt-dlp needs it for YouTube. Use **Admin → Maintenance → Toolchain → Install**. |
 | `accounts` | `Admin` / `Admin` still works. Change it. |
 | `sites` | The recent success of a site decreased. |
 | `cookies` | A jar failed its test, or expires in 7 days. |
 | `lockdown` | The `data` and `temp` folders are not restricted to SYSTEM, Administrators and the service account. |
 | `archive` | The archive disk is low. |
 | `config` | Amber: `config.json` has a key that no setting reads (usually a wrong spelling; the line gives the nearest known key, for example `watchfoldr_path` → `watchfolder_path`). Or a value is outside the range that the service reads (§5). Or the service started on the last good copy, or could not write that copy (§5). Correct the file and restart the service. |
-| `maintenance` | Amber: a scheduled task failed on its last run, or did not run for more than two times its interval. The line gives the task. The next good run clears it (§7). |
+| `maintenance` | Amber: a scheduled task failed on its last run, or did not run for more than two times its interval. The line gives the task. The next good run clears it (§7). Red: two `ytdl_update` runs in a row failed (§3). |
 | `database` | Shows after the first weekly integrity check, with the last backup. Amber: the check could not run. Red: the check found damage. Restore the newest backup (§7). |
 | `workers` | Amber: a job run had an internal error in the last 24 hours. Before delivery, the job goes back to the queue one time (after 30 s), then to review. During delivery, the job never goes back to the queue: it ends as delivered when its file is in the watchfolder, or it goes to review with `DELIVERY_UNCONFIRMED`. If this occurs again, send `logs\` to support. Red: the queue worker loop stopped. The service stops with an error, Windows starts it again, and the start-up recovery examines the jobs that were running. |
 | `tasks` | Amber: a background task had an internal error in the last 24 hours. The line gives the task and the time. The task continues. Red: one task had 3 errors in 10 minutes. The tasks are mail polling, the scheduler, the lease reaper, the share watch, the alerts, the model check, the metrics upkeep, and the Deno and browser checks at start-up. The log has the details. If this occurs again, restart the service and send `logs\` to support. |
 | `secrets` | Red: `data\secrets.bin` does not open. It was copied from a different PC, or it is damaged. The service writes no secret over it. Do the procedure in §5.6. The line becomes green at the next save in the panel, when you open the secrets card, or at a restart. |
+| `adblock` | Gives the age of each blocklist and the reason for a refused download (§7). Green when the automatic update is off. Amber: the first update did not run yet, or a list is missing or more than 7 days old. Red: no list is in the cache after an update, and only the built-in ad rules apply. Then ads can be taken as the video. Run `adblock_update` with **Run now** (§7), or `omni-ingest adblock update`. |
+| `egress` | Shows the egress proxy (§5.1). Red: the proxy did not start. Pages and downloads wait until it starts. Amber: the proxy did not start a short time ago, and it starts again now. If the line stays red, send `logs\` to support. |
 
 ---
 
@@ -1650,6 +1825,12 @@ Green = ok, amber = degraded, red = down.
 
 Run the commands from the installation folder. On an installed service, use an
 elevated prompt.
+
+If you start an admin command in a PowerShell without administrator rights,
+the command stops with this message (and the same text in Greek):
+`Access to C:\OmniIngest\data is denied. Run this command in PowerShell
+opened with 'Run as administrator'.` Open PowerShell with **Run as
+administrator** and run the command again.
 
 Two options apply to each command: `--config <file>` (default `config.json`)
 and `--root <folder>` (the installation folder; default: the folder of
@@ -1660,6 +1841,7 @@ and `--root <folder>` (the installation folder; default: the folder of
 | `omni-ingest run [--config <file>]` | Runs in a console window, not as a service. |
 | `omni-ingest install …` / `uninstall` | The commands that `Install.cmd` / `Uninstall.cmd` use (§2.5). |
 | `omni-ingest service install\|start\|stop\|status\|uninstall` | Controls the Windows service. |
+| `omni-ingest tray` | Shows the tray icon of the service for the signed-in user (§2.6). It needs no administrator rights. Usually the sign-in entry starts it. |
 | `omni-ingest setup --answer <file> [--force]` | Applies an answer file (§2.1b) to the `config.json` of this installation, with the rules of Setup and of the panel. It refuses a watchfolder that the service cannot use, and an online `http://` LLM endpoint. A different LLM provider removes the stored LLM key. The old file stays as `config.json.prev`. The command refuses while the service runs, unless you give `--force`; then restart the service immediately. It applies no secrets. Restart the service after it. The interactive setup is the wizard on `/admin`. |
 | `omni-ingest admin list-users` | Lists the accounts. |
 | `omni-ingest admin reset-password <email>` | Sets a new password (it asks for it) and signs the user out. |
@@ -1694,6 +1876,7 @@ for administrator rights itself. `OmniIngest-Setup.exe /?` prints this list.
 | `OmniIngest-Setup.exe /change-account [/account <name>] [/quiet]` | Runs the service under a different account (`default` = the virtual account). With `/quiet`, `/account` is necessary (§2.2a). |
 | `OmniIngest-Setup.exe /uninstall [/remove-data] [/dir <folder>] [/quiet]` | Removes the service and the program files. `/remove-data` also removes the configuration and the data in the installation folder. It never removes the watchfolder (§2.3). |
 | `OmniIngest-Setup.exe --pack <release folder> --out <file>` | Builds a Setup that contains a release folder (`scripts\package.ps1` does this). It refuses an `--out` file that exists. |
+| `OmniIngest-Setup.exe --start-tray` | Starts the tray icon of the installation in the folder of this Setup file, and does nothing else (§2.6). The sign-in entry uses it. It shows no page and asks for no rights. |
 | `/lang el\|en` | The language of the pages (default: the Windows display language). |
 
 There is no password switch. You type a password only in the Windows credential
@@ -1801,7 +1984,12 @@ not change. Look at job #N first.
 | Symptom | Check |
 |---|---|
 | The panel does not open | The service runs (`omni-ingest service status`). The firewall. The port. See also *The panels do not open* below. |
-| No administrator can sign in | On the server, in an elevated terminal: run `omni-ingest admin list-users`, then `admin reset-password` or `admin activate`. If there is no administrator account, run `omni-ingest admin create-admin <username>`. |
+| No administrator can sign in | See *A forgotten administrator password* below. |
+| The tray icon is grey | The service is stopped. Click «Εκκίνηση υπηρεσίας» on the icon, or run `omni-ingest service start`. Then find the reason in the Event Log and in `logs\`. |
+| A command of the tray icon says that your account does not have the right | Run Setup again (§2.2). It gives the signed-in users the right again (§2.6). |
+| An admin command says *Access to … is denied* | Open PowerShell with **Run as administrator** and run the command again (§9). |
+| The `adblock` line refuses a list | The line gives the reason (§7). The service keeps the list in use. If a list really became smaller, the service accepts it when the copy in use is 7 days old. |
+| The `egress` line is red | The egress proxy did not start. Jobs wait. Restart the service. If the line stays red, send `logs\` to support. |
 | No mail arrives | The `mail` health line. **Admin → Settings → Mailbox → Test mailbox**. The client secret has not expired in Entra ID. |
 | YouTube LOGIN_REQUIRED | Update yt-dlp (**Download engine**). If it continues, add `youtube.com` cookies. |
 | X / Instagram posts fail | Upload the cookies of that site and click **Test**. |
@@ -1818,6 +2006,21 @@ not change. Look at job #N first.
 | Setup shows **Setup could not put back all of the previous state** | The message gives the current state. Do the actions that it gives. Then run Setup again. |
 | Setup says that the file is damaged (exit code 4) | Copy it again and check its `.sha256`. |
 | Setup ends with *Could not remove Setup's work folder … delete it by hand.* | Delete the folder that it names under `C:\ProgramData`. |
+
+**A forgotten administrator password.** Do these steps on the server, in
+PowerShell opened with **Run as administrator**, in the installation folder:
+
+1. Run `omni-ingest admin list-users`. Find the sign-in name of an
+   administrator.
+2. Run `omni-ingest admin reset-password <login>`. Type the new password
+   when the command asks for it. If the account is disabled, run `omni-ingest
+   admin activate <login>`.
+3. If there is no administrator account, run `omni-ingest admin create-admin
+   <username>`.
+
+NOTE: If you activate the first-run account `admin` and it still has its
+default password, the setup wizard opens again at the next sign-in. Select
+«Αλλαγή κωδικού» there, and type a new password.
 
 **Logs.** The service log is `logs\omni-ingest.YYYY-MM-DD.log`. Setup writes
 to `setup.log` in the installation folder. A refusal or a cancel changes
@@ -1968,3 +2171,6 @@ This guide uses these terms with one meaning each.
 | staging file | αρχείο προετοιμασίας | The hidden `.<name>.mxf.tmp` file that the service writes before the final rename. |
 | loudness measurement | μέτρηση έντασης ήχου | The first pass of the EBU R128 loudness correction. |
 | twin | δίδυμη εργασία | A different job with the same link. |
+| tray icon | εικονίδιο ειδοποιήσεων | The icon of the service in the notification area of the server (§2.6). |
+| day folder | υποφάκελος ημέρας | The subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§2.1a). |
+| egress proxy | proxy εξόδου | The local proxy that checks each connection of a job to a mailed link (§5.1). |

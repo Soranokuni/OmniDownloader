@@ -1160,6 +1160,9 @@ pub(crate) trait Machine {
     /// Let the kept service account start and stop its own service (P13.2), on
     /// an upgrade that does not register again (registering grants it itself).
     fn grant_restart(&mut self, account: Option<&str>);
+    /// Let every signed-in user start, stop and restart the service from the
+    /// tray icon (P18.1). A refusal is a line in the report, never a failure.
+    fn allow_tray_control(&mut self) -> Result<()>;
     /// The ACL work for `account`: strip the explicit grants of `strip` and of
     /// `account`, lock the root, apply `grants`.
     async fn apply_acls(
@@ -1200,6 +1203,18 @@ const ANOTHER_SETUP: &str = "Another Setup is working on this installation. Wait
 struct SystemMachine {
     /// Setup's mark while it is held (P17.2b).
     mark: Option<omni_core::setup_mark::SetupMark>,
+    /// The tray icons' quit signal while the executable is replaced (P18.1).
+    trays: Option<omni_service::tray_quit::TrayQuit>,
+}
+
+impl SystemMachine {
+    /// Before `exe` is replaced: every tray icon of it closes (P18.1); the
+    /// quit signal stays set until [`Machine::release_service`].
+    fn release_trays(&mut self, exe: &Path) {
+        if self.trays.is_none() {
+            self.trays = omni_service::tray_quit::release_trays(exe, omni_service::tray_quit::TRAY_EXIT_WAIT).quit;
+        }
+    }
 }
 
 /// How long Setup watches a service it started for stopping again (P17.2b):
@@ -1275,11 +1290,14 @@ impl Machine for SystemMachine {
     }
     fn release_service(&mut self) {
         self.mark = None;
+        // The executable is in place: trays may start again (P18.1).
+        self.trays = None;
     }
     fn stop_service(&mut self) -> Result<()> {
         stop_service_and_wait(Duration::from_secs(120))
     }
     fn copy_executable(&mut self, source: &Path, target: &Path, progress: &mut dyn Progress) -> Result<bool> {
+        self.release_trays(target);
         copy_executable(source, target, progress)
     }
     fn copy_release(&mut self, source_dir: &Path, paths: &AppPaths, progress: &mut dyn Progress) -> Result<()> {
@@ -1322,6 +1340,9 @@ impl Machine for SystemMachine {
             tracing::info!("The service account was not allowed to restart the service ({e:#}); the admin panel's restart will not work");
         }
     }
+    fn allow_tray_control(&mut self) -> Result<()> {
+        omni_service::tray_control::allow_interactive_control(omni_service::SERVICE_NAME)
+    }
     async fn apply_acls(
         &mut self,
         plan: &InstallPlan,
@@ -1348,6 +1369,7 @@ impl Machine for SystemMachine {
         wait_for_health(addr, tls, timeout)
     }
     fn restore_previous(&mut self, target_exe: &Path) -> Result<()> {
+        self.release_trays(target_exe);
         let prev = target_exe.with_extension("exe.prev");
         patiently(REPLACE_ATTEMPTS, REPLACE_PAUSE, || std::fs::copy(&prev, target_exe))?;
         Ok(())
@@ -1587,6 +1609,16 @@ async fn forward_steps<M: Machine>(
             m.grant_restart(current.as_deref());
         }
     }
+    // Registered, changed or kept: every signed-in user may start and stop it
+    // from the tray icon (P18.1). Refused: said, and the icon says so too.
+    if let Err(e) = m.allow_tray_control() {
+        progress.line(
+            Step::Register,
+            &format!(
+                "  Signed-in users were not allowed to start and stop the service ({e:#}); the tray icon cannot control it until Setup runs again."
+            ),
+        );
+    }
     if let Some(port) = plan.firewall {
         // As before: a rule that could not be added is said and the run goes on.
         changed.firewall_added = m.open_firewall(&t.target_exe, port, progress).await;
@@ -1756,6 +1788,15 @@ async fn way_back<M: Machine>(
                 kept(why)
             }
         };
+    }
+    // Whatever registration is there now, the tray icons may control it
+    // (P18.1): the forward run may have failed before its own grant. A
+    // change of the account in place keeps the DACL; this is the same entry.
+    if let Err(e) = m.allow_tray_control() {
+        progress.line(
+            Step::Rollback,
+            &format!("  Signed-in users were not allowed to start and stop the service ({e:#}); the tray icon cannot control it until Setup runs again."),
+        );
     }
     // Which executable the service is registered for now, and the
     // configuration it reads (V2).
@@ -4536,6 +4577,11 @@ mod tests {
         fn grant_restart(&mut self, account: Option<&str>) {
             self.log.push(format!("#grant_restart {}", account.unwrap_or("LocalSystem")));
         }
+        // Silent when it works, so the step lists above stay as they were; a
+        // test makes it fail to see where it runs.
+        fn allow_tray_control(&mut self) -> Result<()> {
+            self.step("allow_tray_control")
+        }
         async fn apply_acls(
             &mut self,
             _plan: &InstallPlan,
@@ -4706,6 +4752,51 @@ mod tests {
         assert_eq!(said.len(), 1, "{lines:?}");
         let at = |s: &str| lines.iter().position(|l| l == s).unwrap_or_else(|| panic!("{s} missing: {lines:?}"));
         assert!(at("#refresh_registration") < at("#start_service"));
+    }
+
+    /// P18.1: a new installation and an upgrade that keeps the account both
+    /// let signed-in users control the service, after the registration and
+    /// before the start; a refusal is one line, never a failed run.
+    #[test]
+    fn signed_in_users_are_allowed_to_control_the_service_and_a_refusal_is_only_said() {
+        let fresh = plan_install(&InstallOptions { yes: true, ..opts() }, &new_machine()).unwrap();
+        let kept = plan_install(&opts(), &installed("LocalSystem")).unwrap();
+        for (plan, registered) in [(&fresh, r"#install_service C:\OmniTest\omni-ingest.exe"), (&kept, "#refresh_registration")] {
+            let log = Log::default();
+            let mut machine = FakeMachine::new(&log);
+            machine.had_previous = plan.target.is_upgrade();
+            machine.fail = vec![("allow_tray_control", 1)];
+            let report = run(plan, &Answers::default(), &log, machine).unwrap();
+            assert!(!report.rolled_back, "{:?}", report.failure);
+            let lines = log.lines();
+            let said: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].contains("Signed-in users were not allowed")).collect();
+            assert_eq!(said.len(), 1, "{lines:?}");
+            assert!(lines[said[0]].contains("allow_tray_control failed (test)"), "{}", lines[said[0]]);
+            let at = |s: &str| lines.iter().position(|l| l.starts_with(s)).unwrap_or_else(|| panic!("{s} missing: {lines:?}"));
+            assert!(at(registered) < said[0] && said[0] < at("#start_service"), "{lines:?}");
+        }
+        // Allowed: nothing is said.
+        let log = Log::default();
+        run(&fresh, &Answers::default(), &log, FakeMachine::new(&log)).unwrap();
+        assert!(!log.lines().iter().any(|l| l.contains("Signed-in users")));
+    }
+
+    /// P18.1: the way back grants the tray's entry again for the registration
+    /// it leaves (the second call of the run); a refusal there is one line.
+    #[test]
+    fn the_way_back_lets_signed_in_users_control_the_service_too() {
+        let plan = plan_install(&opts(), &installed(DEFAULT_SERVICE_ACCOUNT)).unwrap();
+        let log = Log::default();
+        let mut machine = FakeMachine::new(&log);
+        machine.had_previous = true;
+        machine.fail = vec![("wait_for_health", 1), ("allow_tray_control", 2)];
+        let report = run(&plan, &Answers::default(), &log, machine).unwrap();
+        assert!(report.rolled_back && report.restored_running);
+        let lines = log.lines();
+        let said: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].contains("Signed-in users were not allowed")).collect();
+        assert_eq!(said.len(), 1, "only the way back's call was refused: {lines:?}");
+        let last = |s: &str| lines.iter().rposition(|l| l.starts_with(s)).unwrap_or_else(|| panic!("{s} missing: {lines:?}"));
+        assert!(last("  Putting the previous state back") < said[0] && said[0] < last("  Starting the service and waiting"), "{lines:?}");
     }
 
     #[test]

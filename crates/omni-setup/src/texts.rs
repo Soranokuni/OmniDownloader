@@ -181,6 +181,8 @@ texts! {
     FinAddress => "Admin page: {0}", "Σελίδα διαχείρισης: {0}";
     FinUpgraded => "OmniIngest was upgraded to {0}.", "Το OmniIngest αναβαθμίστηκε στην έκδοση {0}.";
     FinAccount => "The service now runs as {0}.", "Η υπηρεσία εκτελείται πλέον ως {0}.";
+    FinTray => "The OmniIngest icon in the notification area shows the status of the service. The icon starts when a user signs in to Windows.",
+        "Το εικονίδιο OmniIngest στην περιοχή ειδοποιήσεων δείχνει την κατάσταση της υπηρεσίας. Το εικονίδιο ξεκινά όταν ένας χρήστης συνδέεται στα Windows.";
     FinRemovedMain => "The removal is complete", "Η κατάργηση ολοκληρώθηκε";
     FinRolledBackMain => "Setup put the previous state back", "Το πρόγραμμα εγκατάστασης επανέφερε την προηγούμενη κατάσταση";
     FinNotBackMain => "Setup could not put back all of the previous state", "Το πρόγραμμα εγκατάστασης δεν επανέφερε όλη την προηγούμενη κατάσταση";

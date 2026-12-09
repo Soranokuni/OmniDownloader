@@ -517,6 +517,9 @@ where
     C: FnMut(Vec<SelfcheckLink>) -> F,
     F: std::future::Future<Output = Vec<(SelfcheckLink, LinkOutcome)>>,
 {
+    // No link worked before: nothing to compare, so kept unjudged. That is safe
+    // only because the build already proved it starts: staging ran its
+    // `--version` and rejected it otherwise (P18.5 G3, `stage_ytdl_release`).
     if worked.is_empty() {
         return UpdateVerdict::Kept { checked: 0 };
     }

@@ -215,20 +215,33 @@ pub fn parse_ffprobe(json: &str) -> Result<ProbeInfo, String> {
 /// The real prober: ffprobe for a media address, yt-dlp for a page or platform
 /// link. Both run through `omni_core::process::run`.
 ///
-/// Known, accepted limits: the tools resolve the host again themselves (DNS
-/// rebinding after the gate's own check), and an HLS/DASH manifest may name
-/// segment addresses on private hosts that ffprobe then reads. The protocol
-/// whitelist only stops local files and unusual schemes.
+/// Each run goes through its own egress proxy (P18.9), which resolves every
+/// host itself and refuses a private address on every connection: a 302 to an
+/// internal host, and an HLS/DASH segment on one, are refused when the tool
+/// asks for them, and a name that answers public to the gate's check and
+/// internal a moment later reaches nothing (the tool's own resolver is not
+/// used for the connection). The protocol whitelist stops local files and
+/// unusual schemes.
 pub struct ToolProber {
     ffprobe: PathBuf,
     downloader: Option<Downloader>,
+    /// The internal networks the proxy admits; `None`: the daemon's
+    /// ([`omni_core::egress_proxy::allow`]).
+    egress_allow: Option<omni_core::net::CidrSet>,
 }
 
 impl ToolProber {
     /// yt-dlp's probes of a platform link wait for their turn in `pacer` (P11.4);
     /// `ffmpeg` is the daemon's, handed to yt-dlp (P11.4e).
     pub fn new(ffprobe: PathBuf, ytdl: Option<PathBuf>, ffmpeg: Option<&std::path::Path>, pacer: &crate::pacing::HostPacer) -> Self {
-        Self { ffprobe, downloader: ytdl.map(|y| Downloader::new(y, ffmpeg, pacer)) }
+        Self { ffprobe, downloader: ytdl.map(|y| Downloader::new(y, ffmpeg, pacer)), egress_allow: None }
+    }
+
+    /// Runs admit `allow` as internal networks, not the daemon's (tests on loopback hosts).
+    pub fn with_egress(mut self, allow: omni_core::net::CidrSet) -> Self {
+        self.downloader = self.downloader.map(|d| d.with_egress(allow.clone()));
+        self.egress_allow = Some(allow);
+        self
     }
 
     /// For a ladder that runs inside a job: its yt-dlp probes wait out a
@@ -252,18 +265,14 @@ impl ToolProber {
     }
 
     async fn ffprobe(&self, cand: &Candidate, url: &url::Url) -> Result<ProbeInfo, String> {
-        let mut args: Vec<String> = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        // Only the network protocols a web video needs: never a local file.
-        args.extend(["-protocol_whitelist", "http,https,tcp,tls,crypto", "-user_agent", omni_core::net::browser_user_agent()].map(String::from));
-        if let Some(r) = cand.referer.as_deref().filter(|r| !r.contains(['\r', '\n'])) {
-            args.push("-headers".into());
-            args.push(format!("Referer: {r}\r\n"));
-        }
-        args.push(url.as_str().to_string());
-        let out = run(&self.ffprobe, &args, RunOpts::new(PROBE_TIMEOUT).capture_stdout())
+        let allow = self.egress_allow.clone().unwrap_or_else(omni_core::egress_proxy::allow);
+        // Never run without the proxy: a failed start is a failed probe (P18.9).
+        let proxy = omni_core::egress_proxy::start_open(allow)
+            .await
+            .map_err(|e| format!("the egress proxy did not start ({e}); ffprobe is not run without it"))?;
+        let args = ffprobe_args(cand, url, &proxy.url());
+        let opts = RunOpts::new(PROBE_TIMEOUT).capture_stdout().without_env(omni_core::egress_proxy::BYPASS_ENV);
+        let out = run(&self.ffprobe, &args, opts)
             .await
             .map_err(|e| format!("could not run ffprobe: {e:#}"))?;
         if out.timed_out {
@@ -274,6 +283,25 @@ impl ToolProber {
         }
         parse_ffprobe(&out.stdout)
     }
+}
+
+/// ffprobe's arguments for a media address, every connection through the
+/// egress proxy at `proxy_url` (P18.9). `httpproxy` is the protocol ffmpeg
+/// tunnels https through a proxy with.
+pub fn ffprobe_args(cand: &Candidate, url: &url::Url, proxy_url: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // Only the network protocols a web video needs: never a local file.
+    args.extend(["-protocol_whitelist", "http,https,tcp,tls,crypto,httpproxy", "-user_agent", omni_core::net::browser_user_agent()].map(String::from));
+    if let Some(r) = cand.referer.as_deref().filter(|r| !r.contains(['\r', '\n'])) {
+        args.push("-headers".into());
+        args.push(format!("Referer: {r}\r\n"));
+    }
+    args.extend(["-http_proxy".to_string(), proxy_url.to_string()]);
+    args.push(url.as_str().to_string());
+    args
 }
 
 #[async_trait]

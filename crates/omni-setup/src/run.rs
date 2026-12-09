@@ -258,6 +258,10 @@ pub fn after_install(report: &InstallReport, dir: &Path, verified: &mut Verified
         log.say(&format!("! {SETUP_EXE} was not copied to {} ({e:#}); keep this Setup to uninstall later.", dir.display()));
     }
     write_apps_entry(dir, log);
+    // P18.1: the tray icon starts at every user's sign-in.
+    if let Err(e) = registry::write_run_value(dir) {
+        log.say(&format!("! The tray icon was not set to start at sign-in ({e:#})."));
+    }
     // P13.9: the Start-menu entry for signing a site in, without a terminal.
     let line = crate::shortcut::install_line(&crate::shortcut::install(dir));
     if !line.is_empty() {
@@ -525,6 +529,16 @@ pub async fn uninstall_execute(
     if owned.firewall {
         remove_firewall_rule().await;
     }
+    // P18.1: no tray icon starts from this folder at sign-in any more.
+    if registry::read_run_value().is_some_and(|v| registry::tray_command_is_in(&v, root, &same_folder)) {
+        if let Err(e) = registry::remove_run_value() {
+            say(log, &format!("! The tray icon's start at sign-in was not removed ({e:#})."));
+        }
+    }
+    // Every tray icon of this folder lets the executable go before it is
+    // removed; the quit signal stays set until the removal is done (P18.1).
+    let _trays = with_files
+        .then(|| omni_service::tray_quit::release_trays(&root.join("omni-ingest.exe"), omni_service::tray_quit::TRAY_EXIT_WAIT));
     // The plan that runs is made now, with the service stopped: what was shown
     // could have changed under a running service (R3).
     let failed = if with_files {
@@ -651,14 +665,22 @@ pub fn run_pages(
                 tell(tr(lang, T::BoxDeclined));
                 Finished { code: ExitCode::Cancelled.code(), error: Some(tr(lang, T::BoxDeclined).into()) }
             }
-            Ok(Relaunch::Exited(code)) => match decode_child_exit(code) {
-                ChildResult::Exit(c) => Finished { code: c.code(), error: None },
-                ChildResult::OpenAdmin { tls, port } => {
-                    // The Finished page told the address too.
-                    let _ = elevate::open_url(&admin_url(tls, port));
-                    Finished { code: ExitCode::Ok.code(), error: None }
+            Ok(Relaunch::Exited(code)) => {
+                let child = decode_child_exit(code);
+                // P18.1: this user's tray icon now, as this unelevated user;
+                // every other user gets it at the next sign-in.
+                if starts_tray(&mode, child) {
+                    start_tray();
                 }
-            },
+                match child {
+                    ChildResult::Exit(c) => Finished { code: c.code(), error: None },
+                    ChildResult::OpenAdmin { tls, port } => {
+                        // The Finished page told the address too.
+                        let _ = elevate::open_url(&admin_url(tls, port));
+                        Finished { code: ExitCode::Ok.code(), error: None }
+                    }
+                }
+            }
             Err(e) => {
                 let error = format!("{} {e:#}", tr(lang, T::BoxNoStart));
                 tell(&error);
@@ -680,6 +702,48 @@ pub fn run_pages(
         }
     };
     pages_with(&mut *new_ui(), &mut backend, Start::from_mode(&mode), elevated_child, tell)
+}
+
+/// Whether the unelevated parent starts the tray icon after the elevated
+/// child ended with `child` (P18.1): a run that succeeded and was not started
+/// as a removal. The pages can still end in one; [`start_tray`] then finds no
+/// sign-in start and starts nothing.
+pub fn starts_tray(mode: &Mode, child: ChildResult) -> bool {
+    !matches!(mode, Mode::Uninstall { .. })
+        && matches!(child, ChildResult::Exit(ExitCode::Ok) | ChildResult::OpenAdmin { .. })
+}
+
+/// Start the tray icon the way Windows does at sign-in (the command Setup
+/// wrote to the Run key), detached, as this process's (unelevated) user. A
+/// second icon in this session closes itself at once. A failure is silent:
+/// the icon then appears at the next sign-in.
+fn start_tray() {
+    if let Some(dir) = registry::read_run_value().as_deref().and_then(registry::tray_folder) {
+        start_tray_in(&dir);
+    }
+}
+
+/// `omni-ingest.exe tray` of the installation in `dir`, detached.
+fn start_tray_in(dir: &Path) {
+    let exe = dir.join("omni-ingest.exe");
+    if exe.is_file() {
+        let _ = omni_core::process::spawn_detached(&exe, &[omni_service::tray_quit::TRAY_ARG]);
+    }
+}
+
+/// Whether Setup was started only to start the tray (`--start-tray`, the
+/// sign-in command [`registry::tray_command`] writes): exactly that switch.
+pub fn is_start_tray(args: &[String]) -> bool {
+    matches!(args, [only] if only == registry::START_TRAY)
+}
+
+/// `OmniIngest-Setup.exe --start-tray` (P18.1): start the tray icon of the
+/// folder this Setup is in, and nothing else: no page, no mark, no elevation.
+/// Windows starts it at sign-in; being a windowed program, it shows no console.
+pub fn start_tray_here() {
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        start_tray_in(dir);
+    }
 }
 
 /// The pages over `backend`. However they end (Cancel, refusal, failure,
@@ -936,6 +1000,37 @@ mod tests {
         assert_eq!(exit_code_for(&e), ExitCode::Failed);
         assert!(e.to_string().starts_with("The upgrade failed (Cannot write config.json: access denied). Put back:"), "{e}");
         assert!(!e.to_string().contains("undone") && !e.to_string().contains("previous version was put back"), "{e}");
+    }
+
+    /// P18.1: the parent starts this user's tray only after a run that worked
+    /// and was not a removal.
+    #[test]
+    fn the_tray_is_started_only_after_a_successful_install_upgrade_or_change() {
+        let install = Mode::Install { dir: PathBuf::from(r"C:\OmniIngest"), account: None, no_firewall: false, answer: None };
+        let change = Mode::ChangeAccount { account: None, no_firewall: false };
+        let remove = Mode::Uninstall { dir: None, remove_data: false };
+        for mode in [&install, &change] {
+            assert!(starts_tray(mode, ChildResult::Exit(ExitCode::Ok)));
+            for c in ExitCode::ALL.into_iter().filter(|c| *c != ExitCode::Ok) {
+                assert!(!starts_tray(mode, ChildResult::Exit(c)), "{c:?}");
+            }
+        }
+        assert!(starts_tray(&install, ChildResult::OpenAdmin { tls: false, port: 8080 }));
+        assert!(!starts_tray(&remove, ChildResult::Exit(ExitCode::Ok)));
+    }
+
+    /// P18.1: `--start-tray` alone is the sign-in start; anything else is Setup.
+    #[test]
+    fn only_the_start_tray_switch_alone_starts_the_tray() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_start_tray(&a(&["--start-tray"])));
+        for other in [&[][..], &["/quiet"], &["--start-tray", "/uninstall"], &["/uninstall", "--start-tray"], &["--START-TRAY"], &["tray"]] {
+            assert!(!is_start_tray(&a(other)), "{other:?}");
+        }
+        // The sign-in command's own argument is this switch.
+        let command = registry::tray_command(Path::new(r"C:\Program Files\Omni Ingest"), true);
+        let args: Vec<String> = omni_service::tray_quit::split_command_line(&command).into_iter().skip(1).collect();
+        assert!(is_start_tray(&args), "{command}");
     }
 
     #[test]

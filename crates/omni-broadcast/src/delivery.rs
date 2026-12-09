@@ -101,6 +101,19 @@ impl std::fmt::Display for DeliveryError {
 
 impl std::error::Error for DeliveryError {}
 
+pub use omni_core::slug::{day_folder_name, is_day_folder_name};
+
+/// The folder a finished video is delivered into (P18.3): the watchfolder
+/// itself, or with `per_journalist_day` its day folder for `journalist` on
+/// `today` (the server's local date at delivery, never the mail's).
+pub fn delivery_dir(watchfolder: &Path, per_journalist_day: bool, journalist: &str, today: chrono::NaiveDate) -> PathBuf {
+    if per_journalist_day {
+        watchfolder.join(day_folder_name(journalist, today))
+    } else {
+        watchfolder.to_path_buf()
+    }
+}
+
 /// Exactly `.<name>.mxf.tmp`: the staging name this module writes.
 fn is_staging_name(name: &str) -> bool {
     name.len() > ".mxf.tmp".len() + 1 && name.starts_with('.') && name.ends_with(".mxf.tmp")
@@ -214,32 +227,80 @@ fn rename_landed_on_share(final_dest: &Path, staging: &Path, written: u64) -> bo
     rename_landed(final_len, written, staging.exists())
 }
 
+/// Day folders older than this many days (by the date in their name) are not
+/// swept (P18.3b): MCR may leave every folder ever made in place, and a sweep
+/// over all of them on an SMB share would grow without limit. A delivery
+/// writes only into today's folder; a leftover in an older one stays there.
+pub const DAY_FOLDER_SWEEP_DAYS: i64 = 14;
+
 /// Remove the leftovers of interrupted copies and probes from the top level of
-/// the watchfolder (P1.22). Only `.<name>.mxf.tmp` and `.omni-probe-<pid>.tmp`
-/// files, only when old enough, not being written by this process and not open
-/// anywhere. A finished `.mxf` and every other file are never touched. Returns
-/// how many were removed.
+/// the watchfolder (P1.22), and from the per-journalist day folders one level
+/// down (P18.3: only folders named as [`day_folder_name`] makes them, dated in
+/// the last [`DAY_FOLDER_SWEEP_DAYS`] days of the server's local date, real
+/// directories, never deeper, never removed themselves). Only
+/// `.<name>.mxf.tmp` and `.omni-probe-<pid>.tmp` files, only when old enough,
+/// not being written by this process and not open anywhere. A finished `.mxf`
+/// and every other file are never touched. Returns how many were removed.
 pub fn sweep_stale_staging(watchfolder: &Path) -> usize {
+    sweep_stale_staging_as_of(watchfolder, chrono::Local::now().date_naive())
+}
+
+/// The date in a day folder's name, `None` for any other name.
+fn day_folder_date(name: &str) -> Option<chrono::NaiveDate> {
+    if !is_day_folder_name(name) {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(&name[name.len() - 10..], "%Y-%m-%d").ok()
+}
+
+/// [`sweep_stale_staging`] with `today` given.
+fn sweep_stale_staging_as_of(watchfolder: &Path, today: chrono::NaiveDate) -> usize {
     let Ok(entries) = std::fs::read_dir(watchfolder) else {
         return 0;
     };
+    // Today and the 14 days before it; a day ahead too, for a clock set back since.
+    let recent = |d: chrono::NaiveDate| {
+        let age = (today - d).num_days();
+        (-1..=DAY_FOLDER_SWEEP_DAYS).contains(&age)
+    };
     let mut removed = 0;
+    let mut day_folders = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = is_staging_name(&name) || is_probe_name(&name);
-        if !ours || !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        if let Some(date) = day_folder_date(&name) {
+            // `DirEntry::file_type` does not follow a link: a junction is not walked into.
+            if recent(date) && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                day_folders.push(entry.path());
+            }
             continue;
         }
-        // Claimed for the removal, so a delivery that picks this name now waits
-        // for the next name instead of staging into a file being deleted.
-        let Some(claim) = StagingClaim::try_new(entry.path()) else {
+        removed += sweep_entry(&entry, &name);
+    }
+    for folder in day_folders {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
-        if remove_if_stale(claim.path()) {
-            removed += 1;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            removed += sweep_entry(&entry, &name);
         }
     }
     removed
+}
+
+/// One entry of a swept folder: 1 when it was our stale staging or probe file
+/// and was removed.
+fn sweep_entry(entry: &std::fs::DirEntry, name: &str) -> usize {
+    let ours = is_staging_name(name) || is_probe_name(name);
+    if !ours || !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        return 0;
+    }
+    // Claimed for the removal, so a delivery that picks this name now waits
+    // for the next name instead of staging into a file being deleted.
+    let Some(claim) = StagingClaim::try_new(entry.path()) else {
+        return 0;
+    };
+    usize::from(remove_if_stale(claim.path()))
 }
 
 /// Result of a delivery, so the job row can record what really landed.
@@ -321,6 +382,12 @@ impl WatchfolderDelivery {
     where
         F: FnMut(&Path, u64) -> Result<bool>,
     {
+        // `watchfolder_dir` may be a per-journalist day folder (P18.3): it is
+        // created here, just before the staging write, and a failure is the
+        // same Unreachable a missing watchfolder gives, never a fall-back to
+        // the root. The staging file, the collision `_N` and the rename all
+        // stay inside it: "atomic `.tmp` → rename delivery, never overwrite a
+        // file in the watchfolder."
         tokio::fs::create_dir_all(watchfolder_dir)
             .await
             .with_context(|| format!("Failed creating watchfolder {watchfolder_dir:?}"))
@@ -1174,5 +1241,172 @@ mod tests {
         assert!(!rename_landed(Some(100), 100, true), "staging still there: the rename did not happen");
         assert!(!rename_landed(Some(99), 100, false), "a different size is not our file");
         assert!(!rename_landed(None, 100, false), "nothing at the final name");
+    }
+
+    // ---- P18.3: per-journalist day folders ----
+
+    fn dec9() -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()
+    }
+
+    #[test]
+    fn the_delivery_folder_is_the_day_folder_only_with_the_switch_on() {
+        let wf = Path::new(r"\\fileserver\Ingest\FolderTest");
+        assert_eq!(delivery_dir(wf, false, "PAPADAKI", dec9()), wf.to_path_buf());
+        assert_eq!(delivery_dir(wf, true, "PAPADAKI", dec9()), wf.join("PAPADAKI_2026-12-09"));
+        assert_eq!(delivery_dir(wf, true, "", dec9()), wf.join("MCR_2026-12-09"));
+        // The date given (the delivery's), at a year's end.
+        let dec31 = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        assert_eq!(delivery_dir(wf, true, "Παπαδάκη", dec31), wf.join("PAPADAKI_2026-12-31"));
+        // Whatever the journalist field holds, one level below the watchfolder.
+        for raw in [r"..\..\Windows", "../x", "C:\\", "a.b."] {
+            let dir = delivery_dir(wf, true, raw, dec9());
+            assert_eq!(dir.parent(), Some(wf), "{raw:?} gave {dir:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_on_the_video_lands_in_its_day_folder_and_collides_only_there() {
+        let (_d, watchfolder, work) = scratch().await;
+        // The same name in the root and in another day folder: not a collision here.
+        std::fs::write(watchfolder.join("1_ANNA_CLIP.mxf"), b"ROOT_FILE").unwrap();
+        std::fs::create_dir_all(watchfolder.join("ANNA_2026-12-08")).unwrap();
+        std::fs::write(watchfolder.join("ANNA_2026-12-08").join("1_ANNA_CLIP.mxf"), b"YESTERDAY").unwrap();
+        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        let src = source(&work, "out.mxf", b"FIRST_VIDEO").await;
+
+        let first = WatchfolderDelivery::deliver(&src, &day, "1_ANNA_CLIP").await.unwrap();
+
+        assert_eq!(first.path, watchfolder.join("ANNA_2026-12-09").join("1_ANNA_CLIP.mxf"));
+        assert_eq!((first.filename.as_str(), first.suffixed), ("1_ANNA_CLIP.mxf", false));
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"FIRST_VIDEO");
+        assert_eq!(names(&day), vec!["1_ANNA_CLIP.mxf".to_string()], "a staging file was left in the day folder");
+        assert_eq!(
+            names(&watchfolder),
+            vec!["1_ANNA_CLIP.mxf".to_string(), "ANNA_2026-12-08".to_string(), "ANNA_2026-12-09".to_string()],
+            "something was left in the root"
+        );
+
+        // A second job with the same name: `_2` inside the day folder, the first untouched.
+        let src2 = source(&work, "out2.mxf", b"SECOND_VIDEO").await;
+        let second = WatchfolderDelivery::deliver(&src2, &day, "1_ANNA_CLIP").await.unwrap();
+        assert_eq!(second.path, day.join("1_ANNA_CLIP_2.mxf"));
+        assert!(second.suffixed);
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"FIRST_VIDEO", "the first video was overwritten");
+        assert_eq!(std::fs::read(watchfolder.join("1_ANNA_CLIP.mxf")).unwrap(), b"ROOT_FILE");
+        assert_eq!(std::fs::read(watchfolder.join("ANNA_2026-12-08").join("1_ANNA_CLIP.mxf")).unwrap(), b"YESTERDAY");
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_off_the_video_lands_in_the_root_as_before() {
+        let (_d, watchfolder, work) = scratch().await;
+        let src = source(&work, "out.mxf", b"VIDEO").await;
+        let dir = delivery_dir(&watchfolder, false, "ANNA", dec9());
+        let delivered = WatchfolderDelivery::deliver(&src, &dir, "2_ANNA_CLIP").await.unwrap();
+        assert_eq!(delivered.path, watchfolder.join("2_ANNA_CLIP.mxf"));
+        assert_eq!(names(&watchfolder), vec!["2_ANNA_CLIP.mxf".to_string()]);
+    }
+
+    /// The staging file is written in the day folder itself, so the rename
+    /// stays in one folder (atomic, never across folders).
+    #[tokio::test]
+    async fn the_staging_file_sits_in_the_day_folder_next_to_the_final_name() {
+        let (_d, watchfolder, work) = scratch().await;
+        let src = source(&work, "out.mxf", b"VIDEO").await;
+        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        let mut seen = None;
+        let delivered = WatchfolderDelivery::deliver_with(&src, &day, "3_ANNA_CLIP", |to, _| {
+            let staging = to.parent().unwrap().join(".3_ANNA_CLIP.mxf.tmp");
+            let root_staging = watchfolder.join(".3_ANNA_CLIP.mxf.tmp");
+            seen = Some((to.parent().map(Path::to_path_buf), staging.exists(), root_staging.exists()));
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        let (to_dir, staged_beside, staged_in_root) = seen.expect("hook ran");
+        assert_eq!(to_dir.as_deref(), Some(day.as_path()));
+        assert!(staged_beside, "the staging file is not in the day folder");
+        assert!(!staged_in_root, "the staging file was written in the root");
+        assert_eq!(delivered.path, day.join("3_ANNA_CLIP.mxf"));
+    }
+
+    /// A day folder that cannot be created (a file has its name): the same
+    /// retryable Unreachable as a missing watchfolder, and nothing in the root.
+    #[tokio::test]
+    async fn a_day_folder_that_cannot_be_created_is_unreachable_and_nothing_goes_to_the_root() {
+        let (_d, watchfolder, work) = scratch().await;
+        std::fs::write(watchfolder.join("ANNA_2026-12-09"), b"a file where the folder goes").unwrap();
+        let src = source(&work, "out.mxf", b"VIDEO").await;
+        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+
+        let err = WatchfolderDelivery::deliver(&src, &day, "4_ANNA_CLIP").await.unwrap_err();
+
+        assert_eq!(kind(&err), "unreachable", "{err:#}");
+        assert!(err.to_string().contains("Failed creating watchfolder"), "{err}");
+        assert_eq!(names(&watchfolder), vec!["ANNA_2026-12-09".to_string()], "something went to the root");
+        assert_eq!(std::fs::read(watchfolder.join("ANNA_2026-12-09")).unwrap(), b"a file where the folder goes");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_looks_one_level_down_into_day_folders_only() {
+        let (_d, watchfolder, _work) = scratch().await;
+        let day = watchfolder.join("ANNA_2026-12-09");
+        std::fs::create_dir_all(day.join("deeper")).unwrap();
+        let stale = old_file(&day, ".5_ANNA_CLIP.mxf.tmp", b"half a copy");
+        let probe = old_file(&day, ".omni-probe-77.tmp", b"omni");
+        let finished = old_file(&day, "5_ANNA_CLIP.mxf", b"on its way to Dalet");
+        let note = old_file(&day, "notes.txt", b"an editor's note");
+        let fresh = day.join(".6_ANNA_CLIP.mxf.tmp");
+        std::fs::write(&fresh, b"a copy in progress").unwrap();
+        let deep = old_file(&day.join("deeper"), ".7_ANNA_CLIP.mxf.tmp", b"two levels down");
+        // A folder that is not a day folder is not ours to look into.
+        std::fs::create_dir_all(watchfolder.join("Dalet-Archive")).unwrap();
+        let foreign = old_file(&watchfolder.join("Dalet-Archive"), ".8_ANNA_CLIP.mxf.tmp", b"not ours");
+
+        assert_eq!(sweep_stale_staging_as_of(&watchfolder, dec9()), 2);
+
+        assert!(!stale.exists(), "an old staging file in a day folder was left");
+        assert!(!probe.exists(), "an old probe file in a day folder was left");
+        assert_eq!(std::fs::read(&finished).unwrap(), b"on its way to Dalet");
+        assert_eq!(std::fs::read(&note).unwrap(), b"an editor's note");
+        assert!(fresh.exists(), "a fresh staging file was removed");
+        assert!(deep.exists(), "the sweep went two levels down");
+        assert!(foreign.exists(), "the sweep went into a folder that is not a day folder");
+        assert!(day.is_dir(), "the day folder was removed");
+    }
+
+    /// P18.3b: only day folders dated in the last 14 days are looked into, so
+    /// the sweep does not grow with every folder ever made.
+    #[tokio::test]
+    async fn the_sweep_looks_only_into_day_folders_of_the_last_14_days() {
+        let (_d, watchfolder, _work) = scratch().await;
+        let today = dec9();
+        let stale_in = |days_ago: i64| {
+            let name = day_folder_name("ANNA", today - chrono::Duration::days(days_ago));
+            let dir = watchfolder.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            old_file(&dir, ".1_ANNA_CLIP.mxf.tmp", b"half a copy")
+        };
+        let three = stale_in(3);
+        let fourteen = stale_in(14);
+        let fifteen = stale_in(15);
+        let twenty = stale_in(20);
+        let root = old_file(&watchfolder, ".2_ANNA_CLIP.mxf.tmp", b"root leftover");
+
+        assert_eq!(sweep_stale_staging_as_of(&watchfolder, today), 3);
+
+        assert!(!three.exists(), "a leftover in a 3-day-old folder was left");
+        assert!(!fourteen.exists(), "a leftover in a 14-day-old folder was left");
+        assert!(!root.exists(), "the root is always swept");
+        assert!(fifteen.exists(), "a 15-day-old folder was looked into");
+        assert!(twenty.exists(), "a 20-day-old folder was looked into");
+
+        // The public sweep counts from today's local date.
+        let now = watchfolder.join(day_folder_name("ANNA", chrono::Local::now().date_naive()));
+        std::fs::create_dir_all(&now).unwrap();
+        let todays = old_file(&now, ".3_ANNA_CLIP.mxf.tmp", b"today's leftover");
+        assert_eq!(sweep_stale_staging(&watchfolder), 1);
+        assert!(!todays.exists());
+        assert!(fifteen.exists() && twenty.exists());
     }
 }

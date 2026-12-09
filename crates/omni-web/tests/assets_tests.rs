@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 32),
-        ("inbox.js", 40),
-        ("approval.js", 27),
-        ("notify.js", 27),
-        ("mcr.js", 70),
-        ("status.js", 15),
+        ("desk.js", 34),
+        ("inbox.js", 42),
+        ("approval.js", 29),
+        ("notify.js", 29),
+        ("mcr.js", 72),
+        ("status.js", 17),
         ("status.css", 12),
-        ("worklist.js", 14),
-        ("undo.js", 16),
-        ("dialog.js", 15),
-        ("keys.js", 13),
-        ("sound.js", 12),
-        ("board.js", 10),
-        ("user.js", 26),
-        ("toast.js", 15),
-        ("text.js", 13),
-        ("text.el.js", 13),
+        ("worklist.js", 16),
+        ("undo.js", 18),
+        ("dialog.js", 17),
+        ("keys.js", 15),
+        ("sound.js", 14),
+        ("board.js", 12),
+        ("user.js", 28),
+        ("toast.js", 17),
+        ("text.js", 15),
+        ("text.el.js", 15),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -1736,8 +1736,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=26"), "user.html does not import user.js?v=26");
-    assert!(!page.contains("/static/user.js?v=25"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=28"), "user.html does not import user.js?v=28");
+    assert!(!page.contains("/static/user.js?v=27"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1783,8 +1783,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=50"), "admin.html does not import admin.js?v=50");
-    assert!(!admin.contains("/static/admin.js?v=49"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=54"), "admin.html does not import admin.js?v=54");
+    assert!(!admin.contains("/static/admin.js?v=53"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1909,7 +1909,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["20".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["23".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");

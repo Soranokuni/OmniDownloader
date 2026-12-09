@@ -274,8 +274,14 @@ impl Assist {
 
         // A recipient the model read in the mail but could not match: MCR is
         // told the name, so it can be added to the roster (plan P4.26). The
-        // roster itself is never changed from a model's answer.
-        if want_journalist && journalist_open(parsed) && !parsed.has_warning(warnings::JOURNALIST_SUGGESTED) {
+        // roster itself is never changed from a model's answer. Not when the
+        // parser found the name on the roster more than once (P18.2): «not on
+        // the roster» would be false; the ambiguity note says who it could be.
+        if want_journalist
+            && journalist_open(parsed)
+            && !parsed.has_warning(warnings::JOURNALIST_SUGGESTED)
+            && !parsed.has_warning(warnings::JOURNALIST_AMBIGUOUS)
+        {
             if let Some(Value::String(name)) = answer.get("journalist_named_in_mail") {
                 let name: String = name.trim().chars().take(60).collect();
                 if !name.is_empty() && name.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '.' || c == '-') {
