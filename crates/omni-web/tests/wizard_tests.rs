@@ -422,6 +422,33 @@ async fn the_day_folder_switch_is_saved_audited_and_used_at_once() -> Result<()>
     Ok(())
 }
 
+/// P18.3b: the Test probes folder creation when the day folders are on (as
+/// sent, else as saved), and is today's Test when they are off.
+#[tokio::test]
+async fn the_watchfolder_test_checks_folder_creation_only_with_day_folders() -> Result<()> {
+    let (app, live) = live_app((5_000, 100, 5_000))?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let path = live.paths.watchfolder().to_string_lossy().into_owned();
+    let test = |body: Value| send(&app, "POST", "/api/admin/settings/watchfolder/test", Some(&tok), Some(body));
+
+    let off = test(json!({"path": path, "per_journalist_day": false})).await;
+    assert_eq!(off.json()["ok"], json!(true), "{}", off.body);
+    assert!(off.json()["message"].as_str().unwrap().ends_with("can create, rename and delete files there."), "{}", off.body);
+
+    let on = test(json!({"path": path, "per_journalist_day": true})).await;
+    assert_eq!(on.json()["ok"], json!(true), "{}", on.body);
+    assert!(on.json()["message"].as_str().unwrap().contains("create folders"), "{}", on.body);
+
+    // Not sent (the wizard): the saved switch decides.
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder", Some(&tok), Some(json!({"path": path, "per_journalist_day": true}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let saved = test(json!({"path": path})).await;
+    assert!(saved.json()["message"].as_str().unwrap().contains("create folders"), "{}", saved.body);
+    let left: Vec<_> = std::fs::read_dir(live.paths.watchfolder())?.flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "the Test left {left:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn while_a_job_runs_the_new_watchfolder_waits_and_applies_when_it_ends() -> Result<()> {
     let (app, live) = live_app((100, 100, 400))?;

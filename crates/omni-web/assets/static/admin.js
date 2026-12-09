@@ -90,7 +90,7 @@ document.getElementById('logout-btn').addEventListener('click', logout);
 // One URL per module; each is imported once, when its section is first opened.
 const MODULES = {
   overview: () => import('/static/admin-overview.js?v=13'),
-  settings: () => import('/static/admin-settings.js?v=13'),
+  settings: () => import('/static/admin-settings.js?v=14'),
   people: () => import('/static/admin-people.js?v=12'),
   sites: () => import('/static/admin-sites.js?v=13'),
   maintenance: () => import('/static/admin-maintenance.js?v=12'),

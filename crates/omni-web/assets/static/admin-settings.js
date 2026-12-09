@@ -371,7 +371,7 @@ wf('wf-test').addEventListener('click', async () => {
   const path = wf('wf-path').value;
   showWf(t('admin.wf.testing'), true);
   try {
-    const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path } });
+    const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path, per_journalist_day: wf('wf-per-day').checked } });
     showWf(r.message, r.ok === true);
     wfTested = r.ok === true ? path : null;
   } catch (e) { showWf(e.message, false); wfTested = null; }

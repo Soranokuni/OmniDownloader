@@ -227,24 +227,51 @@ fn rename_landed_on_share(final_dest: &Path, staging: &Path, written: u64) -> bo
     rename_landed(final_len, written, staging.exists())
 }
 
+/// Day folders older than this many days (by the date in their name) are not
+/// swept (P18.3b): MCR may leave every folder ever made in place, and a sweep
+/// over all of them on an SMB share would grow without limit. A delivery
+/// writes only into today's folder; a leftover in an older one stays there.
+pub const DAY_FOLDER_SWEEP_DAYS: i64 = 14;
+
 /// Remove the leftovers of interrupted copies and probes from the top level of
 /// the watchfolder (P1.22), and from the per-journalist day folders one level
-/// down (P18.3: only folders named as [`day_folder_name`] makes them, real
+/// down (P18.3: only folders named as [`day_folder_name`] makes them, dated in
+/// the last [`DAY_FOLDER_SWEEP_DAYS`] days of the server's local date, real
 /// directories, never deeper, never removed themselves). Only
 /// `.<name>.mxf.tmp` and `.omni-probe-<pid>.tmp` files, only when old enough,
 /// not being written by this process and not open anywhere. A finished `.mxf`
 /// and every other file are never touched. Returns how many were removed.
 pub fn sweep_stale_staging(watchfolder: &Path) -> usize {
+    sweep_stale_staging_as_of(watchfolder, chrono::Local::now().date_naive())
+}
+
+/// The date in a day folder's name, `None` for any other name.
+fn day_folder_date(name: &str) -> Option<chrono::NaiveDate> {
+    if !is_day_folder_name(name) {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(&name[name.len() - 10..], "%Y-%m-%d").ok()
+}
+
+/// [`sweep_stale_staging`] with `today` given.
+fn sweep_stale_staging_as_of(watchfolder: &Path, today: chrono::NaiveDate) -> usize {
     let Ok(entries) = std::fs::read_dir(watchfolder) else {
         return 0;
+    };
+    // Today and the 14 days before it; a day ahead too, for a clock set back since.
+    let recent = |d: chrono::NaiveDate| {
+        let age = (today - d).num_days();
+        (-1..=DAY_FOLDER_SWEEP_DAYS).contains(&age)
     };
     let mut removed = 0;
     let mut day_folders = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // `DirEntry::file_type` does not follow a link: a junction is not walked into.
-        if is_day_folder_name(&name) && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            day_folders.push(entry.path());
+        if let Some(date) = day_folder_date(&name) {
+            // `DirEntry::file_type` does not follow a link: a junction is not walked into.
+            if recent(date) && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                day_folders.push(entry.path());
+            }
             continue;
         }
         removed += sweep_entry(&entry, &name);
@@ -1336,7 +1363,7 @@ mod tests {
         std::fs::create_dir_all(watchfolder.join("Dalet-Archive")).unwrap();
         let foreign = old_file(&watchfolder.join("Dalet-Archive"), ".8_ANNA_CLIP.mxf.tmp", b"not ours");
 
-        assert_eq!(sweep_stale_staging(&watchfolder), 2);
+        assert_eq!(sweep_stale_staging_as_of(&watchfolder, dec9()), 2);
 
         assert!(!stale.exists(), "an old staging file in a day folder was left");
         assert!(!probe.exists(), "an old probe file in a day folder was left");
@@ -1346,5 +1373,40 @@ mod tests {
         assert!(deep.exists(), "the sweep went two levels down");
         assert!(foreign.exists(), "the sweep went into a folder that is not a day folder");
         assert!(day.is_dir(), "the day folder was removed");
+    }
+
+    /// P18.3b: only day folders dated in the last 14 days are looked into, so
+    /// the sweep does not grow with every folder ever made.
+    #[tokio::test]
+    async fn the_sweep_looks_only_into_day_folders_of_the_last_14_days() {
+        let (_d, watchfolder, _work) = scratch().await;
+        let today = dec9();
+        let stale_in = |days_ago: i64| {
+            let name = day_folder_name("ANNA", today - chrono::Duration::days(days_ago));
+            let dir = watchfolder.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            old_file(&dir, ".1_ANNA_CLIP.mxf.tmp", b"half a copy")
+        };
+        let three = stale_in(3);
+        let fourteen = stale_in(14);
+        let fifteen = stale_in(15);
+        let twenty = stale_in(20);
+        let root = old_file(&watchfolder, ".2_ANNA_CLIP.mxf.tmp", b"root leftover");
+
+        assert_eq!(sweep_stale_staging_as_of(&watchfolder, today), 3);
+
+        assert!(!three.exists(), "a leftover in a 3-day-old folder was left");
+        assert!(!fourteen.exists(), "a leftover in a 14-day-old folder was left");
+        assert!(!root.exists(), "the root is always swept");
+        assert!(fifteen.exists(), "a 15-day-old folder was looked into");
+        assert!(twenty.exists(), "a 20-day-old folder was looked into");
+
+        // The public sweep counts from today's local date.
+        let now = watchfolder.join(day_folder_name("ANNA", chrono::Local::now().date_naive()));
+        std::fs::create_dir_all(&now).unwrap();
+        let todays = old_file(&now, ".3_ANNA_CLIP.mxf.tmp", b"today's leftover");
+        assert_eq!(sweep_stale_staging(&watchfolder), 1);
+        assert!(!todays.exists());
+        assert!(fifteen.exists() && twenty.exists());
     }
 }

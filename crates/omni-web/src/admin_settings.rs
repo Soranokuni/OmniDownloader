@@ -376,7 +376,16 @@ fn process_account() -> String {
 /// Create the folder if missing, then write, rename and remove one probe file,
 /// in this process (so the answer is about the service's own account). The
 /// probe name is unique and dot-prefixed; nothing else in the folder is touched.
-fn probe_watchfolder_blocking(path: &Path) -> Result<(), String> {
+/// With `day_folders` (P18.3b) a probe subfolder is also created and removed:
+/// each delivery then makes its day folder, which needs the right to create
+/// folders, not only files.
+fn probe_watchfolder_blocking(path: &Path, day_folders: bool) -> Result<(), String> {
+    probe_watchfolder_with(path, day_folders, |p| std::fs::create_dir(p))
+}
+
+/// [`probe_watchfolder_blocking`] with the subfolder creation given, so a
+/// share that refuses folders can be tested.
+fn probe_watchfolder_with(path: &Path, day_folders: bool, make_dir: impl Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
     let account = process_account();
     let denied = |what: &str, e: &std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -408,6 +417,19 @@ fn probe_watchfolder_blocking(path: &Path) -> Result<(), String> {
         return Err(denied("rename a file in", &e));
     }
     std::fs::remove_file(&done).map_err(|e| denied("remove a file from", &e))?;
+    if day_folders {
+        let dir = path.join(format!("{stem}.dir"));
+        make_dir(&dir).map_err(|e| {
+            let why = if e.kind() == std::io::ErrorKind::PermissionDenied { "access denied".to_string() } else { e.to_string() };
+            format!(
+                "Could not create a folder in {} ({why}). A folder per journalist and day needs {account} to have the \
+                 right to create folders there: grant Modify permission on the share (Sharing tab) and on the folder \
+                 (Security tab), or turn the day folders off, then test again.",
+                path.display()
+            )
+        })?;
+        std::fs::remove_dir(&dir).map_err(|e| denied("remove a folder from", &e))?;
+    }
     Ok(())
 }
 
@@ -430,7 +452,7 @@ async fn judged_watchfolder(state: &AppState, raw: &str) -> Result<(String, std:
 }
 
 /// `Ok(trimmed path)` or the operator-facing reason.
-async fn test_watchfolder(state: &AppState, raw: &str) -> Result<String, String> {
+async fn test_watchfolder(state: &AppState, raw: &str, day_folders: bool) -> Result<String, String> {
     let (watch, resolved) = judged_watchfolder(state, raw).await?;
     let shown = resolved.clone();
     // One probe at a time: a probe on a dead share keeps its thread until the OS gives up, so
@@ -443,7 +465,7 @@ async fn test_watchfolder(state: &AppState, raw: &str) -> Result<String, String>
         .ok_or_else(|| "A watchfolder test is still running (a slow share can take a while). Wait for it, then test again.".to_string())?;
     let probe = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        probe_watchfolder_blocking(&resolved)
+        probe_watchfolder_blocking(&resolved, day_folders)
     });
     match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
         Err(_) => Err(format!(
@@ -457,16 +479,29 @@ async fn test_watchfolder(state: &AppState, raw: &str) -> Result<String, String>
     }
 }
 
+/// Whether the Test probes a subfolder too (P18.3b): the switch as sent, else as saved.
+async fn day_folders_wanted(state: &AppState, payload: &WatchfolderPayload) -> bool {
+    match payload.per_journalist_day {
+        Some(on) => on,
+        None => state.config.read().await.watchfolder_per_journalist_day,
+    }
+}
+
 pub async fn api_admin_test_watchfolder(
     RequireAdmin(_): RequireAdmin,
     State(state): State<AppState>,
     Json(payload): Json<WatchfolderPayload>,
 ) -> JsonResult {
     let account = process_account();
-    Ok(Json(match test_watchfolder(&state, &payload.path).await {
+    let day_folders = day_folders_wanted(&state, &payload).await;
+    Ok(Json(match test_watchfolder(&state, &payload.path, day_folders).await {
         Ok(_) => serde_json::json!({
             "ok": true,
-            "message": format!("OK: this service ({account}) can create, rename and delete files there."),
+            "message": if day_folders {
+                format!("OK: this service ({account}) can create, rename and delete files there, and create folders for the day folders.")
+            } else {
+                format!("OK: this service ({account}) can create, rename and delete files there.")
+            },
             "account": account,
         }),
         Err(message) => serde_json::json!({ "ok": false, "message": message, "account": account }),
@@ -483,7 +518,8 @@ pub async fn api_admin_save_watchfolder(
     State(state): State<AppState>,
     Json(payload): Json<WatchfolderPayload>,
 ) -> JsonResult {
-    let watch = test_watchfolder(&state, &payload.path).await.map_err(ApiError::bad_request)?;
+    let day_folders = day_folders_wanted(&state, &payload).await;
+    let watch = test_watchfolder(&state, &payload.path, day_folders).await.map_err(ApiError::bad_request)?;
     let (changed, resolved) = {
         let mut cfg = state.config.write().await;
         let resolved = match &state.delivery {
@@ -1027,10 +1063,60 @@ mod tests {
         let state = AppState::new(repo, AppConfig::default(), dir.path().join("config.json"));
         let target = dir.path().join("wf");
         let held = PROBE_SLOT.clone().try_acquire_owned().unwrap();
-        let busy = test_watchfolder(&state, &target.to_string_lossy()).await;
+        let busy = test_watchfolder(&state, &target.to_string_lossy(), false).await;
         assert!(busy.unwrap_err().contains("still running"));
         assert!(!target.exists(), "no probe may start while another is alive");
         drop(held);
-        assert!(test_watchfolder(&state, &target.to_string_lossy()).await.is_ok());
+        assert!(test_watchfolder(&state, &target.to_string_lossy(), false).await.is_ok());
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// P18.3b: with the day folders on, the Test also creates and removes a
+    /// probe subfolder, and a share that refuses folders fails with a message
+    /// that says so; nothing is left behind either way.
+    #[test]
+    fn with_day_folders_the_test_needs_the_right_to_create_folders() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wf = dir.path().join("wf");
+        std::fs::create_dir_all(&wf).unwrap();
+        std::fs::write(wf.join("1_ANNA_CLIP.mxf"), b"on air").unwrap();
+
+        // A real folder: created and removed.
+        let made = std::cell::RefCell::new(Vec::new());
+        let ok = probe_watchfolder_with(&wf, true, |p| {
+            made.borrow_mut().push(p.to_path_buf());
+            std::fs::create_dir(p)
+        });
+        assert_eq!(ok, Ok(()));
+        let made = made.into_inner();
+        assert_eq!(made.len(), 1, "no probe subfolder was made");
+        assert_eq!(made[0].parent(), Some(wf.as_path()));
+        assert_eq!(listing(&wf), vec!["1_ANNA_CLIP.mxf".to_string()], "the probe left something behind");
+        assert_eq!(probe_watchfolder_blocking(&wf, true), Ok(()));
+        assert_eq!(listing(&wf), vec!["1_ANNA_CLIP.mxf".to_string()]);
+
+        // Files allowed, folders refused: a clear failure.
+        let refused = probe_watchfolder_with(&wf, true, |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        let msg = refused.expect_err("a share that refuses folders tested green");
+        assert!(msg.contains("right to create folders") && msg.contains("access denied"), "{msg}");
+        assert_eq!(listing(&wf), vec!["1_ANNA_CLIP.mxf".to_string()], "the failed probe left something behind");
+    }
+
+    /// P18.3b: with the day folders off, the Test is today's: no subfolder.
+    #[test]
+    fn without_day_folders_the_test_makes_no_subfolder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wf = dir.path().join("wf");
+        let asked = std::cell::Cell::new(false);
+        let ok = probe_watchfolder_with(&wf, false, |_| {
+            asked.set(true);
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(ok, Ok(()));
+        assert!(!asked.get(), "a subfolder was probed with the day folders off");
+        assert!(listing(&wf).is_empty());
     }
 }

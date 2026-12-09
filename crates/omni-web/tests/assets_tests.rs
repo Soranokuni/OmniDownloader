@@ -1783,8 +1783,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=51"), "admin.html does not import admin.js?v=51");
-    assert!(!admin.contains("/static/admin.js?v=50"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=52"), "admin.html does not import admin.js?v=52");
+    assert!(!admin.contains("/static/admin.js?v=51"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
