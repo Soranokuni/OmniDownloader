@@ -920,9 +920,16 @@ async fn cli_main() -> Result<()> {
         Some(root) => AppPaths::with_root(root, &cli.config),
         None => AppPaths::discover(&cli.config),
     };
-    paths
-        .ensure_dirs()
-        .with_context(|| format!("Failed creating the directory tree under {:?}", paths.root))?;
+    if let Err(e) = paths.ensure_dirs() {
+        // A locked `data\` in a PowerShell that is not elevated (P18.4): say
+        // what to do instead of "already exists" (os error 183).
+        let (dir, exists) = denied_folder(&paths);
+        if let Some(hint) = run_as_admin_hint(&e, &dir, exists, process_is_elevated()) {
+            eprintln!("{hint}");
+            std::process::exit(1);
+        }
+        return Err(anyhow::Error::new(e).context(format!("Failed creating the directory tree under {:?}", paths.root)));
+    }
 
     // Logging is set up *after* paths, because the log directory is one of
     // them, and only the long-running commands write files: a `secrets list`
@@ -1263,6 +1270,88 @@ fn one_safe_line(text: &str, redactions: Option<&Redactions>) -> String {
         None => one_line,
     };
     clean.chars().take(SERVICE_FAILURE_MAX_CHARS).collect()
+}
+
+/// ERROR_ACCESS_DENIED and ERROR_ALREADY_EXISTS.
+const OS_ACCESS_DENIED: i32 = 5;
+const OS_ALREADY_EXISTS: i32 = 183;
+
+/// What to tell a person whose command could not create the install's
+/// folders (P18.4). On an installed system `data\` is open only to the service
+/// account and Administrators: in a PowerShell that is not elevated,
+/// `create_dir_all` cannot read the folder and answers "already exists" (183),
+/// or access denied (5). Then the hint, English first, then Greek. An elevated
+/// process, or any other error, keeps the error as it is (`None`).
+fn run_as_admin_hint(err: &std::io::Error, dir: &std::path::Path, dir_exists: bool, elevated: bool) -> Option<String> {
+    if elevated {
+        return None;
+    }
+    let raw = err.raw_os_error();
+    let denied = raw == Some(OS_ACCESS_DENIED) || err.kind() == std::io::ErrorKind::PermissionDenied;
+    let exists_unreadable = (raw == Some(OS_ALREADY_EXISTS) || err.kind() == std::io::ErrorKind::AlreadyExists) && dir_exists;
+    if !denied && !exists_unreadable {
+        return None;
+    }
+    let dir = dir.display();
+    Some(format!(
+        "Access to {dir} is denied. Run this command in PowerShell opened with 'Run as administrator'.\n\
+         Δεν επιτρέπεται η πρόσβαση στο {dir}. Τρέξτε την εντολή σε PowerShell που ανοίξατε με \"Εκτέλεση ως διαχειριστής\"."
+    ))
+}
+
+/// The first install folder that is there but cannot be read, and whether it
+/// is there; else the install root. Whether it is there is read from its
+/// parent's listing, since the folder itself cannot be read.
+fn denied_folder(paths: &AppPaths) -> (PathBuf, bool) {
+    let listed = |p: &std::path::Path| {
+        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+            return false;
+        };
+        let name = name.to_string_lossy();
+        std::fs::read_dir(parent)
+            .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&name)))
+            .unwrap_or(false)
+    };
+    for dir in [&paths.data, &paths.temp, &paths.logs, &paths.archive] {
+        if std::fs::read_dir(dir).is_err() && listed(dir) {
+            return (dir.clone(), true);
+        }
+    }
+    (paths.root.clone(), paths.root.exists())
+}
+
+/// Whether this process runs elevated (its token's TokenElevation). `false`
+/// when it cannot be told, so the hint is shown rather than hidden.
+#[cfg(windows)]
+fn process_is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo-handle of this process; `token` is closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION of exactly the size passed.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    // SAFETY: opened above, closed once.
+    let _ = unsafe { CloseHandle(token) };
+    read.is_ok() && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+fn process_is_elevated() -> bool {
+    false
 }
 
 /// The folders the daemon works in (P17.2). Temp and bin are its own and must
@@ -4349,6 +4438,48 @@ mod tests {
         let health = HealthState::new();
         lock_down_install(false, &[dir], &health).await;
         assert!(health.get(checks::LOCKDOWN).is_none(), "a console run must not touch permissions or report on it");
+    }
+
+    /// P18.4: a folder the process cannot read, when it is not elevated, gives
+    /// the "run as administrator" hint in English then Greek; an elevated
+    /// process and any other error keep the error as it is.
+    #[test]
+    fn a_locked_folder_says_run_as_administrator_only_when_not_elevated() {
+        let dir = std::path::Path::new(r"C:\OmniIngest\data");
+        let os = std::io::Error::from_raw_os_error;
+
+        let hint = run_as_admin_hint(&os(183), dir, true, false).expect("183 on a folder that is there, not elevated");
+        let lines: Vec<&str> = hint.lines().collect();
+        assert_eq!(lines.len(), 2, "{hint}");
+        assert_eq!(lines[0], r"Access to C:\OmniIngest\data is denied. Run this command in PowerShell opened with 'Run as administrator'.");
+        assert_eq!(
+            lines[1],
+            r#"Δεν επιτρέπεται η πρόσβαση στο C:\OmniIngest\data. Τρέξτε την εντολή σε PowerShell που ανοίξατε με "Εκτέλεση ως διαχειριστής"."#
+        );
+        assert!(run_as_admin_hint(&os(5), dir, true, false).is_some(), "5, not elevated");
+        assert!(run_as_admin_hint(&os(5), dir, false, false).is_some(), "5 on a folder not listed, not elevated");
+        assert!(run_as_admin_hint(&std::io::Error::from(std::io::ErrorKind::PermissionDenied), dir, true, false).is_some());
+
+        // Elevated: today's error and its cause, never the hint.
+        assert_eq!(run_as_admin_hint(&os(183), dir, true, true), None, "183, elevated");
+        assert_eq!(run_as_admin_hint(&os(5), dir, true, true), None, "5, elevated");
+        // 183 for a folder that is not there is not a locked folder.
+        assert_eq!(run_as_admin_hint(&os(183), dir, false, false), None);
+        // Any other error: kept.
+        for other in [2, 3, 32, 112] {
+            assert_eq!(run_as_admin_hint(&os(other), dir, true, false), None, "os error {other}");
+        }
+        assert_eq!(run_as_admin_hint(&std::io::Error::other("disk"), dir, true, false), None);
+    }
+
+    /// P18.4: the folder named is one that is there and cannot be read; the
+    /// root when every folder reads.
+    #[test]
+    fn the_hint_names_the_install_root_when_every_folder_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(root.path(), "config.json");
+        paths.ensure_dirs().unwrap();
+        assert_eq!(denied_folder(&paths), (paths.root.clone(), true));
     }
 
     /// P17.2: a watchfolder share that is down at start-up let the daemon exit;
