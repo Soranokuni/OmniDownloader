@@ -83,6 +83,9 @@ pub struct UnifiedAdBlocker {
     blocked_domains: RwLock<HashSet<String>>,
     blocked_path_patterns: RwLock<Vec<String>>,
     cache_dir: PathBuf,
+    /// Why the last download of each list was refused, in Greek for the `adblock`
+    /// line (P18.6); a list taken since has none.
+    refused: RwLock<std::collections::HashMap<&'static str, String>>,
 }
 
 static GLOBAL_BLOCKER: OnceLock<Arc<UnifiedAdBlocker>> = OnceLock::new();
@@ -113,6 +116,7 @@ impl UnifiedAdBlocker {
                 "/ping".to_string(),
             ]),
             cache_dir,
+            refused: RwLock::new(std::collections::HashMap::new()),
         };
 
         // Try loading existing cached files from disk if available
@@ -287,12 +291,28 @@ impl UnifiedAdBlocker {
 
     /// Take a freshly downloaded `body` of `list` (P18.6): parsed first, and
     /// refused when it looks like an HTML page, is empty, has fewer rules than
-    /// the list's floor, or fewer than half of the cached file's rules. An
-    /// accepted body is written as `<file>.tmp` and renamed over the cache, then
-    /// loaded. A refused one leaves the cache file as it was. `Ok`: its rule count.
+    /// the list's floor, or fewer than half of the cached file's rules while
+    /// that file is younger than [`STALE_AFTER`] (a list that really shrank is
+    /// taken once the cache is that old). An accepted body is written as
+    /// `<file>.tmp` and renamed over the cache, then loaded. A refused one
+    /// leaves the cache file as it was, and its reason goes on the `adblock`
+    /// line. `Ok`: its rule count.
     pub fn accept_list(&self, list: &BlockList, body: &str) -> Result<usize> {
-        let cached = std::fs::read_to_string(self.cache_file(list)).ok().map(|c| parse_rules(&c).0);
-        let count = judge_list(body, cached, list.floor).map_err(|why| anyhow::anyhow!("{} refused: {why}; the cached list stays", list.name))?;
+        self.accept_list_at(list, body, std::time::SystemTime::now())
+    }
+
+    /// [`Self::accept_list`] at `now` (the cache's age is read against it).
+    pub fn accept_list_at(&self, list: &BlockList, body: &str, now: std::time::SystemTime) -> Result<usize> {
+        let file = self.cache_file(list);
+        let cached = std::fs::read_to_string(&file).ok().map(|c| parse_rules(&c).0);
+        let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().map(|m| now.duration_since(m).unwrap_or_default());
+        let count = match judge_list(body, cached, age, list.floor) {
+            Ok(n) => n,
+            Err(why) => {
+                self.refused.write().unwrap_or_else(|p| p.into_inner()).insert(list.name, why.el(list.name));
+                anyhow::bail!("{} refused: {why}; the cached list stays", list.name);
+            }
+        };
         std::fs::create_dir_all(&self.cache_dir).with_context(|| format!("could not create {:?}", self.cache_dir))?;
         let dest = self.cache_file(list);
         let tmp = self.cache_dir.join(format!("{}.tmp", list.file));
@@ -302,13 +322,13 @@ impl UnifiedAdBlocker {
             return Err(anyhow::Error::new(e).context(format!("{} could not be saved as {dest:?}", list.name)));
         }
         self.parse_and_insert_rules(body);
+        self.refused.write().unwrap_or_else(|p| p.into_inner()).remove(list.name);
         Ok(count)
     }
 
-    /// The `adblock` health line (P18.6): the age of each cached list. Amber
-    /// when one is older than [`STALE_AFTER`] or missing; red only when no list
-    /// file exists at all, so only the built-in rules are loaded.
-    pub fn health_check(&self, now: std::time::SystemTime) -> omni_core::health::Check {
+    /// The `adblock` health line (P18.6): the age of each cached list, and why a
+    /// list's last download was refused. See [`lists_check`] for its colour.
+    pub fn health_check(&self, now: std::time::SystemTime, updates: ListUpdates) -> omni_core::health::Check {
         let ages: Vec<(&str, Option<std::time::Duration>)> = BLOCK_LISTS
             .iter()
             .map(|l| {
@@ -316,7 +336,11 @@ impl UnifiedAdBlocker {
                 (l.name, modified.map(|m| now.duration_since(m).unwrap_or_default()))
             })
             .collect();
-        lists_check(&ages)
+        let refused: Vec<String> = {
+            let r = self.refused.read().unwrap_or_else(|p| p.into_inner());
+            BLOCK_LISTS.iter().filter_map(|l| r.get(l.name).cloned()).collect()
+        };
+        lists_check(&ages, updates, &refused)
     }
 }
 
@@ -344,28 +368,84 @@ pub const BLOCK_LISTS: [BlockList; 2] = [
 /// A cached list older than this turns the `adblock` line amber.
 pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Why a downloaded list was refused (P18.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Empty,
+    Html,
+    /// Fewer rules than the list's floor.
+    BelowFloor { count: usize, floor: usize },
+    /// Fewer than half of the cached file's rules, while that file is fresh.
+    Shrank { count: usize, cached: usize },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the download is empty"),
+            Self::Html => write!(f, "the download is an HTML page, not a blocklist"),
+            Self::BelowFloor { count, floor } => write!(f, "it has {count} rules, fewer than the {floor} a real list has"),
+            Self::Shrank { count, cached } => write!(f, "it has {count} rules, fewer than half of the {cached} cached"),
+        }
+    }
+}
+
+impl Refusal {
+    /// The reason for the `adblock` line, in Greek.
+    pub fn el(&self, list: &str) -> String {
+        let why = match self {
+            Self::Empty => "η λήψη ήταν κενή".to_string(),
+            Self::Html => "η λήψη ήταν σελίδα HTML, όχι λίστα".to_string(),
+            Self::BelowFloor { count, floor } => format!("{count} κανόνες, λιγότεροι από {floor}"),
+            Self::Shrank { count, cached } => format!("{count} κανόνες έναντι {cached}"),
+        };
+        format!("η λίστα {list} απορρίφθηκε: {why}")
+    }
+}
+
 /// Whether a downloaded list `body` may replace the cached one, which had
-/// `cached` rules (`None`: no cache). `Ok`: the body's rule count.
-pub fn judge_list(body: &str, cached: Option<usize>, floor: usize) -> std::result::Result<usize, String> {
+/// `cached` rules (`None`: no cache) and is `cache_age` old (`None`: not
+/// known). The half-of-the-cache rule holds only while the cache is no older
+/// than [`STALE_AFTER`]: a list that really shrank is taken after that, once
+/// it passes the HTML and floor checks. `Ok`: the body's rule count.
+pub fn judge_list(body: &str, cached: Option<usize>, cache_age: Option<std::time::Duration>, floor: usize) -> std::result::Result<usize, Refusal> {
     let head = body.trim_start();
     if head.is_empty() {
-        return Err("the download is empty".into());
+        return Err(Refusal::Empty);
     }
     if head.starts_with('<') {
-        return Err("the download is an HTML page, not a blocklist".into());
+        return Err(Refusal::Html);
     }
     let count = parse_rules(body).0;
     if count < floor {
-        return Err(format!("it has {count} rules, fewer than the {floor} a real list has"));
+        return Err(Refusal::BelowFloor { count, floor });
     }
-    if let Some(c) = cached.filter(|c| count.saturating_mul(2) < *c) {
-        return Err(format!("it has {count} rules, fewer than half of the {c} cached"));
+    let cache_is_stale = cache_age.is_some_and(|a| a > STALE_AFTER);
+    if let Some(c) = cached.filter(|c| count.saturating_mul(2) < *c && !cache_is_stale) {
+        return Err(Refusal::Shrank { count, cached: c });
     }
     Ok(count)
 }
 
-/// The `adblock` line for each list's name and cache-file age (`None`: no file).
-pub fn lists_check(ages: &[(&str, Option<std::time::Duration>)]) -> omni_core::health::Check {
+/// Whether the blocklists are updated automatically, for the `adblock` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListUpdates {
+    /// `adblock_auto_update_nightly` off, or the task disabled: the lists are
+    /// what the operator keeps, so their age is only told.
+    Off,
+    /// On, and no run has been tried yet (a fresh install).
+    NotYetRun,
+    /// On, and a run has been tried.
+    Ran,
+}
+
+/// The `adblock` line for each list's name and cache-file age (`None`: no
+/// file), with the reasons any last download was refused. With updates off,
+/// always green (the ages and reasons told). Otherwise amber when a list is
+/// older than [`STALE_AFTER`] or missing; with no list file at all, red only
+/// once an update has been tried (amber until the first run: a red line
+/// raises an Event Log alert and makes /api/health answer 503).
+pub fn lists_check(ages: &[(&str, Option<std::time::Duration>)], updates: ListUpdates, refused: &[String]) -> omni_core::health::Check {
     use omni_core::health::Check;
     let days = |d: std::time::Duration| d.as_secs() / 86_400;
     let said: Vec<String> = ages
@@ -374,9 +454,16 @@ pub fn lists_check(ages: &[(&str, Option<std::time::Duration>)]) -> omni_core::h
             Some(a) => format!("{name}: {} day(s) old", days(*a)),
             None => format!("{name}: no cached list"),
         })
+        .chain(refused.iter().cloned())
         .collect();
     let text = said.join("; ");
+    if updates == ListUpdates::Off {
+        return Check::ok(format!("{text}; the automatic blocklist update is off"));
+    }
     if ages.iter().all(|(_, a)| a.is_none()) {
+        if updates == ListUpdates::NotYetRun {
+            return Check::degraded(format!("{text}; the first blocklist update has not run yet, so only the built-in ad rules are loaded"));
+        }
         return Check::down(format!("{text}; only the built-in ad rules are loaded, so ads can be picked up as the video"));
     }
     if ages.iter().any(|(_, a)| a.is_none_or(|a| a > STALE_AFTER)) {
@@ -611,21 +698,85 @@ mod tests {
     fn the_adblock_line_reads_the_age_of_each_list() {
         use omni_core::health::Health;
         let day = std::time::Duration::from_secs(86_400);
-        assert_eq!(lists_check(&[("A", Some(day)), ("B", Some(2 * day))]).state, Health::Ok);
-        assert_eq!(lists_check(&[("A", Some(8 * day)), ("B", Some(day))]).state, Health::Degraded);
-        assert_eq!(lists_check(&[("A", None), ("B", Some(day))]).state, Health::Degraded);
-        let none = lists_check(&[("A", None), ("B", None)]);
+        let ran = ListUpdates::Ran;
+        assert_eq!(lists_check(&[("A", Some(day)), ("B", Some(2 * day))], ran, &[]).state, Health::Ok);
+        assert_eq!(lists_check(&[("A", Some(8 * day)), ("B", Some(day))], ran, &[]).state, Health::Degraded);
+        assert_eq!(lists_check(&[("A", None), ("B", Some(day))], ran, &[]).state, Health::Degraded);
+        let none = lists_check(&[("A", None), ("B", None)], ran, &[]);
         assert_eq!(none.state, Health::Down);
         assert!(none.detail.unwrap().contains("only the built-in ad rules"));
         // Through the files.
         let dir = tempfile::tempdir().unwrap();
         let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
-        assert_eq!(blocker.health_check(std::time::SystemTime::now()).state, Health::Down);
+        assert_eq!(blocker.health_check(std::time::SystemTime::now(), ran).state, Health::Down);
         for l in &BLOCK_LISTS {
             std::fs::write(dir.path().join(l.file), list_of(l.floor)).unwrap();
         }
-        assert_eq!(blocker.health_check(std::time::SystemTime::now()).state, Health::Ok);
-        assert_eq!(blocker.health_check(std::time::SystemTime::now() + 8 * day).state, Health::Degraded);
+        assert_eq!(blocker.health_check(std::time::SystemTime::now(), ran).state, Health::Ok);
+        assert_eq!(blocker.health_check(std::time::SystemTime::now() + 8 * day, ran).state, Health::Degraded);
+    }
+
+    /// P18.6 review: with the automatic update off (or its task disabled) the
+    /// line is never amber or red, only the ages told; a fresh install with no
+    /// list yet is amber, not red, until the first update has been tried.
+    #[test]
+    fn the_adblock_line_is_never_stuck_red_or_amber() {
+        use omni_core::health::Health;
+        let day = std::time::Duration::from_secs(86_400);
+        for ages in [vec![("A", None), ("B", None)], vec![("A", Some(30 * day)), ("B", None)], vec![("A", Some(day)), ("B", Some(day))]] {
+            let off = lists_check(&ages, ListUpdates::Off, &[]);
+            assert_eq!(off.state, Health::Ok, "{ages:?}");
+            assert!(off.detail.unwrap().contains("update is off"));
+        }
+        let fresh = lists_check(&[("A", None), ("B", None)], ListUpdates::NotYetRun, &[]);
+        assert_eq!(fresh.state, Health::Degraded, "a fresh install is red before its first update");
+        assert!(fresh.detail.unwrap().contains("has not run yet"));
+        assert_eq!(lists_check(&[("A", None), ("B", None)], ListUpdates::Ran, &[]).state, Health::Down);
+        // Stale lists with the update on still turn it amber.
+        assert_eq!(lists_check(&[("A", Some(8 * day)), ("B", Some(day))], ListUpdates::NotYetRun, &[]).state, Health::Degraded);
+    }
+
+    /// Set `path`'s modification time to `age` before now.
+    fn aged(path: &std::path::Path, age: std::time::Duration) {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+
+    /// P18.6 review: a list that really shrinks by more than half is taken once
+    /// the cache is older than 7 days; within them it is refused, and the
+    /// reason is on the line in Greek.
+    #[test]
+    fn a_list_that_really_shrank_is_taken_once_the_cache_is_stale() {
+        let day = std::time::Duration::from_secs(86_400);
+        let hagezi = &BLOCK_LISTS[0];
+        let smaller = list_of(4_000);
+
+        // A one-day-old cache of 10,000: the 40 % body is refused, the reason told.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(hagezi.file);
+        std::fs::write(&file, list_of(10_000)).unwrap();
+        aged(&file, day);
+        let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
+        assert!(blocker.accept_list(hagezi, &smaller).is_err(), "a fresh cache's half rule did not hold");
+        assert_eq!(parse_rules(&std::fs::read_to_string(&file).unwrap()).0, 10_000);
+        let line = blocker.health_check(std::time::SystemTime::now(), ListUpdates::Ran);
+        let detail = line.detail.clone().unwrap();
+        assert!(detail.contains("η λίστα HaGeZi Light απορρίφθηκε: 4000 κανόνες έναντι 10000"), "{detail}");
+
+        // An eight-day-old cache: the same body is taken, and the reason is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(hagezi.file);
+        std::fs::write(&file, list_of(10_000)).unwrap();
+        aged(&file, 8 * day);
+        let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
+        assert_eq!(blocker.accept_list(hagezi, &smaller).unwrap(), 4_000, "a list that really shrank is refused for ever");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), smaller);
+        let line = blocker.health_check(std::time::SystemTime::now(), ListUpdates::Ran);
+        assert!(!line.detail.unwrap_or_default().contains("απορρίφθηκε"));
+
+        // The HTML and floor checks still hold for a stale cache.
+        assert_eq!(judge_list("<html>", Some(10_000), Some(30 * day), 1_000), Err(Refusal::Html));
+        assert_eq!(judge_list(&list_of(500), Some(10_000), Some(30 * day), 1_000), Err(Refusal::BelowFloor { count: 500, floor: 1_000 }));
     }
 
     #[test]

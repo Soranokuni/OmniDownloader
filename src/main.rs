@@ -2063,6 +2063,7 @@ async fn run_daemon(
             let event_log = service_mode;
             let mut alerter = alerts::Alerter::new(config.alerts.waiting_for_person_mins).with_redactions(log_redactions.clone());
             let alerts_faults = faults.clone();
+            let adblock_auto = config.adblock_auto_update_nightly;
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
                 loop {
@@ -2077,7 +2078,7 @@ async fn run_daemon(
                                 // The blocklists' age (P18.6): two file dates, so a list that goes stale shows without a restart.
                                 health_alerts.set_if_changed(
                                     omni_core::health::checks::ADBLOCK,
-                                    omni_browser::UnifiedAdBlocker::global().health_check(std::time::SystemTime::now()),
+                                    adblock_line(&repo_alerts, adblock_auto, false),
                                 );
                                 let waiting = match repo_alerts.jobs_waiting_for_person() {
                                     Ok(w) => Some(w),
@@ -3670,6 +3671,28 @@ struct MaintenanceContext {
     mail: omni_email::watcher::LiveMail,
 }
 
+/// How the blocklists are updated, for the `adblock` line (P18.6): off when
+/// `adblock_auto_update_nightly` (`enabled`) is off or the task is disabled
+/// (never stuck amber or red then); otherwise whether an update has been tried,
+/// this run (`ran_now`) included. Before the first one a fresh install's line is amber, not red.
+fn adblock_updates(tasks: &[omni_core::scheduler::TaskStatus], enabled: bool, ran_now: bool) -> omni_browser::adblock::ListUpdates {
+    use omni_browser::adblock::ListUpdates;
+    let task = tasks.iter().find(|t| t.name == "adblock_update");
+    if !enabled || task.is_some_and(|t| !t.enabled) {
+        ListUpdates::Off
+    } else if ran_now || task.is_some_and(|t| t.last_run.is_some()) {
+        ListUpdates::Ran
+    } else {
+        ListUpdates::NotYetRun
+    }
+}
+
+/// The `adblock` line now, the task read from the database (unreadable: as not yet run).
+fn adblock_line(repo: &Repository, enabled: bool, ran_now: bool) -> omni_core::health::Check {
+    let tasks = repo.list_scheduled_tasks(&omni_core::scheduler::default_tasks()).unwrap_or_default();
+    omni_browser::UnifiedAdBlocker::global().health_check(std::time::SystemTime::now(), adblock_updates(&tasks, enabled, ran_now))
+}
+
 /// A new yt-dlp build was kept: a tool update, for the failed mail's one more reading (P11.11b).
 fn ytdl_kept(run: &early_update::UpdateRun) -> bool {
     run.reason == verdict_reason(&UpdateVerdict::Kept { checked: 0 })
@@ -3871,7 +3894,7 @@ async fn run_one_task(
             let blocker = omni_browser::UnifiedAdBlocker::global();
             let updated = blocker.update_blocklists().await;
             // The lists' age, whether this run refreshed them or not (P18.6).
-            ctx.health.set(omni_core::health::checks::ADBLOCK, blocker.health_check(std::time::SystemTime::now()));
+            ctx.health.set(omni_core::health::checks::ADBLOCK, adblock_line(repo, ctx.adblock_enabled, true));
             let stats = updated.context("Blocklist update failed")?;
             info!("Blocklists updated ({} active domains)", stats.total_domains);
             Ok(TaskOutcome::Ok)
@@ -4335,6 +4358,44 @@ mod staging_sweep_tests;
 
 #[cfg(test)]
 mod tests {
+    /// P18.6 review: the `adblock` line is never stuck red or amber when the
+    /// automatic update is off or its task disabled, and a fresh install with
+    /// no list yet is amber (not red, which alerts and fails /api/health) until
+    /// the first update has been tried.
+    #[test]
+    fn the_adblock_line_follows_the_update_setting_and_the_first_run() {
+        use omni_browser::adblock::ListUpdates;
+        use omni_core::health::Health;
+        let task = |enabled: bool, ran: bool| omni_core::scheduler::TaskStatus {
+            name: "adblock_update".into(),
+            description: String::new(),
+            enabled,
+            next_run: None,
+            last_run: ran.then(chrono::Utc::now),
+            last_outcome: ran.then(|| "failed".into()),
+            last_error: None,
+            last_ms: None,
+        };
+        assert_eq!(super::adblock_updates(&[task(true, true)], false, false), ListUpdates::Off, "config off");
+        assert_eq!(super::adblock_updates(&[task(false, true)], true, false), ListUpdates::Off, "task disabled");
+        assert_eq!(super::adblock_updates(&[task(true, false)], true, false), ListUpdates::NotYetRun);
+        assert_eq!(super::adblock_updates(&[], true, false), ListUpdates::NotYetRun, "no task row yet");
+        assert_eq!(super::adblock_updates(&[task(true, false)], true, true), ListUpdates::Ran, "this run");
+        assert_eq!(super::adblock_updates(&[task(true, true)], true, false), ListUpdates::Ran);
+
+        // Through the lines: no list file at all.
+        let none = [("HaGeZi Light", None), ("Greek AdBlock", None)];
+        let line = |u| omni_browser::adblock::lists_check(&none, u, &[]).state;
+        assert_eq!(line(super::adblock_updates(&[task(true, true)], false, false)), Health::Ok, "off, yet not green");
+        assert_eq!(line(super::adblock_updates(&[task(false, true)], true, false)), Health::Ok, "disabled, yet not green");
+        assert_eq!(line(super::adblock_updates(&[task(true, false)], true, false)), Health::Degraded, "a fresh install is red");
+        assert_eq!(line(super::adblock_updates(&[task(true, true)], true, false)), Health::Down);
+        // Both places that set the line take the setting.
+        let src = include_str!("main.rs");
+        assert!(src.contains("adblock_line(&repo_alerts, adblock_auto, false)"));
+        assert!(src.contains("adblock_line(repo, ctx.adblock_enabled, true)"));
+    }
+
     #[tokio::test]
     async fn the_banner_names_deno_even_when_it_is_missing() {
         // An empty bin dir that need not exist: nothing is written.

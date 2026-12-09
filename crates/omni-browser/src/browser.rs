@@ -70,6 +70,9 @@ pub struct BrowserSession {
     pub browser: Browser,
     handler: tokio::task::JoinHandle<()>,
     profile: PathBuf,
+    /// The profile folders of the tries that did not start (P18.7): removed
+    /// with the session's own, never while that browser's helpers may hold them.
+    left_behind: Vec<PathBuf>,
     /// A persistent profile (the sign-in profile) is never removed.
     keep_profile: bool,
     /// Released when the session is dropped.
@@ -109,13 +112,19 @@ impl BrowserSession {
         }
         // Chrome's helper processes let go of the profile a moment after the
         // main process exits.
-        for _ in 0..10 {
-            if !self.profile.exists() || std::fs::remove_dir_all(&self.profile).is_ok() {
-                return;
+        for dir in std::iter::once(&self.profile).chain(&self.left_behind) {
+            let mut removed = false;
+            for _ in 0..10 {
+                if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+                    removed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            if !removed {
+                warn!("Browser profile {:?} still in use; the next launch removes it", dir);
+            }
         }
-        warn!("Browser profile {:?} still in use; the next launch removes it", self.profile);
     }
 }
 
@@ -128,19 +137,28 @@ impl Drop for BrowserSession {
             let _ = child.as_mut_inner().start_kill();
         }
         self.handler.abort();
-        if self.keep_profile || !self.profile.exists() {
+        if self.keep_profile {
             return;
         }
-        let profile = self.profile.clone();
-        // A failed spawn leaves the folder to a later launch's sweep.
+        let dirs: Vec<PathBuf> = std::iter::once(&self.profile).chain(&self.left_behind).filter(|d| d.exists()).cloned().collect();
+        if dirs.is_empty() {
+            return;
+        }
+        // A failed spawn leaves the folders to a later launch's sweep.
         let _ = std::thread::Builder::new().name("browser-profile-cleanup".to_string()).spawn(move || {
-            for _ in 0..50 {
-                if !profile.exists() || std::fs::remove_dir_all(&profile).is_ok() {
-                    return;
+            for profile in dirs {
+                let mut removed = false;
+                for _ in 0..50 {
+                    if !profile.exists() || std::fs::remove_dir_all(&profile).is_ok() {
+                        removed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                if !removed {
+                    warn!("Browser profile {:?} still in use; the next launch removes it", profile);
+                }
             }
-            warn!("Browser profile {:?} still in use; the next launch removes it", profile);
         });
     }
 }
@@ -169,6 +187,24 @@ fn profiles_root() -> PathBuf {
 fn unique_profile_dir(root: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     root.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// The profile folder of launch try `tries` (0: the first) on `base`. The
+/// first try's is `base`; a fallback's is a fresh, empty `base-fb` (P18.7):
+/// the first browser's helpers may still hold files in `base`, so it is never
+/// wiped or reused. A persistent profile is always `base`.
+fn profile_for_try(base: &Path, tries: usize, keep_profile: bool) -> std::io::Result<PathBuf> {
+    if tries == 0 || keep_profile {
+        return Ok(base.to_path_buf());
+    }
+    let mut name = base.as_os_str().to_owned();
+    name.push(if tries == 1 { "-fb".to_string() } else { format!("-fb{tries}") });
+    let dir = PathBuf::from(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Remove profiles a crash or a still-running Chrome left behind. Only old
@@ -447,14 +483,16 @@ impl HeadlessBrowserManager {
         // The sign-in profile's browser is the admin's choice, not what a sniff should try first.
         let not_remembered = std::sync::Mutex::new(None);
         let remember = if keep_profile { &not_remembered } else { preferred() };
+        // Every profile folder a try used; the last one is the session's.
+        let mut used: Vec<PathBuf> = Vec::new();
         let launched = launch_falling_back(&exes, remember, |exe| {
-            // A fallback starts on a clean profile, not on what the first browser left.
-            if tries > 0 && !keep_profile {
-                let _ = std::fs::remove_dir_all(&profile);
-                let _ = std::fs::create_dir_all(&profile);
-            }
+            let dir = profile_for_try(&profile, tries, keep_profile);
             tries += 1;
-            let mut builder = BrowserConfig::builder().user_data_dir(&profile);
+            if let Ok(dir) = &dir {
+                used.push(dir.clone());
+            }
+            let dir_for = dir.as_ref().map(|d| d.clone()).unwrap_or_else(|_| profile.clone());
+            let mut builder = BrowserConfig::builder().user_data_dir(&dir_for);
             if let Some(edge_or_chrome) = &exe {
                 info!("Found host system browser for CDP automation: {:?}", edge_or_chrome);
                 builder = builder.chrome_executable(edge_or_chrome);
@@ -466,17 +504,30 @@ impl HeadlessBrowserManager {
                 .args(headless_args(edge, major).into_iter().chain(extra_args.iter().cloned()))
                 .build()
                 .map_err(|e| anyhow::anyhow!("Failed building BrowserConfig: {}", e));
-            async move { within_launch(LAUNCH, async { Browser::launch(config?).await.map_err(anyhow::Error::from) }).await }
+            async move {
+                dir?;
+                within_launch(LAUNCH, async { Browser::launch(config?).await.map_err(anyhow::Error::from) }).await
+            }
         })
         .await;
         let ((browser, mut handler), mut in_use) = match launched {
             Ok(launched) => launched,
             Err(e) => {
                 if !keep_profile {
-                    let _ = std::fs::remove_dir_all(&profile);
+                    for dir in std::iter::once(&profile).chain(&used) {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
                 }
                 return Err(e).context("Failed launching Chromium via CDP");
             }
+        };
+        // The session runs on the last try's folder; the failed tries' folders
+        // are removed with it on shutdown (a later launch's sweep, if still held).
+        let session_profile = used.last().cloned().unwrap_or_else(|| profile.clone());
+        let left_behind: Vec<PathBuf> = if keep_profile {
+            Vec::new()
+        } else {
+            std::iter::once(profile.clone()).chain(used.iter().cloned()).filter(|d| *d != session_profile).collect()
         };
         // A remembered fallback still says which browser it stands in for.
         let first_installed = Self::installed_browsers().into_iter().next();
@@ -490,7 +541,7 @@ impl HeadlessBrowserManager {
             }
         });
 
-        Ok(BrowserSession { browser, handler, profile, keep_profile, _slot: slot, slot_wait, closed: false, in_use })
+        Ok(BrowserSession { browser, handler, profile: session_profile, left_behind, keep_profile, _slot: slot, slot_wait, closed: false, in_use })
     }
 }
 
@@ -652,6 +703,59 @@ mod tests {
         fn asked(&self) -> Vec<PathBuf> {
             self.asked.lock().unwrap().clone()
         }
+    }
+
+    /// P18.7 review: the fallback starts on its own fresh, empty profile, never
+    /// the first browser's folder (its helpers may still hold files there, and
+    /// it is not wiped under them); the session runs on the fallback's folder
+    /// and removes the first one with it.
+    #[tokio::test]
+    async fn a_fallback_starts_on_its_own_empty_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("4242-0");
+        std::fs::create_dir_all(&base).unwrap();
+        // A fallback folder an earlier crash left: emptied for this launch.
+        let mut stale = base.as_os_str().to_owned();
+        stale.push("-fb");
+        std::fs::create_dir_all(PathBuf::from(&stale).join("Default")).unwrap();
+        std::fs::write(PathBuf::from(&stale).join("Default").join("Cookies"), b"old").unwrap();
+
+        let (a, b) = (PathBuf::from(r"C:\fake\msedge.exe"), PathBuf::from(r"C:\fake\chrome.exe"));
+        let mut tries = 0;
+        let mut seen: Vec<(PathBuf, bool)> = Vec::new();
+        let launched = launch_falling_back(&[a.clone(), b.clone()], &std::sync::Mutex::new(None), |exe| {
+            let dir = profile_for_try(&base, tries, false).unwrap();
+            tries += 1;
+            seen.push((dir.clone(), std::fs::read_dir(&dir).unwrap().next().is_none()));
+            let first = exe.as_deref() == Some(a.as_path());
+            if first {
+                // The first browser wrote into its profile before it failed.
+                std::fs::create_dir_all(dir.join("Default")).unwrap();
+                std::fs::write(dir.join("Default").join("Preferences"), b"first").unwrap();
+            }
+            async move {
+                if first {
+                    Err(anyhow::anyhow!("the browser process exited before giving its DevTools address"))
+                } else {
+                    Ok(dir)
+                }
+            }
+        })
+        .await;
+        let (used, _) = launched.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, base, "the first try is the launch's own profile");
+        assert_ne!(used, base, "the fallback reused the first browser's profile");
+        assert_eq!(seen[1], (used.clone(), true), "the fallback's profile was not empty");
+        assert_eq!(std::fs::read(base.join("Default").join("Preferences")).unwrap(), b"first", "the first browser's folder was wiped under it");
+        // A persistent profile is always its own.
+        assert_eq!(profile_for_try(&base, 1, true).unwrap(), base);
+
+        // launch_in_with runs the session on the last try's folder and removes the others with it.
+        let prod = include_str!("browser.rs");
+        let body = &prod[prod.find("async fn launch_in_with(").unwrap()..];
+        assert!(body.contains("let dir = profile_for_try(&profile, tries, keep_profile);"));
+        assert!(body.contains("profile: session_profile, left_behind,"));
     }
 
     /// P18.7: Edge does not start, Chrome is used, remembered, and tried first
