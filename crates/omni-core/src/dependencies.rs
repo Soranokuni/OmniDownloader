@@ -295,8 +295,19 @@ impl DependencyManager {
             );
         }
 
+        self.stage_verified_ytdl(Vec::from(bytes), actual, tag).await
+    }
+
+    /// The verified zip (`bytes`, hash `sha256`) unpacked as the staged build,
+    /// which must then start (P18.5 G3): its `--version` runs within
+    /// [`STAGED_PROBE_TIMEOUT`] and prints a version, the release `tag`'s when
+    /// one is given. A build that does not is rejected: its hash goes into
+    /// [`YTDL_REJECTED_MARKER`] (the nightly update never tries it again), the
+    /// staged folder is removed, nothing is swapped, and the error is a
+    /// [`StagedBuildRejected`].
+    async fn stage_verified_ytdl(&self, bytes: Vec<u8>, sha256: String, tag: Option<&str>) -> Result<StagedTool> {
         let staged_dir = self.ytdl_dir_staged();
-        let sha = actual.clone();
+        let sha = sha256.clone();
         let into = staged_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _ = std::fs::remove_dir_all(&into);
@@ -312,12 +323,35 @@ impl DependencyManager {
         .context("yt-dlp unpack task")??;
 
         let staged = self.ytdl_staged();
-        info!("Staged a verified yt-dlp (sha256 {}) at {:?}", &actual[..16], staged_dir);
+        let version = match self.staged_ytdl_version(&staged, tag).await {
+            Ok(v) => v,
+            Err(why) => {
+                self.discard_staged_ytdl();
+                let marker = self.bin_dir.join(YTDL_REJECTED_MARKER);
+                if let Err(e) = std::fs::write(&marker, &sha256) {
+                    tracing::warn!("Could not write {marker:?}: {e}");
+                }
+                return Err(StagedBuildRejected { sha16: sha256[..16].to_string(), why }.into());
+            }
+        };
+        info!("Staged a verified yt-dlp {version} (sha256 {}) at {:?}", &sha256[..16], staged_dir);
         Ok(StagedTool {
             path: staged,
-            sha256: actual,
+            sha256,
             bytes: dir_size(&staged_dir),
         })
+    }
+
+    /// The staged yt-dlp's `--version`, run through the process runner with
+    /// its cwd in `bin/` (P18.5 G3); `Err` says why the build does not count.
+    async fn staged_ytdl_version(&self, exe: &Path, tag: Option<&str>) -> std::result::Result<String, String> {
+        let opts = crate::process::RunOpts::new(STAGED_PROBE_TIMEOUT).capture_stdout().with_current_dir(&self.bin_dir);
+        match crate::process::run(exe, ["--version"], opts).await {
+            Ok(o) if o.timed_out => Err(format!("its --version did not answer within {} s", STAGED_PROBE_TIMEOUT.as_secs())),
+            Ok(o) if !o.success => Err(format!("its --version failed: {}", o.stderr_tail.lines().last().unwrap_or("").trim())),
+            Ok(o) => staged_version_ok(&o.stdout, tag),
+            Err(e) => Err(format!("it does not start: {e:#}")),
+        }
     }
 
     /// Swap a staged yt-dlp into place, keeping the old one as `.prev`.
@@ -370,6 +404,17 @@ impl DependencyManager {
         }
         info!("Rolled yt-dlp back to the previous build");
         Ok(self.ytdl_live())
+    }
+
+    /// The previous folder build's `--version` (P18.5 G1), `None` when there
+    /// is none or it does not start: whether a missing live build can be
+    /// replaced by it without a download.
+    pub async fn ytdl_previous_version(&self) -> Option<String> {
+        let exe = self.ytdl_dir_previous().join("yt-dlp.exe");
+        if !exe.is_file() {
+            return None;
+        }
+        self.tool_version(&exe, "yt-dlp", "--version").await.filter(|v| staged_version_ok(v, None).is_ok())
     }
 
     // ------------------------------------------------------------------
@@ -813,6 +858,45 @@ pub const DENO_VERIFYING_MARKER: &str = "deno.exe.verifying";
 /// In `bin/`, next to `yt-dlp.exe.rejected`: the nights in a row the nightly
 /// yt-dlp update was postponed, and the local date of the last one (P11.4).
 pub const YTDL_POSTPONED_MARKER: &str = "yt-dlp.exe.postponed";
+
+/// In `bin/`: the hash of the one yt-dlp build never to be tried again (a
+/// build the self-check rolled back, or one that did not start, P18.5).
+pub const YTDL_REJECTED_MARKER: &str = "yt-dlp.exe.rejected";
+
+/// How long a staged yt-dlp has to answer `--version` before it is rejected
+/// (P18.5 G3): the one-file build's first start under a Defender scan is slow.
+pub const STAGED_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A downloaded and verified yt-dlp that would not start (P18.5 G3): rejected,
+/// nothing swapped. Not a download fault, so no retry the same day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBuildRejected {
+    pub sha16: String,
+    pub why: String,
+}
+
+impl std::fmt::Display for StagedBuildRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the downloaded yt-dlp (sha256 {}) was rejected: {}. Nothing was installed", self.sha16, self.why)
+    }
+}
+
+impl std::error::Error for StagedBuildRejected {}
+
+/// Whether `stdout` of a staged yt-dlp's `--version` names a version: its first
+/// line is digits and dots ("2026.11.30", a nightly's "2026.11.30.232530"), and
+/// equals the release `tag` when the tag has that shape too. `Ok` holds it.
+pub fn staged_version_ok(stdout: &str, tag: Option<&str>) -> std::result::Result<String, String> {
+    let version = stdout.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let shaped = |v: &str| !v.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !shaped(version) {
+        return Err(format!("its --version printed no version ({:?})", version.chars().take(60).collect::<String>()));
+    }
+    match tag.map(|t| t.trim().trim_start_matches('v')) {
+        Some(t) if shaped(t) && t != version => Err(format!("it says it is {version}, but the release is {t}")),
+        _ => Ok(version.to_string()),
+    }
+}
 
 /// "deno 2.9.7 (stable, release, x86_64-pc-windows-msvc)" → "2.9.7".
 pub fn parse_deno_version(output: &str) -> Option<String> {
@@ -2687,6 +2771,42 @@ mod pinned_tests {
             z.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    /// P18.5 G3: a verified yt-dlp that does not start is rejected at staging:
+    /// its hash goes on the rejected list, nothing stays staged, the live build
+    /// is untouched and an apply has nothing to swap in.
+    #[tokio::test]
+    async fn a_staged_yt_dlp_that_does_not_start_is_rejected_and_never_swapped() {
+        let dir = TempDir::new().unwrap();
+        let mgr = DependencyManager::new(dir.path());
+        std::fs::create_dir_all(mgr.ytdl_dir()).unwrap();
+        std::fs::write(mgr.ytdl_dir().join("yt-dlp.exe"), b"old build").unwrap();
+
+        let sha = "c".repeat(64);
+        let zip = zip_of(&[("yt-dlp.exe", b"not a program"), ("_internal/python312.dll", b"dll")]);
+        let err = mgr.stage_verified_ytdl(zip, sha.clone(), Some("2026.11.30")).await.unwrap_err();
+        let rejected = err.downcast_ref::<StagedBuildRejected>().unwrap_or_else(|| panic!("not a rejection: {err:#}"));
+        assert_eq!(rejected.sha16, sha[..16]);
+        assert!(err.to_string().contains("Nothing was installed"), "{err}");
+        assert_eq!(std::fs::read_to_string(dir.path().join(YTDL_REJECTED_MARKER)).unwrap(), sha);
+        assert!(!mgr.ytdl_dir_staged().exists(), "the rejected build stayed staged");
+        assert!(mgr.apply_staged_ytdl().is_err(), "a rejected build could be swapped in");
+        assert_eq!(std::fs::read(mgr.ytdl_live()).unwrap(), b"old build");
+    }
+
+    /// P18.5 G3: what a staged build's `--version` must print.
+    #[test]
+    fn a_staged_version_must_be_a_version_and_the_releases_one() {
+        assert_eq!(staged_version_ok("2026.11.30\n", None).unwrap(), "2026.11.30");
+        assert_eq!(staged_version_ok("2026.11.30\r\n", Some("2026.11.30")).unwrap(), "2026.11.30");
+        assert_eq!(staged_version_ok("2026.11.30.232530\n", Some("2026.11.30.232530")).unwrap(), "2026.11.30.232530");
+        assert!(staged_version_ok("2026.11.29\n", Some("2026.11.30")).is_err(), "another release than the tag");
+        // A tag of another shape is not compared.
+        assert!(staged_version_ok("2026.11.30\n", Some("nightly")).is_ok());
+        for junk in ["", "\n\n", "Traceback (most recent call last):", "<html>", "v2026"] {
+            assert!(staged_version_ok(junk, None).is_err(), "{junk:?}");
+        }
     }
 
     fn leak(s: String) -> &'static str {

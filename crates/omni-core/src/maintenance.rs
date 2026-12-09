@@ -244,10 +244,51 @@ fn local_time(at: chrono::DateTime<chrono::Utc>) -> String {
     at.with_timezone(&Local).format("%d/%m %H:%M").to_string()
 }
 
+/// The yt-dlp update's task name (`scheduled_tasks`).
+pub const YTDL_TASK: &str = "ytdl_update";
+
+/// In `bin\`: how many yt-dlp update runs in a row failed (P18.5 G5), a
+/// rolled-back build not counted (the old build still works). One number.
+pub const YTDL_FAILED_RUNS_MARKER: &str = "yt-dlp.update-failed";
+
+/// From this many failed yt-dlp update runs in a row, the `maintenance` line is red.
+pub const YTDL_FAILED_RUNS_RED: u32 = 2;
+
+/// The yt-dlp update runs in a row that failed (0 without a marker or unreadable).
+pub fn ytdl_failed_runs(bin_dir: &Path) -> u32 {
+    std::fs::read_to_string(bin_dir.join(YTDL_FAILED_RUNS_MARKER)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Record one more failed yt-dlp update run (`Some(true)`), the end of a run of
+/// them (`Some(false)`: it worked), or nothing (`None`: skipped, or rolled
+/// back). Returns the count now.
+pub fn note_ytdl_run(bin_dir: &Path, failed: Option<bool>) -> u32 {
+    let marker = bin_dir.join(YTDL_FAILED_RUNS_MARKER);
+    let count = match failed {
+        None => return ytdl_failed_runs(bin_dir),
+        Some(true) => ytdl_failed_runs(bin_dir).saturating_add(1),
+        Some(false) => 0,
+    };
+    let written = if count == 0 {
+        match std::fs::remove_file(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    } else {
+        std::fs::write(&marker, count.to_string())
+    };
+    if let Err(e) = written {
+        tracing::warn!("Could not update {marker:?}: {e}");
+    }
+    count
+}
+
 /// The `maintenance` line: amber while an enabled task failed on its last
 /// run, or has not run for more than twice its interval (P17.21), naming
 /// every such task; green otherwise. A task that never ran is not overdue.
-pub fn maintenance_check(tasks: &[TaskStatus], specs: &[TaskSpec], now: DateTime<Utc>) -> Check {
+/// Red while the yt-dlp update has failed [`YTDL_FAILED_RUNS_RED`] runs in a
+/// row (`ytdl_failed_runs`, P18.5 G5): the alerts write only red lines.
+pub fn maintenance_check(tasks: &[TaskStatus], specs: &[TaskSpec], now: DateTime<Utc>, ytdl_failed_runs: u32) -> Check {
     let failed: Vec<&str> = tasks
         .iter()
         .filter(|t| t.enabled && t.last_outcome.as_deref() == Some("failed"))
@@ -263,6 +304,11 @@ pub fn maintenance_check(tasks: &[TaskStatus], specs: &[TaskSpec], now: DateTime
         })
         .collect();
     let mut parts = Vec::new();
+    let ytdl_on = tasks.iter().any(|t| t.name == YTDL_TASK && t.enabled);
+    let red = ytdl_on && ytdl_failed_runs >= YTDL_FAILED_RUNS_RED;
+    if red {
+        parts.push(format!("the yt-dlp update has failed {ytdl_failed_runs} runs in a row; downloads use the old build"));
+    }
     if !failed.is_empty() {
         parts.push(format!("maintenance task failed on its last run: {}", failed.join(", ")));
     }
@@ -271,6 +317,8 @@ pub fn maintenance_check(tasks: &[TaskStatus], specs: &[TaskSpec], now: DateTime
     }
     if parts.is_empty() {
         Check::ok("every maintenance task worked on its last run")
+    } else if red {
+        Check::down(parts.join("; ") + "; see Administration → Maintenance")
     } else {
         Check::degraded(parts.join("; ") + "; see Administration → Maintenance")
     }
@@ -301,14 +349,15 @@ pub fn database_check(tasks: &[TaskStatus]) -> Option<Check> {
     })
 }
 
-/// Set both lines from the task rows. Bookkeeping: an unreadable schedule
-/// leaves the lines as they are.
-pub fn refresh_health(repo: &Repository, health: &HealthState) {
+/// Set both lines from the task rows and, for the yt-dlp update's streak,
+/// the marker in `bin_dir`. Bookkeeping: an unreadable schedule leaves the
+/// lines as they are.
+pub fn refresh_health(repo: &Repository, health: &HealthState, bin_dir: &Path) {
     let specs = crate::scheduler::default_tasks();
     let Ok(tasks) = repo.list_scheduled_tasks(&specs) else {
         return;
     };
-    health.set_if_changed(checks::MAINTENANCE, maintenance_check(&tasks, &specs, Utc::now()));
+    health.set_if_changed(checks::MAINTENANCE, maintenance_check(&tasks, &specs, Utc::now(), ytdl_failed_runs(bin_dir)));
     match database_check(&tasks) {
         Some(c) => health.set_if_changed(checks::DATABASE, c),
         None => health.remove(checks::DATABASE),
@@ -380,10 +429,10 @@ mod tests {
     fn a_failed_task_turns_the_maintenance_line_amber_and_names_it() {
         let (specs, now) = (crate::scheduler::default_tasks(), chrono::Utc::now());
         let mut tasks = vec![task("retention", Some("ok"), None), task("vacuum", None, None), task(BACKUP_TASK, Some("skipped"), None)];
-        assert_eq!(maintenance_check(&tasks, &specs, now).state, Health::Ok);
+        assert_eq!(maintenance_check(&tasks, &specs, now, 0).state, Health::Ok);
         tasks.push(task(BACKUP_TASK, Some("failed"), Some("disk full")));
         tasks.push(task("cookie_test", Some("failed"), Some("x")));
-        let c = maintenance_check(&tasks, &specs, now);
+        let c = maintenance_check(&tasks, &specs, now, 0);
         assert_eq!(c.state, Health::Degraded);
         let detail = c.detail.unwrap();
         assert!(detail.contains("db_backup, cookie_test"), "{detail}");
@@ -391,7 +440,33 @@ mod tests {
         // A switched-off task is not reported.
         let mut off = task("adblock_update", Some("failed"), None);
         off.enabled = false;
-        assert_eq!(maintenance_check(&[off], &specs, now).state, Health::Ok);
+        assert_eq!(maintenance_check(&[off], &specs, now, 0).state, Health::Ok);
+    }
+
+    /// P18.5 G5: one failed yt-dlp update run is amber, two in a row are red
+    /// (the alerts write only red lines); a rolled-back one is never counted, and
+    /// a switched-off update never turns the line red.
+    #[test]
+    fn two_failed_ytdl_update_runs_in_a_row_turn_the_line_red() {
+        let (specs, now) = (crate::scheduler::default_tasks(), chrono::Utc::now());
+        let tasks = vec![task(YTDL_TASK, Some("failed"), Some("download failed"))];
+        let bin = tempfile::tempdir().unwrap();
+        assert_eq!(note_ytdl_run(bin.path(), Some(true)), 1);
+        let one = maintenance_check(&tasks, &specs, now, ytdl_failed_runs(bin.path()));
+        assert_eq!(one.state, Health::Degraded, "{one:?}");
+        // A rolled-back run between them does not count, and does not end the run of them.
+        assert_eq!(note_ytdl_run(bin.path(), None), 1);
+        assert_eq!(note_ytdl_run(bin.path(), Some(true)), 2);
+        let two = maintenance_check(&tasks, &specs, now, ytdl_failed_runs(bin.path()));
+        assert_eq!(two.state, Health::Down, "{two:?}");
+        assert!(two.detail.unwrap().contains("failed 2 runs in a row"));
+        let mut off = tasks[0].clone();
+        off.enabled = false;
+        assert_eq!(maintenance_check(&[off], &specs, now, 2).state, Health::Ok);
+        // A good run ends it, and the marker goes.
+        assert_eq!(note_ytdl_run(bin.path(), Some(false)), 0);
+        assert!(!bin.path().join(YTDL_FAILED_RUNS_MARKER).exists());
+        assert_eq!(maintenance_check(&[task(YTDL_TASK, Some("ok"), None)], &specs, now, ytdl_failed_runs(bin.path())).state, Health::Ok);
     }
 
     /// P17.21: a task that silently stopped running shows on the line.
@@ -403,7 +478,7 @@ mod tests {
             t.last_run = Some(now - chrono::Duration::days(days));
             t
         };
-        let check = |tasks: &[TaskStatus]| maintenance_check(tasks, &specs, now);
+        let check = |tasks: &[TaskStatus]| maintenance_check(tasks, &specs, now, 0);
 
         let late = check(&[ran("retention", 3)]);
         assert_eq!(late.state, Health::Degraded);

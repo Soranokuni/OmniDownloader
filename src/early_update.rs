@@ -40,16 +40,38 @@ pub(crate) struct UpdateRun {
     pub reason: &'static str,
     /// Nothing was swapped because jobs were still running after the drain.
     pub drain_postponed: bool,
+    /// Why a failed run failed (P18.5 G5); `None` when it did not fail.
+    pub failure: Option<UpdateFailure>,
+}
+
+/// Why a yt-dlp update run failed (P18.5 G5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateFailure {
+    /// The release could not be fetched or did not match its checksum: the
+    /// network or GitHub. Tried again 2 h later, a few times.
+    Download,
+    /// The release was fetched and verified but does not start here.
+    Rejected,
+    /// The self-check rolled the new build back; the old one still works.
+    RolledBack,
+    /// Anything else (a swap that failed, a build that could not be verified).
+    Other,
 }
 
 impl UpdateRun {
     pub(crate) fn new(outcome: TaskOutcome, reason: &'static str) -> Self {
-        Self { outcome, reason, drain_postponed: false }
+        let failure = (outcome == TaskOutcome::Failed).then_some(UpdateFailure::Other);
+        Self { outcome, reason, drain_postponed: false, failure }
+    }
+
+    /// A failed run, failed for `why`.
+    pub(crate) fn failed(reason: &'static str, why: UpdateFailure) -> Self {
+        Self { outcome: TaskOutcome::Failed, reason, drain_postponed: false, failure: Some(why) }
     }
 
     /// The pool did not drain in time; the staged build waits.
     pub(crate) fn drain_postponed() -> Self {
-        Self { outcome: TaskOutcome::Skipped, reason: "postponed: jobs still running", drain_postponed: true }
+        Self { outcome: TaskOutcome::Skipped, reason: "postponed: jobs still running", drain_postponed: true, failure: None }
     }
 }
 

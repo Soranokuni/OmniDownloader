@@ -35,6 +35,7 @@ mod repair;
 mod report_cli;
 mod selfcheck;
 mod site_memory;
+mod tool_heal;
 mod worker;
 
 use selfcheck::UpdateVerdict;
@@ -1792,16 +1793,38 @@ async fn run_daemon(
         // The yt-dlp folder build, in the background so the panel does not wait on
         // the download (P17.20). Jobs and the repair ladder take the live yt-dlp at
         // each run, so the next run after the install uses it (P17.20c).
-        if config.ytdl_path.is_none() {
+        // First, a yt-dlp missing from bin\ is put back (P18.5 G1): the previous
+        // build, else the latest release; then, until the stop, each repair a job
+        // asks for when it finds yt-dlp missing (at most one per 10 minutes).
+        let ytdl_healer = if config.ytdl_path.is_none() {
+            let (healer, mut heal_rx) = tool_heal::YtdlHealer::new(bin_dir.clone());
             let (health, faults) = (health.clone(), faults.clone());
             let bin_dir = bin_dir.clone();
             let channel = config.ytdl_channel.clone();
             let auto = config.ytdl_auto_update_nightly;
             let gate = update_gate.clone();
+            let (repo, start_healer) = (repo.clone(), healer.clone());
+            let mut heal_stop = shutdown_tx.subscribe();
             tokio::spawn(async move {
-                guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&DependencyManager::new(&bin_dir), &channel, auto, &gate)).await;
+                let store = tool_heal::BinYtdl { dep: DependencyManager::new(&bin_dir), channel: channel.clone() };
+                guarded(&faults, &health, "yt-dlp repair", start_healer.at_start(&store, &gate, &repo, auto)).await;
+                guarded(&faults, &health, "yt-dlp folder build", ensure_ytdl_folder_build(&store.dep, &channel, auto, &gate)).await;
+                loop {
+                    tokio::select! {
+                        _ = heal_stop.recv() => break,
+                        asked = heal_rx.recv() => {
+                            if asked.is_none() {
+                                break;
+                            }
+                            guarded(&faults, &health, "yt-dlp repair", tool_heal::restore_missing_ytdl(&store, &gate, &repo, auto, false)).await;
+                        }
+                    }
+                }
             });
-        }
+            Some(healer)
+        } else {
+            None
+        };
 
         // The self-check's last results, and a browser launch in the background:
         // a broken browser is reported now, not when the first article fails.
@@ -2031,7 +2054,7 @@ async fn run_daemon(
         // person, a silent mailbox, written to the Event Log once per transition. A console
         // run writes them to the file log only.
         {
-            let (repo_alerts, health_alerts) = (repo.clone(), health.clone());
+            let (repo_alerts, health_alerts, bin_alerts) = (repo.clone(), health.clone(), bin_dir.clone());
             let mut alerts_rx = shutdown_tx.subscribe();
             let event_log = service_mode;
             let mut alerter = alerts::Alerter::new(config.alerts.waiting_for_person_mins).with_redactions(log_redactions.clone());
@@ -2046,7 +2069,7 @@ async fn run_daemon(
                             health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
                             guarded(&alerts_faults, &health_alerts, "alerts", async {
                                 // Here, not in the scheduler loop, so a stuck scheduler still turns an overdue task amber (P17.21).
-                                omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts);
+                                omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts, &bin_alerts);
                                 let waiting = match repo_alerts.jobs_waiting_for_person() {
                                     Ok(w) => Some(w),
                                     Err(e) => {
@@ -2136,7 +2159,7 @@ async fn run_daemon(
             repo.ensure_scheduled_tasks(&specs)
                 .context("Failed registering the maintenance tasks")?;
             // The `maintenance` and `database` lines from what the tasks did before this start (P11.13).
-            omni_core::maintenance::refresh_health(&repo, &health);
+            omni_core::maintenance::refresh_health(&repo, &health, &bin_dir);
 
             let repo_sched = repo.clone();
             let mut sched_rx = shutdown_tx.subscribe();
@@ -2619,6 +2642,7 @@ async fn run_daemon(
                 let job_health = worker_health.clone();
                 let job_canary = worker_canary.clone();
                 let job_repair = worker_repair.clone();
+                let job_healer = ytdl_healer.clone();
                 let (job_slot, download_slot) = permit;
                 let leased = worker::LeasedJob {
                     job_id: job.id,
@@ -2634,6 +2658,10 @@ async fn run_daemon(
                         run_job(&rep, &eng, &owner, job, cancel, &evidence_dir, &job_repair, &job_health, &job_canary).await
                     })
                     .await;
+                    // A job that ran with yt-dlp gone from bin\ asks for it back (P18.5 G1).
+                    if let Some(healer) = &job_healer {
+                        healer.after_job();
+                    }
                 });
             }
         });
@@ -2940,13 +2968,19 @@ async fn nightly_ytdl_update(
             // would have installed silently.
             warn!("Nightly yt-dlp update not installed: {e:#}");
             let _ = repo.log_audit("WARN", "SYSTEM", &format!("yt-dlp update skipped: {e}"));
-            return UpdateRun::new(TaskOutcome::Failed, "not downloaded or not verified");
+            // A build that was fetched and does not start (P18.5 G3) is not
+            // fetched again 2 h later; a download that failed is (G5).
+            return if e.downcast_ref::<omni_core::dependencies::StagedBuildRejected>().is_some() {
+                UpdateRun::failed("the new build does not start", early_update::UpdateFailure::Rejected)
+            } else {
+                UpdateRun::failed("not downloaded or not verified", early_update::UpdateFailure::Download)
+            };
         }
     };
 
     // A build the self-check already rolled back is not tried again every
     // night; the next release is.
-    let rejected_marker = dep_mgr.get_bin_dir().join("yt-dlp.exe.rejected");
+    let rejected_marker = dep_mgr.get_bin_dir().join(omni_core::dependencies::YTDL_REJECTED_MARKER);
     let rejected = std::fs::read_to_string(&rejected_marker).unwrap_or_default();
     if rejected.trim() == staged.sha256 {
         dep_mgr.discard_staged_ytdl();
@@ -3060,7 +3094,11 @@ async fn nightly_ytdl_update(
         selfcheck::note_postponed(dep_mgr.get_bin_dir(), postponed);
     }
     ytdl_second_chance(repo, &act);
-    UpdateRun::new(act.outcome, verdict_reason(&verdict))
+    match verdict {
+        // The previous build is back and works: amber, never a red streak (P18.5 G5).
+        UpdateVerdict::RolledBack { .. } => UpdateRun::failed(verdict_reason(&verdict), early_update::UpdateFailure::RolledBack),
+        _ => UpdateRun::new(act.outcome, verdict_reason(&verdict)),
+    }
 }
 
 /// What the yt-dlp update does with the release it staged (P11.7b2).
@@ -3200,13 +3238,13 @@ async fn ensure_deno(dep_mgr: &DependencyManager, health: &HealthState, auto: bo
     if !auto {
         health.set(
             checks::DENO,
-            Check::degraded(
+            Check::down(
                 "deno.exe is missing from bin/: YouTube downloads fail. Automatic updates are off; put deno.exe in bin/ or turn them on",
             ),
         );
         return false;
     }
-    health.set(checks::DENO, Check::degraded("deno.exe is missing: downloading it now; YouTube downloads may fail until it is in place"));
+    health.set(checks::DENO, Check::down("deno.exe is missing: downloading it now; YouTube downloads may fail until it is in place"));
     match dep_mgr.install_deno().await {
         Ok(v) => {
             info!("Deno {v} installed for yt-dlp's YouTube support");
@@ -3217,7 +3255,7 @@ async fn ensure_deno(dep_mgr: &DependencyManager, health: &HealthState, auto: bo
             warn!("Deno could not be installed: {e:#}");
             health.set(
                 checks::DENO,
-                Check::degraded(format!("deno.exe is missing and could not be downloaded ({e:#}): YouTube downloads fail; it is tried again tonight")),
+                Check::down(format!("deno.exe is missing and could not be downloaded ({e:#}): YouTube downloads fail; it is tried again tonight")),
             );
             false
         }
@@ -3637,6 +3675,11 @@ async fn early_ytdl_update(repo: &Repository, ctx: &MaintenanceContext, drain: D
         nightly_ytdl_update(&dep_mgr, &ctx.ytdl_channel, &ctx.gate, repo, &ctx.canary.pacer(), ffmpeg.as_deref(), drain).await
     })
     .await;
+    // A run the busy pool postponed swapped nothing and is not counted (P18.5 G5).
+    if !run.drain_postponed {
+        tool_heal::after_ytdl_run(repo, &ctx.bin_dir, &run, chrono::Utc::now());
+        omni_core::maintenance::refresh_health(repo, &ctx.health, &ctx.bin_dir);
+    }
     selfcheck::refresh_health(repo, &ctx.health, &ctx.bin_dir);
     if ytdl_kept(&run) {
         ctx.mail.arm_failed_retry(omni_email::watcher::RETRY_AFTER_TOOL_UPDATE);
@@ -3720,7 +3763,7 @@ async fn run_due_tasks(
         };
         let _ = repo.record_task_run(&name, outcome, error.as_deref(), elapsed_ms);
         // A failed task turns the `maintenance` line amber and names it; the next good run clears it (P11.13).
-        omni_core::maintenance::refresh_health(repo, &ctx.health);
+        omni_core::maintenance::refresh_health(repo, &ctx.health, &ctx.bin_dir);
     }
 }
 
@@ -3748,9 +3791,12 @@ async fn run_one_task(
                     ctx.mail.arm_failed_retry(omni_email::watcher::RETRY_AFTER_TOOL_UPDATE);
                 }
                 let deno = nightly_deno_update(&dep_mgr, &ctx.gate, repo, &ctx.health, &ctx.canary.pacer(), ffmpeg.as_deref(), &ctx.mail).await;
-                (ytdl.outcome, deno)
+                (ytdl, deno)
             })
             .await;
+            // The run of failures for the `maintenance` line, and a failed download tried again in 2 h (P18.5 G5).
+            tool_heal::after_ytdl_run(repo, &ctx.bin_dir, &ytdl, chrono::Utc::now());
+            let ytdl = ytdl.outcome;
             selfcheck::refresh_health(repo, &ctx.health, &ctx.bin_dir);
             // The worse of the two is what the maintenance panel shows.
             Ok(match (ytdl, deno) {
