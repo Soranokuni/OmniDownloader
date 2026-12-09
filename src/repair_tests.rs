@@ -1427,6 +1427,10 @@ async fn a_repaired_video_goes_through_the_real_pipeline_and_waits_for_mcr() {
         eprintln!("WARNING: skipping the repair pipeline test -- ffmpeg/ffprobe/bmxtranswrap/yt-dlp not in bin/");
         return;
     };
+    // The clip is served on this machine: the probes' and the pipeline's yt-dlp
+    // egress proxies (P18.9) admit loopback for it.
+    let loopback = omni_core::net::CidrSet::parse(&["127.0.0.1/32".to_string()]).unwrap();
+    omni_core::egress_proxy::set_allow(loopback.clone());
     let dir = Scratch::new();
     let root = dir.0.clone();
     let www = root.join("www");
@@ -1459,7 +1463,7 @@ async fn a_repaired_video_goes_through_the_real_pipeline_and_waits_for_mcr() {
     let pacer = engine.pacer();
     let env = Local {
         engine,
-        prober: Rewriting { inner: ToolProber::new(ffprobe, Some(ytdlp), Some(&ffmpeg), &pacer), addr },
+        prober: Rewriting { inner: ToolProber::new(ffprobe, Some(ytdlp), Some(&ffmpeg), &pacer).with_egress(loopback), addr },
         addr,
         fetch: NoFetch,
     };

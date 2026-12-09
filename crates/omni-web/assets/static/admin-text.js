@@ -5,11 +5,11 @@
  * is kept in this browser (text.js); the desk and the journalist's page stay
  * Greek, since only these pages add an English dictionary.
  *
- *   import { t, applyText } from '/static/admin-text.js?v=10';
+ *   import { t, applyText } from '/static/admin-text.js?v=11';
  */
 
-import { t, tn, applyText, addLanguage, setLanguage, language } from '/static/text.js?v=13';
-import DESK from '/static/text.el.js?v=13';
+import { t, tn, applyText, addLanguage, setLanguage, language } from '/static/text.js?v=14';
+import DESK from '/static/text.el.js?v=14';
 import ADMIN_EL from '/static/admin-text.el.js?v=6';
 import ADMIN_EN from '/static/admin-text.en.js?v=6';
 

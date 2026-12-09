@@ -946,6 +946,12 @@ async fn cli_main() -> Result<()> {
 
     // The adblock cache must be absolute before any sniff can run.
     omni_browser::UnifiedAdBlocker::init(paths.data.join("adblock"));
+    // The internal networks the egress proxy of every sniff, yt-dlp and ffprobe
+    // run admits (P18.9), for every command; the daemon sets its own config's.
+    // An unreadable config.json admits none, the strictest rule.
+    if let Ok(config) = AppConfig::load_from_file(&paths.config) {
+        omni_core::egress_proxy::set_allow(config.security.egress_allow_networks());
+    }
 
     match cli.command {
         None | Some(Commands::Run) => {
@@ -1825,6 +1831,12 @@ async fn run_daemon(
         // under `guarded`, which catches a panic, logs it and keeps the loop going.
         let faults = TaskFaults::new();
         health.set(omni_core::health::checks::TASKS, faults.check(chrono::Utc::now()));
+        // The egress proxy every sniff and tool run goes through (P18.9): this
+        // config's networks, and one trial start so a proxy that cannot start
+        // is red before the first job needs it.
+        omni_core::egress_proxy::set_allow(config.security.egress_allow_networks());
+        drop(omni_core::egress_proxy::start_open(omni_core::egress_proxy::allow()).await);
+        health.set(omni_core::health::checks::EGRESS, omni_core::egress_proxy::check(chrono::Utc::now()));
 
         // Everything the self-test finds used to surface as a *job* failure,
         // attributed to whatever link happened to be at the front of the queue —
@@ -2148,6 +2160,7 @@ async fn run_daemon(
                         _ = tick.tick() => {
                             // Outside the guarded body, so faults age out even while it fails.
                             health_alerts.set_if_changed(omni_core::health::checks::TASKS, alerts_faults.check(chrono::Utc::now()));
+                            health_alerts.set_if_changed(omni_core::health::checks::EGRESS, omni_core::egress_proxy::check(chrono::Utc::now()));
                             guarded(&alerts_faults, &health_alerts, "alerts", async {
                                 // Here, not in the scheduler loop, so a stuck scheduler still turns an overdue task amber (P17.21).
                                 omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts);

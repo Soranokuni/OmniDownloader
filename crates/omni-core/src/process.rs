@@ -71,6 +71,9 @@ pub struct RunOpts {
     /// as activity too, sampled at most every 30 s off the async threads. For
     /// yt-dlp on its ffmpeg route, which prints nothing until the end.
     pub activity_dir: Option<std::path::PathBuf>,
+    /// Environment variables the child does not inherit (P18.9: `NO_PROXY`,
+    /// which would let a tool bypass its egress proxy).
+    pub env_remove: Vec<String>,
 }
 
 impl RunOpts {
@@ -85,6 +88,7 @@ impl RunOpts {
             below_normal: false,
             idle_timeout: None,
             activity_dir: None,
+            env_remove: Vec::new(),
         }
     }
 
@@ -124,6 +128,12 @@ impl RunOpts {
 
     pub fn with_current_dir<P: AsRef<Path>>(mut self, dir: P) -> Self {
         self.current_dir = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// See [`RunOpts::env_remove`].
+    pub fn without_env<S: AsRef<str>>(mut self, names: &[S]) -> Self {
+        self.env_remove.extend(names.iter().map(|n| n.as_ref().to_string()));
         self
     }
 }
@@ -216,6 +226,7 @@ where
         below_normal,
         idle_timeout,
         activity_dir,
+        env_remove,
     } = opts;
 
     let started = Instant::now();
@@ -238,6 +249,9 @@ where
     cmd.kill_on_drop(true);
     if let Some(dir) = &current_dir {
         cmd.current_dir(dir);
+    }
+    for name in &env_remove {
+        cmd.env_remove(name);
     }
 
     #[cfg(windows)]
@@ -976,6 +990,23 @@ mod tests {
             vec!["-c".into(), format!("cat bytes.bin{redirect}; exit {code}")]
         };
         (dir, args)
+    }
+
+    /// P18.9: a variable named in `without_env` does not reach the child; the
+    /// same run without it does (`NO_PROXY` must not reach a proxied tool).
+    #[tokio::test]
+    async fn a_removed_variable_does_not_reach_the_child() {
+        const NAME: &str = "OMNI_P18_9_ENV_PROBE";
+        std::env::set_var(NAME, "inherited");
+        let args: Vec<String> = if cfg!(windows) {
+            vec!["/c".into(), format!("echo [%{NAME}%]")]
+        } else {
+            vec!["-c".into(), format!("echo [${NAME}]")]
+        };
+        let kept = run(shell(), &args, RunOpts::new(Duration::from_secs(30)).capture_stdout()).await.unwrap();
+        assert!(kept.stdout.contains("[inherited]"), "{:?}", kept.stdout);
+        let removed = run(shell(), &args, RunOpts::new(Duration::from_secs(30)).capture_stdout().without_env(&[NAME])).await.unwrap();
+        assert!(!removed.stdout.contains("inherited"), "{:?}", removed.stdout);
     }
 
     /// P17.13: a stderr line that is not UTF-8 (a cp1253 tag from ffmpeg)

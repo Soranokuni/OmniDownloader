@@ -108,7 +108,7 @@ async fn real_ffprobe_reads_the_clips_and_the_gate_keeps_the_long_one() {
     let addr = serve(dir.path().to_path_buf()).await;
 
     // The real prober, straight at the local server.
-    let tool = ToolProber::new(fp.clone(), None, None, &omni_broadcast::pacing::HostPacer::default());
+    let tool = ToolProber::new(fp.clone(), None, None, &omni_broadcast::pacing::HostPacer::default()).with_egress(loopback());
     let info = tool.probe(&candidate(&format!("http://{addr}/long.mp4"))).await.unwrap();
     assert_eq!(info.height, 360);
     assert_eq!(info.video_streams, 1);
@@ -117,9 +117,19 @@ async fn real_ffprobe_reads_the_clips_and_the_gate_keeps_the_long_one() {
     assert!((info.duration_secs.unwrap() - 8.0).abs() < 0.5, "{info:?}");
     assert!(tool.probe(&candidate(&format!("http://{addr}/missing.mp4"))).await.is_err());
 
+    // P18.9: ffprobe connects only through its egress proxy: with loopback
+    // outside the allow list the same address reads nothing, also with a
+    // `NO_PROXY` naming it in the daemon's environment (ffmpeg honours it even
+    // with `-http_proxy`; the run must not inherit it).
+    std::env::set_var("NO_PROXY", addr.ip().to_string());
+    let strict = ToolProber::new(fp.clone(), None, None, &omni_broadcast::pacing::HostPacer::default())
+        .with_egress(omni_core::net::CidrSet::default());
+    let refused = strict.probe(&candidate(&format!("http://{addr}/long.mp4"))).await;
+    assert!(refused.is_err(), "ffprobe reached a loopback host the rule refuses: {refused:?}");
+
     // The gate, with the fake name mapped to the server.
     let facts = GateFacts { observed_hosts: BTreeSet::from([FAKE_HOST.to_string()]), ..Default::default() };
-    let prober = Rewriting { inner: ToolProber::new(fp, None, None, &omni_broadcast::pacing::HostPacer::default()), addr };
+    let prober = Rewriting { inner: ToolProber::new(fp.clone(), None, None, &omni_broadcast::pacing::HostPacer::default()).with_egress(loopback()), addr };
     let cands = vec![candidate(&format!("http://{FAKE_HOST}/short.mp4")), candidate(&format!("http://{FAKE_HOST}/long.mp4"))];
     let deadline = Instant::now() + Duration::from_secs(60);
     let (ok, rej) = verify_allowing_loopback_for_tests(cands.clone(), &facts, &|_| false, &prober, &MapsToLoopback, deadline).await;
@@ -170,4 +180,21 @@ async fn frame_hashes_match_a_reencoded_frame_and_tell_other_pictures_apart() {
     assert!(d >= 20, "a different picture must stay far away, distance {d}");
 
     assert!(image_hash(&ff, &dir.path().join("missing.png"), &work).await.is_none());
+}
+
+/// The local test server's network, admitted by the probes' egress proxy (P18.9).
+fn loopback() -> omni_core::net::CidrSet {
+    omni_core::net::CidrSet::parse(&["127.0.0.1/32".to_string()]).unwrap()
+}
+
+/// P18.9: ffprobe is told its proxy, just before the address, and the rest of
+/// its arguments are as before.
+#[test]
+fn ffprobe_is_told_its_proxy_before_the_address() {
+    let url = url::Url::parse("https://cdn.example/v.mp4").unwrap();
+    let args = omni_broadcast::repair_gate::ffprobe_args(&candidate(url.as_str()), &url, "http://127.0.0.1:5000");
+    let n = args.len();
+    assert_eq!(args[n - 3..], ["-http_proxy".to_string(), "http://127.0.0.1:5000".to_string(), url.to_string()]);
+    assert_eq!(args[..6], ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"].map(String::from));
+    assert!(args.contains(&"Referer: https://news.example/story\r\n".to_string()));
 }

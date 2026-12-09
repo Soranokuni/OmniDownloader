@@ -378,6 +378,9 @@ pub struct Downloader {
     on_wait: Option<WaitNote>,
     /// Not a job's: a cool-down is reported at once, not waited out (see [`paced`]).
     fail_fast: bool,
+    /// The internal networks this value's egress proxy admits; `None`: the
+    /// daemon's ([`omni_core::egress_proxy::allow`]).
+    egress_allow: Option<omni_core::net::CidrSet>,
 }
 
 /// Told the platform key and the wait when a run waited for its turn.
@@ -522,6 +525,21 @@ pub(crate) fn scrub_error(line: String, values: &[String]) -> String {
     }
 }
 
+/// A run's arguments behind its egress proxy (P18.9): `--proxy <url>` first,
+/// the built arguments after it unchanged. A proxy that did not start fails
+/// the run closed, as a retryable network fault: yt-dlp never runs with a
+/// direct connection.
+pub fn behind_proxy(proxy: std::result::Result<String, String>, args: Vec<String>) -> Result<Vec<String>> {
+    match proxy {
+        Ok(url) => Ok(["--proxy".to_string(), url].into_iter().chain(args).collect()),
+        Err(e) => Err(anyhow::Error::new(DownloadError {
+            code: ErrorCode::Network,
+            message: format!("the egress proxy did not start ({e}); yt-dlp is not run without it"),
+        })
+        .context(ErrorCode::Network.as_str())),
+    }
+}
+
 /// `--cookies <path>` when a jar is given.
 fn cookie_args(jar: Option<&Path>) -> Vec<String> {
     match jar {
@@ -608,6 +626,7 @@ impl Downloader {
             pacer: pacer.clone(),
             on_wait: None,
             fail_fast: true,
+            egress_allow: None,
         }
     }
 
@@ -652,12 +671,31 @@ impl Downloader {
         cancel: Option<&CancellationToken>,
         early: Option<&TurnSlot>,
     ) -> Result<RunOutcome> {
+        // yt-dlp's ffmpeg inherits this environment: no host list around the proxy.
+        let opts = opts.without_env(omni_core::egress_proxy::BYPASS_ENV);
         paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, || {
             // Resolved when the turn comes, as the run starts (P17.20c).
             let ytdl = self.ytdl();
-            async move { run(&ytdl, args, opts).await }
+            let allow = self.egress_allow.clone().unwrap_or_else(omni_core::egress_proxy::allow);
+            async move {
+                // Every connection of the run, every redirect hop and every
+                // segment (yt-dlp hands its proxy to ffmpeg) goes through the
+                // run's own egress proxy (P18.9), held until the run ends.
+                let proxy = omni_core::egress_proxy::start_open(allow).await;
+                let args = behind_proxy(proxy.as_ref().map(|p| p.url()).map_err(|e| e.to_string()), args)?;
+                let outcome = run(&ytdl, args, opts).await;
+                drop(proxy);
+                outcome
+            }
         })
         .await
+    }
+
+    /// Runs through this value admit `allow` as internal networks, not the
+    /// daemon's [`omni_core::egress_proxy::allow`] (tests on loopback hosts).
+    pub fn with_egress(mut self, allow: omni_core::net::CidrSet) -> Self {
+        self.egress_allow = Some(allow);
+        self
     }
 
     /// A probe's run, as `run_capture` runs it: stdout kept. The public probes
@@ -920,6 +958,7 @@ impl Downloader {
             pacer: self.pacer.clone(),
             on_wait: self.on_wait.clone(),
             fail_fast: self.fail_fast,
+            egress_allow: self.egress_allow.clone(),
         };
         // Its wait for a turn ends with the job's token, like the download's.
         let live = empty_download_is_live(&candidates, || async {
@@ -2272,6 +2311,66 @@ mod tests {
         (port, task)
     }
 
+    fn loopback_only() -> omni_core::net::CidrSet {
+        omni_core::net::CidrSet::parse(&["127.0.0.1/32".to_string()]).unwrap()
+    }
+
+    /// P18.9: every yt-dlp run is told its proxy, first, and the built
+    /// arguments follow unchanged.
+    #[test]
+    fn a_run_goes_behind_its_proxy_with_its_arguments_unchanged() {
+        let built = Downloader::build_args("https://video.example/v", Path::new("C:/jobs/1"), &DownloadOpts::default());
+        let args = behind_proxy(Ok("http://127.0.0.1:5000".into()), built.clone()).unwrap();
+        assert_eq!(args[..2], ["--proxy".to_string(), "http://127.0.0.1:5000".to_string()]);
+        assert_eq!(args[2..], built[..]);
+        let probe = Downloader::new("yt-dlp", None, &HostPacer::default()).probe_args("https://video.example/v");
+        assert_eq!(behind_proxy(Ok("http://127.0.0.1:5000".into()), probe.clone()).unwrap()[2..], probe[..]);
+    }
+
+    /// P18.9: a proxy that did not start fails the run closed, as a retryable
+    /// network fault, never a direct connection.
+    #[test]
+    fn no_proxy_is_a_retryable_failure_never_a_direct_run() {
+        let e = behind_proxy(Err("address in use".into()), vec!["https://video.example/v".into()]).unwrap_err();
+        let d = e.downcast_ref::<DownloadError>().expect("a download error");
+        assert_eq!(d.code, ErrorCode::Network);
+        assert!(d.code.is_retryable());
+        assert!(d.message.contains("address in use"), "{}", d.message);
+    }
+
+    /// P18.9: a real yt-dlp run goes through the run's proxy: with loopback
+    /// outside the allow list the proxy refuses the host and nothing is
+    /// written; with it admitted the same run downloads the file.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_reaches_hosts_only_through_the_egress_proxy() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let body: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        let (port, server) = serve_clip(body.clone()).await;
+        let url = format!("http://127.0.0.1:{port}/clip.mp4");
+        let tmp = tempfile::tempdir().unwrap();
+
+        let refused = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(omni_core::net::CidrSet::default());
+        let out = tokio::time::timeout(Duration::from_secs(120), refused.download(1, &url, &tmp.path().join("a"), DownloadOpts::default(), |_| {}))
+            .await
+            .expect("the refused run ends");
+        assert!(out.is_err(), "yt-dlp reached a loopback host the rule refuses: {out:?}");
+        assert!(find_downloaded_file(&tmp.path().join("a")).await.is_none());
+
+        let admitted = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let file = tokio::time::timeout(Duration::from_secs(120), admitted.download(2, &url, &tmp.path().join("b"), DownloadOpts::default(), |_| {}))
+            .await
+            .expect("the admitted run ends")
+            .expect("the admitted run downloads");
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        server.abort();
+    }
+
     /// P17.14: the idle limit rests on this. With `--print` (which implies
     /// `--quiet`) the pinned yt-dlp printed no progress line at all; with
     /// `--progress` it does, on stdout, and the `--print` path is still read
@@ -2291,7 +2390,7 @@ mod tests {
         let (port, server) = serve_clip(body.clone()).await;
         let url = format!("http://127.0.0.1:{port}/clip.mp4");
         let tmp = tempfile::tempdir().unwrap();
-        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default());
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
 
         // Through `download`, as a job runs it.
         let seen = Arc::new(AtomicUsize::new(0));
@@ -2340,12 +2439,25 @@ mod tests {
 
     /// Serves the files of `dir` on loopback, each `.ts` segment after `delay`.
     async fn serve_dir(dir: PathBuf, delay: Duration) -> (u16, tokio::task::JoinHandle<()>) {
+        let (port, task, _) = serve_dir_at("127.0.0.1", dir, delay).await;
+        (port, task)
+    }
+
+    /// [`serve_dir`] on loopback address `ip`, counting the connections it gets.
+    async fn serve_dir_at(
+        ip: &str,
+        dir: PathBuf,
+        delay: Duration,
+    ) -> (u16, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let dir = dir.clone();
                 tokio::spawn(async move {
                     let mut head = Vec::new();
@@ -2386,7 +2498,7 @@ mod tests {
                 });
             }
         });
-        (port, task)
+        (port, task, hits)
     }
 
     /// P17.14 review: a stream yt-dlp hands to its ffmpeg downloader (our
@@ -2427,7 +2539,7 @@ mod tests {
         assert!(made.success, "{}", made.stderr_tail);
         let (port, server) = serve_dir(site, Duration::from_secs(2)).await;
         let url = format!("http://127.0.0.1:{port}/index.m3u8");
-        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default());
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
 
         let dir = tmp.path().join("job");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2459,6 +2571,83 @@ mod tests {
         assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
         assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
         assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
+    }
+
+    /// P18.9 review: on the ffmpeg route the segments go through the run's
+    /// proxy too. The playlist is on the admitted 127.0.0.1, its segments on
+    /// 127.0.0.2, outside the allow list, and `NO_PROXY` in the daemon's
+    /// environment names 127.0.0.2 (ffmpeg honours it even with
+    /// `-http_proxy`): no segment request reaches 127.0.0.2. Through
+    /// `run_ytdlp`, as every download runs.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_on_the_ffmpeg_route_reaches_no_segment_host_the_rule_refuses() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("index.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=25",
+                "-c:v", "mpeg2video", "-g", "25",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        let Ok(probe) = tokio::net::TcpListener::bind("127.0.0.2:0").await else {
+            eprintln!("WARNING: skipped, 127.0.0.2 cannot be bound here");
+            return;
+        };
+        drop(probe);
+        let (seg_port, seg_server, seg_hits) = serve_dir_at("127.0.0.2", site.clone(), Duration::ZERO).await;
+        let playlist = std::fs::read_to_string(&list).unwrap();
+        let moved: String = playlist
+            .lines()
+            .map(|l| if l.ends_with(".ts") { format!("http://127.0.0.2:{seg_port}/{l}\n") } else { format!("{l}\n") })
+            .collect();
+        assert!(moved.contains("http://127.0.0.2:"), "{moved}");
+        std::fs::write(&list, moved).unwrap();
+        let (port, server, list_hits) = serve_dir_at("127.0.0.1", site, Duration::ZERO).await;
+        let url = format!("http://127.0.0.1:{port}/index.m3u8");
+        std::env::set_var("NO_PROXY", "127.0.0.2");
+        let ffmpeg_route = |dl: &Downloader, job: &str| {
+            let dir = tmp.path().join(job);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
+            let last = args.pop().unwrap();
+            args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+            args
+        };
+
+        // Nothing admitted: neither host is reached.
+        let strict = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(omni_core::net::CidrSet::default());
+        let out = strict.run_ytdlp(&url, ffmpeg_route(&strict, "a"), RunOpts::new(Duration::from_secs(120)), None, None).await.unwrap();
+        assert!(!out.success, "{out:?}");
+        assert_eq!(list_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "the playlist host was reached: {out:?}");
+        assert_eq!(seg_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "the segment host was reached: {out:?}");
+
+        // The playlist's host admitted: ffmpeg is started and asks for the segments through the proxy.
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let out = dl.run_ytdlp(&url, ffmpeg_route(&dl, "b"), RunOpts::new(Duration::from_secs(120)), None, None).await.unwrap();
+        server.abort();
+        seg_server.abort();
+        assert!(list_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the admitted playlist was never read: {out:?}");
+        assert_eq!(seg_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a segment host the rule refuses was reached: {out:?}");
+        assert!(!out.success, "{out:?}");
     }
 
     /// The pinned yt-dlp knows the four flags by these names: a `--simulate`

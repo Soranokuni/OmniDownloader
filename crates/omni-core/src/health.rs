@@ -166,6 +166,8 @@ pub mod checks {
     pub const TASKS: &str = "tasks";
     /// `data\secrets.bin` cannot be opened, so no secret is written over it (P17.9b).
     pub const SECRETS: &str = "secrets";
+    /// The egress proxy that the sniffer, yt-dlp and ffprobe connect through did not start (P18.9).
+    pub const EGRESS: &str = "egress";
 }
 
 impl Default for HealthState {

@@ -77,6 +77,8 @@ pub struct BrowserSession {
     slot_wait: Duration,
     /// `shutdown` ran: `Drop` has nothing left to do.
     closed: bool,
+    /// The egress proxy every connection of this browser goes through (P18.9), stopped with it.
+    _egress: Option<omni_core::egress_proxy::EgressProxy>,
 }
 
 impl BrowserSession {
@@ -249,6 +251,39 @@ pub fn current_user_agent() -> &'static str {
     UA.get_or_init(|| user_agent_for(HeadlessBrowserManager::find_system_browser().as_deref()))
 }
 
+/// The browser predicts, prefetches and preconnects nothing: a preconnect
+/// opens a connection no request (and so no egress check) goes with. WebRTC
+/// sends no UDP the proxy does not carry, which is none (P11.15b3): STUN and
+/// ICE would otherwise reach any address, inside the network too. Used by the
+/// locker capture and the sniffer's guarded launch (P18.9).
+///
+/// chromiumoxide puts its own `--disable-features=TranslateUI` before these;
+/// Chrome keeps the last one, so this one names TranslateUI as well.
+pub const QUIET_FLAGS: &[&str] = &[
+    "--dns-prefetch-disable",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-features=TranslateUI,NetworkPrediction,Prerender2,SpeculationRulesPrefetchProxy,PreloadingHeuristics,LoadingPredictorUseLocalPredictions",
+];
+
+/// The same, in the profile (`Default\Preferences`): `network_prediction_options`
+/// 2 is «never». The WebRTC policy here is the one that holds (measured: with
+/// the flag above alone, ICE still sent UDP; with this alone, none); the flag
+/// stays as well.
+pub const QUIET_PREFERENCES: &str = r#"{"net":{"network_prediction_options":2},"webrtc":{"ip_handling_policy":"disable_non_proxied_udp"}}"#;
+
+/// The extra flags of a guarded launch (P18.9): [`QUIET_FLAGS`], then every
+/// connection through the egress proxy at `addr`.
+pub fn guarded_launch_args(addr: std::net::SocketAddr) -> Vec<String> {
+    QUIET_FLAGS.iter().map(|f| f.to_string()).chain(egress_proxy_args(addr)).collect()
+}
+
+/// The flags that send every connection of a browser through the egress proxy
+/// at `addr`, loopback included: Chrome skips a proxy for loopback unless told
+/// otherwise (P11.15b2, P18.9).
+pub fn egress_proxy_args(addr: std::net::SocketAddr) -> Vec<String> {
+    vec![format!("--proxy-server=http://{addr}"), "--proxy-bypass-list=<-loopback>".to_string()]
+}
+
 /// The flags every headless launch (sniffer and cookie export) adds to chromiumoxide's.
 /// Never `--no-sandbox` (P2.13): a renderer exploit on a mailed page must stay inside
 /// Chromium's sandbox, not run as the service account. A launch that fails sandboxed is
@@ -296,6 +331,24 @@ impl HeadlessBrowserManager {
         Self::launch_in(Self::find_system_browser(), profile, false, slot_by).await
     }
 
+    /// [`Self::launch_by`] for a mailed page (P18.9): every connection the
+    /// browser makes (the page, a redirect, its scripts, a worker) goes through
+    /// a new open egress proxy ([`omni_core::egress_proxy`]), which refuses a
+    /// private address on every hop. The proxy is stopped with the session. If
+    /// it does not start, nothing is launched: never a direct connection.
+    pub async fn launch_guarded_by(slot_by: Instant) -> Result<BrowserSession> {
+        let proxy = omni_core::egress_proxy::start_open(omni_core::egress_proxy::allow())
+            .await
+            .context("the egress proxy did not start; the page is not opened without it")?;
+        let root = profiles_root();
+        sweep_stale_profiles(&root, Duration::from_secs(3600));
+        let profile = unique_profile_dir(&root);
+        let mut session =
+            Self::launch_in_with(Self::find_system_browser(), profile, false, guarded_launch_args(proxy.addr), Some(QUIET_PREFERENCES), slot_by).await?;
+        session._egress = Some(proxy);
+        Ok(session)
+    }
+
     /// Launch headless on a persistent profile (the sign-in profile) with the
     /// debugging port, to read its cookies. The profile is kept on shutdown.
     pub async fn launch_persistent(exe: &Path, profile: &Path) -> Result<BrowserSession> {
@@ -307,11 +360,11 @@ impl HeadlessBrowserManager {
     /// profile lives in the job's workspace. Waits for a free browser until
     /// `slot_by`.
     pub async fn launch_with(profile: PathBuf, extra_args: Vec<String>, slot_by: Instant) -> Result<BrowserSession> {
-        Self::launch_in_with(Self::find_system_browser(), profile, false, extra_args, slot_by).await
+        Self::launch_in_with(Self::find_system_browser(), profile, false, extra_args, None, slot_by).await
     }
 
     async fn launch_in(exe: Option<PathBuf>, profile: PathBuf, keep_profile: bool, slot_by: Instant) -> Result<BrowserSession> {
-        Self::launch_in_with(exe, profile, keep_profile, Vec::new(), slot_by).await
+        Self::launch_in_with(exe, profile, keep_profile, Vec::new(), None, slot_by).await
     }
 
     async fn launch_in_with(
@@ -319,6 +372,7 @@ impl HeadlessBrowserManager {
         profile: PathBuf,
         keep_profile: bool,
         extra_args: Vec<String>,
+        preferences: Option<&str>,
         slot_by: Instant,
     ) -> Result<BrowserSession> {
         // A free browser slot first, before anything else is made (P17.18).
@@ -339,6 +393,16 @@ impl HeadlessBrowserManager {
         };
         let slot_wait = started.elapsed();
         std::fs::create_dir_all(&profile).with_context(|| format!("Failed creating browser profile {profile:?}"))?;
+        if let Some(prefs) = preferences {
+            let written = std::fs::create_dir_all(profile.join("Default"))
+                .and_then(|_| std::fs::write(profile.join("Default").join("Preferences"), prefs));
+            if let Err(e) = written {
+                if !keep_profile {
+                    let _ = std::fs::remove_dir_all(&profile);
+                }
+                return Err(anyhow::Error::new(e).context(format!("Failed writing the browser preferences in {profile:?}")));
+            }
+        }
 
         let mut builder = BrowserConfig::builder().user_data_dir(&profile);
 
@@ -372,7 +436,7 @@ impl HeadlessBrowserManager {
             }
         });
 
-        Ok(BrowserSession { browser, handler, profile, keep_profile, _slot: slot, slot_wait, closed: false })
+        Ok(BrowserSession { browser, handler, profile, keep_profile, _slot: slot, slot_wait, closed: false, _egress: None })
     }
 }
 

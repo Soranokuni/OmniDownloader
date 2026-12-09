@@ -49,6 +49,8 @@ struct Rig {
 }
 
 fn rig(t: &Tools, ytdl: PathBuf, second_route: bool) -> Rig {
+    // The links here are served on this machine: the egress proxy of every yt-dlp run (P18.9) admits loopback for them.
+    omni_core::egress_proxy::set_allow(omni_core::net::CidrSet::parse(&["127.0.0.1/32".to_string()]).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let repo = Repository::new(root.join("omni.db")).unwrap();

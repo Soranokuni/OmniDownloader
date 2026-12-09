@@ -34,6 +34,8 @@ const PAGE_BUDGET: Duration = Duration::from_secs(SNIFF_DEADLINE_SECS / 2);
 const HLS_MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nseg0.m3u8\n";
 
 fn browser_installed() -> bool {
+    // The pages here are served on this machine: the sniffer's egress proxy (P18.9) admits loopback for them.
+    omni_core::egress_proxy::set_allow(omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string(), "::1/128".to_string()]).unwrap());
     [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",

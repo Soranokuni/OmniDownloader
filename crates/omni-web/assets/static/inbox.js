@@ -17,20 +17,20 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=15';
+import { toast } from '/static/toast.js?v=16';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, discardJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode,
-} from '/static/desk.js?v=32';
-import { visible } from '/static/undo.js?v=16';
+} from '/static/desk.js?v=33';
+import { visible } from '/static/undo.js?v=17';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, statusBadge, statusTag, legendNode, markNode,
-} from '/static/status.js?v=15';
-import { whyText } from '/static/worklist.js?v=14';
-import { t, tn } from '/static/text.js?v=13';
-import { navCard } from '/static/keys.js?v=13';
-import { confirmDialog } from '/static/dialog.js?v=15';
+} from '/static/status.js?v=16';
+import { whyText } from '/static/worklist.js?v=15';
+import { t, tn } from '/static/text.js?v=14';
+import { navCard } from '/static/keys.js?v=14';
+import { confirmDialog } from '/static/dialog.js?v=16';
 
 /* ------------------------------------------------------------------ *
  * State

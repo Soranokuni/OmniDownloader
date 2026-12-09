@@ -233,11 +233,17 @@ pub async fn test_jar(
     };
     let values: Vec<String> = repo.cookie_values();
     let file = CookieFile::write_scratch(temp_dir, &text).map_err(|e| format!("Could not prepare the test: {e}"))?;
-    let args = test_args(ffmpeg, file.path(), &url);
+    // Through its own egress proxy, like every yt-dlp run (P18.9); without one
+    // the test is not run, and nothing is recorded against the jar.
+    let proxy = omni_core::egress_proxy::start_open(omni_core::egress_proxy::allow()).await;
+    let args = crate::downloader::behind_proxy(proxy.as_ref().map(|p| p.url()).map_err(|e| e.to_string()), test_args(ffmpeg, file.path(), &url))
+        .map_err(|e| format!("The test could not start: {e:#}"))?;
     let outcome = crate::downloader::paced(pacer, &url, None, None, None, true, || {
-        omni_core::process::run_capture(ytdl, args, Duration::from_secs(90))
+        let opts = omni_core::process::RunOpts::new(Duration::from_secs(90)).capture_stdout().without_env(omni_core::egress_proxy::BYPASS_ENV);
+        omni_core::process::run(ytdl, args, opts)
     })
     .await;
+    drop(proxy);
     drop(file);
 
     let test = jar_test_result(outcome, &values);
