@@ -388,6 +388,40 @@ async fn a_new_watchfolder_is_used_at_once_when_no_job_runs() -> Result<()> {
     Ok(())
 }
 
+/// P18.3: the day-folder switch is saved with the watchfolder, audited, and used
+/// by the next delivery with no restart; a save without it (the wizard) keeps it.
+#[tokio::test]
+async fn the_day_folder_switch_is_saved_audited_and_used_at_once() -> Result<()> {
+    let (app, live) = live_app((5_000, 100, 5_000))?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let wf = live.paths.watchfolder();
+    let path = wf.to_string_lossy().into_owned();
+    assert!(!live.paths.current().per_journalist_day, "off by default");
+
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder", Some(&tok), Some(json!({"path": path, "per_journalist_day": true}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["restart_required"].as_bool(), Some(false), "{}", r.body);
+    assert!(live.paths.current().per_journalist_day, "not in use at once");
+    assert_eq!(live.paths.delivery_dir("Παπαδάκη").parent(), Some(wf.as_path()));
+    assert!(live.paths.delivery_dir("Παπαδάκη").file_name().unwrap().to_string_lossy().starts_with("PAPADAKI_"));
+    assert!(AppConfig::load_from_file(&app.state.config_path)?.watchfolder_per_journalist_day, "not saved for the next start");
+    let g = send(&app, "GET", "/api/admin/settings", Some(&tok), None).await;
+    assert_eq!(g.json()["watchfolder_per_journalist_day"], json!(true), "{}", g.body);
+    let audited = app.repo.get_recent_audit_logs(50)?.into_iter().any(|a| a.message.contains("a folder per journalist and day: on"));
+    assert!(audited, "the switch was not audited");
+
+    // The wizard's save carries no switch: it is kept.
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder", Some(&tok), Some(json!({"path": path}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(live.paths.current().per_journalist_day && app.state.config.read().await.watchfolder_per_journalist_day);
+
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder", Some(&tok), Some(json!({"path": path, "per_journalist_day": false}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!live.paths.current().per_journalist_day);
+    assert_eq!(live.paths.delivery_dir("PAPADAKI"), wf);
+    Ok(())
+}
+
 #[tokio::test]
 async fn while_a_job_runs_the_new_watchfolder_waits_and_applies_when_it_ends() -> Result<()> {
     let (app, live) = live_app((100, 100, 400))?;

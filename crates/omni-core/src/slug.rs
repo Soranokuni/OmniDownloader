@@ -77,9 +77,74 @@ pub fn compose(index: &str, journalist: &str, keyword: &str) -> String {
     format!("{index}_{journalist}_{keyword}")
 }
 
+/// Longest journalist token in a day folder's name (P18.3).
+const MAX_DAY_FOLDER_TOKEN: usize = 40;
+
+/// The per-journalist day folder in the watchfolder (P18.3):
+/// `{TOKEN}_{YYYY-MM-DD}`, for example `PAPADAKI_2026-12-09`. The token is
+/// the journalist's file-name [`part`] (ELOT 743, `[A-Z0-9_]`, `MCR` when
+/// empty, as in [`compose`]), taken through it again here so the name is one
+/// path component whatever it is given: no separator, no `.` at all (so no
+/// `..`, no trailing dot and no `CON.x` reserved form), no space, never empty.
+pub fn day_folder_name(token: &str, date: chrono::NaiveDate) -> String {
+    let token = cut(&part(token), MAX_DAY_FOLDER_TOKEN);
+    let token = if token.is_empty() { "MCR".to_string() } else { token };
+    format!("{token}_{}", date.format("%Y-%m-%d"))
+}
+
+/// A name [`day_folder_name`] makes: a `[A-Z0-9_]` token, `_`, a real date.
+pub fn is_day_folder_name(name: &str) -> bool {
+    let Some((token, date)) = name.len().checked_sub(11).filter(|&i| name.is_char_boundary(i)).map(|i| name.split_at(i)) else {
+        return false;
+    };
+    let Some(date) = date.strip_prefix('_') else {
+        return false;
+    };
+    !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|d| d.format("%Y-%m-%d").to_string() == date)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn day(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    /// P18.3: the day folder's name, and the guard that keeps it one safe path component.
+    #[test]
+    fn a_day_folder_is_the_token_and_the_date() {
+        assert_eq!(day_folder_name("PAPADAKI", day(2026, 12, 9)), "PAPADAKI_2026-12-09");
+        assert_eq!(day_folder_name("MCR", day(2026, 12, 9)), "MCR_2026-12-09");
+        assert_eq!(day_folder_name("", day(2026, 12, 9)), "MCR_2026-12-09");
+        assert_eq!(day_folder_name("Παπαδάκη", day(2026, 12, 31)), "PAPADAKI_2026-12-31");
+        assert_eq!(day_folder_name("PAPADAKI", day(2027, 1, 1)), "PAPADAKI_2027-01-01");
+        // A reserved device name is safe with the date after it (no dot, never bare).
+        assert_eq!(day_folder_name("CON", day(2026, 12, 9)), "CON_2026-12-09");
+        assert_eq!(day_folder_name("con.txt", day(2026, 12, 9)), "CON_TXT_2026-12-09");
+        for raw in [r"..\..\X", "../../X", "A/B", r"A\B", "C:X", "X.", "X ", "..", ".", " ", "A:..\\", "X...", "NUL"] {
+            let name = day_folder_name(raw, day(2026, 12, 9));
+            assert!(!name.contains(['\\', '/', ':', '.', ' ']), "{raw:?} gave {name:?}");
+            assert!(name.ends_with("_2026-12-09") && name.len() > 11, "{raw:?} gave {name:?}");
+            let comps: Vec<_> = std::path::Path::new(&name).components().collect();
+            assert_eq!(comps.len(), 1, "{raw:?} gave more than one path component: {name:?}");
+            assert!(matches!(comps[0], std::path::Component::Normal(_)), "{raw:?} gave {comps:?}");
+            assert!(is_day_folder_name(&name), "{raw:?} gave {name:?}, which is not recognised");
+        }
+        assert_eq!(day_folder_name(&"X".repeat(200), day(2026, 12, 9)).len(), 40 + 11);
+    }
+
+    #[test]
+    fn only_day_folder_names_are_recognised() {
+        for yes in ["PAPADAKI_2026-12-09", "MCR_2026-01-01", "A_B_2026-12-31", "1_2026-12-09"] {
+            assert!(is_day_folder_name(yes), "{yes}");
+        }
+        for no in ["sub", "_2026-12-09", "sfakiotaki_2026-12-09", "X_2026-13-01", "X_2026-02-30", "X_2026-1-1", "X-2026-12-09", "X_2026-12-09.tmp", "Χ_2026-12-09", "A B_2026-12-09", ""] {
+            assert!(!is_day_folder_name(no), "{no}");
+        }
+    }
 
     fn allowed(s: &str) -> bool {
         s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')

@@ -793,10 +793,17 @@ fn inspect_marker_file(path: String, expected: u64) -> MarkerCheck {
         Err(None) => MarkerCheck::Missing,
         Err(Some(e)) => {
             // An unreachable share reads as "not found" on Windows, so a missing
-            // file only counts when its folder answers.
-            let parent_ok = std::path::Path::new(&path)
-                .parent()
-                .is_some_and(|p| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false));
+            // file only counts when its folder answers. A per-journalist day
+            // folder (P18.3) MCR emptied and removed answers through the
+            // watchfolder above it: gone, not unreachable.
+            let is_dir = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+            let parent = std::path::Path::new(&path).parent();
+            let parent_ok = parent.is_some_and(is_dir)
+                || parent.is_some_and(|p| {
+                    let day = p.file_name().is_some_and(|n| crate::slug::is_day_folder_name(&n.to_string_lossy()));
+                    let gone = matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                    day && gone && p.parent().is_some_and(is_dir)
+                });
             if e.kind() == std::io::ErrorKind::NotFound && parent_ok {
                 MarkerCheck::Missing
             } else {

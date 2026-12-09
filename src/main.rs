@@ -1684,6 +1684,8 @@ async fn run_daemon(
         let watchfolder_state = omni_core::selftest::WatchfolderState::default();
         // The watchfolder and the archive, which the admin panel swaps between jobs (P13.2).
         let delivery_paths = omni_broadcast::pipeline::DeliveryPaths::new(watchfolder_path.clone(), Some(archive_settings.clone()));
+        // Per-journalist day folders (P18.3); the settings panel changes it live.
+        delivery_paths.set_per_journalist_day(config.watchfolder_per_journalist_day);
         let broadcast_engine = Arc::new(BroadcastEngine::new(
             repo.clone(),
             ytdl_path.clone(),
@@ -4041,7 +4043,7 @@ async fn run_one_task(
 }
 
 /// The nightly staging sweep (P17.62): the start-up sweep's one function, with
-/// its rules (only our own staging and probe names, top level, 10 minutes old,
+/// its rules (only our own staging and probe names, top level and the day folders one level down (P18.3), 10 minutes old,
 /// not in flight in this process, not open anywhere), waited for at most as
 /// long. A watchfolder that cannot be read or does not answer is logged and the
 /// run is skipped, never failed.

@@ -163,6 +163,17 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// Whether `folder` (a delivery marker's parent) is `watchfolder` itself or one
+/// of its per-journalist day folders (P18.3), whatever the switch says now: a
+/// video delivered before the switch was turned either way is still in it.
+pub fn in_watchfolder(folder: &Path, watchfolder: &Path) -> bool {
+    if same_folder(folder, watchfolder) {
+        return true;
+    }
+    let day = folder.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| crate::delivery::is_day_folder_name(&n));
+    day && folder.parent().is_some_and(|p| same_folder(p, watchfolder))
+}
+
 /// The cause when `e` is a watchfolder that could not be written (P11.2a).
 fn unreachable_cause(e: &anyhow::Error) -> Option<String> {
     match e.downcast_ref::<DeliveryError>() {
@@ -366,6 +377,19 @@ mod waiting_rule_tests {
         assert!(same_folder(Path::new(r"\\FILESERVER\dalet\watch"), Path::new(r"\\fileserver\Dalet\Watch")));
         assert!(!same_folder(Path::new(r"\\fileserver\dalet\watch-old"), Path::new(r"\\fileserver\dalet\watch")));
         assert!(!same_folder(Path::new(r"\\fileserver\dalet\watch\sub"), Path::new(r"\\fileserver\dalet\watch")));
+    }
+
+    /// P18.3: a marker in a day folder of the watchfolder is in the watchfolder;
+    /// any other subfolder, or a day folder of another folder, is not.
+    #[test]
+    fn a_day_folder_of_the_watchfolder_counts_as_the_watchfolder() {
+        let wf = Path::new(r"\\fileserver\dalet\watch");
+        assert!(in_watchfolder(wf, wf));
+        assert!(in_watchfolder(&wf.join("ANNA_2026-12-09"), wf));
+        assert!(in_watchfolder(Path::new(r"\\fileserver\dalet\watch\ANNA_2026-12-09\"), wf));
+        assert!(!in_watchfolder(&wf.join("sub"), wf));
+        assert!(!in_watchfolder(&wf.join("ANNA_2026-12-09").join("ANNA_2026-12-09"), wf));
+        assert!(!in_watchfolder(Path::new(r"\\fileserver\dalet\watch-old\ANNA_2026-12-09"), wf));
     }
 
     /// B2 of P11.2a: 30 s, 60 s, 2 min, then 5 min for every later wait.
@@ -574,11 +598,26 @@ pub struct DeliveryTargets {
     /// As configured, conflict and all; [`DeliveryPaths::archive_writing`] is
     /// what the engine keeps sources in.
     pub archive: Option<omni_core::archive::ArchiveSettings>,
+    /// Each video into `{TOKEN}_{YYYY-MM-DD}` inside the watchfolder (P18.3).
+    pub per_journalist_day: bool,
 }
 
 impl DeliveryPaths {
     pub fn new(watchfolder: PathBuf, archive: Option<omni_core::archive::ArchiveSettings>) -> Self {
-        Self(Arc::new(std::sync::RwLock::new(DeliveryTargets { watchfolder, archive })))
+        Self(Arc::new(std::sync::RwLock::new(DeliveryTargets { watchfolder, archive, per_journalist_day: false })))
+    }
+
+    /// The day-folder switch (P18.3) takes effect at once: the next delivery
+    /// picks its folder with it. A delivery under way keeps the folder it chose.
+    pub fn set_per_journalist_day(&self, on: bool) {
+        self.0.write().unwrap_or_else(|p| p.into_inner()).per_journalist_day = on;
+    }
+
+    /// Where a video of `journalist` delivered now goes: the watchfolder, or
+    /// its day folder for the server's local date (P18.3).
+    pub fn delivery_dir(&self, journalist: &str) -> PathBuf {
+        let t = self.current();
+        crate::delivery::delivery_dir(&t.watchfolder, t.per_journalist_day, journalist, chrono::Local::now().date_naive())
     }
 
     pub fn current(&self) -> DeliveryTargets {
@@ -1146,18 +1185,20 @@ impl BroadcastEngine {
         }
     }
 
-    /// Copy `source` into the watchfolder, recording the destination on the job right
-    /// before the rename (P1.22). A job that is no longer ours at that moment delivers
-    /// nothing: no `.mxf`, no `.tmp`, and the error is [`LeaseLost`].
+    /// Copy `source` into `dir` (the watchfolder or its day folder,
+    /// [`DeliveryPaths::delivery_dir`]), recording the full destination on the
+    /// job right before the rename (P1.22). A job that is no longer ours at that
+    /// moment delivers nothing: no `.mxf`, no `.tmp`, and the error is [`LeaseLost`].
     async fn deliver_to_watchfolder(
         &self,
         job_id: i64,
         owner: &str,
         source: &Path,
+        dir: &Path,
         slug: &str,
         job_temp: &Path,
     ) -> Result<crate::delivery::Delivered> {
-        match WatchfolderDelivery::deliver_with(source, &self.watchfolder_dir(), slug, |to, bytes| {
+        match WatchfolderDelivery::deliver_with(source, dir, slug, |to, bytes| {
             self.record_delivering(job_id, owner, to, bytes)
         })
         .await
@@ -1765,7 +1806,8 @@ impl BroadcastEngine {
 
         // 5. Atomic Delivery to Dalet Watchfolder
         self.enter_stage(job_id, owner, JobStage::Deliver, &job_temp).await?;
-        let delivered = match self.deliver_to_watchfolder(job_id, owner, &final_temp_mxf, &slug, &job_temp).await {
+        let dir = self.delivery.delivery_dir(&job.journalist);
+        let delivered = match self.deliver_to_watchfolder(job_id, owner, &final_temp_mxf, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Err(e),
             // The share does not answer (P11.2a): the verified file waits in its
@@ -1993,7 +2035,7 @@ impl BroadcastEngine {
         };
         let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
         let folder = Path::new(&path).parent().map(Path::to_path_buf).unwrap_or_default();
-        if !recorded && !same_folder(&folder, &self.watchfolder_dir()) {
+        if !recorded && !in_watchfolder(&folder, &self.watchfolder_dir()) {
             // An old folder may be a share that is gone for good: not asked, not waited for.
             return Err(self.needs_check(
                 job_id,
@@ -2023,8 +2065,8 @@ impl BroadcastEngine {
     /// from an attempt the share cut goes, if it was there before this run
     /// began (`run_started`) and is not in use
     /// ([`crate::delivery::reclaim_own_staging`]). Off the async threads.
-    async fn reclaim_own_staging(&self, job_id: i64, slug: &str, run_started: std::time::SystemTime) {
-        let (dir, name) = (self.watchfolder_dir(), format!("{slug}.mxf"));
+    async fn reclaim_own_staging(&self, job_id: i64, dir: &Path, slug: &str, run_started: std::time::SystemTime) {
+        let (dir, name) = (dir.to_path_buf(), format!("{slug}.mxf"));
         let ran = tokio::time::timeout(
             omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT,
             tokio::task::spawn_blocking(move || crate::delivery::reclaim_own_staging(&dir, &name, run_started)),
@@ -2156,8 +2198,9 @@ impl BroadcastEngine {
             drop(guard);
             return Err(e);
         }
-        self.reclaim_own_staging(job_id, &slug, run_started).await;
-        let delivered = match self.deliver_to_watchfolder(job_id, owner, &ready, &slug, &job_temp).await {
+        let dir = self.delivery.delivery_dir(&job.journalist);
+        self.reclaim_own_staging(job_id, &dir, &slug, run_started).await;
+        let delivered = match self.deliver_to_watchfolder(job_id, owner, &ready, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => {
                 drop(guard);
@@ -2485,15 +2528,16 @@ impl BroadcastEngine {
             return Err(self.held_changed(job_id, "its SHA-256 is not the one that was approved"));
         }
         // An approved video that waited, and a share that answers but has no room for it (P11.2a).
+        let dir = self.delivery.delivery_dir(&job.journalist);
         if job.delivery_wait {
             if let Err(e) = self.room_in_watchfolder(job_id, &slug, held.bytes.max(0) as u64).await {
                 drop(guard);
                 return Err(e);
             }
-            self.reclaim_own_staging(job_id, &slug, run_started).await;
+            self.reclaim_own_staging(job_id, &dir, &slug, run_started).await;
         }
 
-        let delivered = match self.deliver_to_watchfolder(job_id, owner, &path, &slug, &job_temp).await {
+        let delivered = match self.deliver_to_watchfolder(job_id, owner, &path, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => {
                 drop(guard);
@@ -2730,7 +2774,7 @@ mod stopping_tests {
         let before = repo.get_job(id).unwrap().unwrap();
 
         let err = engine
-            .deliver_to_watchfolder(id, "host:1:0", &source, "2_PAPADAKI_LIMANI", &job_temp)
+            .deliver_to_watchfolder(id, "host:1:0", &source, &watchfolder, "2_PAPADAKI_LIMANI", &job_temp)
             .await
             .expect_err("a job that is not ours delivers nothing");
 
@@ -2750,7 +2794,7 @@ mod stopping_tests {
         let job_temp = dir.path().join("temp").join("jobs").join(id.to_string());
 
         let delivered = engine
-            .deliver_to_watchfolder(id, "host:1:0", &source, "2_PAPADAKI_LIMANI", &job_temp)
+            .deliver_to_watchfolder(id, "host:1:0", &source, &watchfolder, "2_PAPADAKI_LIMANI", &job_temp)
             .await
             .expect("delivers");
         assert_eq!(listing(&watchfolder), vec!["2_PAPADAKI_LIMANI.mxf".to_string()]);
@@ -2762,5 +2806,44 @@ mod stopping_tests {
         assert_eq!(job.status, omni_core::models::JobStatus::Completed);
         assert_eq!(job.file_path.as_deref(), Some(delivered.path.to_string_lossy().as_ref()));
         assert_eq!(listing(&watchfolder).len(), 1);
+    }
+
+    /// P18.3: with the switch on, the engine delivers into the journalist's
+    /// folder for the server's local date at delivery (the job was made
+    /// earlier; no job or mail date is read), records the full path as its
+    /// marker, and a waiting video's marker check finds it there instead of
+    /// taking the day folder for a changed watchfolder.
+    #[tokio::test]
+    async fn with_the_switch_on_the_engine_delivers_into_todays_folder_and_finds_it_again() {
+        let (dir, repo, engine, id, source, watchfolder) = marker_rig();
+        let job_temp = dir.path().join("temp").join("jobs").join(id.to_string());
+        engine.delivery.set_per_journalist_day(true);
+        let job = repo.get_job(id).unwrap().unwrap();
+        let before = chrono::Local::now().date_naive();
+
+        let target = engine.delivery.delivery_dir(&job.journalist);
+        let delivered = engine
+            .deliver_to_watchfolder(id, "host:1:0", &source, &target, "2_PAPADAKI_LIMANI", &job_temp)
+            .await
+            .expect("delivers");
+
+        let after = chrono::Local::now().date_naive();
+        let folder = delivered.path.parent().unwrap().to_path_buf();
+        assert!(
+            [before, after].iter().any(|d| folder == watchfolder.join(format!("PAPADAKI_{}", d.format("%Y-%m-%d")))),
+            "not today's folder: {folder:?}"
+        );
+        assert_eq!(delivered.path, folder.join("2_PAPADAKI_LIMANI.mxf"));
+        assert_eq!(listing(&folder), vec!["2_PAPADAKI_LIMANI.mxf".to_string()]);
+        let marker = repo.delivery_marker(id).unwrap().expect("marker written");
+        assert_eq!(marker.0, delivered.path.to_string_lossy(), "the marker is not the full path");
+
+        // A later attempt of the same job asks the marker first: delivered, not «check Dalet».
+        let found = engine.earlier_rename(id, "2_PAPADAKI_LIMANI").await.expect("found, not sent to review");
+        assert_eq!(found.as_deref(), Some(delivered.path.to_string_lossy().as_ref()));
+
+        // The switch off again: the next delivery goes to the root, as before.
+        engine.delivery.set_per_journalist_day(false);
+        assert_eq!(engine.delivery.delivery_dir(&job.journalist), watchfolder);
     }
 }

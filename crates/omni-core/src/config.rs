@@ -1171,6 +1171,12 @@ pub struct AppConfig {
     #[serde(default = "default_watchfolder")]
     pub watchfolder_path: String,
 
+    /// Each delivered video into `{TOKEN}_{YYYY-MM-DD}\` inside the
+    /// watchfolder (P18.3), for a plain folder MCR moves to Dalet by hand. Off
+    /// for a folder Dalet watches itself.
+    #[serde(default)]
+    pub watchfolder_per_journalist_day: bool,
+
     #[serde(default = "default_temp_path")]
     pub temp_path: String,
 
@@ -1371,6 +1377,7 @@ impl Default for AppConfig {
         Self {
             database_path: default_db_path(),
             watchfolder_path: default_watchfolder(),
+            watchfolder_per_journalist_day: false,
             temp_path: default_temp_path(),
             bin_dir: default_bin_dir(),
             web_port: default_web_port(),
@@ -2422,5 +2429,19 @@ mod tests {
             config.security.mcr_open_networks,
             vec!["127.0.0.1/32".to_string(), "::1/128".to_string()]
         );
+    }
+
+    /// P18.3: a config.json from before the day-folder switch loads with it off,
+    /// and the switch survives a save and a load.
+    #[test]
+    fn an_old_config_has_the_day_folder_switch_off_and_a_saved_one_keeps_it() {
+        let old: AppConfig = serde_json::from_str(r#"{ "watchfolder_path": "D:\\Watch", "web_port": 8080 }"#).unwrap();
+        assert!(!old.watchfolder_per_journalist_day);
+        assert_eq!(old.watchfolder_path, "D:\\Watch");
+        assert!(!AppConfig::default().watchfolder_per_journalist_day);
+
+        let on = AppConfig { watchfolder_per_journalist_day: true, ..AppConfig::default() };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.watchfolder_per_journalist_day);
     }
 }

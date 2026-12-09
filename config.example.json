@@ -6,6 +6,7 @@
 
   "database_path": "data/omni.db",
   "watchfolder_path": "watchfolder",
+  "watchfolder_per_journalist_day": false,
   "temp_path": "temp",
   "bin_dir": "bin",
 

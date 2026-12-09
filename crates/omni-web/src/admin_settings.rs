@@ -305,6 +305,8 @@ pub async fn api_admin_get_settings(RequireAdmin(_): RequireAdmin, State(state):
         let cfg = state.config.read().await;
         doc["setup_test_url"] = serde_json::json!(cfg.setup_test_url);
         doc["repair_mode"] = serde_json::json!(cfg.repair.mode);
+        // The watchfolder card's day-folder switch (P18.3): not part of the answer file.
+        doc["watchfolder_per_journalist_day"] = serde_json::json!(cfg.watchfolder_per_journalist_day);
         // The Settings section's operation form (P13.5).
         doc["operation"] = crate::admin_operation::operation_json(&cfg);
     }
@@ -355,6 +357,9 @@ pub async fn api_admin_answer_file(RequireAdmin(_): RequireAdmin, State(state): 
 #[derive(Deserialize)]
 pub struct WatchfolderPayload {
     path: String,
+    /// The day-folder switch (P18.3); absent (the wizard) keeps it.
+    #[serde(default)]
+    per_journalist_day: Option<bool>,
 }
 
 /// The account this process runs as, for the operator to grant access to.
@@ -491,14 +496,27 @@ pub async fn api_admin_save_watchfolder(
         let changed = cfg.watchfolder_path != watch;
         let mut next = cfg.clone();
         next.watchfolder_path = watch.clone();
+        if let Some(on) = payload.per_journalist_day {
+            next.watchfolder_per_journalist_day = on;
+        }
         next.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;
+        // The day folders apply from the next delivery on (P18.3): a delivery
+        // under way keeps the folder it chose, so no drain is needed.
+        if let Some(live) = &state.delivery {
+            live.paths.set_per_journalist_day(next.watchfolder_per_journalist_day);
+        }
         *cfg = next;
         (changed, resolved)
+    };
+    let day_folders = match payload.per_journalist_day {
+        Some(true) => "; a folder per journalist and day: on",
+        Some(false) => "; a folder per journalist and day: off",
+        None => "",
     };
     let _ = state.repo.log_audit(
         "WARN",
         "ADMIN",
-        &format!("Watchfolder set to {watch} by {} (settings)", admin.email),
+        &format!("Watchfolder set to {watch}{day_folders} by {} (settings)", admin.email),
     );
     let applied = match (&state.delivery, changed) {
         (_, false) => None,
