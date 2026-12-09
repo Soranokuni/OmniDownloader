@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -262,44 +262,7 @@ impl UnifiedAdBlocker {
     /// Parses Adblock Plus / uBlock formatted rules (e.g. `||domain.com^` or `domain.com`)
     /// and populates the in-memory domain and pattern sets.
     pub fn parse_and_insert_rules(&self, content: &str) -> usize {
-        let mut count = 0;
-        let mut new_domains = Vec::new();
-        let mut new_patterns = Vec::new();
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('!')
-                || trimmed.starts_with('#')
-                || trimmed.starts_with('[')
-            {
-                continue;
-            }
-
-            // Standard Adblock syntax: ||domain.com^
-            if let Some(rest) = trimmed.strip_prefix("||") {
-                let domain_part = rest
-                    .trim_end_matches('^')
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !domain_part.is_empty() {
-                    new_domains.push(domain_part.to_lowercase());
-                    count += 1;
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("*.") {
-                // Wildcard domain syntax: *.domain.com
-                new_domains.push(rest.to_lowercase());
-                count += 1;
-            } else if !trimmed.contains('/') && !trimmed.contains(' ') && trimmed.contains('.') {
-                // Raw domain
-                new_domains.push(trimmed.to_lowercase());
-                count += 1;
-            } else if trimmed.contains("banner") || trimmed.contains("adserver") {
-                new_patterns.push(trimmed.to_lowercase());
-            }
-        }
+        let (count, new_domains, new_patterns) = parse_rules(content);
 
         {
             let mut domains = self.blocked_domains.write().unwrap();
@@ -317,67 +280,201 @@ impl UnifiedAdBlocker {
         count
     }
 
-    /// Downloads the latest HaGeZi Light and Greek AdBlock filter lists from upstream repositories,
-    /// saves them to local cache, and updates the in-memory engine.
+    /// The cache file of `list`.
+    fn cache_file(&self, list: &BlockList) -> PathBuf {
+        self.cache_dir.join(list.file)
+    }
+
+    /// Take a freshly downloaded `body` of `list` (P18.6): parsed first, and
+    /// refused when it looks like an HTML page, is empty, has fewer rules than
+    /// the list's floor, or fewer than half of the cached file's rules. An
+    /// accepted body is written as `<file>.tmp` and renamed over the cache, then
+    /// loaded. A refused one leaves the cache file as it was. `Ok`: its rule count.
+    pub fn accept_list(&self, list: &BlockList, body: &str) -> Result<usize> {
+        let cached = std::fs::read_to_string(self.cache_file(list)).ok().map(|c| parse_rules(&c).0);
+        let count = judge_list(body, cached, list.floor).map_err(|why| anyhow::anyhow!("{} refused: {why}; the cached list stays", list.name))?;
+        std::fs::create_dir_all(&self.cache_dir).with_context(|| format!("could not create {:?}", self.cache_dir))?;
+        let dest = self.cache_file(list);
+        let tmp = self.cache_dir.join(format!("{}.tmp", list.file));
+        let written = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &dest));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!("{} could not be saved as {dest:?}", list.name)));
+        }
+        self.parse_and_insert_rules(body);
+        Ok(count)
+    }
+
+    /// The `adblock` health line (P18.6): the age of each cached list. Amber
+    /// when one is older than [`STALE_AFTER`] or missing; red only when no list
+    /// file exists at all, so only the built-in rules are loaded.
+    pub fn health_check(&self, now: std::time::SystemTime) -> omni_core::health::Check {
+        let ages: Vec<(&str, Option<std::time::Duration>)> = BLOCK_LISTS
+            .iter()
+            .map(|l| {
+                let modified = std::fs::metadata(self.cache_file(l)).and_then(|m| m.modified()).ok();
+                (l.name, modified.map(|m| now.duration_since(m).unwrap_or_default()))
+            })
+            .collect();
+        lists_check(&ages)
+    }
+}
+
+/// One upstream blocklist and its cache file.
+pub struct BlockList {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub file: &'static str,
+    /// A download with fewer rules than this is refused (a cut or wrong body).
+    pub floor: usize,
+}
+
+/// HaGeZi Light (about 54,000 rules on 2026-10-09) and the Greek filter
+/// (about 450 network rules); the floors leave a wide margin below both.
+pub const BLOCK_LISTS: [BlockList; 2] = [
+    BlockList {
+        name: "HaGeZi Light",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
+        file: "hagezi_light.txt",
+        floor: 1_000,
+    },
+    BlockList { name: "Greek AdBlock", url: "https://www.void.gr/kargig/void-gr-filters.txt", file: "greek_adblock.txt", floor: 20 },
+];
+
+/// A cached list older than this turns the `adblock` line amber.
+pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Whether a downloaded list `body` may replace the cached one, which had
+/// `cached` rules (`None`: no cache). `Ok`: the body's rule count.
+pub fn judge_list(body: &str, cached: Option<usize>, floor: usize) -> std::result::Result<usize, String> {
+    let head = body.trim_start();
+    if head.is_empty() {
+        return Err("the download is empty".into());
+    }
+    if head.starts_with('<') {
+        return Err("the download is an HTML page, not a blocklist".into());
+    }
+    let count = parse_rules(body).0;
+    if count < floor {
+        return Err(format!("it has {count} rules, fewer than the {floor} a real list has"));
+    }
+    if let Some(c) = cached.filter(|c| count.saturating_mul(2) < *c) {
+        return Err(format!("it has {count} rules, fewer than half of the {c} cached"));
+    }
+    Ok(count)
+}
+
+/// The `adblock` line for each list's name and cache-file age (`None`: no file).
+pub fn lists_check(ages: &[(&str, Option<std::time::Duration>)]) -> omni_core::health::Check {
+    use omni_core::health::Check;
+    let days = |d: std::time::Duration| d.as_secs() / 86_400;
+    let said: Vec<String> = ages
+        .iter()
+        .map(|(name, age)| match age {
+            Some(a) => format!("{name}: {} day(s) old", days(*a)),
+            None => format!("{name}: no cached list"),
+        })
+        .collect();
+    let text = said.join("; ");
+    if ages.iter().all(|(_, a)| a.is_none()) {
+        return Check::down(format!("{text}; only the built-in ad rules are loaded, so ads can be picked up as the video"));
+    }
+    if ages.iter().any(|(_, a)| a.is_none_or(|a| a > STALE_AFTER)) {
+        return Check::degraded(format!("{text}; the nightly blocklist update has not refreshed every list for over 7 days"));
+    }
+    Check::ok(text)
+}
+
+/// Adblock Plus / uBlock rules (`||domain.com^`, `*.domain.com`, `domain.com`)
+/// read into (rule count, domains, path patterns), without touching the engine.
+fn parse_rules(content: &str) -> (usize, Vec<String>, Vec<String>) {
+    let mut count = 0;
+    let mut new_domains = Vec::new();
+    let mut new_patterns = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('!')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('[')
+        {
+            continue;
+        }
+
+        // Standard Adblock syntax: ||domain.com^
+        if let Some(rest) = trimmed.strip_prefix("||") {
+            let domain_part = rest
+                .trim_end_matches('^')
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !domain_part.is_empty() {
+                new_domains.push(domain_part.to_lowercase());
+                count += 1;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("*.") {
+            // Wildcard domain syntax: *.domain.com
+            new_domains.push(rest.to_lowercase());
+            count += 1;
+        } else if !trimmed.contains('/') && !trimmed.contains(' ') && trimmed.contains('.') {
+            // Raw domain
+            new_domains.push(trimmed.to_lowercase());
+            count += 1;
+        } else if trimmed.contains("banner") || trimmed.contains("adserver") {
+            new_patterns.push(trimmed.to_lowercase());
+        }
+    }
+    (count, new_domains, new_patterns)
+}
+
+impl UnifiedAdBlocker {
+    /// Downloads the latest HaGeZi Light and Greek AdBlock filter lists into
+    /// memory, and each one that passes [`Self::accept_list`] replaces its cache
+    /// file and is loaded. An error when no list was updated (P18.6), so the
+    /// scheduled task is recorded as failed and the `maintenance` line shows it.
     pub async fn update_blocklists(&self) -> Result<AdBlockStats> {
         info!("UnifiedAdBlocker: Initiating blocklist synchronization...");
-        tokio::fs::create_dir_all(&self.cache_dir).await?;
-
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("OmniDownloader-IngestEngine/1.0")
             .build()?;
+        let mut bodies = Vec::new();
+        for list in &BLOCK_LISTS {
+            let body = match client.get(list.url).send().await {
+                Ok(resp) if resp.status().is_success() => resp.text().await.map_err(|e| format!("reading it failed: {}", e.without_url())),
+                Ok(resp) => Err(format!("upstream returned HTTP {}", resp.status())),
+                Err(e) => Err(format!("download failed: {}", e.without_url())),
+            };
+            bodies.push(body);
+        }
+        self.take_downloads(bodies)
+    }
 
-        // 1. Download HaGeZi Light (~39,500 rules)
-        let hagezi_url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt";
-        let mut hagezi_count = 0;
-        match client.get(hagezi_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(text) = resp.text().await {
-                    let dest = self.cache_dir.join("hagezi_light.txt");
-                    let _ = tokio::fs::write(&dest, &text).await;
-                    hagezi_count = self.parse_and_insert_rules(&text);
-                    info!(
-                        "UnifiedAdBlocker: HaGeZi Light updated successfully ({} rules)",
-                        hagezi_count
-                    );
+    /// [`Self::update_blocklists`] after the downloads: `bodies` in the order of
+    /// [`BLOCK_LISTS`], each a body or why there is none.
+    pub fn take_downloads(&self, bodies: Vec<std::result::Result<String, String>>) -> Result<AdBlockStats> {
+        let mut counts = [0usize; 2];
+        let mut problems = Vec::new();
+        for (i, (list, body)) in BLOCK_LISTS.iter().zip(bodies).enumerate() {
+            let taken = body.map_err(|why| anyhow::anyhow!("{}: {why}", list.name)).and_then(|b| self.accept_list(list, &b));
+            match taken {
+                Ok(n) => {
+                    info!("UnifiedAdBlocker: {} updated successfully ({n} rules)", list.name);
+                    counts[i] = n;
+                }
+                Err(e) => {
+                    warn!("UnifiedAdBlocker: {e:#}");
+                    problems.push(format!("{e:#}"));
                 }
             }
-            Ok(resp) => warn!("UnifiedAdBlocker: HaGeZi upstream returned HTTP {}", resp.status()),
-            Err(e) => warn!("UnifiedAdBlocker: HaGeZi download failed: {}", e),
         }
-
-        // 2. Download Greek AdBlock Filter (void-gr-filters by kargig, ~1,260 rules)
-        let greek_url = "https://www.void.gr/kargig/void-gr-filters.txt";
-        let mut greek_count = 0;
-        match client.get(greek_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(text) = resp.text().await {
-                    let dest = self.cache_dir.join("greek_adblock.txt");
-                    let _ = tokio::fs::write(&dest, &text).await;
-                    greek_count = self.parse_and_insert_rules(&text);
-                    info!(
-                        "UnifiedAdBlocker: Greek AdBlock updated successfully ({} rules)",
-                        greek_count
-                    );
-                }
-            }
-            Ok(resp) => warn!("UnifiedAdBlocker: Greek AdBlock upstream returned HTTP {}", resp.status()),
-            Err(e) => warn!("UnifiedAdBlocker: Greek AdBlock download failed: {}", e),
-        }
-
         let total = self.blocked_domains.read().unwrap().len();
-        info!(
-            "UnifiedAdBlocker: Engine active with {} unique blocked domains across global & Greek lists.",
-            total
-        );
-
-        Ok(AdBlockStats {
-            total_domains: total,
-            hagezi_count,
-            greek_count,
-            last_updated: Some(chrono::Local::now()),
-        })
+        if counts.iter().all(|n| *n == 0) {
+            anyhow::bail!("no blocklist was updated ({}); the cached lists stay in use", problems.join("; "));
+        }
+        info!("UnifiedAdBlocker: Engine active with {total} unique blocked domains across global & Greek lists.");
+        Ok(AdBlockStats { total_domains: total, hagezi_count: counts[0], greek_count: counts[1], last_updated: Some(chrono::Local::now()) })
     }
 
     pub fn stats(&self) -> AdBlockStats {
@@ -434,6 +531,101 @@ mod tests {
         assert!(!blocker.is_blocked("https://videostream.protothema.gr/vod/hls/video.m3u8"));
         assert!(!blocker.is_blocked("https://www.youtube.com/watch?v=sample123"));
         assert!(!blocker.is_blocked("https://player.glomex.com/integration/1/iframe-player.html"));
+    }
+
+    /// A list body of `n` network rules.
+    fn list_of(n: usize) -> String {
+        let mut s = String::from("[Adblock Plus 1.1]\n! Title: test list\n");
+        for i in 0..n {
+            s.push_str(&format!("||ads{i}.example^\n"));
+        }
+        s
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// P18.6: an HTML page, a cut body and an empty body are refused, and the
+    /// cached file is left exactly as it was.
+    #[test]
+    fn a_bad_download_never_replaces_the_cached_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let hagezi = &BLOCK_LISTS[0];
+        let cached = list_of(4_000);
+        std::fs::write(dir.path().join(hagezi.file), &cached).unwrap();
+        let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
+        let bad = [
+            ("html", "<!DOCTYPE html><html><body>Captive portal</body></html>".to_string()),
+            ("html after blank lines", "\n\n  <html>".to_string()),
+            // Cut short: above the floor, under half of the cache.
+            ("truncated", list_of(1_500)),
+            ("empty", String::new()),
+            ("blank", " \n\n".to_string()),
+        ];
+        for (what, body) in bad {
+            let e = blocker.accept_list(hagezi, &body).unwrap_err();
+            assert!(format!("{e:#}").contains("the cached list stays"), "{what}: {e:#}");
+            assert_eq!(std::fs::read_to_string(dir.path().join(hagezi.file)).unwrap(), cached, "{what} changed the cache");
+            assert_eq!(files_in(dir.path()), vec![hagezi.file.to_string()], "{what} left a file behind");
+        }
+        // With no cache, the floor still holds.
+        let greek = &BLOCK_LISTS[1];
+        assert!(blocker.accept_list(greek, &list_of(greek.floor - 1)).is_err());
+        assert!(!dir.path().join(greek.file).exists());
+    }
+
+    /// P18.6: a good body replaces the cache through `.tmp` + rename, leaves no
+    /// `.tmp`, and its rules are loaded.
+    #[test]
+    fn a_good_download_replaces_the_cache_and_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let hagezi = &BLOCK_LISTS[0];
+        std::fs::write(dir.path().join(hagezi.file), list_of(4_000)).unwrap();
+        let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
+        let fresh = format!("{}||fresh-tracker.example^\n", list_of(3_000));
+        assert_eq!(blocker.accept_list(hagezi, &fresh).unwrap(), 3_001);
+        assert_eq!(std::fs::read_to_string(dir.path().join(hagezi.file)).unwrap(), fresh);
+        assert_eq!(files_in(dir.path()), vec![hagezi.file.to_string()], "a .tmp was left");
+        assert!(blocker.is_blocked("https://cdn.fresh-tracker.example/x"));
+    }
+
+    /// P18.6: when no list updates, the update is an error (the task is failed);
+    /// one good list is enough for success.
+    #[test]
+    fn the_update_fails_only_when_no_list_was_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
+        let none = blocker.take_downloads(vec![Err("download failed: offline".into()), Ok("<html>".into())]);
+        let e = none.err().expect("both lists failed, yet the update succeeded");
+        assert!(format!("{e:#}").contains("no blocklist was updated"), "{e:#}");
+        let one = blocker.take_downloads(vec![Err("upstream returned HTTP 503".into()), Ok(list_of(40))]).unwrap();
+        assert_eq!((one.hagezi_count, one.greek_count), (0, 40));
+    }
+
+    /// P18.6: the `adblock` line: green when fresh, amber when a list is over 7
+    /// days old or missing, red only when there is no list at all.
+    #[test]
+    fn the_adblock_line_reads_the_age_of_each_list() {
+        use omni_core::health::Health;
+        let day = std::time::Duration::from_secs(86_400);
+        assert_eq!(lists_check(&[("A", Some(day)), ("B", Some(2 * day))]).state, Health::Ok);
+        assert_eq!(lists_check(&[("A", Some(8 * day)), ("B", Some(day))]).state, Health::Degraded);
+        assert_eq!(lists_check(&[("A", None), ("B", Some(day))]).state, Health::Degraded);
+        let none = lists_check(&[("A", None), ("B", None)]);
+        assert_eq!(none.state, Health::Down);
+        assert!(none.detail.unwrap().contains("only the built-in ad rules"));
+        // Through the files.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = UnifiedAdBlocker::new(dir.path().to_path_buf());
+        assert_eq!(blocker.health_check(std::time::SystemTime::now()).state, Health::Down);
+        for l in &BLOCK_LISTS {
+            std::fs::write(dir.path().join(l.file), list_of(l.floor)).unwrap();
+        }
+        assert_eq!(blocker.health_check(std::time::SystemTime::now()).state, Health::Ok);
+        assert_eq!(blocker.health_check(std::time::SystemTime::now() + 8 * day).state, Health::Degraded);
     }
 
     #[test]

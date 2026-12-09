@@ -89,6 +89,7 @@ const FIX_IN = {
   disk: 'maintenance', queue: 'maintenance', workers: 'maintenance', lockdown: 'maintenance',
   tasks: 'maintenance',
   secrets: 'settings',
+  adblock: 'maintenance',
 };
 const SECTIONS = ['settings', 'people', 'sites', 'maintenance', 'overview'];
 const sectionName = (section) => (SECTIONS.includes(section) ? t(`admin.nav.${section}`) : section);

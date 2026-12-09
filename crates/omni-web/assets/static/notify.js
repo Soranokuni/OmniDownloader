@@ -71,6 +71,7 @@ export const CHECK_WHO = {
   config: 'admin',
   tasks: 'admin',
   secrets: 'admin',
+  adblock: 'admin',
 };
 
 /** `CHECK_INFO[name].name`: what the desk calls a check, in the current language. */

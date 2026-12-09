@@ -2070,6 +2070,11 @@ async fn run_daemon(
                             guarded(&alerts_faults, &health_alerts, "alerts", async {
                                 // Here, not in the scheduler loop, so a stuck scheduler still turns an overdue task amber (P17.21).
                                 omni_core::maintenance::refresh_health(&repo_alerts, &health_alerts, &bin_alerts);
+                                // The blocklists' age (P18.6): two file dates, so a list that goes stale shows without a restart.
+                                health_alerts.set_if_changed(
+                                    omni_core::health::checks::ADBLOCK,
+                                    omni_browser::UnifiedAdBlocker::global().health_check(std::time::SystemTime::now()),
+                                );
                                 let waiting = match repo_alerts.jobs_waiting_for_person() {
                                     Ok(w) => Some(w),
                                     Err(e) => {
@@ -3860,10 +3865,10 @@ async fn run_one_task(
                 return Ok(TaskOutcome::Skipped);
             }
             let blocker = omni_browser::UnifiedAdBlocker::global();
-            let stats = blocker
-                .update_blocklists()
-                .await
-                .context("Blocklist update failed")?;
+            let updated = blocker.update_blocklists().await;
+            // The lists' age, whether this run refreshed them or not (P18.6).
+            ctx.health.set(omni_core::health::checks::ADBLOCK, blocker.health_check(std::time::SystemTime::now()));
+            let stats = updated.context("Blocklist update failed")?;
             info!("Blocklists updated ({} active domains)", stats.total_domains);
             Ok(TaskOutcome::Ok)
         }
