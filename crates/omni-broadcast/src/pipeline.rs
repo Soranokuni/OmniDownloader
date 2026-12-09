@@ -178,6 +178,10 @@ struct SourceContext<'a> {
     referer: Option<&'a str>,
     user_agent: Option<&'a str>,
     cookies: Option<&'a str>,
+    /// This run's own yt-dlp in place of the live build (P18.8, the nightly
+    /// build's one try): carried by the run itself, so no other run of the
+    /// job (a reaped lease's new owner) and no other job ever sees it.
+    ytdl: Option<&'a Path>,
 }
 
 fn is_cancelled(cancel: &Option<CancellationToken>) -> bool {
@@ -418,6 +422,46 @@ mod waiting_rule_tests {
         // No live bin (a `ytdl_path` in config.json): the fixed path.
         let fixed = engine.with_live_ytdl(None);
         assert_eq!(fixed.downloader_for(4, JobStage::Download).ytdl(), legacy);
+    }
+
+    /// P18.8: a run given its own yt-dlp (the nightly build's one try) uses it
+    /// for that run only. The path travels with the run, so another run of the
+    /// same job (a reaped lease's new owner) started meanwhile, a later run, and
+    /// other jobs take the live build; without the override nothing changes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_runs_own_yt_dlp_is_that_runs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let bin = p("bin");
+        std::fs::create_dir_all(bin.join("yt-dlp")).unwrap();
+        // Neither starts: each run's error names the yt-dlp it tried.
+        let live = bin.join("yt-dlp").join("yt-dlp.exe");
+        std::fs::write(&live, b"live").unwrap();
+        let nightly = bin.join("yt-dlp.nightly").join("yt-dlp.exe");
+        let engine = BroadcastEngine::new(repo.clone(), p("y"), p("f"), p("p"), p("b"), p("temp"), p("watch")).with_live_ytdl(Some(bin.clone()));
+        assert_eq!(engine.downloader_for(5, JobStage::Download).ytdl(), live, "no override: the live build");
+        assert_eq!(engine.downloader_with(5, JobStage::Download, None).ytdl(), live);
+        assert_eq!(engine.downloader_with(5, JobStage::Download, Some(&nightly)).ytdl(), nightly);
+
+        let id = repo
+            .enqueue(&omni_core::models::NewJob::new("https://news.example/story-5", "5_ANNA_TEST", "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        let job = repo.get_job(id).unwrap().unwrap();
+        let tried = |r: Result<RunOutcome>| format!("{:#}", r.expect_err("yt-dlp cannot start here"));
+
+        // The nightly run and, interleaved with it, another run of the same job without the override.
+        let (with, without) = tokio::join!(
+            engine.process_job_with_ytdl(&nightly, job.clone(), "w1", None, None, None, None, DeliveryMode::Deliver),
+            engine.process_job_mode(job.clone(), "w2", None, None, None, None, DeliveryMode::Deliver),
+        );
+        let (with, without) = (tried(with), tried(without));
+        assert!(with.contains("yt-dlp.nightly"), "the run did not use its own yt-dlp: {with}");
+        assert!(!without.contains("yt-dlp.nightly"), "another run of the job took the nightly build: {without}");
+        // A later run.
+        let later = tried(engine.process_job_mode(job, "w3", None, None, None, None, DeliveryMode::Deliver).await);
+        assert!(!later.contains("yt-dlp.nightly"), "the override stayed on for a later run: {later}");
     }
 
     /// P11.3a: the age limit on automatic retries is two hours unless set,
@@ -683,6 +727,9 @@ pub struct BroadcastEngine {
     /// When set, every yt-dlp run takes the live build of this `bin\` as it
     /// starts, not `ytdl_path` (P17.20c, [`Self::with_live_ytdl`]).
     ytdl_live_bin: Option<PathBuf>,
+    /// A job yt-dlp could not read may get one try with the nightly build
+    /// (P18.8): `ytdl_auto_update_nightly`, read at start-up. Off: never.
+    nightly_ytdl_try: bool,
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     bmxtranswrap_path: PathBuf,
@@ -785,8 +832,17 @@ impl BroadcastEngine {
 
     /// A downloader on this engine's pacer, its waits written to job `job_id`'s history.
     fn downloader_for(&self, job_id: i64, stage: JobStage) -> Downloader {
-        Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer)
-            .resolving_live_in(self.ytdl_live_bin.as_deref())
+        self.downloader_with(job_id, stage, None)
+    }
+
+    /// [`Self::downloader_for`] with `ytdl`, when given, in place of the live
+    /// build: a run's own yt-dlp ([`Self::process_job_with_ytdl`], P18.8).
+    fn downloader_with(&self, job_id: i64, stage: JobStage, ytdl: Option<&Path>) -> Downloader {
+        let downloader = match ytdl {
+            Some(own) => Downloader::new(own, Some(&self.ffmpeg_path), &self.pacer),
+            None => Downloader::new(&self.ytdl_path, Some(&self.ffmpeg_path), &self.pacer).resolving_live_in(self.ytdl_live_bin.as_deref()),
+        };
+        downloader
             .for_a_job()
             .on_pace_wait(self.pace_note(job_id, stage))
     }
@@ -799,6 +855,19 @@ impl BroadcastEngine {
     pub fn with_live_ytdl(mut self, bin_dir: Option<PathBuf>) -> Self {
         self.ytdl_live_bin = bin_dir;
         self
+    }
+
+    /// Whether a job yt-dlp could not read may get one try with the nightly
+    /// build (P18.8). Off (the default) when automatic yt-dlp updates are off:
+    /// the operator wants a fixed yt-dlp, so none is downloaded or run.
+    pub fn with_nightly_ytdl_try(mut self, on: bool) -> Self {
+        self.nightly_ytdl_try = on;
+        self
+    }
+
+    /// See [`Self::with_nightly_ytdl_try`].
+    pub fn nightly_ytdl_try(&self) -> bool {
+        self.nightly_ytdl_try
     }
 
     /// The `bin\` whose live yt-dlp every run takes, when set ([`Self::with_live_ytdl`]).
@@ -1003,6 +1072,7 @@ impl BroadcastEngine {
             repo,
             ytdl_path,
             ytdl_live_bin: None,
+            nightly_ytdl_try: false,
             ffmpeg_path,
             ffprobe_path,
             bmxtranswrap_path,
@@ -1240,6 +1310,25 @@ impl BroadcastEngine {
             .map(|_| ())
     }
 
+    /// [`Self::process_job_mode`] with `ytdl` as this one run's yt-dlp in place
+    /// of the live build (P18.8: a job's one try with the nightly build). Only
+    /// the program changes, never an argument; the override is the run's own
+    /// and is gone when it returns, on every way out (a later run of the job,
+    /// and every other job, take the live build).
+    pub async fn process_job_with_ytdl(
+        &self,
+        ytdl: &Path,
+        job: Job,
+        owner: &str,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+        cookies: Option<&str>,
+        cancel: Option<CancellationToken>,
+        delivery: DeliveryMode,
+    ) -> Result<RunOutcome> {
+        self.run_with(job, owner, SourceContext { referer, user_agent, cookies, ytdl: Some(ytdl) }, cancel, delivery).await
+    }
+
     /// [`Self::process_job_cancellable`] with what to do with the finished
     /// file (P10.5). `Hold` stops after the compliance gate, keeps the file
     /// and returns `Ok`; the worker then parks the job as AWAITING_APPROVAL
@@ -1251,6 +1340,19 @@ impl BroadcastEngine {
         referer: Option<&str>,
         user_agent: Option<&str>,
         cookies: Option<&str>,
+        cancel: Option<CancellationToken>,
+        delivery: DeliveryMode,
+    ) -> Result<RunOutcome> {
+        self.run_with(job, owner, SourceContext { referer, user_agent, cookies, ytdl: None }, cancel, delivery).await
+    }
+
+    /// One run of a job, its downloads sent with `run_context` (and with its
+    /// own yt-dlp when that names one).
+    async fn run_with(
+        &self,
+        job: Job,
+        owner: &str,
+        run_context: SourceContext<'_>,
         cancel: Option<CancellationToken>,
         delivery: DeliveryMode,
     ) -> Result<RunOutcome> {
@@ -1290,13 +1392,13 @@ impl BroadcastEngine {
             };
             let _ = self.repo.record_event(job_id, "INFO", Some(JobStage::Download), said);
             let first = self.finish_from_source(job.clone(), owner, source, job_temp.clone(), cancel.clone(), delivery).await;
-            let context = SourceContext { referer, user_agent, cookies };
+            let context = run_context;
             return self.or_second_route(first, job, owner, context, cancel, delivery, job_temp).await;
         }
 
         // 1. Download stage
         let raw_download_res =
-            self.download_source(job_id, owner, &url, &job_temp, SourceContext { referer, user_agent, cookies }, &cancel, FormatRoute::Usual).await;
+            self.download_source(job_id, owner, &url, &job_temp, run_context, &cancel, FormatRoute::Usual).await;
 
         let downloaded_file = match raw_download_res {
             Ok(path) => path,
@@ -1323,7 +1425,7 @@ impl BroadcastEngine {
         };
 
         let first = self.finish_from_source(job.clone(), owner, downloaded_file, job_temp.clone(), cancel.clone(), delivery).await;
-        self.or_second_route(first, job, owner, SourceContext { referer, user_agent, cookies }, cancel, delivery, job_temp).await
+        self.or_second_route(first, job, owner, run_context, cancel, delivery, job_temp).await
     }
 
     /// Download job `job_id`'s link `url` into its workspace with `formats`.
@@ -1339,7 +1441,7 @@ impl BroadcastEngine {
         cancel: &Option<CancellationToken>,
         formats: FormatRoute,
     ) -> Result<PathBuf> {
-        let downloader = self.downloader_for(job_id, JobStage::Download);
+        let downloader = self.downloader_with(job_id, JobStage::Download, context.ytdl);
         let login_site = self.login_sites.lock().unwrap_or_else(|p| p.into_inner()).get(&job_id).cloned();
         let jar_urls: Vec<&str> = std::iter::once(url).chain(login_site.as_deref()).collect();
         let cookie_file = crate::cookie_file::for_urls(&self.repo, &jar_urls, job_temp, false);

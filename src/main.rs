@@ -30,6 +30,7 @@ mod cookies_cli;
 mod dev_seed_load;
 mod early_update;
 mod egress;
+mod nightly_rung;
 mod panics;
 mod repair;
 mod report_cli;
@@ -1704,6 +1705,9 @@ async fn run_daemon(
         // build installed in the background and every nightly update reach them
         // without a restart (P17.20c). A `ytdl_path` in config.json stays fixed.
         .with_live_ytdl(config.ytdl_path.is_none().then(|| bin_dir.clone()))
+        // A job yt-dlp could not read gets one try with the nightly build (P18.8),
+        // unless automatic yt-dlp updates are off: then the operator wants a fixed yt-dlp.
+        .with_nightly_ytdl_try(config.ytdl_auto_update_nightly)
         // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
         .with_second_route(true));
 

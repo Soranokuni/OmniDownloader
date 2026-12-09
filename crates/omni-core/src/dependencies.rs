@@ -289,6 +289,65 @@ impl DependencyManager {
 
     /// [`Self::stage_ytdl`] for release `tag` (`None`: the latest).
     pub async fn stage_ytdl_release(&self, channel: &str, tag: Option<&str>) -> Result<StagedTool> {
+        let (bytes, sha256) = Self::download_verified_ytdl(channel, tag).await?;
+        self.stage_verified_ytdl(bytes, sha256, tag).await
+    }
+
+    /// The nightly build's folder for one job's second try (P18.8): never
+    /// live, never swapped, never the previous build.
+    pub fn ytdl_nightly_dir(&self) -> PathBuf {
+        self.bin_dir.join("yt-dlp.nightly")
+    }
+
+    /// Where a nightly build is unpacked and proved before it replaces [`Self::ytdl_nightly_dir`].
+    fn ytdl_nightly_dir_new(&self) -> PathBuf {
+        self.bin_dir.join("yt-dlp.nightly.new")
+    }
+
+    /// The nightly build's yt-dlp, when one is there.
+    pub fn ytdl_nightly(&self) -> Option<PathBuf> {
+        Some(self.ytdl_nightly_dir().join("yt-dlp.exe")).filter(|p| p.is_file())
+    }
+
+    /// Download the latest nightly build of yt-dlp (`yt-dlp/yt-dlp-nightly-builds`)
+    /// into [`Self::ytdl_nightly_dir`] (P18.8): the same `SHA2-256SUMS` check
+    /// and `--version` proof as the update, in its own folder. It is never the
+    /// live build, is not swapped (no swap lock), and a bad one is removed but
+    /// never put on the rejected list, which is the update's. The caller makes
+    /// sure no run of the nightly build is in flight. Returns its executable.
+    pub async fn stage_ytdl_nightly(&self) -> Result<PathBuf> {
+        let (bytes, sha256) = Self::download_verified_ytdl("nightly", None).await?;
+        self.place_verified_nightly(bytes, sha256).await
+    }
+
+    /// The verified nightly zip unpacked and proved in `yt-dlp.nightly.new`,
+    /// then put in place of the old nightly folder.
+    async fn place_verified_nightly(&self, bytes: Vec<u8>, sha256: String) -> Result<PathBuf> {
+        let new = self.ytdl_nightly_dir_new();
+        self.stage_verified_ytdl_into(bytes, sha256, None, &new, false).await?;
+        let dir = self.ytdl_nightly_dir();
+        let into = dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if into.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&into) {
+                    let _ = std::fs::remove_dir_all(&new);
+                    return Err(e).with_context(|| format!("Failed removing the old nightly yt-dlp at {into:?}"));
+                }
+            }
+            if let Err(e) = rename_patiently(&new, &into) {
+                let _ = std::fs::remove_dir_all(&new);
+                return Err(e).with_context(|| format!("Failed moving the nightly yt-dlp to {into:?}"));
+            }
+            Ok(())
+        })
+        .await
+        .context("nightly yt-dlp move task")??;
+        Ok(dir.join("yt-dlp.exe"))
+    }
+
+    /// The zip of release `tag` (`None`: the latest) of `channel` and its
+    /// hash, checked against the release's `SHA2-256SUMS`.
+    async fn download_verified_ytdl(channel: &str, tag: Option<&str>) -> Result<(Vec<u8>, String)> {
         let base = Self::ytdl_release_base(channel, tag);
         let zip_url = format!("{base}/{YTDL_ZIP}");
 
@@ -323,7 +382,7 @@ impl DependencyManager {
             );
         }
 
-        self.stage_verified_ytdl(Vec::from(bytes), actual, tag).await
+        Ok((Vec::from(bytes), actual))
     }
 
     /// The verified zip (`bytes`, hash `sha256`) unpacked as the staged build,
@@ -336,7 +395,14 @@ impl DependencyManager {
     /// staged folder is removed, nothing is swapped, and the error is a
     /// [`StagedBuildRejected`].
     async fn stage_verified_ytdl(&self, bytes: Vec<u8>, sha256: String, tag: Option<&str>) -> Result<StagedTool> {
-        let staged_dir = self.ytdl_dir_staged();
+        self.stage_verified_ytdl_into(bytes, sha256, tag, &self.ytdl_dir_staged(), true).await
+    }
+
+    /// [`Self::stage_verified_ytdl`] into `staged_dir`. Only with `rejects` does
+    /// a bad build go on the rejected list (the update's staging); a bad
+    /// nightly build (P18.8) is removed and only fails.
+    async fn stage_verified_ytdl_into(&self, bytes: Vec<u8>, sha256: String, tag: Option<&str>, staged_dir: &Path, rejects: bool) -> Result<StagedTool> {
+        let staged_dir = staged_dir.to_path_buf();
         let sha = sha256.clone();
         let into = staged_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -352,7 +418,7 @@ impl DependencyManager {
         .await
         .context("yt-dlp unpack task")??;
 
-        let staged = self.ytdl_staged();
+        let staged = staged_dir.join("yt-dlp.exe");
         let opts = crate::process::RunOpts::new(STAGED_PROBE_TIMEOUT).capture_stdout().with_current_dir(&self.bin_dir);
         let version = match judge_staged_probe(crate::process::run(&staged, ["--version"], opts).await, tag) {
             Ok(v) => v,
@@ -360,11 +426,14 @@ impl DependencyManager {
             // unpacked exe past the limit): this run fails, the build is not
             // judged, and the next run may take it (P18.5b).
             Err(StagedProbe::NotRun(why)) => {
-                self.discard_staged_ytdl();
+                let _ = std::fs::remove_dir_all(&staged_dir);
                 anyhow::bail!("the downloaded yt-dlp (sha256 {}) could not be checked: {why}. Nothing was installed", &sha256[..16]);
             }
             Err(StagedProbe::Bad(why)) => {
-                self.discard_staged_ytdl();
+                let _ = std::fs::remove_dir_all(&staged_dir);
+                if !rejects {
+                    anyhow::bail!("the downloaded yt-dlp (sha256 {}) does not work: {why}. Nothing was installed", &sha256[..16]);
+                }
                 let marker = self.bin_dir.join(YTDL_REJECTED_MARKER);
                 if let Err(e) = std::fs::write(&marker, &sha256) {
                     tracing::warn!("Could not write {marker:?}: {e}");
@@ -2843,6 +2912,47 @@ mod pinned_tests {
         assert!(!mgr.ytdl_dir_staged().exists(), "the build stayed staged");
         assert!(mgr.apply_staged_ytdl().is_err(), "the unchecked build could be swapped in");
         assert_eq!(std::fs::read(mgr.ytdl_live()).unwrap(), b"old build");
+    }
+
+    /// P18.8: a nightly build that runs but is not yt-dlp (a copy of
+    /// `whoami.exe`, whose `--version` fails) is removed and fails only: it
+    /// never goes on the update's rejected list, the old nightly build stays
+    /// in its folder, and the live, staged and previous builds are untouched.
+    #[tokio::test]
+    async fn a_bad_nightly_build_is_removed_but_never_rejected() {
+        let Ok(whoami) = crate::paths::system_tool("whoami.exe") else {
+            eprintln!("WARNING: no whoami.exe; skipped");
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let mgr = DependencyManager::new(dir.path());
+        std::fs::create_dir_all(mgr.ytdl_dir()).unwrap();
+        std::fs::write(mgr.ytdl_dir().join("yt-dlp.exe"), b"live build").unwrap();
+        std::fs::create_dir_all(mgr.ytdl_nightly_dir()).unwrap();
+        std::fs::write(mgr.ytdl_nightly_dir().join("yt-dlp.exe"), b"older nightly").unwrap();
+
+        let zip = zip_of(&[("yt-dlp.exe", &std::fs::read(whoami).unwrap())]);
+        let err = mgr.place_verified_nightly(zip, "d".repeat(64)).await.unwrap_err();
+        assert!(err.to_string().contains("does not work") && err.to_string().contains("Nothing was installed"), "{err:#}");
+        assert!(err.downcast_ref::<StagedBuildRejected>().is_none(), "{err:#}");
+        assert!(!dir.path().join(YTDL_REJECTED_MARKER).exists(), "a nightly build went on the update's rejected list");
+        assert!(!mgr.ytdl_nightly_dir_new().exists(), "the bad build stayed unpacked");
+        assert_eq!(std::fs::read(mgr.ytdl_nightly().unwrap()).unwrap(), b"older nightly");
+        assert_eq!(std::fs::read(mgr.ytdl_live()).unwrap(), b"live build");
+        assert!(!mgr.ytdl_dir_staged().exists() && !mgr.ytdl_previous_exists());
+    }
+
+    /// P18.8: one that cannot be started either fails only and leaves nothing.
+    #[tokio::test]
+    async fn a_nightly_build_that_cannot_be_started_leaves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mgr = DependencyManager::new(dir.path());
+        let zip = zip_of(&[("yt-dlp.exe", b"not a program")]);
+        let err = mgr.place_verified_nightly(zip, "e".repeat(64)).await.unwrap_err();
+        assert!(err.to_string().contains("could not be checked"), "{err:#}");
+        assert!(!dir.path().join(YTDL_REJECTED_MARKER).exists());
+        assert_eq!(mgr.ytdl_nightly(), None);
+        assert!(!mgr.ytdl_nightly_dir_new().exists());
     }
 
     fn outcome(success: bool, stdout: &str, timed_out: bool) -> crate::process::RunOutcome {

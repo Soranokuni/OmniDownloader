@@ -22,7 +22,7 @@ use omni_core::site_health::{SiteOutcome, SiteState};
 // Shared with the panic hook and the background tasks (P17.3).
 use omni_core::task_faults::panic_text;
 
-use crate::{canary, egress, repair, site_memory};
+use crate::{canary, egress, nightly_rung, repair, site_memory};
 
 /// How long a stop waits for jobs that have reached the watchfolder step.
 /// With the runtime's 20 s shutdown it stays inside the service's stop wait
@@ -1037,6 +1037,8 @@ async fn run_job_steps(
     }
     let sniff_first = route == omni_broadcast::downloader::FirstAttempt::SnifferFirst;
     let mut deferred_scan: Option<omni_broadcast::downloader::PageScan> = None;
+    // yt-dlp's failed download of the job's own link, for the nightly build's try (P18.8).
+    let mut own_try: Option<nightly_rung::OwnAttempt> = None;
     let mut process_result = if sniff_first {
         note_event(
             repo,
@@ -1067,6 +1069,7 @@ async fn run_job_steps(
                 furniture_urls.extend(a.furniture_urls);
                 login_site = a.login_site;
                 _login_guard = a.login_guard;
+                own_try = nightly_rung::OwnAttempt::of(a.downloaded, page_referer.clone(), &a.result);
                 a.result
             }
         }
@@ -1108,7 +1111,10 @@ async fn run_job_steps(
         };
     // The sniffer, taken first, found no usable video: yt-dlp's own pick is tried (P3.15).
     let mut sniff_end = SniffEnd::NotRun;
+    // A sniff's own download is never the nightly build's to try again; a sniff
+    // that found nothing leaves yt-dlp's failure, which it is (P18.8).
     if sniff && (orig_url.starts_with("http://") || orig_url.starts_with("https://")) {
+        let mut own_before_sniff = own_try.take();
         if sniff_first {
             info!("Job #{job_id}: yt-dlp reads the page only generically; the stream sniffer chooses.");
         } else {
@@ -1410,6 +1416,9 @@ async fn run_job_steps(
                 let (end, result) = after_sniff_error(previous, sniff_err);
                 sniff_end = end;
                 process_result = result;
+                if end == SniffEnd::Error {
+                    own_try = own_before_sniff.take();
+                }
             }
         }
     }
@@ -1444,6 +1453,7 @@ async fn run_job_steps(
                 furniture_urls.extend(a.furniture_urls);
                 login_site = a.login_site;
                 _login_guard = a.login_guard;
+                own_try = nightly_rung::OwnAttempt::of(a.downloaded, page_referer.clone(), &a.result);
                 process_result = a.result;
             }
         }
@@ -1499,6 +1509,33 @@ async fn run_job_steps(
             }
 
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
+                // yt-dlp could not read the job's own link: one try with its
+                // nightly build (P18.8), before the page's second look and the
+                // repair ladder. A video it made ends the job here.
+                let own = own_try.take().filter(|_| !locker_direct);
+                let site = job.parent_job_id.is_none().then_some(orig_url.as_str());
+                let store = engine.ytdl_live_bin().map(nightly_rung::BinNightly::new);
+                let rerun = |own: nightly_rung::OwnAttempt, exe: std::path::PathBuf| {
+                    let cancel = cancel.clone();
+                    async move {
+                        engine
+                            .process_job_with_ytdl(
+                                &exe,
+                                own.job,
+                                owner,
+                                own.referer.as_deref(),
+                                None,
+                                None,
+                                Some(cancel),
+                                omni_broadcast::pipeline::DeliveryMode::Deliver,
+                            )
+                            .await
+                    }
+                };
+                let store = store.as_ref().map(|s| s as &dyn nightly_rung::NightlyStore);
+                if nightly_try(repo, engine, health, owner, job_id, &cancel, code, own, nightly_rung::rung(), store, site, rerun).await? {
+                    return Ok(());
+                }
                 // MANUAL_DOWNLOAD is not a failure, it is a different workflow.
                 let status = match code {
                     ErrorCode::ManualDownload => JobStatus::ManualDownload,
@@ -1649,6 +1686,68 @@ async fn run_job_steps(
                 }
             }
             Ok(())
+        }
+    }
+}
+
+/// The nightly build's one try for a job whose own link yt-dlp could not read
+/// (P18.8, [`nightly_rung`]), with `rerun` as its download with that yt-dlp.
+/// `true`: the job was settled here (its video was made, or it is no longer
+/// ours, was cancelled, or waits for the watchfolder); `false`: no try, or it
+/// did not help, and the job ends as it would have. `rung` is the daemon's
+/// [`nightly_rung::rung`] (tests give their own). `store` is `None` when
+/// `config.json` names a `ytdl_path`; `site` is the link a success counts for
+/// in site health (none for an article's sibling).
+pub(crate) async fn nightly_try<F, Fut>(
+    repo: &Repository,
+    engine: &BroadcastEngine,
+    health: &HealthState,
+    owner: &str,
+    job_id: i64,
+    cancel: &CancellationToken,
+    code: ErrorCode,
+    own: Option<nightly_rung::OwnAttempt>,
+    rung: &nightly_rung::Rung,
+    store: Option<&dyn nightly_rung::NightlyStore>,
+    site: Option<&str>,
+    rerun: F,
+) -> Result<bool>
+where
+    F: FnOnce(nightly_rung::OwnAttempt, std::path::PathBuf) -> Fut,
+    Fut: Future<Output = Result<omni_broadcast::pipeline::RunOutcome>>,
+{
+    let (Some(own), Some(store)) = (own, store) else { return Ok(false) };
+    // Automatic yt-dlp updates off: a fixed yt-dlp, no nightly build downloaded or run.
+    if !engine.nightly_ytdl_try() || cancel.is_cancelled() || !nightly_rung::eligible(code, &own) || nightly_rung::already_tried(repo, job_id) {
+        return Ok(false);
+    }
+    if !repo.set_stage(job_id, owner, JobStage::Download)? {
+        warn!("Job #{job_id}: no longer ours; no nightly yt-dlp try");
+        return Ok(true);
+    }
+    let url = own.job.url.clone();
+    let tried = nightly_rung::second_try(repo, rung, store, job_id, &url, chrono::Utc::now(), |exe| rerun(own, exe)).await;
+    match tried {
+        None => Ok(false),
+        Some(Ok(omni_broadcast::pipeline::RunOutcome::Held)) => {
+            finish_held(repo, job_id, owner)?;
+            Ok(true)
+        }
+        Some(Ok(omni_broadcast::pipeline::RunOutcome::Delivered)) => {
+            if finish_delivered(repo, job_id, owner)? && !cancel.is_cancelled() {
+                if let Some(url) = site {
+                    note_site_outcome(repo, health, job_id, url, SiteOutcome::Success);
+                }
+            }
+            Ok(true)
+        }
+        Some(Err(e)) => {
+            if e.downcast_ref::<omni_broadcast::pipeline::LeaseLost>().is_some() || cancel.is_cancelled() {
+                warn!("Job #{job_id}: no longer ours or cancelled after the nightly yt-dlp try; nothing more to do");
+                return Ok(true);
+            }
+            // Its video was made and verified, and waits for the watchfolder (P11.2a).
+            wait_for_watchfolder(repo, engine, job_id, owner, classify_pipeline_error(&e))
         }
     }
 }
@@ -1835,6 +1934,8 @@ struct YtdlpAttempt {
     furniture_urls: Vec<String>,
     login_site: Option<String>,
     login_guard: Option<omni_broadcast::pipeline::LoginSiteGuard>,
+    /// The job as yt-dlp downloaded it, when it did (not a verdict on the page scan).
+    downloaded: Option<omni_core::models::Job>,
 }
 
 /// yt-dlp's own attempt at a job's link: the page scan's pick among several videos
@@ -1980,6 +2081,7 @@ async fn ytdlp_attempt(
     // After the article's siblings were queued, which write the offered list first.
     omni_broadcast::article::offer_site_wide(repo, job, &furniture);
     let login_guard = login_site.as_deref().map(|v| engine.set_login_site(job_id, v));
+    let mut downloaded = None;
     let result = if only_furniture && !all_live_scan && !held_by_siblings {
         note_event(
             repo,
@@ -2016,6 +2118,7 @@ async fn ytdlp_attempt(
         Err(anyhow::anyhow!("{}: yt-dlp has no extractor for the page", ErrorCode::UnsupportedUrl.as_str())
             .context(ErrorCode::UnsupportedUrl.as_str()))
     } else {
+        downloaded = Some(job.clone());
         engine
             .process_job_mode(
                 job.clone(),
@@ -2029,6 +2132,7 @@ async fn ytdlp_attempt(
             .await
     };
     Ok(Some(YtdlpAttempt {
+        downloaded,
         result,
         page_referer,
         scan_siblings,
@@ -2367,7 +2471,7 @@ fn diagnostic_chain(e: &anyhow::Error) -> String {
     kept.join(": ")
 }
 
-fn readable_cause(e: &anyhow::Error) -> String {
+pub(crate) fn readable_cause(e: &anyhow::Error) -> String {
     const CAP: usize = 300;
     const TAIL: &str = ". stderr tail: ";
     let outer = format!("{e}");
