@@ -412,6 +412,32 @@ https://www.instagram.com/reel/as0301/");
     assert!(!p.has_warning(warnings::JOURNALIST_SUGGESTED));
 }
 
+/// P18.2: a subject's name two staff share and the recipients do not
+/// decide. The model's «not on the roster» note would be false; only the
+/// parser's ambiguity note is shown.
+#[tokio::test]
+async fn a_name_on_the_roster_twice_is_not_suggested_as_missing() {
+    let (mock, addr) = start(r#"{"journalist_surname_latin": null, "journalist_named_in_mail": "Άννα", "keywords": {}, "group_code": null}"#).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let mut r = desk_roster();
+    r.push(Journalist {
+        id: 0,
+        surname: "KOSTAKI".into(),
+        full_name: "Anna Kostaki".into(),
+        emails: vec!["a.kostaki@example.gr".into()],
+        default_priority: 0,
+        aliases: vec![],
+        groups: vec![],
+        created_at: None,
+    });
+    let m = mail("desk@example.gr", "Πρ: Για Άννα", "https://www.instagram.com/reel/as0400/");
+    let p = run_with(&a, &m, &r).await;
+    assert_eq!(mock.lock().unwrap().requests.len(), 1, "the model was asked");
+    assert_eq!(p.journalist.surname, "MCR");
+    assert!(p.has_warning(warnings::JOURNALIST_AMBIGUOUS), "{:?}", p.warnings);
+    assert!(!p.has_warning(warnings::JOURNALIST_SUGGESTED), "{:?}", p.warnings);
+}
+
 // ---------------------------------------------------------------------------
 // Keyword confidence (plan P4.34)
 // ---------------------------------------------------------------------------

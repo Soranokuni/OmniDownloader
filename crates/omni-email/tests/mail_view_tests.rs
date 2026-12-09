@@ -536,6 +536,39 @@ fn notes_explain_in_greek_what_the_parser_did() {
     assert_eq!(unresolved.level, NoteLevel::Warn);
 }
 
+/// P18.2: a subject's name two people share, and the recipients do not
+/// decide: the note names them, and does not say the name is missing from
+/// the roster.
+#[test]
+fn an_open_tie_note_says_who_the_name_could_be() {
+    let (_d, repo) = repo();
+    let m = InboundMail {
+        from_address: "master@example.gr".into(),
+        ..mail("ΘΕΜΑΤΑ ΑΝΝΑΣ", "1. ΑΓΩΝΑΣ\nhttps://www.youtube.com/watch?v=annatie0001")
+    };
+    let (mut row, jobs) = ingest(&repo, &m);
+    let mut two_annas = roster();
+    two_annas.push(Journalist {
+        id: 0,
+        surname: "KOSTAKI".into(),
+        full_name: "Anna Kostaki".into(),
+        emails: vec!["a.kostaki@example.gr".into()],
+        default_priority: 0,
+        aliases: vec![],
+        groups: vec![],
+        created_at: None,
+    });
+    let parsed = parse(&m, &two_annas, &ParserConfig::default());
+    row.parse_json = Some(serde_json::to_string(&MailParseSummary::of(&parsed)).unwrap());
+    let view = build(&row, &jobs, &ParserConfig::default());
+    let texts: Vec<&str> = view.notes.iter().map(|n| n.text.as_str()).collect();
+    assert!(
+        texts.contains(&"«ΑΝΝΑΣ» ταιριάζει σε περισσότερους από έναν δημοσιογράφους: Anna Kostaki, Anna Papadaki. Ελέγξτε ποιος είναι."),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains("δεν είναι στη λίστα")), "{texts:?}");
+}
+
 /// The text goes out as data. A mail whose body is markup is shown as that
 /// markup, character for character, in text runs.
 #[test]
