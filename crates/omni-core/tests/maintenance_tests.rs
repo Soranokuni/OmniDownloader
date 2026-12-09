@@ -172,12 +172,12 @@ fn a_failed_task_shows_on_the_health_lines_from_the_stored_rows() {
     let repo = Repository::new(dir.path().join("omni.db")).unwrap();
     repo.ensure_scheduled_tasks(&default_tasks()).unwrap();
     let health = HealthState::new();
-    omni_core::maintenance::refresh_health(&repo, &health);
+    omni_core::maintenance::refresh_health(&repo, &health, dir.path());
     assert_eq!(health.get(checks::MAINTENANCE).unwrap().state, Health::Ok);
     assert!(health.get(checks::DATABASE).is_none(), "no check has run yet");
 
     repo.record_task_run("db_backup", TaskOutcome::Failed, Some("not enough space"), 10).unwrap();
-    omni_core::maintenance::refresh_health(&repo, &health);
+    omni_core::maintenance::refresh_health(&repo, &health, dir.path());
     let line = health.get(checks::MAINTENANCE).unwrap();
     assert_eq!(line.state, Health::Degraded);
     assert!(line.detail.unwrap().contains("db_backup"));
@@ -185,7 +185,7 @@ fn a_failed_task_shows_on_the_health_lines_from_the_stored_rows() {
     repo.record_task_run("db_backup", TaskOutcome::Ok, None, 10).unwrap();
     repo.record_task_run("db_check", TaskOutcome::Ok, None, 10).unwrap();
     let after_restart = HealthState::new();
-    omni_core::maintenance::refresh_health(&repo, &after_restart);
+    omni_core::maintenance::refresh_health(&repo, &after_restart, dir.path());
     assert_eq!(after_restart.get(checks::MAINTENANCE).unwrap().state, Health::Ok);
     let db = after_restart.get(checks::DATABASE).unwrap();
     assert_eq!(db.state, Health::Ok);
@@ -204,7 +204,7 @@ fn an_overdue_task_shows_on_the_line_from_the_stored_rows() {
     repo.ensure_scheduled_tasks(&default_tasks()).unwrap();
     repo.record_task_run("retention", TaskOutcome::Ok, None, 10).unwrap();
     let health = HealthState::new();
-    omni_core::maintenance::refresh_health(&repo, &health);
+    omni_core::maintenance::refresh_health(&repo, &health, dir.path());
     assert_eq!(health.get(checks::MAINTENANCE).unwrap().state, Health::Ok);
 
     let three_days_ago = omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::days(3));
@@ -212,7 +212,7 @@ fn an_overdue_task_shows_on_the_line_from_the_stored_rows() {
         .unwrap()
         .execute("UPDATE scheduled_tasks SET last_run = ?1 WHERE name = 'retention'", rusqlite::params![three_days_ago])
         .unwrap();
-    omni_core::maintenance::refresh_health(&repo, &health);
+    omni_core::maintenance::refresh_health(&repo, &health, dir.path());
     let line = health.get(checks::MAINTENANCE).unwrap();
     assert_eq!(line.state, Health::Degraded);
     let detail = line.detail.unwrap();

@@ -397,6 +397,8 @@ impl StreamSniffer {
             .await
             .map(|v| v.product.replace("HeadlessChrome", "Chrome"))
             .unwrap_or_else(|_| "unknown version".into());
+        // The `browser` line names the browser in use and says when it is a fallback (P18.7).
+        let version = format!("{version} ({})", session.in_use().describe());
         let result = Self::sniff(&session.browser, PAGE, 10).await.media;
         session.shutdown().await;
         let media = result.context("the browser could not read its test page")?;

@@ -15,25 +15,25 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=16';
+import { toast } from '/static/toast.js?v=17';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride, discardJob as deskDiscard, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, markDoneJob as deskMarkDone, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-} from '/static/desk.js?v=33';
-import { deferAction, visible } from '/static/undo.js?v=17';
-import { infoDialog } from '/static/dialog.js?v=16';
-import { STATUS, statusBadge } from '/static/status.js?v=16';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=15';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=41';
+} from '/static/desk.js?v=34';
+import { deferAction, visible } from '/static/undo.js?v=18';
+import { infoDialog } from '/static/dialog.js?v=17';
+import { STATUS, statusBadge } from '/static/status.js?v=17';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=16';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=42';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=28';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=28';
-import { t, tn, applyText } from '/static/text.js?v=14';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=14';
+} from '/static/notify.js?v=29';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=29';
+import { t, tn, applyText } from '/static/text.js?v=15';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=15';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).

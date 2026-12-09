@@ -147,9 +147,9 @@ where
 {
     let files = dir.join("files");
     let profile = dir.join("profile");
-    let made = std::fs::create_dir_all(&files)
-        .and_then(|_| std::fs::create_dir_all(profile.join("Default")))
-        .and_then(|_| std::fs::write(profile.join("Default").join("Preferences"), QUIET_PREFERENCES));
+    // The profile, and its lock-down preferences, are made by the launch for
+    // each try, the fallback's own folder included (P18.9 with P18.7).
+    let made = std::fs::create_dir_all(&files);
     if let Err(e) = made {
         let _ = std::fs::remove_dir_all(dir);
         return Err(format!("the capture folder could not be made: {e}"));
@@ -171,7 +171,7 @@ where
     if let Some(rules) = &options.host_rules {
         extra.push(format!("--host-resolver-rules={rules}"));
     }
-    let mut session = match HeadlessBrowserManager::launch_with(profile.clone(), extra, tokio::time::Instant::from_std(deadline)).await {
+    let mut session = match HeadlessBrowserManager::launch_with(profile.clone(), extra, Some(QUIET_PREFERENCES), tokio::time::Instant::from_std(deadline)).await {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_dir_all(dir);

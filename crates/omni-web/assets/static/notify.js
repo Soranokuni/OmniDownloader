@@ -23,11 +23,11 @@
  */
 
 import { api, el } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=16';
-import { t, tn, has } from '/static/text.js?v=14';
+import { toast } from '/static/toast.js?v=17';
+import { t, tn, has } from '/static/text.js?v=15';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=13';
+} from '/static/sound.js?v=14';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;
@@ -72,6 +72,7 @@ export const CHECK_WHO = {
   tasks: 'admin',
   secrets: 'admin',
   egress: 'admin',
+  adblock: 'admin',
 };
 
 /** `CHECK_INFO[name].name`: what the desk calls a check, in the current language. */
