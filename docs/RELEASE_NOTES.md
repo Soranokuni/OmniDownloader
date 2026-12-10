@@ -1,12 +1,27 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.1.0 (2026-12-09)  
+**Latest version:** 1.1.1 (2026-12-10)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.1.1
+
+**Date:** 2026-12-10
+
+- The **Import** button on the People tab now also accepts a plain list of
+  journalists: a JSON list or a CSV file saved from Excel (surname, full
+  name, email). The list only adds people. It does not remove anybody, also
+  when **Replace** is selected.
+- A Greek surname in an imported file becomes the Latin name that the file
+  names use (for example ΠΑΠΑΔΑΚΗ becomes PAPADAKI).
+- A file that the panel cannot import now gives a clear message. Before,
+  the panel showed only «Το αίτημα απέτυχε».
 
 ---
 
