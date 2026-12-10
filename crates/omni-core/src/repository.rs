@@ -6062,6 +6062,15 @@ impl Repository {
         if t.people.iter().any(|p| p.surname == "MCR") {
             anyhow::bail!("taxonomy refused:\n- MCR is built in and cannot be imported");
         }
+        if !replace {
+            // A merge must not add `NEA_KRITI` beside `NEA-KRITI`: one person
+            // under two tokens with the same file names (P18.11).
+            let existing: Vec<String> = self.list_journalists()?.into_iter().map(|j| j.surname).filter(|s| s != "MCR").collect();
+            let twins = crate::taxonomy::separator_twins(&t.people, &existing);
+            if !twins.is_empty() {
+                anyhow::bail!("taxonomy refused:\n- {}", twins.join("\n- "));
+            }
+        }
 
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;

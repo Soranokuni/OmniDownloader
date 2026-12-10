@@ -10,7 +10,7 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub const TAXONOMY_VERSION: u32 = 1;
@@ -19,7 +19,33 @@ pub const TAXONOMY_VERSION: u32 = 1;
 pub const GROUP_KINDS: &[&str] = &["news", "show", "desk", "other"];
 
 static RE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9_]{2,20}$").unwrap());
-static RE_SURNAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9_]{2,40}$").unwrap());
+/// The roster's token (`sanitize_token`: `NEA-KRITI`) or a Latin token with
+/// `_` (`MAKAKI_2`): 2–40 chars, `-` only inside.
+static RE_SURNAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9_][A-Z0-9_-]{0,38}[A-Z0-9_]$").unwrap());
+
+/// What a surname becomes in file names and day folders (`slug::part`:
+/// `-` and `_` both become `_`). Two surnames with the same key give the
+/// same file names and day folders, so they are one person or a mistake.
+pub fn surname_key(surname: &str) -> String {
+    crate::slug::part(surname)
+}
+
+/// The problem for `b`, which gives the same file names as `a`.
+fn twin_problem(b: &str, a: &str) -> String {
+    format!("person {b}: gives the same file names as {a} (they differ only by - or _)")
+}
+
+/// Incoming people whose surname differs from an existing journalist's only
+/// by a separator (`NEA_KRITI` against `NEA-KRITI`). An identical surname is
+/// an update, not a twin. `incoming` is normalised (`Taxonomy::checked`).
+pub fn separator_twins(incoming: &[Person], existing: &[String]) -> Vec<String> {
+    let keys: HashMap<String, &String> = existing.iter().map(|s| (surname_key(s), s)).collect();
+    incoming
+        .iter()
+        .filter(|p| !existing.contains(&p.surname))
+        .filter_map(|p| keys.get(&surname_key(&p.surname)).map(|a| twin_problem(&p.surname, a)))
+        .collect()
+}
 
 /// One group, as stored and as written in taxonomy.json.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +176,10 @@ impl Person {
     pub fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         if !RE_SURNAME.is_match(&self.surname) {
-            p.push(format!("person `{}`: surname must be Latin uppercase (as in slugs)", self.surname));
+            p.push(format!(
+                "person `{}`: surname must be Latin uppercase A–Z, 0–9, _ or - (as the journalist list stores it)",
+                self.surname
+            ));
         }
         for e in self.emails.iter().filter(|e| !e.contains('@')) {
             p.push(format!("person {}: `{e}` is not an address", self.surname));
@@ -182,11 +211,16 @@ impl Taxonomy {
             }
         }
         let mut surnames = HashSet::new();
+        let mut keys: HashMap<String, String> = HashMap::new();
         let mut addresses = HashSet::new();
         for p in &people {
             errors.extend(p.problems());
             if !surnames.insert(p.surname.clone()) {
                 errors.push(format!("person {} appears twice", p.surname));
+            } else if let Some(first) = keys.get(&surname_key(&p.surname)) {
+                errors.push(twin_problem(&p.surname, first));
+            } else {
+                keys.insert(surname_key(&p.surname), p.surname.clone());
             }
             for e in &p.emails {
                 if !addresses.insert(e.clone()) {
@@ -281,5 +315,55 @@ mod tests {
         let mut ok = sample();
         ok.people[0].groups.push("SPORTS".into());
         assert!(ok.checked(&["SPORTS".into()]).is_ok());
+    }
+
+    fn person(surname: &str) -> Person {
+        Person {
+            surname: surname.into(),
+            full_name: String::new(),
+            emails: vec![],
+            aliases: vec![],
+            default_priority: 0,
+            groups: vec![],
+        }
+    }
+
+    fn people(surnames: &[&str]) -> Taxonomy {
+        Taxonomy {
+            version: TAXONOMY_VERSION,
+            groups: vec![],
+            people: surnames.iter().map(|s| person(s)).collect(),
+        }
+    }
+
+    /// P18.11: the token the roster stores for «Νέα Κρήτη» (`NEA-KRITI`) is
+    /// a valid surname, so a People-tab import or a backup of it is accepted.
+    #[test]
+    fn a_hyphenated_token_is_a_valid_surname() {
+        for ok in ["NEA-KRITI", "PAPADAKI-NIKOLAKI", "NEA--KRITI", "MAKAKI_2"] {
+            assert!(person(ok).problems().is_empty(), "{ok}: {:?}", person(ok).problems());
+        }
+        for bad in ["-NEA", "NEA-", "NEA KRITI", "ΝΕΑ", "A"] {
+            assert!(!person(bad).problems().is_empty(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn surnames_that_differ_only_by_a_separator_are_refused() {
+        let all = people(&["NEA-KRITI", "NEA_KRITI"]).checked(&[]).unwrap_err().join("\n");
+        assert!(all.contains("NEA_KRITI") && all.contains("NEA-KRITI") && all.contains("same file names"), "{all}");
+        let all = people(&["NEA-KRITI", "nea-kriti"]).checked(&[]).unwrap_err().join("\n");
+        assert!(all.contains("NEA-KRITI appears twice"), "{all}");
+        assert!(!all.contains("same file names"), "an exact repeat is reported once: {all}");
+        assert!(people(&["NEA-KRITI", "NEAKRITI"]).checked(&[]).is_ok(), "different file names are two people");
+    }
+
+    #[test]
+    fn separator_twins() {
+        let existing = vec!["NEA-KRITI".to_string(), "PAPADAKI".to_string()];
+        let twins = super::separator_twins(&[person("NEA_KRITI")], &existing);
+        assert_eq!(twins.len(), 1, "{twins:?}");
+        assert!(twins[0].contains("NEA_KRITI") && twins[0].contains("NEA-KRITI"), "{twins:?}");
+        assert!(super::separator_twins(&[person("NEA-KRITI"), person("PAPADAKIS")], &existing).is_empty(), "an identical surname is an update");
     }
 }

@@ -1803,13 +1803,17 @@ fn taxonomy_payload(
 
 /// A Greek surname in the file becomes the Latin token the slugs and the
 /// journalist list use (`SFAKIOTAKI`), as the roster import makes it, so one
-/// person is not stored twice under two spellings. An all-Latin surname is
+/// person is not stored twice under two spellings. The token is the roster's
+/// `sanitize_token` form, so the wizard and the People tab give the same
+/// token: a two-word or hyphenated surname («Νέα Κρήτη», `Nea Kriti`,
+/// `Nea-Kriti`) becomes `NEA-KRITI` (P18.11). Any other all-Latin surname is
 /// left to `Person::normalized`: `sanitize_token` would turn `MAKAKI_2` into
-/// `MAKAKI-2`, which the taxonomy refuses. People refer to groups by code,
+/// `MAKAKI-2`, another person. People refer to groups by code,
 /// and groups do not name people, so nothing else needs mapping.
 fn latin_surnames(mut taxonomy: omni_core::taxonomy::Taxonomy) -> omni_core::taxonomy::Taxonomy {
     for p in &mut taxonomy.people {
-        if !p.surname.is_ascii() {
+        let trimmed = p.surname.trim();
+        if !trimmed.is_ascii() || trimmed.contains(|c: char| c.is_whitespace() || c == '-') {
             // As the roster does: a blank full name keeps the name as written.
             if p.full_name.trim().is_empty() {
                 p.full_name = p.surname.trim().to_string();
@@ -1840,8 +1844,25 @@ pub async fn api_admin_import_taxonomy(
             .map(|g| g.code)
             .collect()
     };
-    if let Err(problems) = payload.taxonomy.checked(&known) {
-        return Err(ApiError::bad_request(format!("The file was not imported:\n- {}", problems.join("\n- "))));
+    let checked = payload
+        .taxonomy
+        .checked(&known)
+        .map_err(|problems| ApiError::bad_request(format!("The file was not imported:\n- {}", problems.join("\n- "))))?;
+    if !payload.replace {
+        // `import_taxonomy` refuses these too; here they come back as a list
+        // to fix, not as "internal error".
+        let existing: Vec<String> = state
+            .repo
+            .list_journalists()
+            .map_err(internal_error("Could not read the journalists."))?
+            .into_iter()
+            .map(|j| j.surname)
+            .filter(|s| s != "MCR")
+            .collect();
+        let twins = omni_core::taxonomy::separator_twins(&checked.people, &existing);
+        if !twins.is_empty() {
+            return Err(ApiError::bad_request(format!("The file was not imported:\n- {}", twins.join("\n- "))));
+        }
     }
     if payload.taxonomy.people.iter().any(|p| p.surname.trim().eq_ignore_ascii_case("MCR")) {
         return Err(ApiError::bad_request("The file was not imported: MCR is built in."));
