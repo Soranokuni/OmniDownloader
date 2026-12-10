@@ -4,9 +4,9 @@
  */
 
 import { api, el, render, toast } from '/static/app.js?v=8';
-import { saveJson } from '/static/admin-common.js?v=13';
+import { saveJson } from '/static/admin-common.js?v=14';
 import { confirmDialog, promptDialog } from '/static/dialog.js?v=17';
-import { t } from '/static/admin-text.js?v=12';
+import { t } from '/static/admin-text.js?v=13';
 
 /* ------------------------------------------------------------------ *
  * Users
@@ -318,17 +318,63 @@ document.getElementById('taxonomy-export').addEventListener('click', async () =>
   } catch (e) { showTaxonomy(e.message, false); }
 });
 
+// As the wizard reads a list (readCsv in wizard.js): UTF-8, or Greek Windows
+// (windows-1253) when UTF-8 does not fit.
+function readText(file) {
+  const read = (encoding) => new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => reject(new Error(t('wizard.file_unreadable')));
+    r.readAsText(file, encoding);
+  });
+  return read('utf-8').then((text) => (text.includes('�') ? read('windows-1253') : text));
+}
+
+// P18.10: a plain list of journalists (a JSON array, a CSV or pasted text) goes
+// to the wizard's insert-only import. It never removes anyone, so «Replace» does
+// not apply to it.
+async function importList(file, text) {
+  const replace = document.getElementById('taxonomy-replace').checked;
+  try {
+    const r = await api('/api/admin/journalists/import', { method: 'POST', body: { text, dry_run: false } });
+    const lines = [t('admin.taxonomy.list_imported', { name: file.name, n: r.add.length })];
+    if (r.existing.length) lines.push(t('wizard.people.existing', { names: r.existing.map((p) => p.surname).join(', ') }));
+    for (const q of r.problems) {
+      lines.push(t(q.person ? 'wizard.people.person' : 'wizard.people.line', { line: q.line, message: q.message }));
+    }
+    if (replace) lines.push(t('admin.taxonomy.list_no_replace'));
+    showTaxonomy(lines.join('\n'), r.problems.length === 0);
+    loadTaxonomy();
+  } catch (e) { showTaxonomy(e.message, false); }
+}
+
 const fileInput = document.getElementById('taxonomy-file');
 document.getElementById('taxonomy-import-btn').addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', async () => {
   const file = fileInput.files && fileInput.files[0];
   fileInput.value = '';
   if (!file) return;
+  let text;
+  try {
+    text = await readText(file);
+  } catch (e) {
+    showTaxonomy(e.message, false);
+    return;
+  }
   let taxonomy;
   try {
-    taxonomy = JSON.parse(await file.text());
+    taxonomy = JSON.parse(text);
   } catch {
-    showTaxonomy(t('admin.taxonomy.bad_json', { name: file.name }), false);
+    // Not JSON: a CSV or text list, as the wizard takes. A broken object stays an error.
+    if (text.trim().startsWith('{')) {
+      showTaxonomy(t('admin.taxonomy.bad_json', { name: file.name }), false);
+    } else {
+      importList(file, text);
+    }
+    return;
+  }
+  if (Array.isArray(taxonomy)) {
+    importList(file, text);
     return;
   }
   const replace = document.getElementById('taxonomy-replace').checked;

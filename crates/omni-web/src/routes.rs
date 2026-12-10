@@ -1776,11 +1776,57 @@ pub struct ImportTaxonomyPayload {
     replace: bool,
 }
 
+const NOT_A_TAXONOMY: &str = "The file is not a taxonomy export (it needs \"groups\" and \"people\"). A plain list of \
+     journalists ([{\"surname\": …, \"full_name\": …, \"emails\": [...]}] or a CSV file) can be imported with the \
+     same button: it only adds people.";
+
+/// The body as `{taxonomy, replace}`, or what the admin reads when the file
+/// is not a taxonomy export (P18.10). axum's own refusal is plain text, which
+/// the panel shows only as "the request failed"; and serde reads a struct
+/// from an array too, so a top-level list would import nothing and say "ok".
+fn taxonomy_payload(
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Result<ImportTaxonomyPayload, ApiError> {
+    use axum::extract::rejection::JsonRejection as R;
+    let value = match body {
+        Ok(Json(value)) => value,
+        Err(rejection @ (R::JsonDataError(_) | R::JsonSyntaxError(_) | R::MissingJsonContentType(_))) => {
+            return Err(ApiError::bad_request(format!("{NOT_A_TAXONOMY} Details: {}", rejection.body_text())))
+        }
+        Err(other) => return Err(ApiError::new(other.status(), "BAD_REQUEST", other.body_text())),
+    };
+    if !value.get("taxonomy").is_some_and(serde_json::Value::is_object) {
+        return Err(ApiError::bad_request(NOT_A_TAXONOMY));
+    }
+    serde_json::from_value(value).map_err(|e| ApiError::bad_request(format!("{NOT_A_TAXONOMY} Details: {e}")))
+}
+
+/// A Greek surname in the file becomes the Latin token the slugs and the
+/// journalist list use (`SFAKIOTAKI`), as the roster import makes it, so one
+/// person is not stored twice under two spellings. An all-Latin surname is
+/// left to `Person::normalized`: `sanitize_token` would turn `MAKAKI_2` into
+/// `MAKAKI-2`, which the taxonomy refuses. People refer to groups by code,
+/// and groups do not name people, so nothing else needs mapping.
+fn latin_surnames(mut taxonomy: omni_core::taxonomy::Taxonomy) -> omni_core::taxonomy::Taxonomy {
+    for p in &mut taxonomy.people {
+        if !p.surname.is_ascii() {
+            // As the roster does: a blank full name keeps the name as written.
+            if p.full_name.trim().is_empty() {
+                p.full_name = p.surname.trim().to_string();
+            }
+            p.surname = sanitize_token(&p.surname, "");
+        }
+    }
+    taxonomy
+}
+
 pub async fn api_admin_import_taxonomy(
     RequireAdmin(admin): RequireAdmin,
     State(state): State<AppState>,
-    Json(payload): Json<ImportTaxonomyPayload>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> JsonResult {
+    let mut payload = taxonomy_payload(body)?;
+    payload.taxonomy = latin_surnames(payload.taxonomy);
     // Check first, so a mistake in the file comes back as a list the admin
     // can fix, not as "internal error".
     let known: Vec<String> = if payload.replace {

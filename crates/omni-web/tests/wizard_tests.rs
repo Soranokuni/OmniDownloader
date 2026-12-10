@@ -1318,3 +1318,56 @@ async fn creating_the_admin_does_not_complete_setup() -> Result<()> {
     assert!(!AppConfig::load_from_file(app.dir.path().join("config.json"))?.setup_completed);
     Ok(())
 }
+
+// ---- P18.10: the People tab's import ----
+
+/// A plain journalist list sent as a taxonomy comes back as a JSON error the
+/// panel can show, not axum's plain-text refusal («Το αίτημα απέτυχε»).
+#[tokio::test]
+async fn a_plain_list_sent_as_a_taxonomy_is_refused_in_words() -> Result<()> {
+    let app = app(false)?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let list = json!([{"surname": "Παπαδάκη", "full_name": "Άννα Παπαδάκη", "emails": ["anna@news.example"]}]);
+    for body in [json!({"taxonomy": list, "replace": false}), list.clone()] {
+        let r = send(&app, "POST", "/api/admin/taxonomy", Some(&tok), Some(body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        let message = r.json()["error"]["message"].as_str().map(str::to_string).unwrap_or_default();
+        assert!(message.contains("not a taxonomy export") && message.contains("plain list of journalists"), "{}", r.body);
+    }
+    assert!(app.repo.list_journalists()?.iter().all(|j| j.surname != "PAPADAKI"), "nothing imported");
+    Ok(())
+}
+
+/// A Greek surname in a taxonomy file is stored as the Latin token the
+/// roster import makes, so it is the same person as the Latin spelling; a
+/// Latin surname (with `_`) is kept as it is, and group references still match.
+#[tokio::test]
+async fn a_greek_surname_in_a_taxonomy_becomes_the_latin_token() -> Result<()> {
+    let app = app(false)?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let taxonomy = json!({
+        "groups": [{"code": "NEWS", "name": "News", "kind": "news"}],
+        "people": [
+            {"surname": "Παπαδάκη", "emails": ["anna@news.example"], "groups": ["news"]},
+            {"surname": "MAKAKI_2", "full_name": "Maria Makaki", "emails": ["maria@news.example"], "groups": ["NEWS"]},
+        ],
+    });
+    let r = send(&app, "POST", "/api/admin/taxonomy", Some(&tok), Some(json!({"taxonomy": taxonomy, "replace": false}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let people = app.repo.export_taxonomy()?.people;
+    let anna = people.iter().find(|p| p.surname == "PAPADAKI").unwrap_or_else(|| panic!("no PAPADAKI in {people:?}"));
+    assert_eq!((anna.full_name.as_str(), anna.groups.clone()), ("Παπαδάκη", vec!["NEWS".to_string()]));
+    let maria = people.iter().find(|p| p.surname == "MAKAKI_2").unwrap_or_else(|| panic!("MAKAKI_2 changed: {people:?}"));
+    assert_eq!(maria.groups, ["NEWS"]);
+    assert!(people.iter().all(|p| p.surname.is_ascii()), "{people:?}");
+
+    // The Greek spelling again is the same person, not a second one.
+    let before = app.repo.list_journalists()?.len();
+    let again = json!({"people": [{"surname": " παπαδάκη ", "full_name": "Άννα Παπαδάκη", "emails": ["anna@news.example"], "groups": ["NEWS"]}]});
+    let r = send(&app, "POST", "/api/admin/taxonomy", Some(&tok), Some(json!({"taxonomy": again}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(app.repo.list_journalists()?.len(), before, "the Greek spelling made a second person");
+    let anna = app.repo.export_taxonomy()?.people.into_iter().find(|p| p.surname == "PAPADAKI").unwrap();
+    assert_eq!(anna.full_name, "Άννα Παπαδάκη");
+    Ok(())
+}

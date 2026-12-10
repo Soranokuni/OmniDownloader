@@ -314,6 +314,8 @@ export default {
   'admin.taxonomy.replace_label': 'On import, also remove groups and people the file does not list',
   'admin.taxonomy.exported': 'Exported. The file lists staff and their addresses: keep it out of shared folders and git.',
   'admin.taxonomy.bad_json': '{name} is not valid JSON.',
+  'admin.taxonomy.list_imported': 'Imported {name} as a list of journalists: {n} added.',
+  'admin.taxonomy.list_no_replace': 'A list of journalists only adds people. “Replace” does not apply to it: nobody was removed.',
   'admin.taxonomy.replace': 'Replace',
   'admin.taxonomy.replace_ask': 'Replace: groups and people not in the file will be removed. Continue?',
   'admin.taxonomy.imported': 'Imported {name}: {groups} groups and {people} people saved.',

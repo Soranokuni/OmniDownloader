@@ -1783,8 +1783,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=54"), "admin.html does not import admin.js?v=54");
-    assert!(!admin.contains("/static/admin.js?v=53"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=55"), "admin.html does not import admin.js?v=55");
+    assert!(!admin.contains("/static/admin.js?v=54"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1909,7 +1909,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["23".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["24".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2205,6 +2205,25 @@ fn the_journalist_import_explains_json_and_aliases() {
     // A JSON list's problems are numbered as people («Άτομο n»), a text's as lines.
     assert!(wizard.contains("q.person ? 'wizard.people.person' : 'wizard.people.line'"), "JSON problems are shown as lines");
     assert!(dictionary(&assets, "static/admin-text.el.js")["wizard.people.person"].starts_with("Άτομο {line}"));
+}
+
+/// P18.10: the People tab's «Εισαγωγή» sends a plain journalist list (a JSON
+/// array, or a CSV/text file) to the wizard's insert-only import, never as a
+/// taxonomy, and reads the file as the wizard does.
+#[test]
+fn the_people_tab_imports_a_plain_list_as_journalists() {
+    let assets = all_assets();
+    let people = &assets["static/admin-people.js"];
+    let list = function_body(people, "importList");
+    assert!(list.contains("api('/api/admin/journalists/import', { method: 'POST', body: { text, dry_run: false } })"), "a list does not go to the journalist import");
+    assert!(!list.contains("replace,") && !list.contains("/api/admin/taxonomy"), "a plain list may replace");
+    assert!(list.contains("loadTaxonomy();") && list.contains("showTaxonomy("), "the result is not shown or the list not reloaded");
+    let change = people.split("fileInput.addEventListener('change'").nth(1).expect("the import handler");
+    let array = change.find("if (Array.isArray(taxonomy)) {").expect("an array is not recognised");
+    let taxonomy = change.find("api('/api/admin/taxonomy'").expect("the taxonomy import is gone");
+    assert!(array < taxonomy && change[array..taxonomy].contains("importList(file, text);\n    return;"), "an array still goes to /api/admin/taxonomy");
+    assert!(change.contains("text = await readText(file);") && function_body(people, "readText").contains("read('windows-1253')"), "the file is not read as the wizard reads it");
+    assert!(assets["admin.html"].contains(r#"id="taxonomy-file" accept=".json,.csv,.txt,"#), "the file picker does not offer CSV");
 }
 
 /// P15.12a: the Email tab's card of a photo link (P15.5) offers «Άλλος
