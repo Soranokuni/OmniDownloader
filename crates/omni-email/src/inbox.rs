@@ -40,6 +40,9 @@ pub enum EntryState {
     Done,
     /// Nothing to download: photos only, no links.
     Empty,
+    /// An ignore rule matched it (P18.13) and nothing was queued: only the
+    /// «Αγνοημένα» filter lists it.
+    Ignored,
 }
 
 /// The filter chips of the list.
@@ -52,12 +55,15 @@ pub enum InboxFilter {
     Attention,
     Done,
     Empty,
+    Ignored,
 }
 
 impl InboxFilter {
     pub fn admits(self, state: EntryState) -> bool {
         match self {
-            Self::All => true,
+            // An ignored mail is kept apart (P18.13): only «Αγνοημένα» lists it.
+            Self::All => state != EntryState::Ignored,
+            Self::Ignored => state == EntryState::Ignored,
             Self::Active => state == EntryState::Active,
             Self::Attention => matches!(state, EntryState::Attention | EntryState::Approval | EntryState::Failed),
             Self::Done => state == EntryState::Done,
@@ -94,7 +100,7 @@ pub struct Entry {
     pub how: Option<String>,
     pub group_code: Option<String>,
     pub urgent: bool,
-    /// `JOBS`, `PHOTOS_ONLY`, `NO_LINKS` or `FAILED`; `None` for manual.
+    /// `JOBS`, `PHOTOS_ONLY`, `NO_LINKS`, `FAILED` or `IGNORED`; `None` for manual.
     pub outcome: Option<String>,
     pub state: EntryState,
     pub preview: String,
@@ -103,6 +109,11 @@ pub struct Entry {
     /// a sign-in).
     pub added_by: Option<i64>,
     pub jobs: Vec<EntryJob>,
+    /// Videos MCR removed (P18.12): left out of `jobs` and of `state`; the
+    /// mail view shows them behind «Εμφάνιση αφαιρεμένων».
+    pub removed: usize,
+    /// The name of the ignore rule that matched the mail (P18.13), as stored then.
+    pub ignored_rule: Option<String>,
     /// Lowercase text the search looks in, in both scripts.
     #[serde(skip)]
     haystack: String,
@@ -115,6 +126,8 @@ pub struct InboxCounts {
     pub attention: usize,
     pub done: usize,
     pub empty: usize,
+    /// Mails an ignore rule matched (P18.13); not part of `all`.
+    pub ignored: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +183,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
         for j in by_mail.get(m.internet_message_id.as_str()).into_iter().flatten() {
             gather(j.id, &by_id, &children, &mut seen, &mut js);
         }
+        let removed = take_removed(&mut js);
         let summary: Option<MailParseSummary> = m.parse_json.as_deref().and_then(|p| serde_json::from_str(p).ok());
         let subject = m.subject.clone().unwrap_or_default();
         let preview = m.body_head.as_deref().map(|b| preview(b, &subject, PREVIEW_CHARS)).unwrap_or_default();
@@ -179,7 +193,15 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             .and_then(|a| serde_json::from_str::<Vec<AttachmentMeta>>(a).ok())
             .map(|v| v.len())
             .unwrap_or(0);
-        let state = match if m.outcome == "FAILED" { EntryState::Failed } else { state_of(&js) } {
+        // Ignored (P18.13) while it has no job; once MCR queued one from it by hand, its jobs decide.
+        let ignored = m.outcome == crate::watcher::IGNORED_OUTCOME && js.is_empty() && removed == 0;
+        let state = match if m.outcome == "FAILED" {
+            EntryState::Failed
+        } else if ignored {
+            EntryState::Ignored
+        } else {
+            state_after_removal(&js, removed)
+        } {
             // Links past the limit still wait for MCR (P17.67): not done yet.
             EntryState::Done if links_wait_past_limit(summary.as_ref(), &queued) => EntryState::Attention,
             s => s,
@@ -213,6 +235,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             attachments,
             added_by: None,
             jobs: js.iter().map(|j| entry_job(j)).collect(),
+            removed,
+            ignored_rule: m.ignored_rule_name.clone().filter(|_| m.outcome == crate::watcher::IGNORED_OUTCOME),
             journalist,
             haystack,
         });
@@ -225,6 +249,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
         let mut seen = HashSet::new();
         let mut js: Vec<&InboxJobRow> = Vec::new();
         gather(j.id, &by_id, &children, &mut seen, &mut js);
+        let removed = take_removed(&mut js);
         out.push(Entry {
             kind: EntryKind::Manual,
             key: j.id.to_string(),
@@ -237,7 +262,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             group_code: j.group_code.clone(),
             urgent: false,
             outcome: None,
-            state: state_of(&js),
+            state: state_after_removal(&js, removed),
             preview: j.url.clone(),
             attachments: 0,
             added_by: j.submitted_by_user_id,
@@ -245,6 +270,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
                 [j.journalist.as_str()].into_iter().chain(js.iter().flat_map(|x| [x.slug.as_str(), x.url.as_str()])),
             ),
             jobs: js.iter().map(|x| entry_job(x)).collect(),
+            removed,
+            ignored_rule: None,
         });
     }
 
@@ -325,13 +352,17 @@ pub fn page_with_focus(
         entries.into_iter().filter(|e| e.haystack.contains(&q) || e.haystack.contains(&q_latin)).collect()
     };
 
-    let mut counts = InboxCounts { all: matching.len(), ..Default::default() };
+    let mut counts = InboxCounts::default();
     for e in &matching {
+        if e.state != EntryState::Ignored {
+            counts.all += 1;
+        }
         match e.state {
             EntryState::Active => counts.active += 1,
             EntryState::Attention | EntryState::Approval | EntryState::Failed => counts.attention += 1,
             EntryState::Done => counts.done += 1,
             EntryState::Empty => counts.empty += 1,
+            EntryState::Ignored => counts.ignored += 1,
         }
     }
 
@@ -369,6 +400,23 @@ fn gather<'a>(
                 out.push(c);
             }
         }
+    }
+}
+
+/// Take the jobs MCR removed (P18.12) out of an entry's list; how many.
+fn take_removed(js: &mut Vec<&InboxJobRow>) -> usize {
+    let before = js.len();
+    js.retain(|j| !j.removed);
+    before - js.len()
+}
+
+/// [`state_of`] the jobs still listed; an entry whose every video MCR removed
+/// (P18.12) was decided by a person, so it is Done, not «no video».
+fn state_after_removal(js: &[&InboxJobRow], removed: usize) -> EntryState {
+    if js.is_empty() && removed > 0 {
+        EntryState::Done
+    } else {
+        state_of(js)
     }
 }
 

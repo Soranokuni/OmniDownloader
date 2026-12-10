@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use omni_core::config::AppConfig;
 use omni_core::health::{Check, HealthState};
-use omni_core::models::{Enqueued, JobStatus, NewJob, ProcessedMail};
+use omni_core::models::{Enqueued, JobStatus, MailIgnoreRule, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS, MAIL_KEEP_DAYS};
 use omni_core::task_faults::{caught, guarded, TaskFaults};
 
@@ -52,6 +52,9 @@ pub const MAIL_RECORD_MARGIN_DAYS: i64 = 7;
 /// unread for a human (plan P4.2: "Omni/Failed"). A transient failure (the
 /// database briefly locked, the disk full) gets this many polls to clear.
 pub const MAX_PROCESS_ATTEMPTS: u32 = 3;
+
+/// `processed_mail.outcome` of a mail an ignore rule matched (P18.13): it queued nothing.
+pub const IGNORED_OUTCOME: &str = "IGNORED";
 
 /// What the watcher reads the mailbox with: the source and the day its
 /// secret expires. Swapped as one when the administrator saves the mail
@@ -961,6 +964,18 @@ impl EmailWatcher {
 
         let roster = self.repo.list_journalists()?;
         let groups = self.repo.list_groups()?;
+
+        // Mail ignore rules (P18.13), before any job is made and before the LLM. Never on a
+        // reading a person asked for («Επεξεργασία κανονικά»), and never on a mail an
+        // interrupted reading already queued from: a rule never hides jobs that exist.
+        if reading != Reading::OperatorAgain && self.repo.jobs_of_mail(&key)?.is_empty() {
+            let rules = self.repo.list_mail_ignore_rules()?;
+            let det = crate::parser::parse(mail, &roster, &self.config.parser);
+            if let Some(rule) = crate::ignore_rules::first_match(mail, &det, &rules, &roster) {
+                return self.record_ignored(mail, &det, rule);
+            }
+        }
+
         let parsed =
             crate::assist::interpret(mail, &roster, &groups, &self.config.parser, Some(self.assist.current().as_ref())).await;
         let default_priority = roster
@@ -1006,7 +1021,45 @@ impl EmailWatcher {
                 .then(|| serde_json::to_string(&mail.attachments))
                 .transpose()?,
             parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary::of(&parsed))?),
+            ignored_rule_id: None,
+            ignored_rule_name: None,
         })?;
+        Ok(Handled::Done)
+    }
+
+    /// Record `mail` as ignored by `rule` (P18.13): nothing queued, no
+    /// attachment downloaded, the mail's text and what the parser saw kept
+    /// for the «Αγνοημένα» list, and the rule's count moved on.
+    fn record_ignored(&self, mail: &InboundMail, det: &ParsedEmail, rule: &MailIgnoreRule) -> Result<Handled> {
+        info!("EmailWatcher: '{}' from {} ignored by mail rule #{}", mail.subject, mail.from_address, rule.id);
+        self.repo.record_processed_mail(&ProcessedMail {
+            internet_message_id: mail_key(mail),
+            source_id: Some(mail.id.clone()),
+            processed_at: None,
+            outcome: IGNORED_OUTCOME.into(),
+            from_address: Some(mail.from_address.clone()),
+            subject: Some(mail.subject.clone()),
+            jobs_json: "[]".into(),
+            received_at: mail.received_at,
+            from_name: Some(mail.from_name.clone()),
+            to: mail.to.clone(),
+            cc: mail.cc.clone(),
+            body_text: Some(crate::mail_view::stored_text(&mail.readable_body())),
+            attachments_json: (!mail.attachments.is_empty())
+                .then(|| serde_json::to_string(&mail.attachments))
+                .transpose()?,
+            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary::of(det))?),
+            ignored_rule_id: Some(rule.id),
+            ignored_rule_name: Some(rule.name.clone()),
+        })?;
+        if let Err(e) = self.repo.note_mail_ignore_rule_match(rule.id, Utc::now()) {
+            warn!("EmailWatcher: could not count the match of mail rule #{}: {e:#}", rule.id);
+        }
+        let _ = self.repo.log_audit(
+            "INFO",
+            "EMAIL",
+            &format!("Email '{}' from {} ignored by rule #{} ({})", mail.subject, mail.from_address, rule.id, rule.name),
+        );
         Ok(Handled::Done)
     }
 

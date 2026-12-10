@@ -104,6 +104,7 @@ export default {
   'admin.touch.now': 'Εκτέλεση τώρα',
   'admin.touch.discard': 'Οριστική απόρριψη',
   'admin.touch.queued': 'Μπήκε στην ουρά από το MCR, από πρόταση ή παραλειμμένο σύνδεσμο',
+  'admin.touch.remove': 'Αφαίρεση από τις λίστες (με δυνατότητα επαναφοράς)',
 
   // ---- Επισκόπηση: επιδιόρθωση σε σκιά ----
   'admin.shadow.title': 'Επιδιόρθωση σε σκιά',
@@ -707,6 +708,27 @@ export default {
   'admin.mail_log.person_title': 'Διαβάστηκε ξανά μία φορά (μετά από επανεκκίνηση, ενημέρωση εργαλείου ή κατόπιν αιτήματος) και απέτυχε πάλι. Το σύστημα δεν θα το ξαναδοκιμάσει μόνο του.',
   'admin.mail_log.next_poll': 'επόμενος έλεγχος',
   'admin.mail_log.reprocess': 'Νέα ανάγνωση',
+  // Mail ignore rules (P18.13).
+  'admin.mailrules.title': 'Κανόνες αγνόησης email',
+  'admin.mailrules.about': 'Ένα email που ταιριάζει σε κανόνα δεν φτιάχνει βίντεο. Το MCR το βλέπει στα «Αγνοημένα» της καρτέλας Email και μπορεί να το επεξεργαστεί κανονικά. Ένας ενσωματωμένος κανόνας δεν αγνοεί ποτέ email από δημοσιογράφο του καταλόγου ή από τον τομέα του σταθμού.',
+  'admin.mailrules.col.name': 'Όνομα',
+  'admin.mailrules.col.sender': 'Αποστολέας',
+  'admin.mailrules.col.subject': 'Το θέμα περιέχει',
+  'admin.mailrules.col.body': 'Το κείμενο περιέχει',
+  'admin.mailrules.col.matches': 'Ταιριάσματα',
+  'admin.mailrules.col.last': 'Τελευταίο',
+  'admin.mailrules.col.on': 'Ενεργός',
+  'admin.mailrules.builtin': 'Ενσωματωμένος',
+  'admin.mailrules.never': 'ποτέ',
+  'admin.mailrules.add': 'Νέος κανόνας',
+  'admin.mailrules.edit': 'Αλλαγή',
+  'admin.mailrules.delete': 'Διαγραφή',
+  'admin.mailrules.delete_ask': 'Να διαγραφεί ο κανόνας «{name}»; Τα email που αγνόησε μένουν στα «Αγνοημένα».',
+  'admin.mailrules.whole_domain': 'Όλος ο τομέας',
+  'admin.mailrules.b.transfer_receipts': 'Ειδοποιήσεις υπηρεσιών μεταφοράς για αρχεία που στείλαμε',
+  'admin.mailrules.b.ad_delivery': 'Ειδοποιήσεις παράδοσης διαφημίσεων (DIGI8)',
+  'admin.mailrules.b.social_bulk': 'Κοινωνικά δίκτυα και μαζικά email',
+  'admin.mailrules.b.alert_services': 'Ειδοποιήσεις εξαφάνισης παιδιών (hamogelo.gr)',
   'admin.mail_log.queued': 'Το «{subject}» θα διαβαστεί ξανά στον επόμενο έλεγχο.',
 
   // ---- Ιστότοποι: συνταγές, η σημείωση κάτω από τη μία γραμμή εξήγησης ----

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-t="admin.page.title">OmniDownloader</title>
-<link rel="stylesheet" href="/static/app.css?v=12">
+<link rel="stylesheet" href="/static/app.css?v=14">
 <link rel="icon" href="data:,">
 <style>
   .admin-layout { display:grid; grid-template-columns: 220px 1fr; gap:20px; align-items:start; }
@@ -668,6 +668,21 @@
         </table>
       </div>
     </section>
+    <section class="card" data-keywords="mail ignore rules κανόνες αγνόηση">
+      <div class="section-head" style="margin-bottom:12px">
+        <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.mailrules.title"></h2>
+        <button class="btn" type="button" id="mailrules-add" data-t="admin.mailrules.add"></button>
+      </div>
+      <p class="note" style="margin-bottom:10px" data-t="admin.mailrules.about"></p>
+      <div class="card flush" style="max-height:360px;overflow:auto">
+        <table>
+          <thead><tr><th data-t="admin.mailrules.col.name"></th><th data-t="admin.mailrules.col.sender"></th><th data-t="admin.mailrules.col.subject"></th><th data-t="admin.mailrules.col.body"></th><th class="num" data-t="admin.mailrules.col.matches"></th><th data-t="admin.mailrules.col.last"></th><th data-t="admin.mailrules.col.on"></th><th class="right"></th></tr></thead>
+          <tbody id="mailrules-body">
+            <tr><td colspan="8" class="empty" data-t="admin.loading"></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
     <section class="card" data-keywords="recent mail reprocess">
       <div class="section-head" style="margin-bottom:12px">
         <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.mail_log.title"></h2>
@@ -726,6 +741,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=55"></script>
+<script type="module" src="/static/admin.js?v=57"></script>
 </body>
 </html>

@@ -233,6 +233,7 @@ The filters are at the top:
 | «Θέλουν προσοχή» | mails with an item that needs you |
 | «Ολοκληρώθηκαν» | mails with all videos delivered |
 | «Χωρίς βίντεο» | mails with nothing to download |
+| «Αγνοημένα» | mails that an ignore rule stopped (see *Ignored mail* below); they are not in «Όλα» |
 
 These labels can show on a mail:
 
@@ -304,8 +305,55 @@ is one card for each video. Below the cards:
     only the links that the newsroom needs.
 - **«Να διαβαστεί ξανά»** (Read again) — the system reads the mail again from
   the start (for example, after you corrected the roster).
+- **«Εμφάνιση αφαιρεμένων (n)»** (Show removed) — shows the videos of this
+  mail that a person removed (§4.4), in grey, with the tag «Αφαιρέθηκε».
+  Each one has «Επαναφορά» (Restore). «Απόκρυψη αφαιρεμένων» hides them
+  again.
+- **«Αγνόηση και των επόμενων»** (Ignore the next ones too) — makes an ignore
+  rule from this mail. See below.
 - **«Τεχνικές λεπτομέρειες»** (Technical details) — the technical data, for
   support.
+
+**Ignored mail («Αγνοημένα»).** Some mail never has a video for the news:
+notices from a transfer service, newsletters, alerts. An ignore rule stops
+such mail. The administrator controls the rules (Administrator Guide §6.4).
+
+- An ignored mail makes no jobs, and the system does not keep its
+  attachments. It shows only under the filter «Αγνοημένα», in grey, with the
+  label «Αγνοήθηκε». The open mail shows «Αγνοήθηκε από τον κανόνα «<name>»».
+- **«Επεξεργασία κανονικά»** (Process normally) — the system reads the mail
+  as usual, with no rules, in a few seconds.
+- You can also queue one link of the mail by hand, as for other links not
+  downloaded. After that, the mail leaves «Αγνοημένα», and «Επεξεργασία
+  κανονικά» is not possible: a normal reading can queue the same video a
+  second time. Queue the other links that you need by hand.
+- A built-in rule never ignores a mail from a journalist on the roster or
+  from an address of the station. It never ignores a mail that makes a job,
+  or a mail with links that wait for you. Links to the site of the service
+  itself (for example Pinterest) are the exception.
+
+**Make a rule: «Αγνόηση και των επόμενων».** Use this when the same type of
+mail with no news video comes again and again.
+
+1. Open the mail. Click **«Αγνόηση και των επόμενων»**.
+2. The window shows the sender of the mail. You cannot change it.
+3. Tick **«Όλα τα email από το <domain>»** only if all mail from that domain
+   has no news video.
+4. Check the phrase in **«Το θέμα περιέχει (προαιρετικό)»**. The system
+   proposes a phrase from the subject. You can also give a phrase in **«Το
+   κείμενο περιέχει (προαιρετικό)»**, and a name in **«Όνομα του κανόνα»**.
+5. Read the count below: «Ταιριάζει σε N email των τελευταίων D ημερών.» If
+   it shows «Προσοχή: N από αυτά έφτιαξαν βίντεο.», the rule is too wide.
+   Make the phrase more specific.
+6. Click **«Αποθήκευση κανόνα»**.
+
+**NOTE:** The rule applies only to new mail. The videos that exist do not
+change.
+
+The system refuses a rule that is not safe, and the window tells you why. For
+example: a whole-domain rule for gmail.com or for the domain of the station,
+a whole-domain rule with no phrase when more than one person sends from that
+domain, or a phrase that is too general («βίντεο», a link).
 
 ### 4.4 A job card
 
@@ -380,7 +428,8 @@ job.
 | «Μετονομασία…» | opens a field on the card: type the keyword (Greek or Latin) and the card shows the new file name; Enter saves, Escape closes |
 | «Ακύρωση» | cancel immediately: the system does not send the video to Dalet. «Αναίρεση» for 8 seconds puts it back in the queue |
 | «Το έβαλα στο Dalet» | you put the video into Dalet yourself; the job closes as complete (the desk asks first) |
-| «Αφαίρεση» | removes the card from the lists (the system never touches a delivered file); «Αναίρεση» for 8 seconds puts it back |
+| «Αφαίρεση» | stops the job, also when it waits or runs, and removes the card from the lists. The job stays in the history. «Αναίρεση» for 8 seconds puts it back as it was: a job that waited or ran goes back into the queue. Not possible while the system delivers the file to Dalet, or after the delivery (use «Αφαίρεση παραδοθέντων από τη λίστα») |
+| «Επαναφορά» | on a removed video, under «Εμφάνιση αφαιρεμένων (n)» in its mail: shows the job again. A job that the removal stopped stays «Ακυρώθηκε»; «Δοκιμή ξανά» runs it |
 | «Χρήση αυτού του συνδέσμου» («Χρήση» after «Άλλος σύνδεσμος…» on the «Εισερχόμενα» tab) | uses a link that you pasted instead of the link that the system found |
 | «Ιστορικό» | on a card in «Χρειάζονται έλεγχο»: the history of the job, step by step, with «Αυτόματη επανάληψη» (§4.10). On the «Εισερχόμενα» tab, the history shows below a selected card |
 | «Τώρα» | in the «Καθυστερούν» strip: try now, without a wait for the next retry (§4.9) |

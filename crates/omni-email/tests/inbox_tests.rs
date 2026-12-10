@@ -331,3 +331,94 @@ fn a_mail_with_links_past_the_limit_is_not_done_until_mcr_queues_them() {
     let s = inbox::settlements(&list(&repo), since);
     assert!(s.iter().find(|x| x.id == "mail:<flood@x>").unwrap().ok);
 }
+
+/// P18.12: a video MCR removed leaves its mail's entry: it is not listed, it is counted, and
+/// a removed failure no longer puts the mail under «Θέλουν προσοχή».
+#[test]
+fn a_removed_video_leaves_the_mail_entry() {
+    let (_d, repo) = repo();
+    let ids = mail(&repo, "<rm@x>", "ΠΛΗΜΜΥΡΑ", 10, &[("https://youtu.be/r1", JobStatus::Failed), ("https://youtu.be/r2", JobStatus::Completed)]);
+    let entry = || list(&repo).into_iter().find(|e| e.key == "<rm@x>").expect("the mail is listed");
+    assert_eq!(entry().state, EntryState::Attention, "before: the failure needs a person");
+
+    assert!(matches!(repo.remove_job(ids[0]).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    let e = entry();
+    assert_eq!(e.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), vec![ids[1]]);
+    assert_eq!(e.removed, 1);
+    assert_eq!(e.state, EntryState::Done, "the state comes from the video still listed");
+
+    assert!(repo.restore_job(ids[0]).unwrap());
+    let e = entry();
+    assert_eq!((e.jobs.len(), e.removed, e.state), (2, 0, EntryState::Attention));
+}
+
+/// P18.12: when MCR removed every video of a mail or of a link added by hand, the entry was
+/// decided by a person: Done, not «no video» (Empty).
+#[test]
+fn an_entry_whose_every_video_was_removed_is_done() {
+    let (_d, repo) = repo();
+    let ids = mail(&repo, "<allrm@x>", "ΧΙΟΝΙ", 10, &[("https://youtu.be/a1", JobStatus::Failed)]);
+    let manual = repo
+        .enqueue(&NewJob::new("https://news.example/v/hand", "1_MCR_HAND", "MCR"), DEFAULT_DEDUP_WINDOW_HOURS)
+        .unwrap()
+        .job_id();
+    for id in [ids[0], manual] {
+        assert!(matches!(repo.remove_job(id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    }
+    let entries = list(&repo);
+    let of = |key: &str| entries.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("no entry {key}"));
+    for key in ["<allrm@x>".to_string(), manual.to_string()] {
+        let e = of(&key);
+        assert_eq!((e.jobs.len(), e.removed, e.state), (0, 1, EntryState::Done), "{key}");
+    }
+}
+
+/// A mail an ignore rule matched (P18.13).
+fn ignored_mail(repo: &Repository, key: &str, minutes_ago: i64, jobs_json: &str) {
+    repo.record_processed_mail(&ProcessedMail {
+        internet_message_id: key.into(),
+        outcome: "IGNORED".into(),
+        from_address: Some("news@letter.example".into()),
+        subject: Some("Εβδομαδιαίο δελτίο".into()),
+        jobs_json: jobs_json.into(),
+        received_at: Some(Utc::now() - Duration::minutes(minutes_ago)),
+        body_text: Some("Δείτε https://www.youtube.com/watch?v=ig0000002".into()),
+        ignored_rule_id: Some(5),
+        ignored_rule_name: Some("Δελτία του φορέα".into()),
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+/// P18.13: an ignored mail is kept apart: not in «Όλα» nor its count, only in
+/// «Αγνοημένα»; once MCR queues a link from it by hand, its job decides and it
+/// is back in «Όλα». Negative control: «Όλα» admitting Ignored fails the first check.
+#[test]
+fn an_ignored_mail_is_listed_only_under_ignored() {
+    let (_d, repo) = repo();
+    mail(&repo, "<busy@x>", "ΣΕΙΣΜΟΣ", 40, &[("https://youtu.be/ig1", JobStatus::Pending)]);
+    ignored_mail(&repo, "<ign@x>", 30, "[]");
+
+    let all = inbox::page(list(&repo), InboxFilter::All, "", 1, 20);
+    assert_eq!(all.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["<busy@x>"]);
+    assert_eq!((all.total, all.counts.all, all.counts.ignored), (1, 1, 1));
+    let ignored = inbox::page(list(&repo), InboxFilter::Ignored, "", 1, 20);
+    assert_eq!(ignored.entries.len(), 1);
+    let e = &ignored.entries[0];
+    assert_eq!((e.key.as_str(), e.state, e.ignored_rule.as_deref()), ("<ign@x>", EntryState::Ignored, Some("Δελτία του φορέα")));
+    assert!(inbox::settlements(&list(&repo), Utc::now() - Duration::days(1)).iter().all(|s| s.id != "mail:<ign@x>"), "an ignored mail chimes");
+    for f in [InboxFilter::Active, InboxFilter::Attention, InboxFilter::Done, InboxFilter::Empty] {
+        assert!(inbox::page(list(&repo), f, "", 1, 20).entries.iter().all(|e| e.key != "<ign@x>"), "{f:?}");
+    }
+
+    // MCR queues a link from it by hand: its job decides, and «Όλα» lists it again.
+    let mut new = NewJob::new("https://www.youtube.com/watch?v=ig0000002", "1_MCR_DELTIO", "MCR");
+    new.email_message_id = Some("<ign2@x>".into());
+    let result = repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+    let records = serde_json::json!([{ "index_str": "1", "slug": "1_MCR_DELTIO", "url": "https://www.youtube.com/watch?v=ig0000002", "status": "PENDING", "result": result }]);
+    ignored_mail(&repo, "<ign2@x>", 20, &records.to_string());
+    let all = inbox::page(list(&repo), InboxFilter::All, "", 1, 20);
+    let e = all.entries.iter().find(|e| e.key == "<ign2@x>").expect("a hand-queued ignored mail is in «Όλα»");
+    assert_eq!((e.state, e.jobs.len()), (EntryState::Active, 1));
+    assert_eq!((all.counts.all, all.counts.ignored), (2, 1));
+}

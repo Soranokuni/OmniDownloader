@@ -107,6 +107,7 @@ export default {
   'admin.touch.now': 'Run now',
   'admin.touch.discard': 'Discard',
   'admin.touch.queued': 'Queued by MCR from an offer or a skipped link',
+  'admin.touch.remove': 'Removed from the lists (can be restored)',
 
   // ---- Overview: repair in shadow ----
   'admin.shadow.title': 'Repair in shadow',
@@ -710,6 +711,27 @@ export default {
   'admin.mail_log.person_title': 'Read again once (after a restart, a tool update or on request); it still failed. The system will not try it again on its own.',
   'admin.mail_log.next_poll': 'next poll',
   'admin.mail_log.reprocess': 'Reprocess',
+  // Mail ignore rules (P18.13).
+  'admin.mailrules.title': 'Mail ignore rules',
+  'admin.mailrules.about': 'A mail that matches a rule makes no videos. MCR sees it under «Ignored» on the Email tab and can process it normally. A built-in rule never ignores mail from a journalist on the list or from the station’s domain.',
+  'admin.mailrules.col.name': 'Name',
+  'admin.mailrules.col.sender': 'Sender',
+  'admin.mailrules.col.subject': 'Subject contains',
+  'admin.mailrules.col.body': 'Text contains',
+  'admin.mailrules.col.matches': 'Matches',
+  'admin.mailrules.col.last': 'Last',
+  'admin.mailrules.col.on': 'On',
+  'admin.mailrules.builtin': 'Built-in',
+  'admin.mailrules.never': 'never',
+  'admin.mailrules.add': 'New rule',
+  'admin.mailrules.edit': 'Edit',
+  'admin.mailrules.delete': 'Delete',
+  'admin.mailrules.delete_ask': 'Delete the rule «{name}»? The mails it ignored stay under «Ignored».',
+  'admin.mailrules.whole_domain': 'Whole domain',
+  'admin.mailrules.b.transfer_receipts': 'Transfer-service notices about files we sent',
+  'admin.mailrules.b.ad_delivery': 'Ad delivery notices (DIGI8)',
+  'admin.mailrules.b.social_bulk': 'Social networks and bulk mail',
+  'admin.mailrules.b.alert_services': 'Missing-child alerts (hamogelo.gr)',
   'admin.mail_log.queued': '“{subject}” will be read again on the next poll.',
 
   // ---- Sites: recipes, the note under the one-line explanation ----

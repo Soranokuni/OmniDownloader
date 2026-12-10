@@ -1,12 +1,85 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.1.1 (2026-12-10)  
+**Latest version:** 1.1.2 (2026-12-10)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.1.2
+
+**Date:** 2026-12-10
+
+The on-air output format did not change. To upgrade, run the new Setup on the
+server ([Administrator Guide](ADMIN_GUIDE.md) §2.2).
+
+### 1. Two-word surnames on the People tab
+
+- The **Import** button on the People tab now accepts a surname with two
+  words or with a hyphen. For example, «Νέα Κρήτη» becomes `NEA-KRITI`.
+  Before, the import refused it. This also applies when you restore a backup.
+- The import refuses two surnames that are different only by `-` or `_`
+  (`NEA-KRITI` and `NEA_KRITI`). The two names give the same file names.
+- File names and day folders use `_`: for example `NEA_KRITI_2026-12-10`.
+
+### 2. «Αφαίρεση» on the desk
+
+- «Αφαίρεση» (Remove) is now also on a job that waits or runs. It stops the
+  job and removes the card from the lists.
+- The job stays in the history. «Επαναφορά» (Restore) shows it again.
+- «Αναίρεση» (Undo) on the message at the bottom puts the job back as it was.
+  A job that waited or ran goes back into the queue.
+- You cannot remove a job while the system delivers its file to Dalet, or
+  after the delivery. The desk tells you this.
+- In an open mail, «Εμφάνιση αφαιρεμένων (n)» (Show removed) shows the removed
+  videos of that mail, each with «Επαναφορά».
+
+Refer to the User Guide §4.4.
+
+### 3. Mail ignore rules
+
+Some mail never has a video for the news: notices from a transfer service,
+newsletters, alerts. An ignore rule stops such mail before the parser makes
+jobs from it.
+
+- **Built-in rules.** Four rules are on after the upgrade. The administrator
+  can switch each one off in /admin. The administrator cannot change or
+  delete a built-in rule.
+  - Notices from a transfer service about files that the station sent: «sent
+    successfully», «about to expire», «your transfer was sent», «storage is
+    full». A mail «X has sent you files» still makes jobs.
+  - Notices about the delivery of advertisements (DIGI8 and similar).
+  - Pinterest and bulk newsletters from outside the station.
+  - Alert services (hamogelo.gr).
+- **A mail that a rule matches** makes no jobs. The system does not keep its
+  attachments. The mail goes to the new filter «Αγνοημένα» (Ignored) on the
+  «Εισερχόμενα» tab, in grey, with the name of the rule. It is not in «Όλα».
+  - «Επεξεργασία κανονικά» (Process normally) reads the mail as usual. This
+    is not possible after MCR queued a link from that mail by hand.
+  - MCR can still queue one link of the mail by hand.
+- **«Αγνόηση και των επόμενων»** (Ignore the next ones too). This MCR button
+  on an open mail opens a window. It has the sender, a phrase of the subject,
+  a tick for all mail from the domain of the sender, and the number of the
+  past mails that the rule finds.
+- **Safety:**
+  - A built-in rule never ignores a mail from a journalist on the roster or
+    from a station address.
+  - A built-in rule never ignores a mail that makes a job, or a mail with
+    links that wait for MCR. Links to the site of the service itself (for
+    example Pinterest) are the exception.
+  - A rule never changes a job that exists. It applies only to new mail.
+  - The system refuses a rule for the whole domain of a public mail provider
+    (for example gmail.com). For a domain with more than one sender, the rule
+    must have a phrase.
+- **The card «Mail ignore rules»** (Admin → Maintenance) lists the rules, with
+  the number of matches and the last match. Add, edit, switch off and delete
+  a rule there.
+
+Refer to the Administrator Guide §6.4 and the User Guide §4.3.
 
 ---
 

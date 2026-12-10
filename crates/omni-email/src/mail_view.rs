@@ -221,6 +221,9 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
     let warned = |code: &str| summary.as_ref().is_some_and(|s| s.warnings.iter().any(|w| w.code == code));
     let notice = warned(warnings::LOCKER_NOTICE);
     let outsider = warned(warnings::OUTSIDER_UNKNOWN_SITES);
+    // An ignore rule matched it (P18.13): its links can be queued by hand.
+    let ignored = mail.outcome == crate::watcher::IGNORED_OUTCOME;
+    let flags = MailFlags { notice, outsider, ignored };
     let queued: Vec<QueuedFromMail> = serde_json::from_str(&mail.jobs_json).unwrap_or_default();
     let by_id: HashMap<i64, &Job> = jobs.iter().map(|j| (j.id, j)).collect();
 
@@ -294,7 +297,7 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
                 let key = link_key(url);
                 let (ids, removed) = filed_under(&key);
                 let over_limit = over.contains(&key);
-                let skip = ids.is_empty().then(|| skip_for(url, line.role, removed, over_limit, notice, outsider, cfg));
+                let skip = ids.is_empty().then(|| skip_for(url, line.role, removed, over_limit, flags, cfg));
                 links.push(LinkView { id: id.clone(), url: url.clone(), role: line.role, jobs: ids, skip });
                 segs.push(Segment::Link { l: id, t: line.text[range.clone()].to_string() });
                 at = range.end;
@@ -321,7 +324,7 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
                 continue;
             }
             let (ids, removed) = filed_under(&key);
-            let skip = ids.is_empty().then(|| skip_for(url, LineRole::Read, removed, true, notice, outsider, cfg));
+            let skip = ids.is_empty().then(|| skip_for(url, LineRole::Read, removed, true, flags, cfg));
             links.push(LinkView { id: format!("l{}", links.len() + 1), url: url.clone(), role: LineRole::Read, jobs: ids, skip });
         }
     }
@@ -439,15 +442,9 @@ fn next_index<'a>(queued: &[QueuedFromMail], own: impl Iterator<Item = &'a Job>)
 /// service's notice (P15.1). `outsider`: the mail came from outside the
 /// newsroom and its links to unknown sites were held (P15.2). `over_limit`:
 /// the link came after the first [`parser::MAX_AUTO_JOBS_PER_MAIL`] (P17.67).
-fn skip_for(
-    url: &str,
-    role: LineRole,
-    removed: bool,
-    over_limit: bool,
-    notice: bool,
-    outsider: bool,
-    cfg: &ParserConfig,
-) -> Skip {
+/// `ignored`: an ignore rule matched the mail (P18.13).
+fn skip_for(url: &str, role: LineRole, removed: bool, over_limit: bool, mail: MailFlags, cfg: &ParserConfig) -> Skip {
+    let MailFlags { notice, outsider, ignored } = mail;
     let skip = |reason: &str, can_queue: bool| Skip { reason: reason.to_string(), can_queue };
     if removed {
         return skip("Αφαιρέθηκε από το MCR.", true);
@@ -480,6 +477,7 @@ fn skip_for(
         LineRole::Signature => skip("Στην υπογραφή, που το σύστημα δεν διαβάζει.", false),
         LineRole::Quoted => skip("Σε παλιότερο μήνυμα από κάτω, που το σύστημα δεν διαβάζει.", true),
         LineRole::Forwarded => skip("Στις κεφαλίδες του προωθημένου μηνύματος.", true),
+        LineRole::Read if ignored => skip("Το email αγνοήθηκε από κανόνα: δεν μπήκε αυτόματα στην ουρά.", true),
         LineRole::Read if notice => {
             skip("Ειδοποίηση της υπηρεσίας μεταφοράς για αρχεία που στείλαμε εμείς ή μήνυμα της υπηρεσίας.", true)
         }
@@ -491,6 +489,14 @@ fn skip_for(
         }
         LineRole::Read => skip("Δεν επιλέχθηκε, π.χ. επειδή το «ΓΙΑ ΠΛΑΝΑ» έδειξε άλλους συνδέσμους.", true),
     }
+}
+
+/// What [`skip_for`] needs to know about the whole mail.
+#[derive(Debug, Clone, Copy)]
+struct MailFlags {
+    notice: bool,
+    outsider: bool,
+    ignored: bool,
 }
 
 /// What the parser noticed, for a person. `has_jobs`: the mail's record
@@ -510,6 +516,12 @@ fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>, has_jobs: boo
                 .into()
         }));
         return out;
+    }
+    if mail.outcome == crate::watcher::IGNORED_OUTCOME {
+        let name = mail.ignored_rule_name.as_deref().unwrap_or("—");
+        out.push(info(format!(
+            "Αγνοήθηκε από τον κανόνα «{name}». Δεν μπήκε τίποτα στην ουρά. Με «Επεξεργασία κανονικά» διαβάζεται όπως κάθε email."
+        )));
     }
     let Some(s) = summary else {
         if mail.body_text.is_none() {

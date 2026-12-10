@@ -1511,6 +1511,90 @@ pub async fn api_discard_job(
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
+/// MCR's «Αφαίρεση» (P18.12): cancel and hide, restorable; never a delete.
+/// A running job's tool is stopped now and its worker, which lost the lease,
+/// removes its own workspace. For a job no worker holds, the workspace and a
+/// locker capture go here. The mail attachment (`attachments/{id}/`, the
+/// job's only source), a held video (the held sweep supersedes it) and the
+/// watchfolder are never touched.
+pub async fn api_remove_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::models::JobStatus;
+    use omni_core::repository::RemoveOutcome;
+    let outcome = state
+        .repo
+        .remove_job(job_id)
+        .map_err(internal_error("Could not remove the job."))?;
+    let was = match outcome {
+        RemoveOutcome::Removed { was } => was,
+        RemoveOutcome::TooLate => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "TOO_LATE",
+                "Το αρχείο παραδίδεται αυτή τη στιγμή στο Dalet· δεν αφαιρείται πια.",
+            ));
+        }
+        RemoveOutcome::NotRemovable => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "NOT_REMOVABLE",
+                "Ένα βίντεο που παραδόθηκε δεν αφαιρείται εδώ· χρησιμοποιήστε «Αφαίρεση παραδοθέντων από τη λίστα».",
+            ));
+        }
+    };
+    // Stop the running tool now, not at the worker's next stage (P1.15).
+    state.busy_jobs.cancel(job_id);
+    if was != JobStatus::Running && !state.busy_jobs.contains(job_id) {
+        if let Some(temp) = state.temp_dir.clone() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let dir = omni_core::paths::job_temp_in(&temp, job_id);
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!("Job #{job_id}: the workspace could not be removed yet ({e}); the start-up sweep removes it");
+                    }
+                }
+                omni_core::locker::remove_capture_dir(&temp, job_id);
+            })
+            .await;
+        }
+    }
+    let _ = state
+        .repo
+        .record_event(job_id, "WARN", None, &format!("Removed by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: removed"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    // `was`: the status before, so the desk's «Αναίρεση» runs again only a video that was live.
+    Ok(Json(serde_json::json!({ "status": "ok", "was": was.as_str() })))
+}
+
+/// MCR's «Επαναφορά» (P18.12): a removed job is shown again with the status
+/// it has. Refused while the worker it was taken from still stops.
+pub async fn api_restore_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    refuse_while_stopping(&state, job_id)?;
+    let restored = state
+        .repo
+        .restore_job(job_id)
+        .map_err(internal_error("Could not restore the job."))?;
+    if !restored {
+        return Err(ApiError::new(StatusCode::CONFLICT, "NOT_REMOVED", "Αυτό το βίντεο δεν έχει αφαιρεθεί."));
+    }
+    let _ = state
+        .repo
+        .record_event(job_id, "INFO", None, &format!("Restored by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: restored"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
 /// Record who did a destructive thing.
 ///
 /// An allowlisted client logs as `open-mcr <ip>` — less than a name, but it is
@@ -1803,13 +1887,17 @@ fn taxonomy_payload(
 
 /// A Greek surname in the file becomes the Latin token the slugs and the
 /// journalist list use (`SFAKIOTAKI`), as the roster import makes it, so one
-/// person is not stored twice under two spellings. An all-Latin surname is
+/// person is not stored twice under two spellings. The token is the roster's
+/// `sanitize_token` form, so the wizard and the People tab give the same
+/// token: a two-word or hyphenated surname («Νέα Κρήτη», `Nea Kriti`,
+/// `Nea-Kriti`) becomes `NEA-KRITI` (P18.11). Any other all-Latin surname is
 /// left to `Person::normalized`: `sanitize_token` would turn `MAKAKI_2` into
-/// `MAKAKI-2`, which the taxonomy refuses. People refer to groups by code,
+/// `MAKAKI-2`, another person. People refer to groups by code,
 /// and groups do not name people, so nothing else needs mapping.
 fn latin_surnames(mut taxonomy: omni_core::taxonomy::Taxonomy) -> omni_core::taxonomy::Taxonomy {
     for p in &mut taxonomy.people {
-        if !p.surname.is_ascii() {
+        let trimmed = p.surname.trim();
+        if !trimmed.is_ascii() || trimmed.contains(|c: char| c.is_whitespace() || c == '-') {
             // As the roster does: a blank full name keeps the name as written.
             if p.full_name.trim().is_empty() {
                 p.full_name = p.surname.trim().to_string();
@@ -1840,8 +1928,25 @@ pub async fn api_admin_import_taxonomy(
             .map(|g| g.code)
             .collect()
     };
-    if let Err(problems) = payload.taxonomy.checked(&known) {
-        return Err(ApiError::bad_request(format!("The file was not imported:\n- {}", problems.join("\n- "))));
+    let checked = payload
+        .taxonomy
+        .checked(&known)
+        .map_err(|problems| ApiError::bad_request(format!("The file was not imported:\n- {}", problems.join("\n- "))))?;
+    if !payload.replace {
+        // `import_taxonomy` refuses these too; here they come back as a list
+        // to fix, not as "internal error".
+        let existing: Vec<String> = state
+            .repo
+            .list_journalists()
+            .map_err(internal_error("Could not read the journalists."))?
+            .into_iter()
+            .map(|j| j.surname)
+            .filter(|s| s != "MCR")
+            .collect();
+        let twins = omni_core::taxonomy::separator_twins(&checked.people, &existing);
+        if !twins.is_empty() {
+            return Err(ApiError::bad_request(format!("The file was not imported:\n- {}", twins.join("\n- "))));
+        }
     }
     if payload.taxonomy.people.iter().any(|p| p.surname.trim().eq_ignore_ascii_case("MCR")) {
         return Err(ApiError::bad_request("The file was not imported: MCR is built in."));
@@ -2887,6 +2992,10 @@ pub async fn api_get_mail_view(
         "sender_on_roster": sender_on_roster,
         "needs_person": is_mail && mail.outcome == "FAILED",
         "read_again": read_again.map(|(at, cause)| serde_json::json!({ "at": at, "cause": cause })),
+        // The ignore rule that matched it (P18.13), and whether «Επεξεργασία κανονικά» may read it.
+        "ignored_rule": (is_mail && mail.outcome == omni_email::watcher::IGNORED_OUTCOME)
+            .then(|| serde_json::json!({ "id": mail.ignored_rule_id, "name": mail.ignored_rule_name })),
+        "can_reprocess": is_mail && matches!(reprocess_refusal(&state, &mail), Ok(None)),
         "key": query.key,
         "subject": mail.subject,
         "from_name": mail.from_name,
@@ -3014,9 +3123,34 @@ pub struct MailKeyPayload {
     key: String,
 }
 
-/// Read again a mail the watcher gave up on. Only that: a handled mail read
-/// again after a day could queue its delivered links a second time, so that
-/// stays with the administrator (plan P4.25).
+/// Why MCR may not ask for `mail` to be read again, or `None` when it may: one
+/// the watcher gave up on, or one an ignore rule matched (P18.13) from which
+/// nothing is queued. Once MCR queued a link of an ignored mail by hand, a
+/// normal reading could queue that video a second time, so it is refused.
+fn reprocess_refusal(state: &AppState, mail: &omni_core::models::ProcessedMail) -> Result<Option<&'static str>, ApiError> {
+    if mail.outcome == "FAILED" {
+        return Ok(None);
+    }
+    if mail.outcome != omni_email::watcher::IGNORED_OUTCOME {
+        return Ok(Some("Ξανά διαβάζεται μόνο ένα email που το σύστημα δεν μπόρεσε να διαβάσει."));
+    }
+    let recorded = mail.jobs_json.trim();
+    let queued = !(recorded.is_empty() || recorded == "[]")
+        || !state
+            .repo
+            .jobs_of_mail(&mail.internet_message_id)
+            .map_err(internal_error("Could not read the mail's jobs."))?
+            .is_empty();
+    Ok(queued.then_some(
+        "Από αυτό το email μπήκε ήδη βίντεο στην ουρά με το χέρι. Δεν διαβάζεται κανονικά, για να μη μπει το ίδιο βίντεο δεύτερη φορά. Βάλτε στην ουρά με το χέρι όσους άλλους συνδέσμους χρειάζεστε.",
+    ))
+}
+
+/// Read again a mail the watcher gave up on, or one an ignore rule matched
+/// («Επεξεργασία κανονικά», P18.13; a reading a person asks for never applies
+/// the rules). Only those: a handled mail read again after a day could queue
+/// its delivered links a second time, so that stays with the administrator
+/// (plan P4.25).
 pub async fn api_mail_reprocess(
     RequireMcr(principal): RequireMcr,
     State(state): State<AppState>,
@@ -3027,10 +3161,8 @@ pub async fn api_mail_reprocess(
         .get_processed_mail(payload.key.trim())
         .map_err(internal_error("Could not read the mail."))?
         .ok_or_else(ApiError::not_found)?;
-    if mail.outcome != "FAILED" {
-        return Err(ApiError::bad_request(
-            "Ξανά διαβάζεται μόνο ένα email που το σύστημα δεν μπόρεσε να διαβάσει.",
-        ));
+    if let Some(why) = reprocess_refusal(&state, &mail)? {
+        return Err(ApiError::bad_request(why));
     }
     state
         .repo
@@ -3107,6 +3239,126 @@ pub async fn api_mail_remember_sender(
 }
 
 // ==========================================
+// Mail ignore rules (P18.13)
+// ==========================================
+
+#[derive(Deserialize)]
+pub struct IgnoreRulePayload {
+    /// The mail the rule is made from: its sender is the rule's sender.
+    key: Option<String>,
+    /// Without `key` (the administrator's dialog): the typed sender.
+    #[serde(default)]
+    sender: Option<String>,
+    #[serde(default)]
+    whole_domain: bool,
+    /// For the preview with `key`: absent (null) asks for the proposed phrase
+    /// of the mail's subject; a string, even empty, is used as typed.
+    #[serde(default)]
+    subject_phrase: Option<String>,
+    #[serde(default)]
+    body_phrase: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// The stored mail `key`, and its sender address.
+fn rule_mail(state: &AppState, key: &str) -> Result<(omni_core::models::ProcessedMail, String), ApiError> {
+    let mail = state
+        .repo
+        .get_processed_mail(key.trim())
+        .map_err(internal_error("Could not read the mail."))?
+        .ok_or_else(ApiError::not_found)?;
+    let address = mail.from_address.as_deref().unwrap_or("").trim().to_lowercase();
+    if !address.contains('@') {
+        return Err(ApiError::bad_request("Αυτό το email δεν έχει διεύθυνση αποστολέα."));
+    }
+    Ok((mail, address))
+}
+
+/// `rule` validated against the roster; the refusal is the Greek text for the dialog.
+fn validated_rule(state: &AppState, rule: &omni_core::models::NewMailIgnoreRule) -> Result<omni_core::models::NewMailIgnoreRule, ApiError> {
+    let roster = state.repo.list_journalists().map_err(internal_error("Could not read the roster."))?;
+    // A count that cannot be read is None: the rule then needs a phrase.
+    let senders = |d: &str| state.repo.mail_senders_in_domain(d).ok();
+    omni_email::ignore_rules::validate(rule, &roster, &senders).map_err(ApiError::bad_request)
+}
+
+/// «Αγνόηση και των επόμενων»: how many mails of the days the mail text is
+/// kept the rule would match, and how many of them made videos. Read-only.
+pub async fn api_mail_ignore_rule_preview(
+    RequireMcr(_): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<IgnoreRulePayload>,
+) -> JsonResult {
+    let (sender, proposed) = match payload.key.as_deref() {
+        Some(key) => {
+            let (mail, address) = rule_mail(&state, key)?;
+            let proposed = omni_email::ignore_rules::propose_subject_phrase(mail.subject.as_deref().unwrap_or(""));
+            (address, Some(proposed))
+        }
+        None => (payload.sender.clone().unwrap_or_default(), None),
+    };
+    let subject_phrase = match (&payload.subject_phrase, &proposed) {
+        (None, Some(p)) => Some(p.clone()),
+        (typed, _) => typed.clone(),
+    };
+    let rule = validated_rule(
+        &state,
+        &omni_core::models::NewMailIgnoreRule {
+            name: payload.name.clone().unwrap_or_default(),
+            sender,
+            sender_is_domain: payload.whole_domain,
+            subject_phrase,
+            body_phrase: payload.body_phrase.clone(),
+        },
+    )?;
+    let (days, _) = mail_window(&state).await;
+    let since = chrono::Utc::now() - chrono::Duration::days(days);
+    let candidates = state.repo.mail_rule_candidates(since).map_err(internal_error("Could not read the mail."))?;
+    let preview = omni_email::ignore_rules::preview(&rule, &candidates);
+    Ok(Json(serde_json::json!({
+        "matched": preview.matched,
+        "with_jobs": preview.with_jobs,
+        "examples": preview.examples,
+        "days": days,
+        "proposed_subject": proposed,
+        "sender": rule.sender,
+        "name": rule.name,
+    })))
+}
+
+/// Save a rule made from the mail `key` (P18.13). Its sender is always that
+/// mail's sender, never a typed one (as «Να το θυμάμαι», P11.11a). It applies
+/// to mail that arrives from now on; no job that exists changes.
+pub async fn api_mail_ignore_rule(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<IgnoreRulePayload>,
+) -> JsonResult {
+    let Some(key) = payload.key.as_deref().filter(|k| !k.trim().is_empty()) else {
+        return Err(ApiError::bad_request("Ο κανόνας γίνεται από ένα email: ανοίξτε το email και πατήστε «Αγνόηση και των επόμενων»."));
+    };
+    let (mail, address) = rule_mail(&state, key)?;
+    let rule = validated_rule(
+        &state,
+        &omni_core::models::NewMailIgnoreRule {
+            name: payload.name.clone().unwrap_or_default(),
+            sender: address,
+            sender_is_domain: payload.whole_domain,
+            subject_phrase: payload.subject_phrase.clone(),
+            body_phrase: payload.body_phrase.clone(),
+        },
+    )?;
+    let id = state
+        .repo
+        .create_mail_ignore_rule(&rule, &principal.audit_label())
+        .map_err(internal_error("Could not save the rule."))?;
+    audit_action(&state, &principal, &format!("Mail rule #{id} created from the email '{}'", mail.subject.unwrap_or_default()));
+    let saved = state.repo.get_mail_ignore_rule(id).map_err(internal_error("Could not read the rule."))?;
+    Ok(Json(serde_json::json!({ "status": "ok", "rule": saved })))
+}
+
+// ==========================================
 // Handled mail and reprocess (plan P4.25)
 // ==========================================
 
@@ -3162,6 +3414,98 @@ pub async fn api_admin_mail_reprocess(
         &format!("Reprocess of '{}' requested by {}", m.subject.unwrap_or_default(), admin.email),
     );
     Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
+// ==========================================
+// Mail ignore rules in /admin (P18.13)
+// ==========================================
+
+fn builtin_refused(what: &str) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "BUILT_IN", what.to_string())
+}
+
+/// Every rule, the built-ins first, with how often and when each last matched.
+pub async fn api_admin_mail_rules(RequireAdmin(_): RequireAdmin, State(state): State<AppState>) -> JsonResult {
+    let rules = state.repo.list_mail_ignore_rules().map_err(internal_error("Could not read the mail rules."))?;
+    Ok(Json(serde_json::json!({ "rules": rules })))
+}
+
+/// A rule with a typed sender, validated as the desk's.
+pub async fn api_admin_create_mail_rule(
+    RequireAdmin(admin): RequireAdmin,
+    State(state): State<AppState>,
+    Json(payload): Json<omni_core::models::NewMailIgnoreRule>,
+) -> JsonResult {
+    let rule = validated_rule(&state, &payload)?;
+    let id = state.repo.create_mail_ignore_rule(&rule, &admin.email).map_err(internal_error("Could not save the rule."))?;
+    let saved = state.repo.get_mail_ignore_rule(id).map_err(internal_error("Could not read the rule."))?;
+    Ok(Json(serde_json::json!({ "status": "ok", "rule": saved })))
+}
+
+/// Change a rule a person made; a built-in is only switched on or off.
+pub async fn api_admin_update_mail_rule(
+    RequireAdmin(admin): RequireAdmin,
+    AxumPath(id): AxumPath<i64>,
+    State(state): State<AppState>,
+    Json(payload): Json<omni_core::models::NewMailIgnoreRule>,
+) -> JsonResult {
+    use omni_core::repository::RuleChange;
+    let existing = state.repo.get_mail_ignore_rule(id).map_err(internal_error("Could not read the rule."))?;
+    match existing {
+        None => return Err(ApiError::not_found()),
+        Some(r) if r.builtin.is_some() => {
+            return Err(builtin_refused("Ένας ενσωματωμένος κανόνας δεν αλλάζει. Μπορείτε να τον απενεργοποιήσετε."))
+        }
+        Some(_) => {}
+    }
+    let rule = validated_rule(&state, &payload)?;
+    match state.repo.update_mail_ignore_rule(id, &rule, &admin.email).map_err(internal_error("Could not save the rule."))? {
+        RuleChange::Done => {}
+        RuleChange::Missing => return Err(ApiError::not_found()),
+        RuleChange::BuiltIn => {
+            return Err(builtin_refused("Ένας ενσωματωμένος κανόνας δεν αλλάζει. Μπορείτε να τον απενεργοποιήσετε."))
+        }
+    }
+    let saved = state.repo.get_mail_ignore_rule(id).map_err(internal_error("Could not read the rule."))?;
+    Ok(Json(serde_json::json!({ "status": "ok", "rule": saved })))
+}
+
+#[derive(Deserialize)]
+pub struct RuleEnabledPayload {
+    enabled: bool,
+}
+
+/// Switch a rule on or off, a built-in too.
+pub async fn api_admin_mail_rule_enabled(
+    RequireAdmin(admin): RequireAdmin,
+    AxumPath(id): AxumPath<i64>,
+    State(state): State<AppState>,
+    Json(payload): Json<RuleEnabledPayload>,
+) -> JsonResult {
+    let found = state
+        .repo
+        .set_mail_ignore_rule_enabled(id, payload.enabled, &admin.email)
+        .map_err(internal_error("Could not save the rule."))?;
+    if !found {
+        return Err(ApiError::not_found());
+    }
+    Ok(Json(serde_json::json!({ "status": "ok", "enabled": payload.enabled })))
+}
+
+/// Delete a rule a person made. The mails it ignored stay under «Αγνοημένα».
+pub async fn api_admin_delete_mail_rule(
+    RequireAdmin(admin): RequireAdmin,
+    AxumPath(id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::repository::RuleChange;
+    match state.repo.delete_mail_ignore_rule(id, &admin.email).map_err(internal_error("Could not delete the rule."))? {
+        RuleChange::Done => Ok(Json(serde_json::json!({ "status": "ok" }))),
+        RuleChange::Missing => Err(ApiError::not_found()),
+        RuleChange::BuiltIn => {
+            Err(builtin_refused("Ένας ενσωματωμένος κανόνας δεν διαγράφεται. Μπορείτε να τον απενεργοποιήσετε."))
+        }
+    }
 }
 
 // ==========================================

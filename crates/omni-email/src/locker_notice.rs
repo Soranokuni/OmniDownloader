@@ -41,7 +41,7 @@ impl NoticeKind {
 
 /// Mail domains of the transfer services (subdomains included:
 /// `mail.myairbridge.com`, `em-s.dropbox.com`).
-const SERVICE_DOMAINS: &[&str] =
+pub(crate) const SERVICE_DOMAINS: &[&str] =
     &["transfernow.net", "wetransfer.com", "swisstransfer.com", "myairbridge.com", "filemail.com", "dropbox.com", "fex.net"];
 
 /// Phrases of a service's mail about a transfer *we* sent (folded with [`fold`]).
@@ -63,6 +63,9 @@ const OUTBOUND: &[&str] = &[
     "CONFIRMATION CODE",
     "YOUR CODE IS",
     "INVALID EMAIL",
+    // MyAirBridge's receipt, and WeTransfer's «There was a problem sending X»: our own send (P18.13).
+    "YOUR TRANSFER WAS SENT",
+    "PROBLEM SENDING",
     "εστάλη",
     "στάλθηκαν",
     "σταλθεί",
@@ -211,7 +214,7 @@ fn from_a_service(from: &str) -> bool {
 }
 
 /// Whether the address `from` is at `domain` or one of its subdomains.
-fn domain_is(from: &str, domain: &str) -> bool {
+pub(crate) fn domain_is(from: &str, domain: &str) -> bool {
     let from = from.trim().trim_end_matches('>').to_ascii_lowercase();
     let Some((_, d)) = from.rsplit_once('@') else { return false };
     d == domain || d.ends_with(&format!(".{domain}"))
@@ -220,7 +223,7 @@ fn domain_is(from: &str, domain: &str) -> bool {
 /// Text in one comparable form: uppercase, Greek without accents, the Greek
 /// capitals that look Latin made Latin (`ΤransferNow` with a Greek Τ is
 /// `TRANSFERNOW`), typographic apostrophes plain, whitespace single spaces.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     let folded: String = normalize_greek(s)
         .chars()
         .map(|c| match c {
@@ -391,6 +394,22 @@ mod tests {
         ] {
             assert_eq!(kind(from, subject, "We sent you this email because you used our service."), NoticeKind::OwnTransfer, "{subject}");
         }
+    }
+
+    /// P18.13: MyAirBridge's receipt and WeTransfer's failed send are our own
+    /// transfers; a delivery that names an address stays a delivery.
+    #[test]
+    fn a_sent_receipt_and_a_failed_send_are_our_own_transfers() {
+        let mab = "noreply@mail.myairbridge.com";
+        assert_eq!(
+            kind(mab, "Your transfer was sent", "Download link: https://mab.to/t/Ab12/eu1"),
+            NoticeKind::OwnTransfer
+        );
+        assert_eq!(kind("noreply@wetransfer.com", "There was a problem sending x.mxf", "Try again"), NoticeKind::OwnTransfer);
+        assert_eq!(
+            kind("noreply@wetransfer.com", "x@studio.example sent you files", "x@studio.example sent you 2 files"),
+            delivery(Some("x@studio.example"))
+        );
     }
 
     #[test]

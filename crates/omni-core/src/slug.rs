@@ -121,6 +121,9 @@ mod tests {
         assert_eq!(day_folder_name("", day(2026, 12, 9)), "MCR_2026-12-09");
         assert_eq!(day_folder_name("Παπαδάκη", day(2026, 12, 31)), "PAPADAKI_2026-12-31");
         assert_eq!(day_folder_name("PAPADAKI", day(2027, 1, 1)), "PAPADAKI_2027-01-01");
+        // The roster token of a two-word surname (P18.11).
+        assert_eq!(day_folder_name("NEA-KRITI", day(2026, 12, 9)), "NEA_KRITI_2026-12-09");
+        assert_eq!(compose("1", "NEA-KRITI", "X"), "1_NEA_KRITI_X");
         // A reserved device name is safe with the date after it (no dot, never bare).
         assert_eq!(day_folder_name("CON", day(2026, 12, 9)), "CON_2026-12-09");
         assert_eq!(day_folder_name("con.txt", day(2026, 12, 9)), "CON_TXT_2026-12-09");

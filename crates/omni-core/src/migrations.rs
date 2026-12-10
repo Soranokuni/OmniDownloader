@@ -956,6 +956,45 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         );
         "#,
     ),
+    (
+        43,
+        // MCR's «Αφαίρεση» (P18.12): the job was cancelled (if it still ran or waited) and hidden by a
+        // person; `cleared_at` is set with it. NULL: not removed. «Επαναφορά» sets both back to NULL.
+        r#"
+        ALTER TABLE queue ADD COLUMN removed_at TEXT;
+        "#,
+    ),
+    (
+        44,
+        // Mail ignore rules (P18.13). `builtin`: the code of a built-in rule (one row each, never
+        // deleted, only switched off); NULL for a rule a person made. A rule never changes a job
+        // that exists. Which rule ignored a mail, and its name then (the rule may be renamed or
+        // deleted later); no foreign key, so deleting a rule never touches a mail record.
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_ignore_rules (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            builtin          TEXT UNIQUE,
+            name             TEXT NOT NULL,
+            sender           TEXT,
+            sender_is_domain INTEGER NOT NULL DEFAULT 0,
+            subject_phrase   TEXT,
+            body_phrase      TEXT,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            created_at       TEXT NOT NULL,
+            created_by       TEXT NOT NULL,
+            updated_at       TEXT,
+            match_count      INTEGER NOT NULL DEFAULT 0,
+            last_matched_at  TEXT
+        );
+        INSERT OR IGNORE INTO mail_ignore_rules (builtin, name, enabled, created_at, created_by) VALUES
+          ('transfer_receipts', 'Ειδοποιήσεις υπηρεσιών μεταφοράς για αρχεία που στείλαμε', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'system'),
+          ('ad_delivery',       'Ειδοποιήσεις παράδοσης διαφημίσεων (DIGI8)',               1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'system'),
+          ('social_bulk',       'Κοινωνικά δίκτυα και μαζικά email',                         1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'system'),
+          ('alert_services',    'Ειδοποιήσεις εξαφάνισης παιδιών (hamogelo.gr)',             1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'system');
+        ALTER TABLE processed_mail ADD COLUMN ignored_rule_id   INTEGER;
+        ALTER TABLE processed_mail ADD COLUMN ignored_rule_name TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

@@ -357,6 +357,54 @@ async fn a_job_cancelled_during_transcode_is_not_delivered() {
     assert!(!job_dir(&r, id).exists(), "a cancelled job's workspace was left for its retry to find");
 }
 
+/// P18.12: MCR's «Αφαίρεση» on a running job is a cancel too: the encode is
+/// stopped, nothing reaches the watchfolder, the row stays CANCELLED and
+/// removed, and the workspace goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_removed_during_transcode_is_not_delivered() {
+    let (Some(ffmpeg), Some(ffprobe), Some(bmx)) = (bin("ffmpeg"), bin("ffprobe"), bin("bmxtranswrap")) else {
+        eprintln!("WARNING: skipping removed-job test -- ffmpeg/ffprobe/bmxtranswrap not in bin/");
+        return;
+    };
+    let r = rig(ffmpeg.clone(), ffprobe, bmx);
+    let source = r.root.join("attachments").join("remove").join("source.mp4");
+    make_source(&ffmpeg, &source).await;
+    let id = queue_attachment(&r, Some(&source));
+    let owner = "test:1:A";
+    let job = r.repo.lease_job(owner, 180).unwrap().expect("leasable");
+
+    let busy = omni_core::busy::BusyJobs::new();
+    let guard = busy.guard(id, owner);
+    let token = guard.token();
+    let engine = r.engine.clone();
+    let run = tokio::spawn(async move { engine.process_job_cancellable(job, owner, None, None, None, Some(token)).await });
+    let started = std::time::Instant::now();
+    loop {
+        if r.repo.get_job(id).unwrap().map(|j| j.stage) == Some(omni_core::models::JobStage::Transcode) {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 60, "the job never reached TRANSCODE");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // What the remove route does.
+    assert_eq!(
+        r.repo.remove_job(id).unwrap(),
+        omni_core::repository::RemoveOutcome::Removed { was: JobStatus::Running }
+    );
+    busy.cancel(id);
+
+    let err = run.await.unwrap().expect_err("a job removed mid-run must not complete");
+    assert!(err.downcast_ref::<omni_broadcast::pipeline::LeaseLost>().is_some(), "{err:#}");
+    drop(guard);
+    assert_nothing_delivered(&r);
+    let row = r.repo.get_job(id).unwrap().expect("the removed row is kept");
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.removed_at.is_some() && row.cleared_at.is_some());
+    assert!(row.file_path.is_none() && row.delivered_at.is_none());
+    assert!(!job_dir(&r, id).exists(), "a removed job's workspace was left behind");
+    assert!(source.exists(), "the mail attachment, the job's only source, was removed");
+}
+
 /// A `secs`-long 1080p25 clip with a tone at `path`: an encode of it to
 /// XDCAM HD422 takes many seconds.
 async fn make_long_source(ffmpeg: &Path, path: &Path, secs: u32) {

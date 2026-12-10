@@ -2354,3 +2354,257 @@ async fn a_desk_row_carries_no_server_only_fields() -> Result<()> {
     assert_eq!(one["job"]["compliance_json"], "{}");
     Ok(())
 }
+
+/// P18.12: «Αφαίρεση» stops a running worker's tool at once and is audited; on a job no
+/// worker holds it removes the workspace and a locker capture and never the mail attachment;
+/// «Επαναφορά» waits while the worker still stops.
+#[tokio::test]
+async fn removing_a_job_stops_its_worker_and_cleans_only_its_workspace() -> Result<()> {
+    let app = App::new()?;
+    let new = |n: usize| omni_core::models::NewJob::new(format!("https://example.gr/rm{n}"), format!("{n}_NIKOLAOU_RM"), "NIKOLAOU");
+
+    // Running: the worker's token fires, the row is removed, an audit row names it.
+    let running = app.repo.enqueue(&new(1), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    let guard = app.busy.guard(running, "test-worker");
+    let token = guard.token();
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/remove"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["was"].as_str()), (StatusCode::OK, Some("RUNNING")), "the desk's undo needs the status before: {json}");
+    assert!(token.is_cancelled(), "the worker's tool would run on");
+    let row = app.repo.get_job(running)?.unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.removed_at.is_some());
+    assert!(app.repo.get_recent_audit_logs(10)?.iter().any(|a| a.message.contains(&format!("Job #{running}: removed"))));
+    assert!(app.repo.get_job_events(running, 100)?.iter().any(|e| e.level == "WARN" && e.message.starts_with("Removed by")));
+    // Restore while the worker still stops: refused, nothing changes.
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/restore"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("STILL_STOPPING")), "{json}");
+    assert!(app.repo.get_job(running)?.unwrap().removed_at.is_some());
+    drop(guard);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/restore"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(app.repo.get_job(running)?.unwrap().removed_at.is_none());
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/restore"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_REMOVED")), "{json}");
+
+    // In review: its workspace and capture go, the attachment stays.
+    let review = app.repo.enqueue(&new(2), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    assert!(app.repo.finish(review, "test-worker", JobStatus::RequiresReview, Some("NO_VIDEO"), None, None)?);
+    let root = app._dir.path();
+    let part = root.join("temp").join("jobs").join(review.to_string()).join("x.part");
+    let capture = root.join("temp").join("captures").join(review.to_string()).join("f");
+    let attachment = root.join("attachments").join(review.to_string()).join("source.mp4");
+    for f in [&part, &capture, &attachment] {
+        std::fs::create_dir_all(f.parent().unwrap())?;
+        std::fs::write(f, b"x")?;
+    }
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/remove"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["was"].as_str()), (StatusCode::OK, Some("REQUIRES_REVIEW")), "{json}");
+    assert!(!part.exists(), "the workspace was left behind");
+    assert!(!capture.exists(), "the locker capture was left behind");
+    assert!(attachment.exists(), "the mail attachment, the job's only source, was removed");
+    assert_eq!(app.repo.get_job(review)?.unwrap().status, JobStatus::RequiresReview);
+
+    // Removed already: refused in words.
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/remove"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_REMOVABLE")), "{json}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Mail ignore rules (P18.13)
+// ---------------------------------------------------------------------------
+
+fn stored_mail(app: &App, key: &str, from: &str, subject: &str, outcome: &str, jobs_json: &str, body: &str) -> Result<()> {
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        source_id: Some(format!("AAMk-{key}")),
+        outcome: outcome.into(),
+        from_address: Some(from.into()),
+        subject: Some(subject.into()),
+        jobs_json: jobs_json.into(),
+        received_at: Some(chrono::Utc::now()),
+        body_text: Some(body.into()),
+        ignored_rule_id: (outcome == "IGNORED").then_some(5),
+        ignored_rule_name: (outcome == "IGNORED").then(|| "Δελτία του φορέα".to_string()),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// The desk makes a rule from a mail: the sender is always the mail's own; the
+/// preview counts the stored mails it matches and those that made videos; a
+/// generic phrase or a public mail domain is refused with the Greek text.
+#[tokio::test]
+async fn mcr_makes_an_ignore_rule_from_a_mail_with_its_own_sender() -> Result<()> {
+    let app = App::new()?;
+    stored_mail(&app, "<ad1@example.gr>", "adtracker@digi8.gr", "TV Ad Ingest Ok", "NO_LINKS", "[]", "Ingest ok.")?;
+    stored_mail(&app, "<ad2@example.gr>", "AdTracker@digi8.gr", "TV AD INGEST OK", "JOBS", r#"[{"index_str":"1"}]"#, "Ingest ok.")?;
+    stored_mail(&app, "<ad3@example.gr>", "adtracker@digi8.gr", "ΑΠΟΦΑΣΗ ΕΣΡ", "NO_LINKS", "[]", "Απόφαση.")?;
+    stored_mail(&app, "<gm@example.gr>", "studio.example@gmail.com", "Re: 643 ΠΛΑΝΑ", "JOBS", "[]", "Πλάνα.")?;
+
+    // The first preview proposes a phrase of the subject and counts with it.
+    let (status, p) = app
+        .send("POST", "/api/mails/ignore-rule/preview", &app.mcr_token, Some(json!({ "key": "<ad1@example.gr>", "whole_domain": false })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!(p["proposed_subject"], "TV Ad Ingest Ok");
+    assert_eq!((p["matched"].as_i64(), p["with_jobs"].as_i64()), (Some(2), Some(1)), "{p}");
+    assert_eq!(p["days"], 30);
+    assert_eq!(p["examples"].as_array().unwrap().len(), 2);
+    // The sender alone: all three of that address.
+    let (_, p) = app
+        .send("POST", "/api/mails/ignore-rule/preview", &app.mcr_token, Some(json!({ "key": "<ad1@example.gr>", "whole_domain": false, "subject_phrase": "" })))
+        .await?;
+    assert_eq!(p["matched"], 3, "{p}");
+
+    // Refusals, in Greek, in the dialog.
+    let (status, body) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<ad1@example.gr>", "whole_domain": false, "subject_phrase": "video" })))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]["message"].as_str().unwrap().contains("πολύ γενική"), "{body}");
+    let (status, body) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<gm@example.gr>", "whole_domain": true })))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]["message"].as_str().unwrap().contains("όλο τον τομέα gmail.com"), "{body}");
+    let (status, _) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<nope@example.gr>", "whole_domain": false })))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), 4, "a refused rule was saved");
+
+    // Saved: the mail's sender, whatever the body says.
+    let (status, body) = app
+        .send(
+            "POST",
+            "/api/mails/ignore-rule",
+            &app.mcr_token,
+            Some(json!({ "key": "<ad1@example.gr>", "sender": "e.georgiou@example.gr", "whole_domain": false, "subject_phrase": "TV Ad Ingest Ok" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rule"]["sender"], "adtracker@digi8.gr");
+    assert_eq!(body["rule"]["subject_phrase"], "TV Ad Ingest Ok");
+    assert_eq!(body["rule"]["name"], "adtracker@digi8.gr · TV Ad Ingest Ok");
+    let rules = app.repo.list_mail_ignore_rules()?;
+    assert_eq!(rules.len(), 5);
+    assert_eq!(rules[4].sender.as_deref(), Some("adtracker@digi8.gr"));
+    assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains("created from the email 'TV Ad Ingest Ok'")));
+    // No job changed: a rule is for mail still to come.
+    assert!(app.repo.get_all_jobs()?.is_empty());
+    Ok(())
+}
+
+/// An ignored mail: its view names the rule and may be processed normally;
+/// MCR can still queue one of its links by hand. A handled mail still cannot
+/// be read again from the desk.
+#[tokio::test]
+async fn an_ignored_mail_is_processed_normally_or_a_link_queued_by_hand() -> Result<()> {
+    let app = App::new()?;
+    let body = "Η εκδήλωση: https://www.youtube.com/watch?v=ig0000004";
+    stored_mail(&app, "<ign@example.gr>", "news@letter.example", "Εβδομαδιαίο δελτίο", "IGNORED", "[]", body)?;
+    seed_mail(&app, "<ok@example.gr>", "x https://youtu.be/okokokok", "https://youtu.be/okokokok")?;
+
+    let (status, v) = app.send("GET", &format!("/api/mails/view?key={}", q("<ign@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["ignored_rule"], json!({ "id": 5, "name": "Δελτία του φορέα" }));
+    assert_eq!(v["can_reprocess"], true);
+    assert_eq!(v["links"][0]["skip"]["can_queue"], true, "{v}");
+    let (_, ok) = app.send("GET", &format!("/api/mails/view?key={}", q("<ok@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!((ok["ignored_rule"].is_null(), ok["can_reprocess"].as_bool()), (true, Some(false)));
+
+    let (_, list) = app.send("GET", "/api/mails?filter=ignored", &app.mcr_token, None).await?;
+    assert_eq!(list["entries"][0]["key"], "<ign@example.gr>", "{list}");
+    assert_eq!(list["entries"][0]["ignored_rule"], "Δελτία του φορέα");
+    assert_eq!((list["counts"]["all"].as_i64(), list["counts"]["ignored"].as_i64()), (Some(1), Some(1)));
+
+    let (status, body) = app
+        .send("POST", "/api/mails/queue-link", &app.mcr_token, Some(json!({ "key": "<ign@example.gr>", "url": "https://www.youtube.com/watch?v=ig0000004" })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(app.repo.get_job(body["job_id"].as_i64().unwrap())?.unwrap().email_message_id.as_deref(), Some("<ign@example.gr>"));
+
+    // Once a link was queued by hand, a normal reading could queue it again: refused, and the view hides the button.
+    let ask = |key: &str| json!({ "key": key });
+    let (_, v) = app.send("GET", &format!("/api/mails/view?key={}", q("<ign@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!(v["can_reprocess"], false, "a hand-queued ignored mail offers «Επεξεργασία κανονικά»");
+    let (status, body) = app.send("POST", "/api/mails/reprocess", &app.mcr_token, Some(ask("<ign@example.gr>"))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("με το χέρι"), "{body}");
+    // Recorded in the mail's own jobs_json only (no queue row with its key): refused too.
+    stored_mail(&app, "<rec@example.gr>", "news@letter.example", "Δελτίο 2", "IGNORED", r#"[{"index_str":"1"}]"#, "Κείμενο.")?;
+    let (status, _) = app.send("POST", "/api/mails/reprocess", &app.mcr_token, Some(ask("<rec@example.gr>"))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // An ignored mail with nothing queued is read normally.
+    stored_mail(&app, "<free@example.gr>", "news@letter.example", "Δελτίο 3", "IGNORED", "[]", "Κείμενο.")?;
+    let (_, v) = app.send("GET", &format!("/api/mails/view?key={}", q("<free@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!(v["can_reprocess"], true);
+    let (status, body) = app.send("POST", "/api/mails/reprocess", &app.mcr_token, Some(ask("<free@example.gr>"))).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = app.send("POST", "/api/mails/reprocess", &app.mcr_token, Some(ask("<ok@example.gr>"))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a handled mail stays with the administrator");
+    let pending: Vec<String> = app.repo.pending_mail_reprocess()?.into_iter().map(|(k, _, _)| k).collect();
+    assert_eq!(pending, vec!["<free@example.gr>"]);
+    Ok(())
+}
+
+/// /admin lists, makes, edits, switches and deletes rules; a built-in is
+/// only switched.
+#[tokio::test]
+async fn the_administrator_manages_the_mail_rules() -> Result<()> {
+    let app = App::new()?;
+    let (status, list) = app.send("GET", "/api/admin/mail-rules", &app.admin_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["rules"].as_array().unwrap().len(), 4);
+    assert_eq!(list["rules"][0]["builtin"], "transfer_receipts");
+
+    let (status, body) = app
+        .send("POST", "/api/admin/mail-rules", &app.admin_token, Some(json!({ "sender": "News@Letter.Example", "subject_phrase": "Εβδομαδιαίο δελτίο" })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["rule"]["id"].as_i64().unwrap();
+    assert_eq!(body["rule"]["sender"], "news@letter.example");
+    let (status, body) = app
+        .send("POST", "/api/admin/mail-rules", &app.admin_token, Some(json!({ "sender": "gmail.com", "sender_is_domain": true })))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // A domain two people have sent from: the whole domain needs a phrase.
+    stored_mail(&app, "<p1@example.gr>", "anna@two.example", "Θέμα 1", "JOBS", "[]", "Κείμενο.")?;
+    stored_mail(&app, "<p2@example.gr>", "nikos@two.example", "Θέμα 2", "JOBS", "[]", "Κείμενο.")?;
+    let (status, body) = app
+        .send("POST", "/api/admin/mail-rules", &app.admin_token, Some(json!({ "sender": "two.example", "sender_is_domain": true })))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("2 διαφορετικές διευθύνσεις"), "{body}");
+    let (status, body) = app
+        .send("POST", "/api/admin/mail-rules", &app.admin_token, Some(json!({ "sender": "hol.gr", "sender_is_domain": true, "subject_phrase": "Εβδομαδιαίο δελτίο" })))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a public provider: {body}");
+
+    let (status, body) = app
+        .send("POST", &format!("/api/admin/mail-rules/{id}"), &app.admin_token, Some(json!({ "name": "Δελτία", "sender": "letter.example", "sender_is_domain": true })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["rule"]["name"].as_str(), body["rule"]["sender_is_domain"].as_bool()), (Some("Δελτία"), Some(true)));
+    let (status, body) = app
+        .send("POST", "/api/admin/mail-rules/2", &app.admin_token, Some(json!({ "sender": "a@letter.example", "subject_phrase": "Εβδομαδιαίο δελτίο" })))
+        .await?;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("BUILT_IN")));
+
+    let (status, _) = app.send("POST", "/api/admin/mail-rules/2/enabled", &app.admin_token, Some(json!({ "enabled": false }))).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!app.repo.get_mail_ignore_rule(2)?.unwrap().enabled);
+    let (status, body) = app.send("POST", "/api/admin/mail-rules/2/delete", &app.admin_token, Some(json!({}))).await?;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("BUILT_IN")));
+    assert!(body["error"]["message"].as_str().unwrap().contains("δεν διαγράφεται"));
+
+    let (status, _) = app.send("POST", &format!("/api/admin/mail-rules/{id}/delete"), &app.admin_token, Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = app.send("POST", &format!("/api/admin/mail-rules/{id}/delete"), &app.admin_token, Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), 4);
+    Ok(())
+}

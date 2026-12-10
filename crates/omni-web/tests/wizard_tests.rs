@@ -1371,3 +1371,81 @@ async fn a_greek_surname_in_a_taxonomy_becomes_the_latin_token() -> Result<()> {
     assert_eq!(anna.full_name, "Άννα Παπαδάκη");
     Ok(())
 }
+
+// ---- P18.11: two-word surnames ----
+
+/// The roster list import (the wizard's path) with these people.
+async fn roster_import(app: &App, tok: &str, rows: &str) -> Value {
+    let text = format!("Επώνυμο\tΟνοματεπώνυμο\tEmail\n{rows}");
+    let r = send(app, "POST", "/api/admin/journalists/import", Some(tok), Some(json!({"text": text}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.json()
+}
+
+/// «Νέα Κρήτη» and «Παπαδάκη-Νικολάκη» import on the People tab as the
+/// token the roster path stores, so both paths name the same people.
+#[tokio::test]
+async fn a_two_word_greek_surname_gets_the_roster_token() -> Result<()> {
+    let app = app(false)?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let taxonomy = json!({"people": [
+        {"surname": "Νέα Κρήτη", "emails": ["nea@news.example"]},
+        {"surname": "Παπαδάκη-Νικολάκη", "emails": ["pn@news.example"]},
+        {"surname": "Dokimi Deftero", "emails": ["dd@news.example"]},
+    ]});
+    let r = send(&app, "POST", "/api/admin/taxonomy", Some(&tok), Some(json!({"taxonomy": taxonomy, "replace": false}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let people = app.repo.export_taxonomy()?.people;
+    for token in ["NEA-KRITI", "PAPADAKI-NIKOLAKI", "DOKIMI-DEFTERO"] {
+        assert!(people.iter().any(|p| p.surname == token), "no {token} in {people:?}");
+    }
+    let nea = people.iter().find(|p| p.surname == "NEA-KRITI").unwrap();
+    assert_eq!(nea.full_name, "Νέα Κρήτη", "a blank full name keeps the name as written");
+
+    // The same names through the roster path are the same people.
+    let before = app.repo.list_journalists()?.len();
+    let v = roster_import(&app, &tok, "Νέα Κρήτη\tΝέα Κρήτη\tnea@news.example\nΠαπαδάκη-Νικολάκη\tΆννα Παπαδάκη-Νικολάκη\tpn@news.example\n").await;
+    assert_eq!(v["existing"].as_array().map(|a| a.len()), Some(2), "{v}");
+    assert_eq!(app.repo.list_journalists()?.len(), before, "the roster path made a second person");
+    Ok(())
+}
+
+/// `NEA_KRITI` would give the same file names and day folders as the
+/// stored `NEA-KRITI`: one person under two tokens, so it is refused.
+#[tokio::test]
+async fn a_separator_twin_of_an_existing_journalist_is_refused() -> Result<()> {
+    let app = app(false)?;
+    let tok = session_for(&app, "it@newsroom.local");
+    roster_import(&app, &tok, "Νέα Κρήτη\tΝέα Κρήτη\tnea@news.example\n").await;
+    let before = app.repo.list_journalists()?;
+    assert!(before.iter().any(|j| j.surname == "NEA-KRITI"), "{before:?}");
+
+    let taxonomy = json!({"people": [{"surname": "NEA_KRITI", "emails": ["other@news.example"]}]});
+    let r = send(&app, "POST", "/api/admin/taxonomy", Some(&tok), Some(json!({"taxonomy": taxonomy, "replace": false}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("NEA_KRITI") && r.body.contains("NEA-KRITI"), "{}", r.body);
+    assert_eq!(app.repo.list_journalists()?.len(), before.len(), "nothing imported");
+    // The repository refuses it too, for every other caller.
+    let direct: omni_core::taxonomy::Taxonomy = serde_json::from_value(taxonomy)?;
+    let err = app.repo.import_taxonomy(&direct, false).unwrap_err().to_string();
+    assert!(err.contains("taxonomy refused") && err.contains("NEA-KRITI"), "{err}");
+    assert_eq!(app.repo.list_journalists()?.len(), before.len(), "nothing imported");
+    Ok(())
+}
+
+/// Regression (P18.11): a roster holding `NEA-KRITI` (the wizard makes it)
+/// is restored from its own backup; before, the restore refused the token.
+#[tokio::test]
+async fn a_backup_with_a_hyphenated_surname_restores() -> Result<()> {
+    let app = app(false)?;
+    let tok = session_for(&app, "it@newsroom.local");
+    roster_import(&app, &tok, "Νέα Κρήτη\tΝέα Κρήτη\tnea@news.example\n").await;
+    let backup = app.repo.backup_taxonomy("t")?;
+    app.repo.delete_journalist("NEA-KRITI")?;
+    assert!(app.repo.list_journalists()?.iter().all(|j| j.surname != "NEA-KRITI"));
+
+    app.repo.restore_taxonomy_backup(&backup.name)?;
+    let nea = app.repo.list_journalists()?.into_iter().find(|j| j.surname == "NEA-KRITI").expect("restored");
+    assert_eq!(nea.emails, ["nea@news.example"]);
+    Ok(())
+}

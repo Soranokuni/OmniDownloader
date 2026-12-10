@@ -24,7 +24,7 @@
  */
 
 import { el } from '/static/app.js?v=8';
-import { t } from '/static/text.js?v=15';
+import { t } from '/static/text.js?v=17';
 
 let openNow = false;
 let seq = 0;
@@ -166,5 +166,49 @@ export function promptDialog(message, { okLabel = 'OK', cancelLabel = t('dialog.
     form.addEventListener('submit', (ev) => { ev.preventDefault(); if (!yes.disabled) close(input.value); });
     check();
     input.focus();
+  });
+}
+
+/**
+ * A small form (P18.13): `content` (nodes, the fields) under `title`, with
+ * «Άκυρο» and `confirm`. `onConfirm()` is awaited: it resolves '' to close
+ * the dialog, or the reason it cannot, which the dialog shows and stays open.
+ * Resolves true when it closed through `confirm`, false otherwise.
+ */
+export function formDialog({ title, content, confirm, onConfirm }) {
+  if (openNow) return Promise.resolve(false);
+  openNow = true;
+  return new Promise((resolve) => {
+    const id = ++seq;
+    const why = el('p', { class: 'note bad dlg-text', role: 'alert' });
+    const no = el('button', { class: 'btn', type: 'button' }, t('dialog.cancel'));
+    const yes = el('button', { class: 'btn btn-primary', type: 'submit' }, confirm);
+    const form = el('form', { class: 'stack' },
+      el('h2', { class: 'dlg-title', id: `dlg-title-${id}` }, title),
+      content, why,
+      el('div', { class: 'row dlg-actions' }, no, yes));
+    const box = el('div', { class: 'modal-body dlg', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': `dlg-title-${id}` }, form);
+    const close = present(box, resolve);
+    no.addEventListener('click', () => close(false));
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (yes.disabled) return;
+      yes.disabled = true;
+      why.textContent = '';
+      let problem = '';
+      try {
+        problem = (await onConfirm()) || '';
+      } catch (e) {
+        problem = (e && e.message) || String(e);
+      }
+      if (problem) {
+        why.textContent = problem;
+        yes.disabled = false;
+      } else {
+        close(true);
+      }
+    });
+    const first = box.querySelector('input:not([readonly]), select, textarea');
+    (first || no).focus();
   });
 }

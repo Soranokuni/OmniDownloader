@@ -594,6 +594,8 @@ body.desk-wide main { max-width: 1480px; }
 .mail[data-state="failed"]::before { background: var(--bad); }
 .mail[data-state="done"]::before { background: rgba(52, 211, 153, 0.45); }
 .mail.open { border-color: rgba(34, 211, 238, 0.28); }
+/* A mail an ignore rule matched (P18.13): greyed, still readable. */
+.mail.ignored { opacity: 0.6; }
 .mail.arrived { animation: mail-arrive 0.6s ease-out, mail-glow 2.4s ease-out; }
 @keyframes mail-arrive { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 @keyframes mail-glow { 0% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.55); } 100% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0); } }
@@ -864,6 +866,8 @@ body.desk-wide main { max-width: 1480px; }
 }
 .jcard.hl { border-color: rgba(34, 211, 238, 0.6); background: rgba(34, 211, 238, 0.05); }
 .jcard.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); cursor: default; }
+/* A video MCR removed (P18.12), shown on request: greyed. */
+.jcard.off { opacity: 0.6; }
 .jcard.pulse, .skipcard.pulse { animation: card-pulse 1s ease-out; }
 @keyframes card-pulse { 0% { box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.55); } 100% { box-shadow: 0 0 0 3px rgba(34, 211, 238, 0); } }
 

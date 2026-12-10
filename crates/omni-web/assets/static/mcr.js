@@ -15,25 +15,25 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=17';
+import { toast } from '/static/toast.js?v=19';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
-  retryJob as deskRetry, overrideJob as deskOverride, discardJob as deskDiscard, cancelJob as deskCancel,
+  retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, markDoneJob as deskMarkDone, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-} from '/static/desk.js?v=34';
-import { deferAction, visible } from '/static/undo.js?v=18';
-import { infoDialog } from '/static/dialog.js?v=17';
-import { STATUS, statusBadge } from '/static/status.js?v=17';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=16';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=42';
+} from '/static/desk.js?v=36';
+import { deferAction, visible } from '/static/undo.js?v=20';
+import { infoDialog } from '/static/dialog.js?v=19';
+import { STATUS, statusBadge } from '/static/status.js?v=19';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=18';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=44';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=29';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=29';
-import { t, tn, applyText } from '/static/text.js?v=15';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=15';
+} from '/static/notify.js?v=31';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=31';
+import { t, tn, applyText } from '/static/text.js?v=17';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=17';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -597,6 +597,8 @@ function activeCard(job) {
           title: t('queue.cancel.title'),
           onClick: () => cancelJob(job),
         }, t('action.cancel')),
+        // P18.12: cancel and hide; it stays in its mail behind «Εμφάνιση αφαιρεμένων».
+        el('button', { class: 'btn', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
       ),
     ),
     canRename(job) ? renameFormFor(job) : null,
@@ -1092,7 +1094,9 @@ function reviewCard(job) {
       !locker && primary !== 'retry' ? retry('btn') : null,
       primary !== 'markdone' && !locker ? markDone('btn') : null,
       canRename(job) ? el('button', { class: 'btn', type: 'button', onClick: () => renameJob(job) }, t('action.rename')) : null,
-      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => discardJob(job) }, t('action.remove')),
+      job.removed_at
+        ? el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(job) }, t('action.restore'))
+        : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
       history[0]),
     history[1],
     !locker && primary !== 'override' ? overrideForm() : null);
@@ -1137,7 +1141,8 @@ function reviewCard(job) {
 
 const retryJob = (job) => deskRetry(job, refresh);
 const overrideJob = (job, url) => deskOverride(job, url, refresh);
-const discardJob = (job) => deskDiscard(job, refresh);
+const removeJob = (job) => deskRemove(job, refresh);
+const restoreJob = (job) => deskRestore(job, refresh);
 const cancelJob = (job) => deskCancel(job, refresh);
 /** «Μετονομασία…»: open (or close) the card's own field (P12.4); the
  *  refresh redraws the card with it, and the field takes the focus. */

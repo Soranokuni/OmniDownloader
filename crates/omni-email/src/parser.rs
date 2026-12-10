@@ -184,6 +184,11 @@ pub struct ParsedEmail {
     /// [`MAX_AUTO_JOBS_PER_MAIL`]; MCR may queue them by hand (P17.67).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub over_limit: Vec<String>,
+    /// An outsider's links to unknown sites, held for MCR (P15.2); also in
+    /// [`Self::ignored_urls`]. In memory only (the ignore rules read it), so
+    /// the stored and golden parses are as before.
+    #[serde(skip)]
+    pub held_urls: Vec<String>,
     pub warnings: Vec<Warning>,
 }
 
@@ -1666,17 +1671,32 @@ const PUBLIC_MAIL_DOMAINS: &[&str] = &[
     "protonmail.com",
     "otenet.gr",
     "windowslive.com",
+    // P18.13: more providers whose addresses belong to many unrelated people.
+    "hol.gr",
+    "freemail.gr",
+    "forthnet.gr",
+    "vodafone.gr",
+    "cosmotemail.gr",
+    "gmx.com",
+    "gmx.net",
+    "gmx.de",
+    "yandex.com",
+    "yandex.ru",
+    "mail.ru",
+    "zoho.com",
+    "yahoo.gr",
+    "live.com",
 ];
 const PUBLIC_MAIL_FAMILIES: &[&str] = &["hotmail", "outlook", "live", "yahoo"];
 
-fn is_public_mail_domain(domain: &str) -> bool {
+pub(crate) fn is_public_mail_domain(domain: &str) -> bool {
     let site = omni_core::psl::registrable(domain);
     PUBLIC_MAIL_DOMAINS.contains(&site.as_str())
         || site.split('.').next().is_some_and(|first| PUBLIC_MAIL_FAMILIES.contains(&first))
 }
 
 /// The lowercased domain of a mail address, if it has one.
-fn mail_domain(address: &str) -> Option<String> {
+pub(crate) fn mail_domain(address: &str) -> Option<String> {
     let a = address.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
     a.rsplit_once('@').map(|(_, d)| d.trim_end_matches('.').to_string()).filter(|d| !d.is_empty())
 }
@@ -1703,7 +1723,7 @@ pub fn is_outsider(from: &str, roster: &[Journalist]) -> bool {
 
 /// The station's own mail domains: those of the roster's addresses, public
 /// mail providers left out. Nothing is configured.
-fn own_mail_domains(roster: &[Journalist]) -> Vec<String> {
+pub(crate) fn own_mail_domains(roster: &[Journalist]) -> Vec<String> {
     roster
         .iter()
         .flat_map(|j| j.emails.iter())
@@ -2823,6 +2843,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
     // 4.–7. URLs → jobs.
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut ignored_urls = Vec::new();
+    let mut held_urls: Vec<String> = Vec::new();
     let mut images = 0usize;
     let mut sections = Vec::new();
     let mut section_sources: Vec<KeywordSource> = Vec::new();
@@ -2898,6 +2919,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
             if hold {
                 held_in_section = true;
                 held_unknown = true;
+                held_urls.push(u.clone());
             }
             if take && !hold {
                 selected.push((u, tier, m));
@@ -3088,6 +3110,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         urgent,
         sections,
         ignored_urls,
+        held_urls,
         over_limit,
         warnings,
     }

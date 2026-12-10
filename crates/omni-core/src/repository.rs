@@ -72,6 +72,16 @@ const MAIL_RETRY_AUTOMATIC_PREFIX: &str = "automatic (";
 /// Addresses one journalist may have (the journalist card refuses more too).
 pub const MAX_JOURNALIST_EMAILS: usize = 20;
 
+/// What a change to a mail ignore rule did (P18.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleChange {
+    Done,
+    /// No rule with that id.
+    Missing,
+    /// A built-in rule is only switched on or off, never edited or deleted.
+    BuiltIn,
+}
+
 /// What [`Repository::add_journalist_email`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressAdded {
@@ -134,12 +144,14 @@ pub const PURGE_MAIL_SQL: &str = "DELETE FROM processed_mail WHERE rowid IN
 pub const USER_JOBS_SQL: &str = "SELECT * FROM queue WHERE submitted_by_user_id = ? ORDER BY created_at DESC";
 pub const INBOX_MAIL_SQL: &str =
     "SELECT internet_message_id, received_at, processed_at, outcome, from_address, from_name, subject,
-            substr(body_text, 1, 4000) AS body_head, attachments_json, parse_json, jobs_json
+            substr(body_text, 1, 4000) AS body_head, attachments_json, parse_json, jobs_json,
+            ignored_rule_id, ignored_rule_name
      FROM processed_mail
      WHERE COALESCE(received_at, processed_at) >= ?";
 pub const INBOX_JOB_SQL: &str =
     "SELECT id, url, slug, journalist, index_str, status, stage, progress, email_message_id,
-            parent_job_id, submitted_by_user_id, group_code, created_at, error_code
+            parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
+            removed_at IS NOT NULL AS removed
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
 /// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
@@ -674,6 +686,17 @@ pub enum CancelOutcome {
     TooLate,
     /// Not waiting or running (or no such job).
     NotCancellable,
+}
+
+/// What [`Repository::remove_job`] did (P18.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    /// Hidden (and cancelled when `was` waited or ran); `was` is the status before.
+    Removed { was: JobStatus },
+    /// The job is already delivering; nothing was changed.
+    TooLate,
+    /// Delivered, already removed, or no such job.
+    NotRemovable,
 }
 
 /// Which ready jobs a lease may take.
@@ -4150,7 +4173,7 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL,
+                file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL,
                 -- The new run is not reset to untouched: the re-download is itself a person's
                 -- act, so its own outcome row counts as touched (P11.0).
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'redownload'),
@@ -4204,7 +4227,7 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                completed_at = NULL, cleared_at = NULL, url = COALESCE(?, url),
+                completed_at = NULL, cleared_at = NULL, removed_at = NULL, url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
@@ -4451,7 +4474,7 @@ impl Repository {
             SET status = 'COMPLETED_MANUAL', stage = 'DONE', progress = 100.0, speed = '0 Mbps', eta = '--:--',
                 lease_owner = NULL, lease_expires_at = NULL, not_before = NULL,
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
-                completed_at = ?, delivered_at = ?, updated_at = ?, cleared_at = NULL,
+                completed_at = ?, delivered_at = ?, updated_at = ?, cleared_at = NULL, removed_at = NULL,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'manual_done')
             WHERE id = ? AND status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','AWAITING_APPROVAL')
             "#,
@@ -4480,7 +4503,29 @@ impl Repository {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let waiting = Self::waits_for_watchfolder(&tx, id)?;
+        let n = Self::cancel_in(&tx, id, &now)?;
+        if n > 0 {
+            tx.commit()?;
+            count_finished(JobStatus::Cancelled);
+            self.log_audit("WARN", "QUEUE", &format!("Cancelled Job #{}", id))?;
+            return Ok(CancelOutcome::Cancelled);
+        }
+        let row: Option<(String, String)> = tx
+            .query_row("SELECT status, stage FROM queue WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        drop(tx);
+        Ok(match row {
+            Some((status, stage)) if status == "RUNNING" && matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => CancelOutcome::TooLate,
+            _ => CancelOutcome::NotCancellable,
+        })
+    }
+
+    /// The cancel of [`Self::cancel_job`] and [`Self::remove_job`] inside the
+    /// caller's transaction: a waiting or running job (not yet delivering)
+    /// becomes CANCELLED with its lease taken away, and gets its one
+    /// `cancelled` outcome row. The number of rows changed (0 or 1).
+    fn cancel_in(tx: &rusqlite::Connection, id: i64, now: &str) -> Result<usize> {
+        let waiting = Self::waits_for_watchfolder(tx, id)?;
         let n = tx.execute(
             r#"
             UPDATE queue
@@ -4495,23 +4540,83 @@ impl Repository {
         if n > 0 {
             // A waiting trusted-recipe delivery may already be in Dalet (P11.2b).
             if waiting {
-                Self::close_waiting_auto_delivery(&tx, id, &now)?;
+                Self::close_waiting_auto_delivery(tx, id, now)?;
             }
             // A CANCELLED job never matches the guard again, so it is counted once.
-            record_outcome_best_effort(&tx, id, "cancelled", &now, false);
-            tx.commit()?;
-            count_finished(JobStatus::Cancelled);
-            self.log_audit("WARN", "QUEUE", &format!("Cancelled Job #{}", id))?;
-            return Ok(CancelOutcome::Cancelled);
+            record_outcome_best_effort(tx, id, "cancelled", now, false);
         }
-        let row: Option<(String, String)> = tx
-            .query_row("SELECT status, stage FROM queue WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+        Ok(n)
+    }
+
+    /// MCR's «Αφαίρεση» (P18.12): cancel and hide, never a delete. A job that
+    /// waits or runs (not yet delivering) is cancelled as [`Self::cancel_job`]
+    /// does, so a worker still running it loses its lease and can record no
+    /// delivery; a job that waits for a person keeps its status, so
+    /// «Επαναφορά» ([`Self::restore_job`]) puts it back exactly. Either way
+    /// `cleared_at` and `removed_at` are set. One transaction.
+    pub fn remove_job(&self, id: i64) -> Result<RemoveOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, bool)> = tx
+            .query_row(
+                "SELECT status, stage, removed_at IS NOT NULL FROM queue WHERE id = ?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?)),
+            )
             .optional()?;
-        drop(tx);
-        Ok(match row {
-            Some((status, stage)) if status == "RUNNING" && matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => CancelOutcome::TooLate,
-            _ => CancelOutcome::NotCancellable,
-        })
+        let Some((status, stage, removed)) = row else {
+            return Ok(RemoveOutcome::NotRemovable);
+        };
+        if removed {
+            return Ok(RemoveOutcome::NotRemovable);
+        }
+        let Some(was) = JobStatus::parse(&status) else {
+            return Ok(RemoveOutcome::NotRemovable);
+        };
+        let cancelled = match was {
+            JobStatus::Running if matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => return Ok(RemoveOutcome::TooLate),
+            JobStatus::Pending | JobStatus::AwaitingApproval | JobStatus::Running => {
+                if Self::cancel_in(&tx, id, &now)? == 0 {
+                    // Not reachable inside the IMMEDIATE transaction; refuse rather than guess.
+                    return Ok(RemoveOutcome::NotRemovable);
+                }
+                true
+            }
+            JobStatus::RequiresReview | JobStatus::ManualDownload | JobStatus::Failed | JobStatus::Cancelled => {
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'remove') WHERE id = ?",
+                    params![id],
+                )?;
+                false
+            }
+            _ => return Ok(RemoveOutcome::NotRemovable),
+        };
+        tx.execute(
+            "UPDATE queue SET cleared_at = ?1, removed_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        tx.commit()?;
+        if cancelled {
+            count_finished(JobStatus::Cancelled);
+        }
+        self.log_audit("WARN", "QUEUE", &format!("Removed Job #{}", id))?;
+        Ok(RemoveOutcome::Removed { was })
+    }
+
+    /// MCR's «Επαναφορά» (P18.12): a removed job is shown again, with the
+    /// status it has (a job that was cancelled by its removal stays
+    /// CANCELLED; «Δοκιμή ξανά» runs it). `false` when it is not removed.
+    pub fn restore_job(&self, id: i64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET removed_at = NULL, cleared_at = NULL, updated_at = ? WHERE id = ? AND removed_at IS NOT NULL",
+            params![timestamps::now_string(), id],
+        )?;
+        if n > 0 {
+            self.log_audit("INFO", "QUEUE", &format!("Restored Job #{}", id))?;
+        }
+        Ok(n > 0)
     }
 
     /// A journalist cancels one of their own videos while it still waits
@@ -4783,6 +4888,7 @@ impl Repository {
             delivered_at: timestamps::parse_opt(row.get("delivered_at").ok().flatten()),
             completed_at: timestamps::parse_opt(row.get("completed_at").ok().flatten()),
             cleared_at: timestamps::parse_opt(row.get("cleared_at").ok().flatten()),
+            removed_at: timestamps::parse_opt(row.get("removed_at").ok().flatten()),
             delivery_wait: row.get::<_, Option<i64>>("delivery_wait").ok().flatten().unwrap_or(0) != 0,
             ready_path: row.get("ready_path").ok().flatten(),
             ready_bytes: row.get("ready_bytes").ok().flatten(),
@@ -6062,6 +6168,15 @@ impl Repository {
         if t.people.iter().any(|p| p.surname == "MCR") {
             anyhow::bail!("taxonomy refused:\n- MCR is built in and cannot be imported");
         }
+        if !replace {
+            // A merge must not add `NEA_KRITI` beside `NEA-KRITI`: one person
+            // under two tokens with the same file names (P18.11).
+            let existing: Vec<String> = self.list_journalists()?.into_iter().map(|j| j.surname).filter(|s| s != "MCR").collect();
+            let twins = crate::taxonomy::separator_twins(&t.people, &existing);
+            if !twins.is_empty() {
+                anyhow::bail!("taxonomy refused:\n- {}", twins.join("\n- "));
+            }
+        }
 
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
@@ -6169,19 +6284,28 @@ impl Repository {
     /// Only a job still parked as MANUAL_DOWNLOAD moves: the watcher parks
     /// attachment jobs there while the file downloads, so no worker can lease
     /// one before its source exists. If MCR has already acted on the job,
-    /// this changes nothing and returns `false`.
+    /// this changes nothing and returns `false`; so does a job MCR removed
+    /// (P18.12), which would otherwise come back to life and be delivered.
     pub fn attach_source(&self, id: i64, source_path: &str) -> Result<bool> {
         let conn = self.pool.get()?;
         let now = timestamps::now_string();
         let n = conn.execute(
             "UPDATE queue SET source_path = ?, status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), updated_at = ?, cleared_at = NULL
-             WHERE id = ? AND status = 'MANUAL_DOWNLOAD'",
+             WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NULL",
             params![source_path, now, id],
         )?;
         if n == 1 {
             conn.execute(
                 "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'INFO', ?)",
                 params![id, now, "Attachment saved from the email; queued"],
+            )?;
+        } else {
+            // A removed parked job (P18.12) only learns where its file is, so a later
+            // «Επαναφορά» and «Δοκιμή ξανά» runs from it. Nothing else changes: it
+            // stays parked, removed and unqueued.
+            conn.execute(
+                "UPDATE queue SET source_path = ? WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NOT NULL",
+                params![source_path, id],
             )?;
         }
         Ok(n == 1)
@@ -6225,6 +6349,8 @@ impl Repository {
             body_text: row.get("body_text").ok().flatten(),
             attachments_json: row.get("attachments_json").ok().flatten(),
             parse_json: row.get("parse_json").ok().flatten(),
+            ignored_rule_id: row.get("ignored_rule_id").ok().flatten(),
+            ignored_rule_name: row.get("ignored_rule_name").ok().flatten(),
         })
     }
 
@@ -6507,9 +6633,13 @@ impl Repository {
             r#"
             INSERT INTO processed_mail
                 (internet_message_id, source_id, processed_at, outcome, from_address, subject, jobs_json,
-                 received_at, from_name, to_addrs, cc_addrs, body_text, attachments_json, parse_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 received_at, from_name, to_addrs, cc_addrs, body_text, attachments_json, parse_json,
+                 ignored_rule_id, ignored_rule_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(internet_message_id) DO UPDATE SET
+                -- Not COALESCE (P18.13): a later normal record clears the ignore mark.
+                ignored_rule_id   = excluded.ignored_rule_id,
+                ignored_rule_name = excluded.ignored_rule_name,
                 source_id        = excluded.source_id,
                 processed_at     = excluded.processed_at,
                 outcome          = excluded.outcome,
@@ -6537,9 +6667,187 @@ impl Repository {
                 m.body_text,
                 m.attachments_json,
                 m.parse_json,
+                m.ignored_rule_id,
+                m.ignored_rule_name,
             ],
         )?;
         Ok(())
+    }
+
+    // ==========================================
+    // Mail ignore rules (P18.13)
+    // ==========================================
+
+    fn map_mail_ignore_rule(row: &rusqlite::Row) -> rusqlite::Result<crate::models::MailIgnoreRule> {
+        Ok(crate::models::MailIgnoreRule {
+            id: row.get("id")?,
+            builtin: row.get("builtin")?,
+            name: row.get("name")?,
+            sender: row.get("sender")?,
+            sender_is_domain: row.get::<_, i64>("sender_is_domain")? != 0,
+            subject_phrase: row.get("subject_phrase")?,
+            body_phrase: row.get("body_phrase")?,
+            enabled: row.get::<_, i64>("enabled")? != 0,
+            created_at: timestamps::parse_opt(row.get("created_at").ok()),
+            created_by: row.get("created_by")?,
+            updated_at: timestamps::parse_opt(row.get("updated_at").ok().flatten()),
+            match_count: row.get("match_count")?,
+            last_matched_at: timestamps::parse_opt(row.get("last_matched_at").ok().flatten()),
+        })
+    }
+
+    /// Every mail ignore rule, by id (the built-ins first: they are rows 1 to 4).
+    pub fn list_mail_ignore_rules(&self) -> Result<Vec<crate::models::MailIgnoreRule>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare("SELECT * FROM mail_ignore_rules ORDER BY id")?;
+        let rows = stmt.query_map([], Self::map_mail_ignore_rule)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_mail_ignore_rule(&self, id: i64) -> Result<Option<crate::models::MailIgnoreRule>> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row("SELECT * FROM mail_ignore_rules WHERE id = ?", params![id], Self::map_mail_ignore_rule)
+            .optional()?)
+    }
+
+    /// Save a rule a person made; `rule` is already validated. The sender is
+    /// stored lowercase. Returns its id.
+    pub fn create_mail_ignore_rule(&self, rule: &crate::models::NewMailIgnoreRule, by: &str) -> Result<i64> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "INSERT INTO mail_ignore_rules (builtin, name, sender, sender_is_domain, subject_phrase, body_phrase, enabled, created_at, created_by)
+             VALUES (NULL, ?, ?, ?, ?, ?, 1, ?, ?)",
+            params![
+                rule.name,
+                rule.sender.trim().to_lowercase(),
+                rule.sender_is_domain as i64,
+                rule.subject_phrase,
+                rule.body_phrase,
+                timestamps::now_string(),
+                by
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{}' created by {by}", rule.name))?;
+        Ok(id)
+    }
+
+    /// Change a rule a person made. A built-in rule is only switched on or off.
+    pub fn update_mail_ignore_rule(&self, id: i64, rule: &crate::models::NewMailIgnoreRule, by: &str) -> Result<RuleChange> {
+        let conn = self.pool.get()?;
+        let builtin: Option<Option<String>> = conn
+            .query_row("SELECT builtin FROM mail_ignore_rules WHERE id = ?", params![id], |r| r.get(0))
+            .optional()?;
+        match builtin {
+            None => return Ok(RuleChange::Missing),
+            Some(Some(_)) => return Ok(RuleChange::BuiltIn),
+            Some(None) => {}
+        }
+        conn.execute(
+            "UPDATE mail_ignore_rules
+             SET name = ?, sender = ?, sender_is_domain = ?, subject_phrase = ?, body_phrase = ?, updated_at = ?
+             WHERE id = ? AND builtin IS NULL",
+            params![
+                rule.name,
+                rule.sender.trim().to_lowercase(),
+                rule.sender_is_domain as i64,
+                rule.subject_phrase,
+                rule.body_phrase,
+                timestamps::now_string(),
+                id
+            ],
+        )?;
+        drop(conn);
+        self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{}' changed by {by}", rule.name))?;
+        Ok(RuleChange::Done)
+    }
+
+    /// Switch a rule (a built-in too) on or off. `false` when there is no such rule.
+    pub fn set_mail_ignore_rule_enabled(&self, id: i64, enabled: bool, by: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE mail_ignore_rules SET enabled = ?, updated_at = ? WHERE id = ?",
+            params![enabled as i64, timestamps::now_string(), id],
+        )?;
+        drop(conn);
+        if n == 1 {
+            let what = if enabled { "switched on" } else { "switched off" };
+            self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} {what} by {by}"))?;
+        }
+        Ok(n == 1)
+    }
+
+    /// Delete a rule a person made. The mails it ignored keep their record
+    /// (`processed_mail.ignored_rule_id` and the name then).
+    pub fn delete_mail_ignore_rule(&self, id: i64, by: &str) -> Result<RuleChange> {
+        let conn = self.pool.get()?;
+        let found: Option<(Option<String>, String)> = conn
+            .query_row("SELECT builtin, name FROM mail_ignore_rules WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let name = match found {
+            None => return Ok(RuleChange::Missing),
+            Some((Some(_), _)) => return Ok(RuleChange::BuiltIn),
+            Some((None, name)) => name,
+        };
+        conn.execute("DELETE FROM mail_ignore_rules WHERE id = ? AND builtin IS NULL", params![id])?;
+        drop(conn);
+        self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{name}' deleted by {by}"))?;
+        Ok(RuleChange::Done)
+    }
+
+    /// A rule ignored one more mail, at `at`.
+    pub fn note_mail_ignore_rule_match(&self, id: i64, at: DateTime<Utc>) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "UPDATE mail_ignore_rules SET match_count = match_count + 1, last_matched_at = ? WHERE id = ?",
+            params![timestamps::format(at), id],
+        )?;
+        Ok(())
+    }
+
+    /// The handled mails received (or handled) since `since`, as the rule
+    /// preview reads them, newest first.
+    pub fn mail_rule_candidates(&self, since: DateTime<Utc>) -> Result<Vec<crate::models::RuleCandidate>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT internet_message_id, from_address, subject, body_text, received_at, outcome,
+                    COALESCE(jobs_json, '[]') NOT IN ('[]', '') AS has_jobs
+             FROM processed_mail
+             WHERE COALESCE(received_at, processed_at) >= ?
+             ORDER BY COALESCE(received_at, processed_at) DESC",
+        )?;
+        let rows = stmt.query_map(params![timestamps::format(since)], |r| {
+            Ok(crate::models::RuleCandidate {
+                key: r.get(0)?,
+                from_address: r.get(1)?,
+                subject: r.get(2)?,
+                body_text: r.get(3)?,
+                received_at: timestamps::parse_opt(r.get(4)?),
+                outcome: r.get(5)?,
+                has_jobs: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// How many different sender addresses of handled mail are at `domain`
+    /// or under it (P18.13: a whole-domain rule on a domain many people send
+    /// from needs a phrase). Every handled mail counts, of any age.
+    pub fn mail_senders_in_domain(&self, domain: &str) -> Result<usize> {
+        let conn = self.pool.get()?;
+        let domain = domain.trim().to_lowercase();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT lower(trim(from_address)))
+             FROM processed_mail
+             WHERE from_address IS NOT NULL
+               AND (substr(lower(trim(from_address)), -(length(?1) + 1)) = '@' || ?1
+                    OR substr(lower(trim(from_address)), -(length(?1) + 1)) = '.' || ?1)",
+            params![domain],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
     }
 
     // ==========================================
@@ -6564,6 +6872,8 @@ impl Repository {
                 attachments_json: r.get("attachments_json").ok().flatten(),
                 parse_json: r.get("parse_json").ok().flatten(),
                 jobs_json: r.get("jobs_json")?,
+                ignored_rule_id: r.get("ignored_rule_id").ok().flatten(),
+                ignored_rule_name: r.get("ignored_rule_name").ok().flatten(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -6591,6 +6901,7 @@ impl Repository {
                 group_code: r.get("group_code")?,
                 created_at: timestamps::parse_opt(r.get("created_at").ok().flatten()),
                 error_code: r.get("error_code")?,
+                removed: r.get::<_, Option<bool>>("removed")?.unwrap_or(false),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
