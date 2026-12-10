@@ -239,7 +239,8 @@ journalist and day** («Υποφάκελος ανά δημοσιογράφο κ�
 - When the switch is on, each file goes into a subfolder
   `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`, for example
   `\\nas01\ingest\PAPADAKI_2026-12-09\`. The journalist part is the same as
-  in the file name.
+  in the file name. A surname with `-` gets `_` there: `NEA-KRITI` gives
+  `NEA_KRITI_2026-12-09`.
 - The date is the local date of the server at delivery.
 - A job with no journalist goes into `MCR_<YYYY-MM-DD>`.
 - The service makes the folder when it needs it. The hidden `.tmp` file and
@@ -1171,7 +1172,8 @@ The service reads the mailbox every `mail.poll_interval_secs` seconds (default
 
 The deterministic parser processes each mail by itself. The service also
 processes mail from an address that is not in the roster. It names the files
-with a placeholder until you add the person (§6.3).
+with a placeholder until you add the person (§6.3). A mail that matches an
+ignore rule makes no jobs (§6.4).
 
 **A maximum of 100 automatic jobs for each mail.** The limit is fixed. You
 cannot change it.
@@ -1514,7 +1516,7 @@ The sections and their cards:
   URL, Self-heal, Self-check.
 - **Maintenance** (Συντήρηση): Toolchain, Download engine, Database
   maintenance, Diagnostic bundle, Scheduled maintenance, Benchmarks, Audit log,
-  Recent mail.
+  Mail ignore rules, Recent mail.
 
 Each action that removes or replaces something asks you first, on the page.
 The action button tells you what it does.
@@ -1543,6 +1545,7 @@ The action button tells you what it does.
 | **Cookies** | Login cookies for each site (§6.1). |
 | **Benchmarks** | Run the 65-link corpus, "Extraction only" or "Full". |
 | **User accounts** | **Create user**, set the role, link to a journalist, **Reset password**, **Deactivate**. |
+| **Mail ignore rules** | The rules that stop mail with no news video before it makes jobs: **New rule**, **Edit**, **Delete**, the **On** switch, the number of matches and the last match (§6.4). |
 | **Recent mail** | Handled mail. **Reprocess** one mail. **needs a person** shows on a failed mail that the service already read again by itself (§5.2). |
 | **LLM assist** | §5.4. |
 | **Newsroom taxonomy** | Groups and persons (roster), import/export, backups (§6.3). |
@@ -1586,7 +1589,7 @@ support.
   (delivered to the watchfolder, or put into Dalet manually) that nobody
   touched.
 - A touch is: a retry, rename, approval or rejection, next choice, cancel,
-  new download, "wrong video", "run now", discard or manual completion.
+  new download, "wrong video", "run now", remove or manual completion.
 - A video that MCR queued manually from an offered video, or from a skipped
   mail link, starts as touched (*Queued by MCR from an offer or a skipped
   link*). A link added on the desk or on the journalist page does not start as
@@ -1595,7 +1598,7 @@ support.
 - A video that a person later marks as wrong counts as touched.
 - The 14-day soak test uses this figure. The target is 95 % or more.
 - The smaller *Strict* figure divides by all finished jobs, which includes
-  cancelled and discarded jobs.
+  cancelled and removed jobs.
 - The tables show the first error code of the jobs that needed a person (*Why a
   person was needed*), the first action of the operator (*What the operator
   did*), and the sites.
@@ -1693,6 +1696,80 @@ before each delete or import.
 
 CAUTION: `taxonomy.json` contains names and addresses of the staff. Keep it out
 of shared folders and out of git.
+
+**Surnames with two words or a hyphen.** The import accepts a surname such as
+`NEA-KRITI` («Νέα Κρήτη»). A Greek or two-word surname in a file becomes this
+Latin form.
+
+- The import refuses two surnames that are different only by `-` or `_`
+  (`NEA-KRITI` and `NEA_KRITI`). The two names give the same file names.
+  Keep one of the two.
+- File names and day folders use `_`: `1A_NEA_KRITI_FOTIA.mxf` and
+  `NEA_KRITI_2026-12-10` (§2.1a).
+
+### 6.4 Mail ignore rules
+
+Some mail never has a video for the news: notices from a transfer service,
+newsletters, alerts. A mail that matches an ignore rule makes no jobs, and the
+service does not keep its attachments. The mail goes to the filter
+«Αγνοημένα» on the «Εισερχόμενα» tab of the desk, in grey, with the name of
+the rule. MCR can read it normally from there (User Guide §4.3).
+
+The card is **Admin → Maintenance → Mail ignore rules**. It shows each rule:
+**Name**, **Sender**, **Subject contains**, **Text contains**, **Matches**,
+**Last** (the last match, or «never») and the **On** switch.
+
+**The built-in rules.** The service has four built-in rules. They are on
+after the upgrade.
+
+| Rule | It ignores |
+|---|---|
+| Transfer-service notices about files we sent | Receipts from a transfer service (for example wetransfer.com) for files that the station sent: sent successfully, about to expire, your transfer was sent, the storage is full. A mail «X has sent you files» is a delivery to the station. No rule ever ignores it. |
+| Ad delivery notices (DIGI8) | Notices about the delivery of advertisements to the channel. |
+| Social networks and bulk mail | Pinterest and bulk newsletters from outside the station. |
+| Missing-child alerts (hamogelo.gr) | The alerts of hamogelo.gr. |
+
+- You can switch a built-in rule off and on again. You cannot edit or delete
+  it.
+- A built-in rule never ignores a mail from a journalist on the roster or
+  from an address of the station.
+- A built-in rule never ignores a mail that makes a job (a link or an
+  attachment), or a mail with links that wait for MCR. The exception: links
+  to the site of the same service (for example a pin in a Pinterest mail).
+
+**Rules that a person makes.** Click **New rule**, or use the MCR button
+«Αγνόηση και των επόμενων» on a mail (User Guide §4.3). A rule has:
+
+- a sender: one address, or a domain with **Whole domain** (this includes
+  its subdomains);
+- a phrase of the subject, a phrase of the text, or both (optional);
+- a name. If you leave it empty, the service makes one.
+
+A mail matches when the sender and each phrase that you gave agree. Upper and
+lower case and accents have no effect.
+
+The service refuses a rule in these cases, with the reason:
+
+- a whole-domain rule for a public mail provider (for example gmail.com), for
+  the domain of the station, or for a transfer service;
+- a whole-domain rule with no phrase, if more than one address of that
+  domain sent mail;
+- a rule for the address of a transfer service with no phrase;
+- a phrase that is too general: a single word such as «βίντεο» or «video», a
+  link, a site address, or less than 4 characters;
+- a phrase longer than 120 characters, or a name longer than 80 characters.
+
+A rule that a person makes ignores a mail from a journalist on the roster
+only if the rule gives the exact address of that journalist.
+
+**What a rule never does.**
+
+- It never changes a job that exists. It applies only to new mail.
+- A change to a rule does not change the mails that it already ignored. A
+  deleted rule leaves its mails under «Αγνοημένα».
+- «Επεξεργασία κανονικά» on the desk reads a mail with no rules.
+
+The audit log records each new, changed, switched-off and deleted rule.
 
 ---
 
@@ -2173,4 +2250,5 @@ This guide uses these terms with one meaning each.
 | twin | δίδυμη εργασία | A different job with the same link. |
 | tray icon | εικονίδιο ειδοποιήσεων | The icon of the service in the notification area of the server (§2.6). |
 | day folder | υποφάκελος ημέρας | The subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§2.1a). |
+| ignore rule | κανόνας αγνόησης | A rule that stops a mail before it makes jobs. The mail goes to «Αγνοημένα» (§6.4). |
 | egress proxy | proxy εξόδου | The local proxy that checks each connection of a job to a mailed link (§5.1). |
