@@ -35,7 +35,7 @@ const LIST_PAGE: usize = 100;
 
 /// What a full fetch selects. The listing selects [`HEADER_FIELDS`] only.
 const MESSAGE_FIELDS: &str =
-    "id,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,lastModifiedDateTime,body,hasAttachments";
+    "id,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,lastModifiedDateTime,body,hasAttachments,internetMessageHeaders";
 const HEADER_FIELDS: &str = "id,internetMessageId,subject,from,receivedDateTime,lastModifiedDateTime";
 
 /// Graph's default message id changes when a mail is moved; the stored id must
@@ -201,6 +201,18 @@ struct GMessage {
     body: Option<GBody>,
     #[serde(default)]
     has_attachments: bool,
+    /// The message's internet headers (P18.13: `List-Unsubscribe`). Absent
+    /// when Graph does not return them: the mail then counts as not bulk.
+    #[serde(default, rename = "internetMessageHeaders")]
+    headers: Option<Vec<GHeader>>,
+}
+
+#[derive(Deserialize, Default)]
+struct GHeader {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    value: String,
 }
 
 #[derive(Deserialize)]
@@ -437,7 +449,13 @@ impl GraphMailSource {
         } else {
             (body.content, None)
         };
+        let list_unsubscribe = m
+            .headers
+            .iter()
+            .flatten()
+            .any(|h| h.name.trim().eq_ignore_ascii_case("List-Unsubscribe") && !h.value.trim().is_empty());
         InboundMail {
+            list_unsubscribe,
             id: m.id,
             internet_message_id: m.internet_message_id.unwrap_or_default(),
             from_address: from.address.trim().to_lowercase(),
@@ -722,5 +740,32 @@ mod tests {
         assert_eq!(attachment_deadline(Some(150 * 1024 * 1024), &t), Duration::from_secs(210));
         assert_eq!(attachment_deadline(Some(0), &t), Duration::from_secs(60));
         assert_eq!(attachment_deadline(None, &t), Duration::from_secs(60 + 2048));
+    }
+
+    /// P18.13: `List-Unsubscribe` among Graph's `internetMessageHeaders`
+    /// (any letter case) makes the mail bulk; without the field it is not.
+    #[test]
+    fn list_unsubscribe_is_read_from_the_message_headers() {
+        let src = GraphMailSource::new(GraphConfig::default());
+        let message = |headers: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({
+                "id": "AAMk-1",
+                "subject": "Weekly",
+                "from": { "emailAddress": { "name": "News", "address": "news@letter.example" } },
+                "body": { "contentType": "text", "content": "Hello" },
+            });
+            if let Some(h) = headers {
+                v["internetMessageHeaders"] = h;
+            }
+            serde_json::from_value::<GMessage>(v).unwrap()
+        };
+        let bulk = message(Some(serde_json::json!([
+            { "name": "Received", "value": "from mx.letter.example" },
+            { "name": "list-unsubscribe", "value": "<https://letter.example/u?x=1>" },
+        ])));
+        assert!(src.to_inbound(bulk, Vec::new()).list_unsubscribe);
+        let other = message(Some(serde_json::json!([{ "name": "Received", "value": "from mx.letter.example" }])));
+        assert!(!src.to_inbound(other, Vec::new()).list_unsubscribe);
+        assert!(!src.to_inbound(message(None), Vec::new()).list_unsubscribe);
     }
 }

@@ -770,3 +770,40 @@ fn links_past_the_limit_missing_from_the_kept_text_can_still_be_queued() {
         assert_eq!(ids.len(), view.links.len(), "link ids are unique");
     }
 }
+
+/// P18.13: an ignored mail's view says which rule ignored it, first; a video
+/// link in it can be queued by hand; an action link still cannot.
+#[test]
+fn an_ignored_mail_shows_its_rule_and_its_links_can_be_queued() {
+    let m = InboundMail {
+        from_address: "news@letter.example".into(),
+        ..mail(
+            "Εβδομαδιαίο δελτίο",
+            "Η εκδήλωση: https://www.youtube.com/watch?v=ig0000003\nΔιαγραφή: https://letter.example/unsubscribe?u=1",
+        )
+    };
+    let parsed = parse(&m, &roster(), &ParserConfig::default());
+    let row = ProcessedMail {
+        internet_message_id: "<ign@letter.example>".into(),
+        outcome: "IGNORED".into(),
+        subject: Some(m.subject.clone()),
+        jobs_json: "[]".into(),
+        body_text: Some(m.readable_body()),
+        parse_json: Some(serde_json::to_string(&MailParseSummary::of(&parsed)).unwrap()),
+        ignored_rule_id: Some(5),
+        ignored_rule_name: Some("Δελτία του φορέα".into()),
+        ..Default::default()
+    };
+    let view = build(&row, &[], &ParserConfig::default());
+    let first = view.notes.first().expect("a note");
+    assert_eq!(first.level, NoteLevel::Info);
+    assert!(first.text.contains("«Δελτία του φορέα»") && first.text.contains("Επεξεργασία κανονικά"), "{first:?}");
+    let link = |needle: &str| view.links.iter().find(|l| l.url.contains(needle)).unwrap_or_else(|| panic!("{needle}: {:?}", view.links));
+    let video = link("ig0000003").skip.clone().expect("not a job");
+    assert!(video.can_queue && video.reason.contains("αγνοήθηκε από κανόνα"), "{video:?}");
+    assert!(!link("unsubscribe").skip.clone().expect("not a job").can_queue);
+
+    // The same mail recorded normally has no such note.
+    let normal = ProcessedMail { outcome: "JOBS".into(), ignored_rule_id: None, ignored_rule_name: None, ..row };
+    assert!(!build(&normal, &[], &ParserConfig::default()).notes.iter().any(|n| n.text.contains("Αγνοήθηκε")));
+}

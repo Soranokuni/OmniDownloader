@@ -17,20 +17,20 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=18';
+import { toast } from '/static/toast.js?v=19';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode,
-} from '/static/desk.js?v=35';
-import { visible } from '/static/undo.js?v=19';
+} from '/static/desk.js?v=36';
+import { visible } from '/static/undo.js?v=20';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, statusBadge, statusTag, legendNode, markNode,
-} from '/static/status.js?v=18';
-import { whyText } from '/static/worklist.js?v=17';
-import { t, tn } from '/static/text.js?v=16';
-import { navCard } from '/static/keys.js?v=16';
-import { confirmDialog } from '/static/dialog.js?v=18';
+} from '/static/status.js?v=19';
+import { whyText } from '/static/worklist.js?v=18';
+import { t, tn } from '/static/text.js?v=17';
+import { navCard } from '/static/keys.js?v=17';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=19';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -105,6 +105,7 @@ function railBadge(j) {
  *  tone, so a cancelled video is never counted as one still waiting. */
 function summary(e) {
   if (e.state === 'failed') return [el('b', {}, t('mail.unread_failed')), t('mail.unread_failed.hint')];
+  if (e.state === 'ignored') return [t('mail.ignored.by', { name: e.ignored_rule || '' })];
   const js = e.jobs || [];
   if (!js.length) {
     return [t(e.outcome === 'PHOTOS_ONLY' ? 'mail.photos_only' : 'mail.no_video')];
@@ -172,6 +173,8 @@ function saveSeen(s) {
 const seen = loadSeen();
 
 function isUnread(e) {
+  // An ignored mail (P18.13) is never news.
+  if (e.state === 'ignored') return false;
   const at = Date.parse(e.at || '');
   return !Number.isNaN(at) && at > seen.since && !seen.ids.has(entryId(e));
 }
@@ -281,6 +284,7 @@ const FILTERS = [
   ['attention', 'warn'],
   ['done', 'ok'],
   ['empty', 'none'],
+  ['ignored', 'none'],
 ];
 let filtersSig = '';
 
@@ -415,10 +419,11 @@ function paintHead(c) {
   const unread = isUnread(e);
   c.card.dataset.state = e.state;
   c.card.classList.toggle('unread', unread);
+  c.card.classList.toggle('ignored', e.state === 'ignored');
   c.card.classList.toggle('open', isOpen);
   c.head.setAttribute('aria-expanded', String(isOpen));
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
-    e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at]);
+    e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule]);
   if (sig === c.sig) return;
   c.sig = sig;
 
@@ -441,6 +446,7 @@ function paintHead(c) {
         journalist,
         e.group_code ? el('span', { class: 'badge', title: hooks.groupName(e.group_code) }, e.group_code) : null,
         e.urgent ? el('span', { class: 'badge bad' }, t('mail.urgent')) : null,
+        e.state === 'ignored' ? el('span', { class: 'badge', title: e.ignored_rule || '' }, t('mail.ignored.badge')) : null,
         e.attachments ? el('span', { class: 'clip', title: t('mail.attachments') }, icon('paperclip'), String(e.attachments)) : null,
         unread ? el('span', { class: 'new-pill' }, t('mail.new')) : null,
       ),
@@ -568,6 +574,7 @@ function detailNode(d) {
     root.append(failedNode());
     return root;
   }
+  if (d.ignored_rule) root.append(ignoredNode(d));
   const rail = el('div', { class: 'rail-sticky' });
   paintRail(rail);
   root.append(el('div', { class: 'reader' },
@@ -586,7 +593,11 @@ function metaNode(d) {
     add(t('mail.meta.from'), el('b', {}, entry?.added_by_name || 'MCR'), t('mail.meta.via_form'));
     add(t('mail.meta.added'), fmtTime(d.received_at));
   } else {
-    add(t('mail.meta.from'), el('b', {}, d.from_name || d.from_address || '—'), d.from_name && d.from_address ? ` <${d.from_address}>` : '');
+    add(t('mail.meta.from'), el('b', {}, d.from_name || d.from_address || '—'), d.from_name && d.from_address ? ` <${d.from_address}>` : '',
+      ignoreOffered(d) ? el('button', {
+        class: 'btn remember-btn', type: 'button',
+        onClick: () => ignoreNext(d),
+      }, t('mail.ignore.button')) : null);
     if (d.to && d.to.length) add(t('mail.meta.to'), d.to.join(', '), d.cc && d.cc.length ? t('mail.meta.cc', { list: d.cc.join(', ') }) : '');
     add(t('mail.meta.received'), fmtTime(d.received_at || d.processed_at));
   }
@@ -657,16 +668,110 @@ function failedNode() {
       el('span', { class: 'note' }, t('mail.reprocess.note'))));
 }
 
-async function reprocess(button) {
+async function reprocess(button, done = 'mail.reprocess.done') {
   if (!open) return;
   button.disabled = true;
   try {
     await api('/api/mails/reprocess', { method: 'POST', body: { key: open.key } });
-    toast(t('mail.reprocess.done'), 'ok');
+    toast(t(done), 'ok');
   } catch (e) {
     toast(e.message, 'bad');
     button.disabled = false;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Ignore rules (P18.13)
+ * ------------------------------------------------------------------ */
+
+/** A mail an ignore rule matched: which rule, and «Επεξεργασία κανονικά». */
+function ignoredNode(d) {
+  return el('div', { class: 'md-failed' },
+    el('p', {}, t('mail.ignored.by', { name: d.ignored_rule.name || '' })),
+    d.can_reprocess ? el('div', { class: 'row' },
+      el('button', { class: 'btn btn-primary', type: 'button', onClick: (ev) => reprocess(ev.currentTarget, 'mail.ignored.reprocess.done') },
+        icon('refresh'), t('mail.ignored.reprocess'))) : null);
+}
+
+/** «Αγνόηση και των επόμενων»: a real mail with a sender address, read. Pure. */
+export function ignoreOffered(d) {
+  return !!d && d.kind !== 'manual' && d.outcome !== 'FAILED' && String(d.from_address || '').includes('@');
+}
+
+/**
+ * The dialog: the sender is the mail's own (the server takes it from the
+ * stored mail, never from here); the subject phrase starts as the server's
+ * proposal; a live count of the stored mails the rule matches.
+ */
+async function ignoreNext(d) {
+  if (!open) return;
+  const key = open.key;
+  const address = String(d.from_address || '').trim().toLowerCase();
+  const domain = address.slice(address.lastIndexOf('@') + 1);
+  const whole = el('input', { type: 'checkbox', id: 'ign-domain' });
+  const subject = el('input', { type: 'text', id: 'ign-subject', autocomplete: 'off', maxlength: '120' });
+  const body = el('input', { type: 'text', id: 'ign-body', autocomplete: 'off', maxlength: '120' });
+  const name = el('input', { type: 'text', id: 'ign-name', autocomplete: 'off', maxlength: '80' });
+  const count = el('p', { class: 'note dlg-text', 'aria-live': 'polite' });
+  const jobs = el('p', { class: 'note warn dlg-text' });
+  const field = (id, label, input) => el('label', { for: id, class: 'stack' }, el('span', {}, label), input);
+  const ask = (proposal) => ({
+    key,
+    whole_domain: whole.checked,
+    subject_phrase: proposal ? null : subject.value,
+    body_phrase: body.value,
+    name: name.value,
+  });
+
+  let timer = null;
+  let asked = 0;
+  const preview = async (proposal = false) => {
+    const mine = ++asked;
+    try {
+      const p = await api('/api/mails/ignore-rule/preview', { method: 'POST', body: ask(proposal) });
+      if (mine !== asked) return;
+      if (proposal && typeof p.proposed_subject === 'string') subject.value = p.proposed_subject;
+      count.textContent = tn('mail.ignore.preview', p.matched, { days: p.days });
+      jobs.textContent = p.with_jobs > 0 ? tn('mail.ignore.preview_jobs', p.with_jobs) : '';
+    } catch (e) {
+      if (mine !== asked) return;
+      count.textContent = e.message;
+      jobs.textContent = '';
+    }
+  };
+  const later = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => preview(false), 300);
+  };
+  for (const input of [whole, subject, body]) input.addEventListener(input === whole ? 'change' : 'input', later);
+  preview(true);
+
+  let saved = null;
+  const done = await formDialog({
+    title: t('mail.ignore.title'),
+    confirm: t('mail.ignore.save'),
+    content: [
+      field('ign-sender', t('mail.ignore.sender'), el('input', { type: 'text', id: 'ign-sender', value: address, readonly: true })),
+      el('label', { for: 'ign-domain', class: 'row' }, whole, el('span', {}, t('mail.ignore.domain', { domain }))),
+      field('ign-subject', t('mail.ignore.subject'), subject),
+      field('ign-body', t('mail.ignore.body'), body),
+      field('ign-name', t('mail.ignore.name'), name),
+      count, jobs,
+      el('p', { class: 'note dlg-text' }, t('mail.ignore.note')),
+    ],
+    onConfirm: async () => {
+      try {
+        const r = await api('/api/mails/ignore-rule', { method: 'POST', body: ask(false) });
+        saved = r.rule;
+        return '';
+      } catch (e) {
+        return e.message;
+      }
+    },
+  });
+  clearTimeout(timer);
+  asked += 1;
+  if (done && saved) toast(t('mail.ignore.done', { name: saved.name || '' }), 'ok');
 }
 
 function legend() {

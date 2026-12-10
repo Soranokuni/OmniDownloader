@@ -72,6 +72,16 @@ const MAIL_RETRY_AUTOMATIC_PREFIX: &str = "automatic (";
 /// Addresses one journalist may have (the journalist card refuses more too).
 pub const MAX_JOURNALIST_EMAILS: usize = 20;
 
+/// What a change to a mail ignore rule did (P18.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleChange {
+    Done,
+    /// No rule with that id.
+    Missing,
+    /// A built-in rule is only switched on or off, never edited or deleted.
+    BuiltIn,
+}
+
 /// What [`Repository::add_journalist_email`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressAdded {
@@ -134,7 +144,8 @@ pub const PURGE_MAIL_SQL: &str = "DELETE FROM processed_mail WHERE rowid IN
 pub const USER_JOBS_SQL: &str = "SELECT * FROM queue WHERE submitted_by_user_id = ? ORDER BY created_at DESC";
 pub const INBOX_MAIL_SQL: &str =
     "SELECT internet_message_id, received_at, processed_at, outcome, from_address, from_name, subject,
-            substr(body_text, 1, 4000) AS body_head, attachments_json, parse_json, jobs_json
+            substr(body_text, 1, 4000) AS body_head, attachments_json, parse_json, jobs_json,
+            ignored_rule_id, ignored_rule_name
      FROM processed_mail
      WHERE COALESCE(received_at, processed_at) >= ?";
 pub const INBOX_JOB_SQL: &str =
@@ -6338,6 +6349,8 @@ impl Repository {
             body_text: row.get("body_text").ok().flatten(),
             attachments_json: row.get("attachments_json").ok().flatten(),
             parse_json: row.get("parse_json").ok().flatten(),
+            ignored_rule_id: row.get("ignored_rule_id").ok().flatten(),
+            ignored_rule_name: row.get("ignored_rule_name").ok().flatten(),
         })
     }
 
@@ -6620,9 +6633,13 @@ impl Repository {
             r#"
             INSERT INTO processed_mail
                 (internet_message_id, source_id, processed_at, outcome, from_address, subject, jobs_json,
-                 received_at, from_name, to_addrs, cc_addrs, body_text, attachments_json, parse_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 received_at, from_name, to_addrs, cc_addrs, body_text, attachments_json, parse_json,
+                 ignored_rule_id, ignored_rule_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(internet_message_id) DO UPDATE SET
+                -- Not COALESCE (P18.13): a later normal record clears the ignore mark.
+                ignored_rule_id   = excluded.ignored_rule_id,
+                ignored_rule_name = excluded.ignored_rule_name,
                 source_id        = excluded.source_id,
                 processed_at     = excluded.processed_at,
                 outcome          = excluded.outcome,
@@ -6650,9 +6667,187 @@ impl Repository {
                 m.body_text,
                 m.attachments_json,
                 m.parse_json,
+                m.ignored_rule_id,
+                m.ignored_rule_name,
             ],
         )?;
         Ok(())
+    }
+
+    // ==========================================
+    // Mail ignore rules (P18.13)
+    // ==========================================
+
+    fn map_mail_ignore_rule(row: &rusqlite::Row) -> rusqlite::Result<crate::models::MailIgnoreRule> {
+        Ok(crate::models::MailIgnoreRule {
+            id: row.get("id")?,
+            builtin: row.get("builtin")?,
+            name: row.get("name")?,
+            sender: row.get("sender")?,
+            sender_is_domain: row.get::<_, i64>("sender_is_domain")? != 0,
+            subject_phrase: row.get("subject_phrase")?,
+            body_phrase: row.get("body_phrase")?,
+            enabled: row.get::<_, i64>("enabled")? != 0,
+            created_at: timestamps::parse_opt(row.get("created_at").ok()),
+            created_by: row.get("created_by")?,
+            updated_at: timestamps::parse_opt(row.get("updated_at").ok().flatten()),
+            match_count: row.get("match_count")?,
+            last_matched_at: timestamps::parse_opt(row.get("last_matched_at").ok().flatten()),
+        })
+    }
+
+    /// Every mail ignore rule, by id (the built-ins first: they are rows 1 to 4).
+    pub fn list_mail_ignore_rules(&self) -> Result<Vec<crate::models::MailIgnoreRule>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare("SELECT * FROM mail_ignore_rules ORDER BY id")?;
+        let rows = stmt.query_map([], Self::map_mail_ignore_rule)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_mail_ignore_rule(&self, id: i64) -> Result<Option<crate::models::MailIgnoreRule>> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row("SELECT * FROM mail_ignore_rules WHERE id = ?", params![id], Self::map_mail_ignore_rule)
+            .optional()?)
+    }
+
+    /// Save a rule a person made; `rule` is already validated. The sender is
+    /// stored lowercase. Returns its id.
+    pub fn create_mail_ignore_rule(&self, rule: &crate::models::NewMailIgnoreRule, by: &str) -> Result<i64> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "INSERT INTO mail_ignore_rules (builtin, name, sender, sender_is_domain, subject_phrase, body_phrase, enabled, created_at, created_by)
+             VALUES (NULL, ?, ?, ?, ?, ?, 1, ?, ?)",
+            params![
+                rule.name,
+                rule.sender.trim().to_lowercase(),
+                rule.sender_is_domain as i64,
+                rule.subject_phrase,
+                rule.body_phrase,
+                timestamps::now_string(),
+                by
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{}' created by {by}", rule.name))?;
+        Ok(id)
+    }
+
+    /// Change a rule a person made. A built-in rule is only switched on or off.
+    pub fn update_mail_ignore_rule(&self, id: i64, rule: &crate::models::NewMailIgnoreRule, by: &str) -> Result<RuleChange> {
+        let conn = self.pool.get()?;
+        let builtin: Option<Option<String>> = conn
+            .query_row("SELECT builtin FROM mail_ignore_rules WHERE id = ?", params![id], |r| r.get(0))
+            .optional()?;
+        match builtin {
+            None => return Ok(RuleChange::Missing),
+            Some(Some(_)) => return Ok(RuleChange::BuiltIn),
+            Some(None) => {}
+        }
+        conn.execute(
+            "UPDATE mail_ignore_rules
+             SET name = ?, sender = ?, sender_is_domain = ?, subject_phrase = ?, body_phrase = ?, updated_at = ?
+             WHERE id = ? AND builtin IS NULL",
+            params![
+                rule.name,
+                rule.sender.trim().to_lowercase(),
+                rule.sender_is_domain as i64,
+                rule.subject_phrase,
+                rule.body_phrase,
+                timestamps::now_string(),
+                id
+            ],
+        )?;
+        drop(conn);
+        self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{}' changed by {by}", rule.name))?;
+        Ok(RuleChange::Done)
+    }
+
+    /// Switch a rule (a built-in too) on or off. `false` when there is no such rule.
+    pub fn set_mail_ignore_rule_enabled(&self, id: i64, enabled: bool, by: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE mail_ignore_rules SET enabled = ?, updated_at = ? WHERE id = ?",
+            params![enabled as i64, timestamps::now_string(), id],
+        )?;
+        drop(conn);
+        if n == 1 {
+            let what = if enabled { "switched on" } else { "switched off" };
+            self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} {what} by {by}"))?;
+        }
+        Ok(n == 1)
+    }
+
+    /// Delete a rule a person made. The mails it ignored keep their record
+    /// (`processed_mail.ignored_rule_id` and the name then).
+    pub fn delete_mail_ignore_rule(&self, id: i64, by: &str) -> Result<RuleChange> {
+        let conn = self.pool.get()?;
+        let found: Option<(Option<String>, String)> = conn
+            .query_row("SELECT builtin, name FROM mail_ignore_rules WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let name = match found {
+            None => return Ok(RuleChange::Missing),
+            Some((Some(_), _)) => return Ok(RuleChange::BuiltIn),
+            Some((None, name)) => name,
+        };
+        conn.execute("DELETE FROM mail_ignore_rules WHERE id = ? AND builtin IS NULL", params![id])?;
+        drop(conn);
+        self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{name}' deleted by {by}"))?;
+        Ok(RuleChange::Done)
+    }
+
+    /// A rule ignored one more mail, at `at`.
+    pub fn note_mail_ignore_rule_match(&self, id: i64, at: DateTime<Utc>) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "UPDATE mail_ignore_rules SET match_count = match_count + 1, last_matched_at = ? WHERE id = ?",
+            params![timestamps::format(at), id],
+        )?;
+        Ok(())
+    }
+
+    /// The handled mails received (or handled) since `since`, as the rule
+    /// preview reads them, newest first.
+    pub fn mail_rule_candidates(&self, since: DateTime<Utc>) -> Result<Vec<crate::models::RuleCandidate>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT internet_message_id, from_address, subject, body_text, received_at, outcome,
+                    COALESCE(jobs_json, '[]') NOT IN ('[]', '') AS has_jobs
+             FROM processed_mail
+             WHERE COALESCE(received_at, processed_at) >= ?
+             ORDER BY COALESCE(received_at, processed_at) DESC",
+        )?;
+        let rows = stmt.query_map(params![timestamps::format(since)], |r| {
+            Ok(crate::models::RuleCandidate {
+                key: r.get(0)?,
+                from_address: r.get(1)?,
+                subject: r.get(2)?,
+                body_text: r.get(3)?,
+                received_at: timestamps::parse_opt(r.get(4)?),
+                outcome: r.get(5)?,
+                has_jobs: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// How many different sender addresses of handled mail are at `domain`
+    /// or under it (P18.13: a whole-domain rule on a domain many people send
+    /// from needs a phrase). Every handled mail counts, of any age.
+    pub fn mail_senders_in_domain(&self, domain: &str) -> Result<usize> {
+        let conn = self.pool.get()?;
+        let domain = domain.trim().to_lowercase();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT lower(trim(from_address)))
+             FROM processed_mail
+             WHERE from_address IS NOT NULL
+               AND (substr(lower(trim(from_address)), -(length(?1) + 1)) = '@' || ?1
+                    OR substr(lower(trim(from_address)), -(length(?1) + 1)) = '.' || ?1)",
+            params![domain],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
     }
 
     // ==========================================
@@ -6677,6 +6872,8 @@ impl Repository {
                 attachments_json: r.get("attachments_json").ok().flatten(),
                 parse_json: r.get("parse_json").ok().flatten(),
                 jobs_json: r.get("jobs_json")?,
+                ignored_rule_id: r.get("ignored_rule_id").ok().flatten(),
+                ignored_rule_name: r.get("ignored_rule_name").ok().flatten(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

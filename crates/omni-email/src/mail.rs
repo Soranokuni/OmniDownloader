@@ -39,6 +39,10 @@ pub struct InboundMail {
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<AttachmentMeta>,
+    /// The mail carries a non-empty `List-Unsubscribe` header: bulk mail
+    /// (P18.13). False when the source does not say.
+    #[serde(default)]
+    pub list_unsubscribe: bool,
     /// The HTML part converted to text, made on the first read (P17.39).
     /// Only a `body_html` written after a read could make it stale; no code
     /// does that (the sources fill the body before anyone reads it).
@@ -203,6 +207,7 @@ impl InboundMail {
             cc,
             subject: headers.get_first_value("Subject").unwrap_or_default().trim().to_string(),
             received_at,
+            list_unsubscribe: headers.get_first_value("List-Unsubscribe").is_some_and(|v| !v.trim().is_empty()),
             ..Default::default()
         };
         walk(&parsed, "", &mut mail);
@@ -450,6 +455,20 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P18.13: bulk mail is told by its `List-Unsubscribe` header; an empty one says nothing.
+    #[test]
+    fn list_unsubscribe_is_read() {
+        let raw = |extra: &str| {
+            format!("From: News <news@letter.example>\r\nTo: desk@news.example\r\nSubject: Weekly\r\n{extra}Content-Type: text/plain\r\n\r\nHello\r\n")
+        };
+        let with = InboundMail::from_rfc822("1", raw("List-Unsubscribe: <https://letter.example/u?x=1>\r\n").as_bytes()).unwrap();
+        assert!(with.list_unsubscribe);
+        let without = InboundMail::from_rfc822("2", raw("").as_bytes()).unwrap();
+        assert!(!without.list_unsubscribe);
+        let empty = InboundMail::from_rfc822("3", raw("List-Unsubscribe:  \r\n").as_bytes()).unwrap();
+        assert!(!empty.list_unsubscribe);
+    }
 
     /// Outlook on the web, 2026-10-05: a story list in two `<ol>`s around an
     /// unnumbered paragraph, the second continuing at 5.

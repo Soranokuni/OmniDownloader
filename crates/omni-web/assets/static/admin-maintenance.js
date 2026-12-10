@@ -6,9 +6,9 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=8';
-import { sectionShown } from '/static/admin-common.js?v=15';
-import { confirmDialog } from '/static/dialog.js?v=18';
-import { t } from '/static/admin-text.js?v=14';
+import { sectionShown } from '/static/admin-common.js?v=16';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=19';
+import { t } from '/static/admin-text.js?v=15';
 
 /* ------------------------------------------------------------------ *
  * Dependencies
@@ -268,7 +268,7 @@ async function loadMail() {
       el('td', { class: 'num' }, fmtTime(m.processed_at)),
       el('td', {}, m.subject || t('admin.mail_log.no_subject')),
       el('td', { class: 'mono' }, m.from_address || ''),
-      el('td', {}, el('span', { class: m.outcome === 'JOBS' ? 'badge ok' : (m.outcome === 'FAILED' ? 'badge bad' : 'badge warn') }, m.outcome), ' ',
+      el('td', {}, el('span', { class: outcomeBadge(m.outcome) }, m.outcome), ' ',
         // Read again once already (P11.11b) and still failed: the system leaves it to a person.
         m.read_again && !m.reprocess_pending
           ? el('span', { class: 'badge warn', title: t('admin.mail_log.person_title') }, t('admin.mail_log.person'))
@@ -280,6 +280,14 @@ async function loadMail() {
     )));
 }
 
+/** JOBS green, FAILED red, IGNORED (an ignore rule, P18.13) neutral, the rest amber. */
+function outcomeBadge(outcome) {
+  if (outcome === 'JOBS') return 'badge ok';
+  if (outcome === 'FAILED') return 'badge bad';
+  if (outcome === 'IGNORED') return 'badge';
+  return 'badge warn';
+}
+
 async function reprocessMail(m) {
   try {
     await api('/api/admin/mail/reprocess', { method: 'POST', body: { internet_message_id: m.internet_message_id } });
@@ -289,6 +297,95 @@ async function reprocessMail(m) {
 }
 
 document.getElementById('mail-refresh').addEventListener('click', loadMail);
+
+/* ------------------------------------------------------------------ *
+ * Mail ignore rules (P18.13): the four built-ins are only switched; a
+ * rule a person made is changed or deleted here. The server validates.
+ * ------------------------------------------------------------------ */
+
+const ruleName = (r) => (r.builtin ? t(`admin.mailrules.b.${r.builtin}`) : r.name);
+
+async function loadMailRules() {
+  let rules;
+  try {
+    rules = (await api('/api/admin/mail-rules')).rules || [];
+  } catch (e) {
+    if (e.code !== 'UNAUTHENTICATED') toast(e.message, 'bad');
+    return;
+  }
+  render('mailrules-body', rules.map((r) => el('tr', {},
+    el('td', {}, ruleName(r), r.builtin ? [' ', el('span', { class: 'badge' }, t('admin.mailrules.builtin'))] : null),
+    el('td', { class: 'mono' }, r.sender ? `${r.sender_is_domain ? '@' : ''}${r.sender}` : '—'),
+    el('td', {}, r.subject_phrase || ''),
+    el('td', {}, r.body_phrase || ''),
+    el('td', { class: 'num' }, String(r.match_count || 0)),
+    el('td', { class: 'num' }, r.last_matched_at ? fmtTime(r.last_matched_at) : t('admin.mailrules.never')),
+    el('td', {}, el('input', {
+      type: 'checkbox', style: 'width:auto', checked: r.enabled, 'aria-label': `${t('admin.mailrules.col.on')}: ${ruleName(r)}`,
+      onChange: (ev) => switchRule(r, ev.currentTarget),
+    })),
+    el('td', { class: 'right' }, r.builtin ? null : [
+      el('button', { class: 'btn', type: 'button', onClick: () => editRule(r) }, t('admin.mailrules.edit')), ' ',
+      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => deleteRule(r) }, t('admin.mailrules.delete')),
+    ]),
+  )));
+}
+
+async function switchRule(r, box) {
+  box.disabled = true;
+  try {
+    await api(`/api/admin/mail-rules/${r.id}/enabled`, { method: 'POST', body: { enabled: box.checked } });
+  } catch (e) {
+    box.checked = !box.checked;
+    toast(e.message, 'bad');
+  }
+  box.disabled = false;
+}
+
+/** «Νέος κανόνας» (`r` null) or «Αλλαγή»: the desk's fields plus a typed sender. */
+async function editRule(r) {
+  const input = (id, value, max) => el('input', { type: 'text', id, value: value || '', autocomplete: 'off', spellcheck: 'false', maxlength: String(max) });
+  const sender = input('mr-sender', r?.sender, 254);
+  const whole = el('input', { type: 'checkbox', id: 'mr-domain', style: 'width:auto', checked: !!r?.sender_is_domain });
+  const subject = input('mr-subject', r?.subject_phrase, 120);
+  const body = input('mr-body', r?.body_phrase, 120);
+  const name = input('mr-name', r?.name, 80);
+  const label = (id, key) => el('label', { for: id }, t(key));
+  const done = await formDialog({
+    title: t(r ? 'admin.mailrules.edit' : 'admin.mailrules.add'),
+    confirm: t('admin.save'),
+    content: [
+      label('mr-sender', 'admin.mailrules.col.sender'), sender,
+      el('label', { class: 'row tight', for: 'mr-domain' }, whole, el('span', {}, t('admin.mailrules.whole_domain'))),
+      label('mr-subject', 'admin.mailrules.col.subject'), subject,
+      label('mr-body', 'admin.mailrules.col.body'), body,
+      label('mr-name', 'admin.mailrules.col.name'), name,
+    ],
+    onConfirm: async () => {
+      const payload = {
+        name: name.value, sender: sender.value, sender_is_domain: whole.checked,
+        subject_phrase: subject.value, body_phrase: body.value,
+      };
+      try {
+        await api(r ? `/api/admin/mail-rules/${r.id}` : '/api/admin/mail-rules', { method: 'POST', body: payload });
+        return '';
+      } catch (e) {
+        return e.message;
+      }
+    },
+  });
+  if (done) loadMailRules();
+}
+
+async function deleteRule(r) {
+  if (!(await confirmDialog(t('admin.mailrules.delete_ask', { name: r.name }), { okLabel: t('admin.mailrules.delete'), danger: true }))) return;
+  try {
+    await api(`/api/admin/mail-rules/${r.id}/delete`, { method: 'POST', body: {} });
+  } catch (e) { toast(e.message, 'bad'); }
+  loadMailRules();
+}
+
+document.getElementById('mailrules-add').addEventListener('click', () => editRule(null));
 
 /* ------------------------------------------------------------------ *
  * Benchmarks (plan P6.4): the stored 65-link corpus, run on demand
@@ -500,6 +597,7 @@ export function init() {
   loadDependencies();
   loadMaintenance();
   loadMail();
+  loadMailRules();
   loadBenchmarks();
   pollLogs();
 }

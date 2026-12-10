@@ -626,6 +626,17 @@ const MATRIX: &[Row] = &[
         "/api/mails/remember-sender",
         &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
     ),
+    // «Αγνόηση και των επόμενων» (P18.13): as remember-sender (lead decision D3).
+    (
+        "POST",
+        "/api/mails/ignore-rule",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "POST",
+        "/api/mails/ignore-rule/preview",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
     // ---- Logged in ----
     (
         "GET",
@@ -1082,6 +1093,42 @@ const MATRIX: &[Row] = &[
             (Admin, Reached),
         ]),
     ("POST", "/api/admin/mail/reprocess", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    // Mail ignore rules in /admin (P18.13).
+    ("GET", "/api/admin/mail-rules", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    ("POST", "/api/admin/mail-rules", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    ("POST", "/api/admin/mail-rules/1", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    ("POST", "/api/admin/mail-rules/1/enabled", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    ("POST", "/api/admin/mail-rules/1/delete", &[
             (Anonymous, Denied),
             (AllowlistedIp, Denied),
             (Caller::User, Denied),

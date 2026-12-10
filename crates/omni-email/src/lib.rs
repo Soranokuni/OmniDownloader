@@ -3,6 +3,7 @@ pub mod decontaminate;
 pub mod eml;
 pub mod graph;
 pub mod groups;
+pub mod ignore_rules;
 pub mod inbox;
 pub mod link_titles;
 pub mod llm;

@@ -732,10 +732,22 @@ async fn a_transfer_notice_queues_nothing_and_a_delivery_waits_for_mcr() {
     let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
 
     let own = source.fetch_mail("own.eml").await.unwrap();
+    // P18.13: built-in rule (a) now ignores it, on by default.
     assert_eq!(watcher.ingest(&own).await.unwrap(), Ingested::Processed);
     assert!(repo.get_all_jobs().unwrap().is_empty(), "a notice about our own file queues nothing");
     let row = repo.get_processed_mail("<fixture-32@example.gr>").unwrap().unwrap();
-    assert_eq!(row.outcome, "NO_LINKS");
+    let receipts = repo.list_mail_ignore_rules().unwrap().into_iter().find(|r| r.builtin.as_deref() == Some("transfer_receipts")).unwrap();
+    assert_eq!((row.outcome.as_str(), row.ignored_rule_id), ("IGNORED", Some(receipts.id)));
+
+    // With rule (a) switched off, P15.1 still records it as a mail without links.
+    let (_dir2, repo) = self::repo();
+    let off = repo.list_mail_ignore_rules().unwrap().into_iter().find(|r| r.builtin.as_deref() == Some("transfer_receipts")).unwrap();
+    assert!(repo.set_mail_ignore_rule_enabled(off.id, false, "it@example.gr").unwrap());
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    assert_eq!(watcher.ingest(&own).await.unwrap(), Ingested::Processed);
+    assert!(repo.get_all_jobs().unwrap().is_empty(), "a notice about our own file queues nothing");
+    let row = repo.get_processed_mail("<fixture-32@example.gr>").unwrap().unwrap();
+    assert_eq!((row.outcome.as_str(), row.ignored_rule_id), ("NO_LINKS", None));
     assert!(row.parse_json.unwrap().contains("LOCKER_NOTICE"));
 
     let delivery = source.fetch_mail("delivery.eml").await.unwrap();
@@ -1611,4 +1623,178 @@ async fn a_mail_past_the_link_limit_queues_the_first_hundred_and_a_reread_no_mor
     assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
     assert_eq!(own(&repo), 100, "a re-read queued past the limit");
     assert_eq!(repo.get_all_jobs().unwrap().len(), 100);
+}
+
+// ---------------------------------------------------------------------------
+// Mail ignore rules (P18.13)
+// ---------------------------------------------------------------------------
+
+/// A newsletter from outside the newsroom with a link and an attached video.
+fn newsletter(id: &str) -> InboundMail {
+    let mut m = mail(id, "Εβδομαδιαίο δελτίο του φορέα", "1. ΕΚΔΗΛΩΣΗ\nhttps://www.youtube.com/watch?v=ig0000001");
+    m.from_address = "news@letter.example".into();
+    m.attachments = vec![AttachmentMeta {
+        id: "att-ig-1".into(),
+        name: "ekdilosi.mp4".into(),
+        content_type: "video/mp4".into(),
+        size: 11,
+    }];
+    m
+}
+
+fn newsletter_rule(repo: &Repository) -> i64 {
+    repo.create_mail_ignore_rule(
+        &omni_core::models::NewMailIgnoreRule {
+            name: "Δελτία του φορέα".into(),
+            sender: "news@letter.example".into(),
+            sender_is_domain: false,
+            subject_phrase: Some("Εβδομαδιαίο δελτίο".into()),
+            body_phrase: None,
+        },
+        "desk@example.gr",
+    )
+    .unwrap()
+}
+
+fn downloads(source: &FakeSource) -> usize {
+    source.downloads.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 12. A mail an enabled rule matches queues nothing, saves no attachment, and
+/// is recorded IGNORED with the rule, its text and what the parser saw; the
+/// rule's count moves on. Switched off, the same mail makes its jobs.
+#[tokio::test]
+async fn an_ignored_mail_queues_nothing_and_saves_no_attachment() {
+    let (dir, repo) = repo();
+    let rule = newsletter_rule(&repo);
+    let source = FakeSource::with(vec![newsletter("m1")]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.processed, 1, "{r:?}");
+
+    assert!(repo.get_all_jobs().unwrap().is_empty(), "an ignored mail queued a job");
+    assert_eq!(downloads(&source), 0, "an ignored mail's attachment was downloaded");
+    assert!(!dir.path().join("attachments").exists());
+    assert_eq!(source.marks(), vec![("m1".to_string(), MailOutcome::Processed)]);
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!(row.outcome, omni_email::watcher::IGNORED_OUTCOME);
+    assert_eq!((row.ignored_rule_id, row.ignored_rule_name.as_deref()), (Some(rule), Some("Δελτία του φορέα")));
+    assert_eq!(row.jobs_json, "[]");
+    assert!(row.body_text.as_deref().is_some_and(|b| b.contains("ig0000001")), "{row:?}");
+    assert!(row.attachments_json.as_deref().is_some_and(|a| a.contains("ekdilosi.mp4")), "{row:?}");
+    assert!(row.parse_json.is_some());
+    let stored = repo.get_mail_ignore_rule(rule).unwrap().unwrap();
+    assert_eq!(stored.match_count, 1);
+    assert!(stored.last_matched_at.is_some());
+
+    // The same mail with the rule switched off: its link and its attachment are jobs.
+    let (dir2, repo2) = self::repo();
+    let off = newsletter_rule(&repo2);
+    assert!(repo2.set_mail_ignore_rule_enabled(off, false, "desk@example.gr").unwrap());
+    let source2 = FakeSource::with(vec![newsletter("m1")]);
+    let watcher2 = EmailWatcher::with_source(test_config(), repo2.clone(), source2.clone())
+        .with_attachments_dir(dir2.path().join("attachments"));
+    watcher2.poll_once().await.unwrap();
+    assert_eq!(repo2.get_all_jobs().unwrap().len(), 2);
+    assert_eq!(downloads(&source2), 1);
+    let row2 = repo2.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!((row2.outcome.as_str(), row2.ignored_rule_id), ("JOBS", None));
+    assert_eq!(repo2.get_mail_ignore_rule(off).unwrap().unwrap().match_count, 0);
+}
+
+/// 13. «Επεξεργασία κανονικά»: a reading a person asked for never applies the
+/// rules; the mail makes its jobs and loses the ignore mark.
+#[tokio::test]
+async fn processing_normally_bypasses_the_rules() {
+    let (dir, repo) = repo();
+    newsletter_rule(&repo);
+    let source = FakeSource::with(vec![newsletter("m1")]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().outcome, "IGNORED");
+
+    repo.request_mail_reprocess("<m1@example.gr>", "desk@example.gr").unwrap();
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.reprocessed, 1, "{r:?}");
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!((row.outcome.as_str(), row.ignored_rule_id, row.ignored_rule_name.as_deref()), ("JOBS", None, None));
+    let jobs = repo.get_all_jobs().unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(downloads(&source), 1);
+    assert!(jobs.iter().any(|j| j.extraction_method.as_deref() == Some("attachment") && j.status == JobStatus::Pending));
+}
+
+/// 14. A rule made later never touches a mail already handled or its jobs; a
+/// mail it ignored keeps its record when the rule is deleted.
+#[tokio::test]
+async fn a_rule_never_touches_existing_jobs() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![newsletter("m1")]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+    let before: Vec<(i64, JobStatus)> = repo.get_all_jobs().unwrap().iter().map(|j| (j.id, j.status)).collect();
+    assert_eq!(before.len(), 2);
+
+    let rule = newsletter_rule(&repo);
+    // Shown again, and ingested again from a file: handled before, so nothing changes.
+    source.redeliver(newsletter("m1"), "m1-again");
+    watcher.poll_once().await.unwrap();
+    assert_eq!(watcher.ingest(&newsletter("m1")).await.unwrap(), omni_email::watcher::Ingested::AlreadyHandled);
+    let after: Vec<(i64, JobStatus)> = repo.get_all_jobs().unwrap().iter().map(|j| (j.id, j.status)).collect();
+    assert_eq!(before, after, "a rule changed jobs that exist");
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!((row.outcome.as_str(), row.ignored_rule_id), ("JOBS", None));
+
+    // A later mail is ignored; deleting the rule leaves that mail ignored, with the name.
+    source.arrive(newsletter("m2"));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(repo.get_processed_mail("<m2@example.gr>").unwrap().unwrap().outcome, "IGNORED");
+    assert_eq!(repo.delete_mail_ignore_rule(rule, "it@example.gr").unwrap(), omni_core::repository::RuleChange::Done);
+    let m2 = repo.get_processed_mail("<m2@example.gr>").unwrap().unwrap();
+    assert_eq!((m2.outcome.as_str(), m2.ignored_rule_id, m2.ignored_rule_name.as_deref()), ("IGNORED", Some(rule), Some("Δελτία του φορέα")));
+    assert_eq!(repo.get_all_jobs().unwrap().len(), 2);
+}
+
+/// 15. A mail an interrupted reading already queued from (P17.7) is read the
+/// normal way even when a rule matches it now: a rule never hides jobs.
+#[tokio::test]
+async fn a_half_read_mail_is_not_ignored_later() {
+    let (dir, repo) = repo();
+    newsletter_rule(&repo);
+    let mut made = omni_core::models::NewJob::new("https://www.youtube.com/watch?v=ig0000001", "1_MCR_EKDILOSI", "MCR");
+    made.email_message_id = Some("<m1@example.gr>".into());
+    let first = repo.enqueue(&made, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+
+    let source = FakeSource::with(vec![newsletter("m1")]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+    let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
+    assert_eq!((row.outcome.as_str(), row.ignored_rule_id), ("JOBS", None), "{row:?}");
+    let jobs = repo.get_all_jobs().unwrap();
+    assert_eq!(jobs.len(), 2, "the link kept its job and the attachment got one: {jobs:?}");
+    assert!(jobs.iter().any(|j| j.id == first));
+    assert_eq!(downloads(&source), 1);
+}
+
+/// P18.13: a Pinterest mail with a link to a pin makes no job (NO_LINKS) and
+/// goes to «Αγνοημένα» by the built-in social rule, not to «Όλα». The pin link
+/// is on the sender's own site, so it is not a link held for MCR.
+#[tokio::test]
+async fn a_pinterest_mail_without_jobs_is_ignored_by_the_social_rule() {
+    let (_dir, repo) = repo();
+    let mut m = mail("pin1", "Ideas for your board Kitchens", "A new pin for you:\nhttps://www.pinterest.com/pin/123456789/");
+    m.from_address = "recommendations@explore.pinterest.com".into();
+    m.list_unsubscribe = true;
+    let source = FakeSource::with(vec![m]);
+    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.processed, 1, "{r:?}");
+    assert!(repo.get_all_jobs().unwrap().is_empty());
+    let social = repo.list_mail_ignore_rules().unwrap().into_iter().find(|r| r.builtin.as_deref() == Some("social_bulk")).unwrap();
+    let row = repo.get_processed_mail("<pin1@example.gr>").unwrap().unwrap();
+    assert_eq!((row.outcome.as_str(), row.ignored_rule_id), ("IGNORED", Some(social.id)), "{:?}", row.parse_json);
 }

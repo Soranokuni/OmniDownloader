@@ -795,6 +795,12 @@ pub struct ProcessedMail {
     /// the email crate records it.
     #[serde(default)]
     pub parse_json: Option<String>,
+    /// The mail ignore rule that matched it (P18.13; outcome `IGNORED`), and
+    /// the rule's name then: the rule may be renamed or deleted later.
+    #[serde(default)]
+    pub ignored_rule_id: Option<i64>,
+    #[serde(default)]
+    pub ignored_rule_name: Option<String>,
 }
 
 impl Default for ProcessedMail {
@@ -814,8 +820,60 @@ impl Default for ProcessedMail {
             body_text: None,
             attachments_json: None,
             parse_json: None,
+            ignored_rule_id: None,
+            ignored_rule_name: None,
         }
     }
+}
+
+/// A mail ignore rule (P18.13). A built-in rule has `builtin` (its code) and
+/// no sender; a rule a person made has a sender (an address, or with
+/// `sender_is_domain` a domain) and optional phrases. A rule never changes a
+/// job that exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MailIgnoreRule {
+    pub id: i64,
+    pub builtin: Option<String>,
+    pub name: String,
+    pub sender: Option<String>,
+    pub sender_is_domain: bool,
+    pub subject_phrase: Option<String>,
+    pub body_phrase: Option<String>,
+    pub enabled: bool,
+    pub created_at: Option<DateTime<Utc>>,
+    pub created_by: String,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub match_count: i64,
+    pub last_matched_at: Option<DateTime<Utc>>,
+}
+
+/// A mail ignore rule a person makes or edits (P18.13), before
+/// `ignore_rules::validate` normalises it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NewMailIgnoreRule {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub sender_is_domain: bool,
+    #[serde(default)]
+    pub subject_phrase: Option<String>,
+    #[serde(default)]
+    pub body_phrase: Option<String>,
+}
+
+/// A stored mail as the ignore-rule preview reads it (P18.13).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuleCandidate {
+    pub key: String,
+    pub from_address: Option<String>,
+    pub subject: Option<String>,
+    pub body_text: Option<String>,
+    pub received_at: Option<DateTime<Utc>>,
+    pub outcome: String,
+    /// The mail's record lists at least one job.
+    pub has_jobs: bool,
 }
 
 /// One handled mail as the MCR mail view's list needs it (plan P7.7).
@@ -833,6 +891,9 @@ pub struct InboxMailRow {
     pub attachments_json: Option<String>,
     pub parse_json: Option<String>,
     pub jobs_json: String,
+    /// The ignore rule that matched it (P18.13), and its name then.
+    pub ignored_rule_id: Option<i64>,
+    pub ignored_rule_name: Option<String>,
 }
 
 /// One job as the MCR mail view's list needs it (plan P7.7).

@@ -103,6 +103,8 @@ impl WebServer {
             .route("/api/mails/queue-link", post(api_mail_queue_link))
             .route("/api/mails/reprocess", post(api_mail_reprocess))
             .route("/api/mails/remember-sender", post(api_mail_remember_sender))
+            .route("/api/mails/ignore-rule", post(api_mail_ignore_rule))
+            .route("/api/mails/ignore-rule/preview", post(api_mail_ignore_rule_preview))
             // ---- Admin ----
             .route("/admin", get(view_admin))
             .route(
@@ -177,6 +179,10 @@ impl WebServer {
             .route("/api/admin/llm/models", post(api_admin_llm_models))
             .route("/api/admin/mail", get(api_admin_mail_history))
             .route("/api/admin/mail/reprocess", post(api_admin_mail_reprocess))
+            .route("/api/admin/mail-rules", get(api_admin_mail_rules).post(api_admin_create_mail_rule))
+            .route("/api/admin/mail-rules/:id", post(api_admin_update_mail_rule))
+            .route("/api/admin/mail-rules/:id/enabled", post(api_admin_mail_rule_enabled))
+            .route("/api/admin/mail-rules/:id/delete", post(api_admin_delete_mail_rule))
             // ---- Static assets (public; they contain no data) ----
             .route("/static/*file", get(serve_static))
             .layer(axum::middleware::from_fn(csrf_guard))
