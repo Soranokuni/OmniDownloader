@@ -77,7 +77,7 @@ impl AppPaths {
     /// Cleanup is `remove_dir_all` of exactly this directory, never a filename
     /// prefix match — job 1's prefix `1_` also matches jobs 10-19 and 100-199.
     pub fn job_temp(&self, job_id: i64) -> PathBuf {
-        self.temp.join("jobs").join(job_id.to_string())
+        job_temp_in(&self.temp, job_id)
     }
 
     /// Where a finished video waits for MCR's approval (P10.5): one
@@ -175,6 +175,12 @@ fn strip_cargo_target(dir: &Path) -> PathBuf {
         }
     }
     dir.to_path_buf()
+}
+
+/// A job's scratch directory under the temp root `temp` ([`AppPaths::job_temp`]),
+/// for code that holds only the temp root (the web state).
+pub fn job_temp_in(temp: &Path, job_id: i64) -> PathBuf {
+    temp.join("jobs").join(job_id.to_string())
 }
 
 fn resolve_against(root: &Path, candidate: &str) -> PathBuf {

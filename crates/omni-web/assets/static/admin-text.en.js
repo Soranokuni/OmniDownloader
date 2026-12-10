@@ -107,6 +107,7 @@ export default {
   'admin.touch.now': 'Run now',
   'admin.touch.discard': 'Discard',
   'admin.touch.queued': 'Queued by MCR from an offer or a skipped link',
+  'admin.touch.remove': 'Removed from the lists (can be restored)',
 
   // ---- Overview: repair in shadow ----
   'admin.shadow.title': 'Repair in shadow',

@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 34),
-        ("inbox.js", 42),
-        ("approval.js", 29),
-        ("notify.js", 29),
-        ("mcr.js", 72),
-        ("status.js", 17),
+        ("desk.js", 35),
+        ("inbox.js", 43),
+        ("approval.js", 30),
+        ("notify.js", 30),
+        ("mcr.js", 73),
+        ("status.js", 18),
         ("status.css", 12),
-        ("worklist.js", 16),
-        ("undo.js", 18),
-        ("dialog.js", 17),
-        ("keys.js", 15),
-        ("sound.js", 14),
-        ("board.js", 12),
-        ("user.js", 28),
-        ("toast.js", 17),
-        ("text.js", 15),
-        ("text.el.js", 15),
+        ("worklist.js", 17),
+        ("undo.js", 19),
+        ("dialog.js", 18),
+        ("keys.js", 16),
+        ("sound.js", 15),
+        ("board.js", 13),
+        ("user.js", 29),
+        ("toast.js", 18),
+        ("text.js", 16),
+        ("text.el.js", 16),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -838,7 +838,8 @@ fn the_desk_uses_no_native_dialogs() {
         "no 8 s «Αναίρεση»"
     );
     let desk = code("desk.js");
-    assert!(function_body(&desk, "discardJob").contains("deferAction({"), "removing a job is not undoable");
+    // P18.12: a removal is sent at once (a running tool stops now) and «Αναίρεση» restores it.
+    assert!(function_body(&desk, "removeJob").contains("undoToast("), "removing a job is not undoable");
     assert!(function_body(&desk, "cancelJob").contains("undoToast("), "a desk cancel has no «Αναίρεση»");
     let mcr = code("mcr.js");
     for (what, call) in [("clear-finished", "'/api/jobs/clear-finished'"), ("hide-old", "'/api/jobs/review/hide-old'")] {
@@ -1736,8 +1737,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=28"), "user.html does not import user.js?v=28");
-    assert!(!page.contains("/static/user.js?v=27"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=29"), "user.html does not import user.js?v=29");
+    assert!(!page.contains("/static/user.js?v=28"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1783,8 +1784,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=55"), "admin.html does not import admin.js?v=55");
-    assert!(!admin.contains("/static/admin.js?v=54"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=56"), "admin.html does not import admin.js?v=56");
+    assert!(!admin.contains("/static/admin.js?v=55"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1909,7 +1910,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["24".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["25".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2291,4 +2292,37 @@ fn the_desk_skips_unchanged_redraws() {
     let status = code(function_body(mcr, "loadStatusOnce"));
     let at = status.find("render(banner,").expect("loadStatusOnce renders the banner");
     assert!(compares(&status).iter().any(|&i| i < at), "the health banner redraws every poll:\n{status}");
+}
+
+/// P18.12: «Αφαίρεση» on the desk is cancel and hide, never the hard delete; both lists use it,
+/// a removed job is restored from the desk, and every word is in the dictionary.
+#[test]
+fn the_desk_removes_jobs_without_deleting_them() {
+    let assets = all_assets();
+    let desk = assets.get("static/desk.js").expect("desk.js shipped");
+    assert!(!desk.contains("/discard"), "desk.js still calls the hard delete");
+    assert!(desk.contains("/api/jobs/${job.id}/remove") && desk.contains("/api/jobs/${job.id}/restore"), "desk.js does not remove and restore");
+    // «Αναίρεση» runs a video again only when the server said it was live, never from the
+    // page's own (possibly stale) status.
+    let remove = function_body(desk, "removeJob");
+    assert!(
+        remove.contains("const wasLive = removed?.was === 'PENDING' || removed?.was === 'RUNNING';"),
+        "the undo does not use the server's `was`:\n{remove}"
+    );
+    assert!(!remove.contains("job.status"), "the undo still reads the page's status:\n{remove}");
+    // Every touch reason has its words in the admin report (the removal's is `remove`).
+    assert!(assets["static/admin-overview.js"].contains("'remove',"), "TOUCH_REASONS has no `remove`");
+    for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
+        assert!(dictionary(&assets, dict).contains_key("admin.touch.remove"), "{dict} has no admin.touch.remove");
+    }
+    for module in ["static/inbox.js", "static/mcr.js"] {
+        let src = assets.get(module).expect("shipped");
+        assert!(src.contains("removeJob") && src.contains("restoreJob"), "{module} does not use removeJob and restoreJob");
+        assert!(!src.contains("discardJob"), "{module} still uses discardJob");
+    }
+    let words = desk_dictionary(&assets);
+    for key in ["desk.remove.done", "desk.restore.done", "action.restore", "mail.removed.show", "mail.removed.hide", "mail.removed.tag"] {
+        assert!(words.contains_key(key), "text.el.js has no `{key}`");
+    }
+    assert!(!words.contains_key("desk.discard.done"), "the old discard text is unused");
 }

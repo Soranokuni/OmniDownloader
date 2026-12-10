@@ -1511,6 +1511,90 @@ pub async fn api_discard_job(
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
+/// MCR's «Αφαίρεση» (P18.12): cancel and hide, restorable; never a delete.
+/// A running job's tool is stopped now and its worker, which lost the lease,
+/// removes its own workspace. For a job no worker holds, the workspace and a
+/// locker capture go here. The mail attachment (`attachments/{id}/`, the
+/// job's only source), a held video (the held sweep supersedes it) and the
+/// watchfolder are never touched.
+pub async fn api_remove_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::models::JobStatus;
+    use omni_core::repository::RemoveOutcome;
+    let outcome = state
+        .repo
+        .remove_job(job_id)
+        .map_err(internal_error("Could not remove the job."))?;
+    let was = match outcome {
+        RemoveOutcome::Removed { was } => was,
+        RemoveOutcome::TooLate => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "TOO_LATE",
+                "Το αρχείο παραδίδεται αυτή τη στιγμή στο Dalet· δεν αφαιρείται πια.",
+            ));
+        }
+        RemoveOutcome::NotRemovable => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "NOT_REMOVABLE",
+                "Ένα βίντεο που παραδόθηκε δεν αφαιρείται εδώ· χρησιμοποιήστε «Αφαίρεση παραδοθέντων από τη λίστα».",
+            ));
+        }
+    };
+    // Stop the running tool now, not at the worker's next stage (P1.15).
+    state.busy_jobs.cancel(job_id);
+    if was != JobStatus::Running && !state.busy_jobs.contains(job_id) {
+        if let Some(temp) = state.temp_dir.clone() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let dir = omni_core::paths::job_temp_in(&temp, job_id);
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!("Job #{job_id}: the workspace could not be removed yet ({e}); the start-up sweep removes it");
+                    }
+                }
+                omni_core::locker::remove_capture_dir(&temp, job_id);
+            })
+            .await;
+        }
+    }
+    let _ = state
+        .repo
+        .record_event(job_id, "WARN", None, &format!("Removed by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: removed"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    // `was`: the status before, so the desk's «Αναίρεση» runs again only a video that was live.
+    Ok(Json(serde_json::json!({ "status": "ok", "was": was.as_str() })))
+}
+
+/// MCR's «Επαναφορά» (P18.12): a removed job is shown again with the status
+/// it has. Refused while the worker it was taken from still stops.
+pub async fn api_restore_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    refuse_while_stopping(&state, job_id)?;
+    let restored = state
+        .repo
+        .restore_job(job_id)
+        .map_err(internal_error("Could not restore the job."))?;
+    if !restored {
+        return Err(ApiError::new(StatusCode::CONFLICT, "NOT_REMOVED", "Αυτό το βίντεο δεν έχει αφαιρεθεί."));
+    }
+    let _ = state
+        .repo
+        .record_event(job_id, "INFO", None, &format!("Restored by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: restored"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
 /// Record who did a destructive thing.
 ///
 /// An allowlisted client logs as `open-mcr <ip>` — less than a name, but it is

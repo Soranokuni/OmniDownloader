@@ -237,6 +237,10 @@ pub struct Job {
     /// review tab). `None`: shown.
     #[serde(default)]
     pub cleared_at: Option<DateTime<Utc>>,
+    /// MCR's «Αφαίρεση» (P18.12): cancelled if it still ran, and hidden;
+    /// `cleared_at` is set with it. `None`: not removed.
+    #[serde(default)]
+    pub removed_at: Option<DateTime<Utc>>,
     /// The finished, verified video waits for an unreachable watchfolder
     /// (P11.2a): the next lease delivers `ready_path` and nothing else.
     #[serde(default)]
@@ -849,6 +853,8 @@ pub struct InboxJobRow {
     pub created_at: Option<DateTime<Utc>>,
     /// Only the colour of a photo (CANCELLED with IS_PHOTO, P15.5) reads it.
     pub error_code: Option<String>,
+    /// MCR removed it (P18.12): the Email tab leaves it out of the mail's entry.
+    pub removed: bool,
 }
 
 /// A job to be queued (plan P1.1).

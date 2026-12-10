@@ -331,3 +331,44 @@ fn a_mail_with_links_past_the_limit_is_not_done_until_mcr_queues_them() {
     let s = inbox::settlements(&list(&repo), since);
     assert!(s.iter().find(|x| x.id == "mail:<flood@x>").unwrap().ok);
 }
+
+/// P18.12: a video MCR removed leaves its mail's entry: it is not listed, it is counted, and
+/// a removed failure no longer puts the mail under «Θέλουν προσοχή».
+#[test]
+fn a_removed_video_leaves_the_mail_entry() {
+    let (_d, repo) = repo();
+    let ids = mail(&repo, "<rm@x>", "ΠΛΗΜΜΥΡΑ", 10, &[("https://youtu.be/r1", JobStatus::Failed), ("https://youtu.be/r2", JobStatus::Completed)]);
+    let entry = || list(&repo).into_iter().find(|e| e.key == "<rm@x>").expect("the mail is listed");
+    assert_eq!(entry().state, EntryState::Attention, "before: the failure needs a person");
+
+    assert!(matches!(repo.remove_job(ids[0]).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    let e = entry();
+    assert_eq!(e.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), vec![ids[1]]);
+    assert_eq!(e.removed, 1);
+    assert_eq!(e.state, EntryState::Done, "the state comes from the video still listed");
+
+    assert!(repo.restore_job(ids[0]).unwrap());
+    let e = entry();
+    assert_eq!((e.jobs.len(), e.removed, e.state), (2, 0, EntryState::Attention));
+}
+
+/// P18.12: when MCR removed every video of a mail or of a link added by hand, the entry was
+/// decided by a person: Done, not «no video» (Empty).
+#[test]
+fn an_entry_whose_every_video_was_removed_is_done() {
+    let (_d, repo) = repo();
+    let ids = mail(&repo, "<allrm@x>", "ΧΙΟΝΙ", 10, &[("https://youtu.be/a1", JobStatus::Failed)]);
+    let manual = repo
+        .enqueue(&NewJob::new("https://news.example/v/hand", "1_MCR_HAND", "MCR"), DEFAULT_DEDUP_WINDOW_HOURS)
+        .unwrap()
+        .job_id();
+    for id in [ids[0], manual] {
+        assert!(matches!(repo.remove_job(id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    }
+    let entries = list(&repo);
+    let of = |key: &str| entries.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("no entry {key}"));
+    for key in ["<allrm@x>".to_string(), manual.to_string()] {
+        let e = of(&key);
+        assert_eq!((e.jobs.len(), e.removed, e.state), (0, 1, EntryState::Done), "{key}");
+    }
+}

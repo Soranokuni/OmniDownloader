@@ -10,12 +10,12 @@
  */
 
 import { api, el, fmtDuration, safeHref } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=17';
-import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=34';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=17';
-import { navCard } from '/static/keys.js?v=15';
-import { statusBadge } from '/static/status.js?v=17';
-import { t, tn } from '/static/text.js?v=15';
+import { toast } from '/static/toast.js?v=18';
+import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=35';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=18';
+import { navCard } from '/static/keys.js?v=16';
+import { statusBadge } from '/static/status.js?v=18';
+import { t, tn } from '/static/text.js?v=16';
 
 const cards = new Map(); // job id -> { node, job, expiry }
 let wantedFocus = null;

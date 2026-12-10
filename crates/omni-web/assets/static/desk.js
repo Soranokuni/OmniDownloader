@@ -9,11 +9,11 @@
  */
 
 import { api, el, render } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=17';
-import { STATUS } from '/static/status.js?v=17';
-import { deferAction, undoToast } from '/static/undo.js?v=18';
-import { confirmDialog } from '/static/dialog.js?v=17';
-import { t, tn } from '/static/text.js?v=15';
+import { toast } from '/static/toast.js?v=18';
+import { STATUS } from '/static/status.js?v=18';
+import { undoToast } from '/static/undo.js?v=19';
+import { confirmDialog } from '/static/dialog.js?v=18';
+import { t, tn } from '/static/text.js?v=16';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -280,15 +280,40 @@ export function renameForm(job, after, rerender) {
     preview);
 }
 
-/** Remove a job from the lists: gone from the screen now, sent after the
- *  8 seconds of «Αναίρεση» (the server keeps no way back). */
-export function discardJob(job, after) {
-  deferAction({
-    text: t('desk.discard.done', { name: fileName(job) }),
-    hides: (_view, j) => j.id === job.id,
-    run: () => api(`/api/jobs/${job.id}/discard`, { method: 'POST' }),
-    after,
+/** MCR's «Αφαίρεση» (P18.12): cancel and hide, never a delete. Sent at once,
+ *  so a running tool stops now; the job leaves the lists and stays in its
+ *  mail behind «Εμφάνιση αφαιρεμένων». «Αναίρεση» brings it back, and runs a
+ *  video that was waiting or running again. */
+export async function removeJob(job, after) {
+  const name = fileName(job);
+  let removed;
+  try {
+    removed = await api(`/api/jobs/${job.id}/remove`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); return; }
+  // The server's status before the removal, not this page's (it may be a refresh old).
+  const wasLive = removed?.was === 'PENDING' || removed?.was === 'RUNNING';
+  after();
+  undoToast(t('desk.remove.done', { name }), async () => {
+    try {
+      await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
+      if (wasLive) {
+        await api(`/api/jobs/${job.id}/retry`, { method: 'POST' });
+        toast(t('desk.retry.done', { name }), 'ok');
+      } else {
+        toast(t('desk.restore.done', { name }), 'ok');
+      }
+    } catch (e) { toast(e.message, 'bad'); }
+    after();
   });
+}
+
+/** «Επαναφορά» of a removed job (P18.12): it is shown again, with the status it has. */
+export async function restoreJob(job, after) {
+  try {
+    await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
+    toast(t('desk.restore.done', { name: fileName(job) }), 'ok');
+  } catch (e) { toast(e.message, 'bad'); }
+  after();
 }
 
 /** MCR cancels a waiting or running video; the row and its history stay (P7.20).

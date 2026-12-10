@@ -956,6 +956,14 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         );
         "#,
     ),
+    (
+        43,
+        // MCR's «Αφαίρεση» (P18.12): the job was cancelled (if it still ran or waited) and hidden by a
+        // person; `cleared_at` is set with it. NULL: not removed. «Επαναφορά» sets both back to NULL.
+        r#"
+        ALTER TABLE queue ADD COLUMN removed_at TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

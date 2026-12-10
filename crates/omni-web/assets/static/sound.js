@@ -20,8 +20,8 @@
  */
 
 import { el } from '/static/app.js?v=8';
-import { t } from '/static/text.js?v=15';
-import { infoDialog } from '/static/dialog.js?v=17';
+import { t } from '/static/text.js?v=16';
+import { infoDialog } from '/static/dialog.js?v=18';
 
 const PREF_KEY = 'omni.mcr.sound';
 // Before P12.9 there was only on/off: 'off' there still means silence.

@@ -548,3 +548,151 @@ fn a_page_past_the_end_is_empty_and_keeps_the_total() {
         assert_eq!((past.page, past.per_page), (99, 5));
     }
 }
+
+// ---- P18.12: «Αφαίρεση» is cancel and hide, restorable ----
+
+/// Queue a job that ends in review with `code` the way a worker would.
+fn review_job(repo: &Repository, n: usize, code: &str) -> i64 {
+    let id = job(repo, n, JobStatus::Pending);
+    assert_eq!(repo.lease_job("host:1:0", 120).unwrap().map(|j| j.id), Some(id));
+    assert!(repo.finish(id, "host:1:0", JobStatus::RequiresReview, Some(code), Some("needs cookies"), None).unwrap());
+    id
+}
+
+#[test]
+fn removing_stops_a_running_job_and_hides_it() {
+    use omni_core::models::JobStage;
+    use omni_core::repository::RemoveOutcome;
+    let (_d, repo) = repo();
+
+    // Waiting in back-off: cancelled and hidden, lease and back-off gone.
+    let waiting = job(&repo, 1, JobStatus::Pending);
+    repo.lease_job("host:1:0", 120).unwrap().expect("lease");
+    assert!(repo.requeue_after(waiting, "host:1:0", chrono::Duration::minutes(5), "E_TEST", "later").unwrap());
+    assert_eq!(repo.remove_job(waiting).unwrap(), RemoveOutcome::Removed { was: JobStatus::Pending });
+    let row = repo.get_job(waiting).unwrap().expect("the row is kept");
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.cleared_at.is_some() && row.removed_at.is_some());
+    assert!(row.lease_owner.is_none() && row.not_before.is_none());
+    assert_eq!(repo.remove_job(waiting).unwrap(), RemoveOutcome::NotRemovable, "twice");
+
+    // Running in DOWNLOAD: the worker can never record a delivery.
+    let running = job(&repo, 2, JobStatus::Pending);
+    assert_eq!(repo.lease_job("host:1:0", 120).unwrap().map(|j| j.id), Some(running));
+    assert!(repo.set_stage(running, "host:1:0", JobStage::Download).unwrap());
+    assert_eq!(repo.remove_job(running).unwrap(), RemoveOutcome::Removed { was: JobStatus::Running });
+    assert!(!repo.owns_lease(running, "host:1:0").unwrap(), "the worker keeps its lease");
+    assert!(!repo.set_stage(running, "host:1:0", JobStage::Probe).unwrap());
+    assert!(!repo.set_delivered_file(running, "host:1:0", "W:/x.mxf", 1.0).unwrap());
+    assert!(!repo.finish(running, "host:1:0", JobStatus::Completed, None, None, None).unwrap());
+    let row = repo.get_job(running).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.removed_at.is_some() && row.file_path.is_none());
+    assert!(ids(&repo, JobsView::Live, 1, 20).0.is_empty(), "a removed job is not on the live list");
+}
+
+#[test]
+fn removing_a_delivering_or_delivered_job_is_refused() {
+    use omni_core::models::JobStage;
+    use omni_core::repository::RemoveOutcome;
+    let (_d, repo) = repo();
+
+    let delivering = job(&repo, 1, JobStatus::Pending);
+    repo.lease_job("host:1:0", 120).unwrap().expect("lease");
+    for stage in [JobStage::Deliver, JobStage::Archive] {
+        assert!(repo.set_stage(delivering, "host:1:0", stage).unwrap());
+        assert_eq!(repo.remove_job(delivering).unwrap(), RemoveOutcome::TooLate);
+        let row = repo.get_job(delivering).unwrap().unwrap();
+        assert_eq!((row.status, row.stage), (JobStatus::Running, stage));
+        assert!(row.removed_at.is_none() && row.cleared_at.is_none());
+        assert!(repo.owns_lease(delivering, "host:1:0").unwrap(), "the worker keeps its lease");
+    }
+    let done = job(&repo, 2, JobStatus::Completed);
+    assert_eq!(repo.remove_job(done).unwrap(), RemoveOutcome::NotRemovable);
+    assert!(repo.get_job(done).unwrap().unwrap().removed_at.is_none());
+    assert_eq!(repo.remove_job(99_999).unwrap(), RemoveOutcome::NotRemovable);
+}
+
+#[test]
+fn removing_a_review_job_keeps_its_status_and_restore_is_exact() {
+    use omni_core::repository::RemoveOutcome;
+    let (_d, repo) = repo();
+    let hidden = JobsFilter { include_hidden: true, ..Default::default() };
+
+    for (n, status) in [(1, JobStatus::RequiresReview), (2, JobStatus::ManualDownload), (3, JobStatus::Failed)] {
+        let id = job(&repo, n, status);
+        let before = repo.job_counts(LateAfter::default()).unwrap().review_hidden;
+        assert_eq!(repo.remove_job(id).unwrap(), RemoveOutcome::Removed { was: status });
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, status, "the status is kept");
+        assert!(row.cleared_at.is_some() && row.removed_at.is_some());
+        assert!(!review_ids(&repo, &JobsFilter::default()).contains(&id), "{status:?} still on the review list");
+        assert!(review_ids(&repo, &hidden).contains(&id), "{status:?} not under «Εμφάνιση κρυμμένων»");
+        assert_eq!(repo.job_counts(LateAfter::default()).unwrap().review_hidden, before + 1);
+
+        assert!(repo.restore_job(id).unwrap());
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, status);
+        assert!(row.cleared_at.is_none() && row.removed_at.is_none());
+        assert!(review_ids(&repo, &JobsFilter::default()).contains(&id), "{status:?} not back on the review list");
+        assert!(!repo.restore_job(id).unwrap(), "a second restore changes nothing");
+    }
+
+    // A removed review job is not given a second chance; the same job not removed is.
+    let removed = review_job(&repo, 10, "LOGIN_REQUIRED");
+    let kept = review_job(&repo, 11, "LOGIN_REQUIRED");
+    assert!(matches!(repo.remove_job(removed).unwrap(), RemoveOutcome::Removed { .. }));
+    let moved = repo
+        .second_chance(&["LOGIN_REQUIRED"], None, chrono::Duration::hours(2), "cookies:example.gr:20261210", "νέα cookies")
+        .unwrap();
+    assert_eq!(moved, vec![kept]);
+    assert_eq!(repo.get_job(removed).unwrap().unwrap().status, JobStatus::RequiresReview);
+}
+
+/// Regression (P18.12): the attachment of a removed job arrives after the
+/// removal. Without the guard the job became PENDING, shown, and was delivered.
+#[test]
+fn a_removed_attachment_job_is_not_revived_by_its_file() {
+    let (_d, repo) = repo();
+    let id = job(&repo, 1, JobStatus::ManualDownload);
+    assert!(matches!(repo.remove_job(id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    assert!(!repo.attach_source(id, "W:/temp/a.mp4").unwrap());
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::ManualDownload);
+    assert!(row.removed_at.is_some() && row.cleared_at.is_some());
+    assert!(repo.lease_job("host:1:0", 120).unwrap().is_none(), "no worker can take it");
+}
+
+#[test]
+fn retry_after_remove_clears_removed_at() {
+    let (_d, repo) = repo();
+    let id = job(&repo, 1, JobStatus::Pending);
+    assert!(matches!(repo.remove_job(id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    assert!(repo.retry_job(id, None).unwrap());
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Pending);
+    assert!(row.removed_at.is_none() && row.cleared_at.is_none());
+}
+
+/// P18.12: the file of a removed parked attachment job is remembered, and nothing else
+/// changes; after «Επαναφορά» and «Δοκιμή ξανά» the job runs from that file.
+#[test]
+fn a_removed_attachment_job_keeps_its_file_for_a_later_retry() {
+    let (_d, repo) = repo();
+    let id = job(&repo, 1, JobStatus::ManualDownload);
+    assert!(matches!(repo.remove_job(id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    let before = repo.get_job(id).unwrap().unwrap();
+
+    assert!(!repo.attach_source(id, "W:/attachments/1/source.mp4").unwrap(), "the job is not revived");
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!(row.source_path.as_deref(), Some("W:/attachments/1/source.mp4"));
+    assert_eq!((row.status, row.stage), (before.status, before.stage));
+    assert_eq!((row.removed_at, row.cleared_at, row.updated_at), (before.removed_at, before.cleared_at, before.updated_at));
+    assert!(row.lease_owner.is_none());
+    assert!(repo.lease_job("host:1:0", 120).unwrap().is_none(), "nothing is queued");
+
+    assert!(repo.restore_job(id).unwrap());
+    assert!(repo.retry_job(id, None).unwrap());
+    let leased = repo.lease_job("host:1:0", 120).unwrap().expect("the retry runs");
+    assert_eq!((leased.id, leased.source_path.as_deref()), (id, Some("W:/attachments/1/source.mp4")));
+}

@@ -17,20 +17,20 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=17';
+import { toast } from '/static/toast.js?v=18';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
-  waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, discardJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
+  waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode,
-} from '/static/desk.js?v=34';
-import { visible } from '/static/undo.js?v=18';
+} from '/static/desk.js?v=35';
+import { visible } from '/static/undo.js?v=19';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, statusBadge, statusTag, legendNode, markNode,
-} from '/static/status.js?v=17';
-import { whyText } from '/static/worklist.js?v=16';
-import { t, tn } from '/static/text.js?v=15';
-import { navCard } from '/static/keys.js?v=15';
-import { confirmDialog } from '/static/dialog.js?v=17';
+} from '/static/status.js?v=18';
+import { whyText } from '/static/worklist.js?v=17';
+import { t, tn } from '/static/text.js?v=16';
+import { navCard } from '/static/keys.js?v=16';
+import { confirmDialog } from '/static/dialog.js?v=18';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -55,6 +55,8 @@ let index = null;
 let selected = null;
 /** Jobs whose «Άλλος σύνδεσμος» field is open. */
 const overrideOpen = new Set();
+/** The open mail shows the videos MCR removed (P18.12). */
+let removedShown = false;
 /** Job id -> its timeline, fetched when it is selected. */
 const timelines = new Map();
 /** Job ids whose technical details are unfolded. */
@@ -516,6 +518,7 @@ function close() {
   index = null;
   selected = null;
   overrideOpen.clear();
+  removedShown = false;
   if (!c) return;
   c.card.classList.remove('open');
   c.head.setAttribute('aria-expanded', 'false');
@@ -751,12 +754,26 @@ function paintChip(chip) {
 
 function paintRail(rail) {
   const d = detail;
+  const shown = d.jobs.filter((j) => !j.removed_at);
+  const removed = d.jobs.filter((j) => j.removed_at);
   const nodes = [el('div', { class: 'pane-title' }, el('span', {},
-    t(d.kind === 'manual' ? 'mail.rail.link' : 'mail.rail.mail', { n: d.jobs.length })))];
-  if (!d.jobs.length) nodes.push(el('p', { class: 'empty-mail' }, t('mail.rail.none')));
-  for (const j of d.jobs) {
+    t(d.kind === 'manual' ? 'mail.rail.link' : 'mail.rail.mail', { n: shown.length })))];
+  if (!shown.length) nodes.push(el('p', { class: 'empty-mail' }, t('mail.rail.none')));
+  for (const j of shown) {
     nodes.push(jobCard(j));
     for (const o of d.offers.filter((x) => x.job_id === j.id)) nodes.push(offerCard(j, o));
+  }
+  // Videos MCR removed (P18.12): one line, and greyed cards when it is open.
+  if (removed.length) {
+    const open = removedShown;
+    nodes.push(el('button', {
+      class: 'btn rail-sep', type: 'button', 'aria-expanded': String(open),
+      onClick: () => {
+        removedShown = !open;
+        paintRail(rail);
+      },
+    }, open ? t('mail.removed.hide') : t('mail.removed.show', { n: removed.length })));
+    if (open) for (const j of removed) nodes.push(jobCard(j));
   }
   const skipped = [];
   const urls = new Set();
@@ -776,7 +793,8 @@ function paintRail(rail) {
 /** What, if it changes, means the rail is rebuilt rather than patched. */
 function railShape() {
   return JSON.stringify([
-    detail.jobs.map((j) => [j.id, j.place]),
+    detail.jobs.map((j) => [j.id, j.place, !!j.removed_at]),
+    removedShown,
     detail.offers.map((o) => o.url),
     detail.links.filter((l) => !l.jobs.length && l.skip).map((l) => l.url),
     detail.next_index,
@@ -799,7 +817,8 @@ function jobCard(j) {
 }
 
 const jobSig = (j) => JSON.stringify([j.status, j.stage, pct(j), j.speed, j.eta, j.error_code, j.hint, j.file_path,
-  j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair]);
+  j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair,
+  j.removed_at]);
 
 function paintJob(card, j, force) {
   const sel = !!selected && selected.job === j.id;
@@ -810,6 +829,7 @@ function paintJob(card, j, force) {
   card.dataset.sig = sig;
   card.classList.toggle('child', !!j.place.parent);
   card.classList.toggle('sel', sel);
+  card.classList.toggle('off', !!j.removed_at);
   const hadFocus = !!card.querySelector('.jc-name') && card.querySelector('.jc-name') === document.activeElement;
 
   const done = j.status === 'COMPLETED' || j.status === 'COMPLETED_MANUAL';
@@ -822,7 +842,7 @@ function paintJob(card, j, force) {
         class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel),
         onClick: () => select({ job: j.id }, 'rail'),
       }, name),
-      railBadge(j)),
+      j.removed_at ? el('span', { class: 'badge' }, t('mail.removed.tag')) : railBadge(j)),
     subLine(j),
   ];
   if (j.status === 'RUNNING') {
@@ -925,7 +945,12 @@ function moreNode(j, sel) {
     box.append(el('div', { class: 'jc-override' }, el('div', { class: 'grow' }, input),
       el('button', { class: 'btn btn-warn', type: 'button', onClick: submit }, t('mail.other_link.use'))));
   };
-  if (isPhoto(j)) {
+  if (j.removed_at) {
+    // Removed by MCR (P18.12): only «Επαναφορά»; nothing runs from here.
+    box.append(el('div', { class: 'jc-actions' },
+      openLink,
+      el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(j, afterAction) }, t('action.restore'))));
+  } else if (isPhoto(j)) {
     // P15.12a: a photo link (P15.5). Not something to look at (never in
     // needsAttention), but the hint asks the journalist for the video's link,
     // so the card takes it: «Άλλος σύνδεσμος», as on a review card.
@@ -933,7 +958,7 @@ function moreNode(j, sel) {
       el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')),
       otherLinkButton(),
       openLink,
-      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => discardJob(j, afterAction) }, t('action.remove'))));
+      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))));
     otherLinkForm();
   } else if (needsAttention(j)) {
     const locker = j.status === 'MANUAL_DOWNLOAD';
@@ -948,7 +973,7 @@ function moreNode(j, sel) {
       el('button', { class: locker ? 'btn btn-primary' : 'btn', type: 'button', onClick: () => markDoneJob(j, afterAction) }, t('desk.markdone.button')),
       openLink,
       canRename(j) ? renameButton(j) : null,
-      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => discardJob(j, afterAction) }, t('action.remove'))));
+      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))));
     if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
     otherLinkForm();
   } else if (j.status !== 'AWAITING_APPROVAL') {
@@ -962,8 +987,10 @@ function moreNode(j, sel) {
       done
         ? el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button'))
         : live
-          ? el('button', { class: 'btn btn-danger', type: 'button', onClick: () => cancelJob(j, afterAction) }, t('action.cancel'))
-          : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => discardJob(j, afterAction) }, t('action.remove'))));
+          // A running video can be removed too (P18.12): it stops at once, as on «Ακύρωση».
+          ? [el('button', { class: 'btn btn-danger', type: 'button', onClick: () => cancelJob(j, afterAction) }, t('action.cancel')),
+            el('button', { class: 'btn', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))]
+          : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))));
     if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
   }
   if (sel) box.append(historyNode(j.id));

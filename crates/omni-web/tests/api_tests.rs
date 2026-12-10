@@ -2354,3 +2354,60 @@ async fn a_desk_row_carries_no_server_only_fields() -> Result<()> {
     assert_eq!(one["job"]["compliance_json"], "{}");
     Ok(())
 }
+
+/// P18.12: «Αφαίρεση» stops a running worker's tool at once and is audited; on a job no
+/// worker holds it removes the workspace and a locker capture and never the mail attachment;
+/// «Επαναφορά» waits while the worker still stops.
+#[tokio::test]
+async fn removing_a_job_stops_its_worker_and_cleans_only_its_workspace() -> Result<()> {
+    let app = App::new()?;
+    let new = |n: usize| omni_core::models::NewJob::new(format!("https://example.gr/rm{n}"), format!("{n}_NIKOLAOU_RM"), "NIKOLAOU");
+
+    // Running: the worker's token fires, the row is removed, an audit row names it.
+    let running = app.repo.enqueue(&new(1), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    let guard = app.busy.guard(running, "test-worker");
+    let token = guard.token();
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/remove"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["was"].as_str()), (StatusCode::OK, Some("RUNNING")), "the desk's undo needs the status before: {json}");
+    assert!(token.is_cancelled(), "the worker's tool would run on");
+    let row = app.repo.get_job(running)?.unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.removed_at.is_some());
+    assert!(app.repo.get_recent_audit_logs(10)?.iter().any(|a| a.message.contains(&format!("Job #{running}: removed"))));
+    assert!(app.repo.get_job_events(running, 100)?.iter().any(|e| e.level == "WARN" && e.message.starts_with("Removed by")));
+    // Restore while the worker still stops: refused, nothing changes.
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/restore"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("STILL_STOPPING")), "{json}");
+    assert!(app.repo.get_job(running)?.unwrap().removed_at.is_some());
+    drop(guard);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/restore"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(app.repo.get_job(running)?.unwrap().removed_at.is_none());
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/restore"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_REMOVED")), "{json}");
+
+    // In review: its workspace and capture go, the attachment stays.
+    let review = app.repo.enqueue(&new(2), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    assert!(app.repo.finish(review, "test-worker", JobStatus::RequiresReview, Some("NO_VIDEO"), None, None)?);
+    let root = app._dir.path();
+    let part = root.join("temp").join("jobs").join(review.to_string()).join("x.part");
+    let capture = root.join("temp").join("captures").join(review.to_string()).join("f");
+    let attachment = root.join("attachments").join(review.to_string()).join("source.mp4");
+    for f in [&part, &capture, &attachment] {
+        std::fs::create_dir_all(f.parent().unwrap())?;
+        std::fs::write(f, b"x")?;
+    }
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/remove"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["was"].as_str()), (StatusCode::OK, Some("REQUIRES_REVIEW")), "{json}");
+    assert!(!part.exists(), "the workspace was left behind");
+    assert!(!capture.exists(), "the locker capture was left behind");
+    assert!(attachment.exists(), "the mail attachment, the job's only source, was removed");
+    assert_eq!(app.repo.get_job(review)?.unwrap().status, JobStatus::RequiresReview);
+
+    // Removed already: refused in words.
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/remove"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_REMOVABLE")), "{json}");
+    Ok(())
+}
