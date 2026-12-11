@@ -2236,7 +2236,12 @@ async fn an_operators_reading_of_a_forward_queues_as_before() {
 /// links and he gets nothing.
 #[tokio::test]
 async fn a_colleague_who_names_himself_in_a_forward_gets_the_videos() {
-    for (how, delivered) in [("subject", true), ("subject", false), ("body", true), ("body", false)] {
+    // P18.27: «ΓΙΑ DHMHTRIOY» in his own text names him too (BodyFor).
+    // Negative control: without `BodyFor` in the watcher's `named` those
+    // cases get no jobs.
+    for (how, delivered) in
+        [("subject", true), ("subject", false), ("body", true), ("body", false), ("body-for", true), ("body-for", false)]
+    {
         let (_d, repo) = story_repo();
         let source = FakeSource::with(vec![original()]);
         let watcher = watcher_at(test_config(), repo.clone(), source.clone());
@@ -2250,6 +2255,9 @@ async fn a_colleague_who_names_himself_in_a_forward_gets_the_videos() {
         let mut forward = forwarded();
         if how == "subject" {
             forward.subject = "Πρ: ΣΕΙΣΜΟΣ ΣΤΟ ΗΡΑΚΛΕΙΟ ΓΙΑ ΔΗΜΗΤΡΙΟΥ".into();
+        } else if how == "body-for" {
+            forward.body_text = forward.body_text.replacen("Το είδατε;", "ΓΙΑ DHMHTRIOY", 1);
+            assert!(forward.body_text.contains("ΓΙΑ DHMHTRIOY"));
         } else {
             forward.body_text = forward.body_text.replacen("Το είδατε;", "ΣΤΟ ΟΝΟΜΑ ΜΟΥ", 1);
         }
@@ -2265,6 +2273,31 @@ async fn a_colleague_who_names_himself_in_a_forward_gets_the_videos() {
             assert_eq!(j.same_video_as, Some(h.id), "{case}");
         }
         assert!(same_as_earlier(&repo, FORWARD).is_empty(), "{case}");
+    }
+}
+
+/// P18.27 review: Kostas Dimitriou forwards Anna Papadaki's story and writes
+/// «ΓΙΑ STAYRAKAKH» above it: the jobs are Maria Stavrakaki's, each marked as
+/// the same video as Anna's.
+#[tokio::test]
+async fn a_forward_with_gia_a_third_colleague_goes_to_her() {
+    let (_d, repo) = story_repo();
+    repo.save_journalist("STAVRAKAKI", "Maria Stavrakaki", &["m.stavrakaki@example.gr".into()], 0).unwrap();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let hers = jobs_sorted(&repo);
+    let mut forward = forwarded();
+    forward.body_text = forward.body_text.replacen("Το είδατε;", "ΓΙΑ STAYRAKAKH", 1);
+    assert!(forward.body_text.contains("ΓΙΑ STAYRAKAKH"));
+    source.arrive(forward);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let theirs: Vec<omni_core::models::Job> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).collect();
+    assert_eq!(theirs.len(), 2, "{theirs:?}");
+    for (j, h) in theirs.iter().zip(&hers) {
+        assert_eq!((j.journalist.as_str(), j.url.as_str()), ("STAVRAKAKI", h.url.as_str()));
+        assert_eq!(j.same_video_as, Some(h.id));
     }
 }
 

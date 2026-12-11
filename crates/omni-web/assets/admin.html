@@ -698,6 +698,31 @@
         </table>
       </div>
     </section>
+    <section class="card stack" id="assist-journal" data-keywords="assist journal llm model ημερολόγιο βοηθού">
+      <div class="section-head">
+        <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.assist.title"></h2>
+        <div class="row tight">
+          <button class="btn" type="button" id="assist-refresh" data-t="admin.refresh"></button>
+          <a class="btn" id="assist-csv" href="/api/admin/assist-journal.csv" data-t="admin.assist.csv"></a>
+        </div>
+      </div>
+      <p class="note" data-t="admin.assist.about"></p>
+      <div class="row tight">
+        <label for="assist-trigger" data-t="admin.assist.filter_trigger"></label>
+        <select id="assist-trigger" style="width:auto"><option value="" data-t="admin.assist.all"></option></select>
+        <label for="assist-outcome" data-t="admin.assist.filter_outcome"></label>
+        <select id="assist-outcome" style="width:auto"><option value="" data-t="admin.assist.all"></option></select>
+      </div>
+      <div id="assist-counts" class="stack"></div>
+      <div class="card flush" style="max-height:360px;overflow:auto">
+        <table>
+          <thead><tr><th data-t="admin.assist.col.when"></th><th data-t="admin.assist.col.triggers"></th><th data-t="admin.assist.col.rules"></th><th data-t="admin.assist.col.call"></th><th data-t="admin.assist.col.model"></th><th data-t="admin.assist.col.word"></th><th class="num" data-t="admin.assist.col.ms"></th><th data-t="admin.assist.col.mcr"></th></tr></thead>
+          <tbody id="assist-body">
+            <tr><td colspan="8" class="empty" data-t="admin.loading"></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </div>
   </div>
 
@@ -741,6 +766,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=59"></script>
+<script type="module" src="/static/admin.js?v=60"></script>
 </body>
 </html>

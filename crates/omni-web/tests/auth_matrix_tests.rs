@@ -1172,6 +1172,21 @@ const MATRIX: &[Row] = &[
             (Mcr, Denied),
             (Admin, Reached),
         ]),
+    // The assist journal in /admin (P18.30).
+    ("GET", "/api/admin/assist-journal", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    ("GET", "/api/admin/assist-journal.csv", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
     // ---- The first-run page and its endpoints are gone (P13.3): a 404 for
     //      everyone, an administrator and a loopback client included.
     (

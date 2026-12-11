@@ -1004,3 +1004,80 @@ impl NewJob {
         }
     }
 }
+
+/// Why the model was (or would have been) asked about a mail (P18.30).
+/// Stable codes: never renamed, only added.
+pub const ASSIST_TRIGGERS: &[&str] = &[
+    "routed_unresolved", // nobody resolved (or MCR) and the mail says GIA / STO ONOMA
+    "open_for",          // a roster sender's «ΓΙΑ X» the rules could not match (P18.27)
+    "group",             // groups exist and the rules chose none
+    "keyword_missing",   // a section with no keyword (sections_needing_keyword)
+    "keyword_uncertain", // a video whose keyword scores low (uncertain_videos)
+    "keyword_polish",    // llm.keyword_polish asks about every section
+    "desk",              // the row was made by an MCR rename; the model was not asked
+];
+/// What the call did (P18.30).
+pub const ASSIST_CALLS: &[&str] =
+    &["ok", "timeout", "unreachable", "http_error", "malformed", "paused", "disabled", "not_called"];
+/// What became of the model's journalist answer, when the journalist was asked (P18.30).
+pub const ASSIST_JOURNALIST_OUTCOMES: &[&str] =
+    &["accepted", "not_on_roster", "not_a_candidate", "sender", "empty", "malformed", "named_unrostered"];
+
+/// One mail in the assist journal (P18.30). Stable codes and roster surnames only:
+/// never a prompt, an answer as written, a subject, a body or an address.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AssistJournalEntry {
+    /// [`ASSIST_TRIGGERS`] codes, sorted.
+    pub triggers: Vec<String>,
+    /// The parser's `Resolution` before the model (snake_case).
+    pub rules_how: Option<String>,
+    /// The roster surname the rules chose; `None` when unresolved.
+    pub rules_journalist: Option<String>,
+    /// [`ASSIST_CALLS`].
+    pub call_outcome: String,
+    /// [`ASSIST_JOURNALIST_OUTCOMES`]; `None` when the journalist was not asked.
+    pub journalist_outcome: Option<String>,
+    /// The roster surname adopted from the model's answer.
+    pub llm_journalist: Option<String>,
+    pub keywords_set: u32,
+    pub rejected: u32,
+    pub latency_ms: Option<u64>,
+    /// The unmatched «ΓΙΑ X» word, through [`journal_word`].
+    pub for_word: Option<String>,
+}
+
+/// An assist journal row as read back (P18.30). Never the mail key.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AssistJournalRow {
+    pub id: i64,
+    pub recorded_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub entry: AssistJournalEntry,
+    pub mcr_renames: u32,
+    pub mcr_keyword_from: Option<String>,
+    pub mcr_keyword_to: Option<String>,
+    pub mcr_at: Option<DateTime<Utc>>,
+}
+
+/// The one word of a mail the assist journal keeps (P18.30): upper case,
+/// Greek accents removed, letters and digits only, at most 40 characters;
+/// `None` with fewer than two letters.
+pub fn journal_word(raw: &str) -> Option<String> {
+    let word: String = raw
+        .to_uppercase()
+        .chars()
+        .map(|c| match c {
+            'Ά' => 'Α',
+            'Έ' => 'Ε',
+            'Ή' => 'Η',
+            'Ί' | 'Ϊ' => 'Ι',
+            'Ό' => 'Ο',
+            'Ύ' | 'Ϋ' => 'Υ',
+            'Ώ' => 'Ω',
+            c => c,
+        })
+        .filter(|c| c.is_alphabetic() || c.is_ascii_digit())
+        .take(40)
+        .collect();
+    (word.chars().filter(|c| c.is_alphabetic()).count() >= 2).then_some(word)
+}

@@ -1117,19 +1117,30 @@ impl EmailWatcher {
             _ => Vec::new(),
         };
 
-        let parsed =
-            crate::assist::interpret(mail, &roster, &groups, &self.config.parser, Some(self.assist.current().as_ref())).await;
+        let (parsed, journal) = crate::assist::interpret_with_record(
+            mail,
+            &roster,
+            &groups,
+            &self.config.parser,
+            Some(self.assist.current().as_ref()),
+        )
+        .await;
         let default_priority = roster
             .iter()
             .find(|j| j.surname == parsed.journalist.surname)
             .map(|j| j.default_priority)
             .unwrap_or(0);
-        // A name written in the mail (subject, «ΣΤΟ ΟΝΟΜΑ», the LLM's confirmed
-        // proposal) says whose story this copy is; then only the second rule decides.
+        // A name written in the mail (subject, «ΣΤΟ ΟΝΟΜΑ», «ΓΙΑ X» in the
+        // text, the LLM's confirmed proposal) says whose story this copy is;
+        // then only the second rule decides.
         use crate::parser::Resolution;
         let named = matches!(
             parsed.journalist.how,
-            Resolution::Subject | Resolution::BodyOverride | Resolution::BodyOverrideSender | Resolution::LlmAssist
+            Resolution::Subject
+                | Resolution::BodyFor
+                | Resolution::BodyOverride
+                | Resolution::BodyOverrideSender
+                | Resolution::LlmAssist
         );
         let owner = StoryOwner {
             in_origin: !named && origin.as_ref().and_then(|o| o.journalist.as_deref()).is_some_and(|j| j != "MCR"),
@@ -1181,6 +1192,15 @@ impl EmailWatcher {
                 "EMAIL",
                 &format!("Email '{}' from {}: {}", mail.subject, mail.from_address, codes.join(", ")),
             );
+        }
+
+        // The assist journal (P18.30), before the mail's record: a crash in
+        // between reads the mail again and updates the same row. Best effort:
+        // the mail goes on whatever happens to the journal.
+        if let Some(entry) = &journal {
+            if let Err(e) = self.repo.record_assist_journal(&key, entry, Utc::now()) {
+                warn!("EmailWatcher: assist journal row not written; the mail goes on: {e:#}");
+            }
         }
 
         self.repo.record_processed_mail(&ProcessedMail {
