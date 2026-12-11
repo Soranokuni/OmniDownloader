@@ -47,6 +47,8 @@ struct Mock {
     refuse_received_filter: bool,
     /// Default (mutable) ids of mails moved: no longer found by that id.
     moved_away: Vec<String>,
+    /// The inbox listing holds nothing that changed (an idle poll, P18.25).
+    empty_inbox: bool,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -119,6 +121,7 @@ async fn handler(State(mock): State<Shared>, req: Request) -> Response {
             { "id": "AAMk-3", "internetMessageId": "<g3@example.gr>", "subject": "Τρίτο",
               "receivedDateTime": "2026-09-24T08:10:00Z", "lastModifiedDateTime": "2026-09-24T08:10:00Z" }
         ]})),
+        (Method::GET, "/mailFolders/Inbox/messages") if m.empty_inbox => json_resp(json!({ "value": [] })),
         (Method::GET, "/mailFolders/Inbox/messages") => {
             let mut page = json!({ "value": [
                 { "id": "AAMk-1", "internetMessageId": "<g1@example.gr>", "subject": "ΘΕΜΑΤΑ",
@@ -273,6 +276,27 @@ async fn the_listing_filters_on_change_time_never_on_read_state() {
     assert!(list.query.contains("$orderby=lastModifiedDateTime asc"), "{}", list.query);
     // Headers only: no bodies in a listing that re-reads the overlap.
     assert!(!list.query.contains("body"), "{}", list.query);
+}
+
+/// P18.25: the default poll is every 10 s, so an idle poll must stay cheap:
+/// one listing request against the mailbox, and the token is not asked again.
+#[tokio::test]
+async fn an_idle_listing_is_one_graph_request() {
+    let (mock, addr) = start().await;
+    mock.lock().unwrap().empty_inbox = true;
+    let src = source(addr, "s3cret");
+    assert!(src.list_changed(since(), 500).await.unwrap().is_empty());
+    {
+        let m = mock.lock().unwrap();
+        let calls = graph_calls(&m);
+        assert_eq!(calls.len(), 1, "an idle poll made {} Graph requests: {calls:?}", calls.len());
+        assert!(calls[0].path.ends_with("/mailFolders/Inbox/messages"), "{calls:?}");
+        assert_eq!(calls[0].method, "GET");
+    }
+    assert!(src.list_changed(since(), 500).await.unwrap().is_empty());
+    let m = mock.lock().unwrap();
+    assert_eq!(graph_calls(&m).len(), 2, "the second idle poll made more than one request");
+    assert_eq!(m.tokens_issued, 1, "the token is fetched on every poll");
 }
 
 #[tokio::test]

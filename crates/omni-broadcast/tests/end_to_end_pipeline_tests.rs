@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use omni_broadcast::probe;
 use omni_broadcast::probe::ScanType;
-use omni_broadcast::transcoder::{build_plan, LoudnessTarget, Transcoder};
+use omni_broadcast::transcoder::{build_plan, LoudnessTarget, Measured, Transcoder};
 use omni_broadcast::verify::verify_mxf;
 
 fn bin_dir() -> PathBuf {
@@ -365,6 +365,287 @@ async fn a_wide_loudness_range_is_delivered_whole_through_the_rdd9_rewrap() {
         .await
         .expect("verify");
     assert!(report.pass, "wide-LRA clip: {}", report.summary());
+}
+
+/// Build a source from lavfi inputs with libx264 (+ AAC when there is audio).
+/// No `-shortest`: the streams keep their own lengths.
+async fn make_lavfi_source(ffmpeg: &Path, dest: &Path, video: &str, audio: Option<(&str, u32)>) {
+    let mut args: Vec<String> = ["-y", "-v", "error", "-f", "lavfi", "-i", video].iter().map(|s| s.to_string()).collect();
+    if let Some((src, channels)) = audio {
+        args.extend(["-f", "lavfi", "-i", src, "-ac", &channels.to_string(), "-c:a", "aac"].map(String::from));
+    }
+    args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"].map(String::from));
+    if video.contains("setfield=tff") {
+        // Coded interlaced, top field first, so the probe reads it as 25i TFF.
+        args.extend(["-flags", "+ildct+ilme", "-x264-params", "tff=1"].map(String::from));
+    }
+    args.push(dest.to_string_lossy().into_owned());
+    let made = omni_core::process::run(ffmpeg, &args, omni_core::process::RunOpts::new(std::time::Duration::from_secs(120)))
+        .await
+        .expect("ffmpeg ran");
+    assert!(made.success, "could not build {dest:?}: {}", made.stderr_tail);
+}
+
+/// ffprobe's JSON for `file`, with `extra` arguments.
+async fn ffprobe_json(ffprobe: &Path, file: &Path, extra: &[&str]) -> serde_json::Value {
+    let mut args: Vec<String> = ["-v", "error", "-of", "json"].iter().map(|s| s.to_string()).collect();
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args.push(file.to_string_lossy().into_owned());
+    let out = omni_core::process::run(
+        ffprobe,
+        &args,
+        omni_core::process::RunOpts {
+            stdout: omni_core::process::StdoutMode::Capture,
+            ..omni_core::process::RunOpts::new(std::time::Duration::from_secs(120))
+        },
+    )
+    .await
+    .expect("ffprobe ran");
+    assert!(out.success, "ffprobe {file:?}: {}", out.stderr_tail);
+    serde_json::from_str(&out.stdout).expect("ffprobe JSON")
+}
+
+/// P18.21: transcode `src` with the production policy (R128 on), rewrap it to
+/// RDD9 and run the unchanged gate, then check the delivered file holds
+/// exactly `frames` pictures and `frames` x 1920 samples on each of the eight
+/// tracks, in the fixed on-air format.
+async fn assert_delivered_whole(ffmpeg: &Path, ffprobe: &Path, bmx: &Path, src: &Path, work: &Path, frames: u64) {
+    const CLIP: &str = "1_MCR_LENGTH";
+    let label = src.file_name().unwrap().to_string_lossy().into_owned();
+    let probed = probe::probe(ffprobe, src).await.expect("probe");
+    let t = Transcoder::new(ffmpeg, ffprobe);
+    match t.prove_length(&probed, src).await {
+        probe::LengthProof::Proven(s) => {
+            assert_eq!(omni_broadcast::transcoder::output_frames(s), frames, "{label}: proven {s} s")
+        }
+        other => panic!("{label}: the length must be proven: {other:?} ({probed:?})"),
+    }
+    // The exact-length plan is the one the transcode runs.
+    let plan = t
+        .plan_for_source(&probed, &LoudnessTarget::default(), None, src, &work.join("plan.mxf"))
+        .await;
+    let t_at = plan.args.iter().position(|a| a == "-t").unwrap_or_else(|| panic!("{label}: no -t: {:?}", plan.args));
+    assert_eq!(plan.args[t_at + 1], omni_broadcast::transcoder::output_length_arg(frames), "{label}");
+    assert!(plan.note.contains(&format!("length {frames} frames")), "{label}: {}", plan.note);
+    if label.starts_with("interlaced") {
+        assert_eq!(plan.video_branch, "interlaced_tff_25_passthrough", "{label}: {}", plan.note);
+    }
+    let (mxf, duration) = t
+        .transcode(1, src, work, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("{label}: transcode failed: {e:#}"));
+    let out = omni_broadcast::rewrapper::Rewrapper::new(bmx)
+        .rewrap_with_clip(1, &mxf, work, Some(CLIP), None)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: RDD9 rewrap failed: {e:#}"));
+    let report = omni_broadcast::verify::verify_mxf_with_clip(ffprobe, &out, duration, Some(CLIP))
+        .await
+        .expect("verify");
+    if frames >= 25 {
+        assert!(report.pass, "{label}: {}", report.summary());
+    } else {
+        // The unchanged gate refuses anything under 0.5 s and 1 MB; nothing else.
+        let failed: Vec<&str> = report.failures().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(failed, ["duration_present", "file_size"], "{label}: {}", report.summary());
+    }
+
+    let v = ffprobe_json(ffprobe, &out, &["-count_packets", "-show_streams", "-show_format"]).await;
+    assert!(v["format"]["format_name"].as_str().unwrap_or("").contains("mxf"), "{label}: {v}");
+    let streams = v["streams"].as_array().expect("streams");
+    let video: Vec<_> = streams.iter().filter(|s| s["codec_type"] == "video").collect();
+    let audio: Vec<_> = streams.iter().filter(|s| s["codec_type"] == "audio").collect();
+    assert_eq!(video.len(), 1, "{label}: {v}");
+    assert_eq!(audio.len(), 8, "{label}: {v}");
+    let s = video[0];
+    for (key, want) in [
+        ("codec_name", "mpeg2video"),
+        ("profile", "4:2:2"),
+        ("pix_fmt", "yuv422p"),
+        ("field_order", "tt"),
+        ("r_frame_rate", "25/1"),
+        ("color_primaries", "bt709"),
+        ("color_transfer", "bt709"),
+        ("color_space", "bt709"),
+    ] {
+        assert_eq!(s[key].as_str(), Some(want), "{label}: video {key}: {s}");
+    }
+    assert_eq!((s["width"].as_u64(), s["height"].as_u64()), (Some(1920), Some(1080)), "{label}: {s}");
+    assert_eq!(s["nb_read_packets"].as_str(), Some(frames.to_string().as_str()), "{label}: video frames: {s}");
+    for (i, a) in audio.iter().enumerate() {
+        assert_eq!(a["codec_name"].as_str(), Some("pcm_s24le"), "{label}: track {i}: {a}");
+        assert_eq!(a["sample_rate"].as_str(), Some("48000"), "{label}: track {i}: {a}");
+        assert_eq!(a["channels"].as_u64(), Some(1), "{label}: track {i}: {a}");
+        assert_eq!(a["bits_per_sample"].as_u64(), Some(24), "{label}: track {i}: {a}");
+        assert_eq!(a["duration_ts"].as_u64(), Some(frames * 1920), "{label}: track {i} samples: {a}");
+    }
+}
+
+fn length_toolchain() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let (ffmpeg, ffprobe) = toolchain()?;
+    let Some(bmx) = tool("bmxtranswrap") else {
+        eprintln!("WARNING: skipping output-length test -- bmxtranswrap not in bin/");
+        return None;
+    };
+    Some((ffmpeg, ffprobe, bmx))
+}
+
+/// P18.21, job #186: a vertical 29.97p phone clip whose audio ends 0.54 s
+/// before its picture. With `-shortest` the output ended where the audio ran
+/// out (172 frames, the picture cut short); ending there can also cut the
+/// MPEG-2 stream after encoding and leave an incomplete last frame, which
+/// bmxtranswrap refuses: "Read fewer samples (N-1) than expected (N)". Now the
+/// whole picture is delivered (186 frames) and the audio tail is silence.
+#[tokio::test]
+async fn audio_shorter_than_picture_is_padded_and_survives_the_rdd9_rewrap() {
+    let Some((ffmpeg, ffprobe, bmx)) = length_toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("vertical_short_audio.mp4");
+    make_lavfi_source(
+        &ffmpeg,
+        &src,
+        "testsrc2=size=720x1280:rate=30000/1001:duration=7.433",
+        Some(("sine=f=300:r=44100:d=6.9", 2)),
+    )
+    .await;
+    assert_delivered_whole(&ffmpeg, &ffprobe, &bmx, &src, &dir.path().join("work"), 186).await;
+}
+
+/// P18.21: the other shapes of source end on one frame too. Audio longer than
+/// the picture is cut at the picture's end, as before (a); mono and 5.1 are
+/// padded after their downmix; no audio gets the held picture and eight
+/// silent tracks; a one-frame source gives one frame and a clean rewrap (the
+/// gate still refuses it as under 0.5 s, as before).
+#[tokio::test]
+async fn every_source_shape_ends_on_one_frame_through_the_rdd9_rewrap() {
+    let Some((ffmpeg, ffprobe, bmx)) = length_toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, &str, Option<(&str, u32)>, u64); 7] = [
+        // 25i TFF: the interlaced pass-through branch, audio ending 0.3 s early.
+        ("interlaced_tff.mp4", "testsrc2=size=1920x1080:rate=50:duration=4,tinterlace=mode=interleave_top,setfield=tff", Some(("sine=f=300:r=48000:d=3.7", 2)), 100),
+        // (a) audio 0.46 s longer than the picture: the picture's length.
+        ("audio_longer.mp4", "testsrc2=size=720x1280:rate=30000/1001:duration=7.433", Some(("sine=f=300:r=44100:d=7.9", 2)), 186),
+        // Job #186's shape: 30 fps, audio about 50 ms longer. A guard: H.264/AAC
+        // clips of this shape pass at HEAD too.
+        ("audio_longer_50ms.mp4", "testsrc2=size=720x1280:rate=30:duration=6", Some(("sine=f=300:r=44100:d=6.05", 2)), 150),
+        // Mono AAC 44.1 kHz ending just before the picture (10.0 s of 30p).
+        ("mono_short.mp4", "testsrc2=size=540x960:rate=30:duration=9.967", Some(("sine=f=300:r=44100:d=9.95", 1)), 250),
+        // 5.1 ending 0.5 s early.
+        ("surround_short.mp4", "testsrc2=size=1280x720:rate=25:duration=4", Some(("sine=f=300:r=48000:d=3.5", 6)), 100),
+        ("no_audio.mp4", "testsrc2=size=1280x720:rate=25:duration=3", None, 75),
+        ("one_frame.mp4", "testsrc2=size=1280x720:rate=25:duration=0.04", None, 1),
+    ];
+    for (name, video, audio, frames) in cases {
+        let src = dir.path().join(name);
+        make_lavfi_source(&ffmpeg, &src, video, audio).await;
+        assert_delivered_whole(&ffmpeg, &ffprobe, &bmx, &src, &dir.path().join(format!("work_{name}")), frames).await;
+    }
+}
+
+/// P18.21 I2, I5: a cut source (an MP4 whose index lists 10 s, cut to its
+/// first half) is not proven, so the transcode runs the plan before P18.21
+/// byte for byte, and the encode is still refused as cut short. Its plan note
+/// says why.
+#[tokio::test]
+async fn a_cut_source_takes_the_old_plan_and_is_still_refused() {
+    use omni_broadcast::errors::{code_in_text, ErrorCode};
+    let Some((ffmpeg, ffprobe)) = toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("whole.mp4");
+    let made = omni_core::process::run(
+        &ffmpeg,
+        [
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=10", "-f", "lavfi",
+            "-i", "sine=frequency=1000:sample_rate=48000:duration=10", "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-movflags", "+faststart", &whole.to_string_lossy(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+        omni_core::process::RunOpts::new(std::time::Duration::from_secs(120)),
+    )
+    .await
+    .unwrap();
+    assert!(made.success, "{}", made.stderr_tail);
+    let cut = dir.path().join("cut.mp4");
+    let bytes = std::fs::read(&whole).unwrap();
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+
+    let t = Transcoder::new(&ffmpeg, &ffprobe);
+    let probed = t.probe_source(&cut).await.expect("the cut file still probes");
+    assert!((probed.duration_secs - 10.0).abs() < 0.1, "{probed:?}");
+    let out = dir.path().join("1_transcode.mxf");
+    let plan = t.plan_for_source(&probed, &LoudnessTarget::default(), None, &cut, &out).await;
+    assert_eq!(plan.args, build_plan(&probed, &LoudnessTarget::default(), None, &cut, &out).args, "the old plan, byte for byte");
+    assert!(plan.args.iter().any(|a| a == "-shortest") && !plan.args.iter().any(|a| a == "-t"), "{:?}", plan.args);
+    assert!(!plan.args.iter().any(|a| a.contains("tpad") || a.contains("apad")), "{:?}", plan.args);
+    assert!(plan.note.contains("length not proven (the picture lasts"), "{}", plan.note);
+
+    let err = t.transcode(1, &cut, &dir.path().join("work"), |_| {}).await.expect_err("half a video is never made whole");
+    assert_eq!(code_in_text(&format!("{err:#}")), Some(ErrorCode::TranscodeFailed), "{err:#}");
+
+    // I6: a packet scan that cannot run or fails is "not proven", never an error.
+    let whole_probe = t.probe_source(&whole).await.expect("probe");
+    let missing = Transcoder::new(&ffmpeg, dir.path().join("no-such-ffprobe.exe"));
+    assert!(matches!(missing.prove_length(&whole_probe, &whole).await, probe::LengthProof::NotProven(_)));
+    // ffmpeg in ffprobe's place exits non-zero on ffprobe's options.
+    let wrong = Transcoder::new(&ffmpeg, &ffmpeg);
+    match wrong.prove_length(&whole_probe, &whole).await {
+        probe::LengthProof::NotProven(why) => assert!(why.contains("packet scan"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // The control: the whole file is proven.
+    match t.prove_length(&whole_probe, &whole).await {
+        probe::LengthProof::Proven(s) => assert_eq!(omni_broadcast::transcoder::output_frames(s), 250, "{s}"),
+        other => panic!("the whole file must be proven: {other:?}"),
+    }
+}
+
+/// Review F1: a picture that starts 0.6 s after the file (video delayed
+/// against audio from 0, an empty edit in the MP4) is not proven, so it gets
+/// the plan before P18.21 byte for byte and every picture it holds arrives:
+/// 0.6 s + 6 s = 165 frames. Proven, `-t 6.00` would have cut the last 0.6 s.
+#[tokio::test]
+async fn a_picture_that_starts_late_takes_the_old_plan_and_arrives_whole() {
+    let Some((ffmpeg, ffprobe)) = toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("late_picture.mp4");
+    let made = omni_core::process::run(
+        &ffmpeg,
+        [
+            "-y", "-v", "error", "-itsoffset", "0.6", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=6",
+            "-f", "lavfi", "-i", "sine=f=300:r=48000:d=6.6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            &src.to_string_lossy(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+        omni_core::process::RunOpts::new(std::time::Duration::from_secs(120)),
+    )
+    .await
+    .unwrap();
+    assert!(made.success, "{}", made.stderr_tail);
+
+    let t = Transcoder::new(&ffmpeg, &ffprobe);
+    let probed = t.probe_source(&src).await.expect("probe");
+    let out = dir.path().join("1_transcode.mxf");
+    let plan = t.plan_for_source(&probed, &LoudnessTarget::default(), None, &src, &out).await;
+    assert_eq!(plan.args, build_plan(&probed, &LoudnessTarget::default(), None, &src, &out).args, "the old plan, byte for byte");
+    assert!(plan.note.contains("length not proven (the picture starts 0.6"), "{} ({probed:?})", plan.note);
+
+    let (mxf, _) = t
+        .transcode(1, &src, &dir.path().join("work"), |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("the late picture must transcode as before: {e:#}"));
+    let v = ffprobe_json(&ffprobe, &mxf, &["-count_packets", "-select_streams", "v:0", "-show_streams"]).await;
+    assert_eq!(v["streams"][0]["nb_read_packets"].as_str(), Some("165"), "every picture the file holds: {v}");
 }
 
 /// A source the tools cannot read must fail the job, not silently become a
@@ -722,4 +1003,45 @@ async fn transcoding_with_the_stage_probe_is_frame_identical() {
         .await
         .unwrap_or_else(|e| panic!("encode C: {e:#}"));
     assert_ne!(framemd5(&ffmpeg, &mxf_c).await, fa, "framemd5 cannot tell two different encodes apart");
+}
+
+/// P18.24: measuring first and encoding later (the stage measures before it
+/// takes an encoder) gives frame for frame the encode of the one-call path;
+/// the same encode without the measurement does not.
+#[tokio::test]
+async fn measuring_before_the_encode_gives_the_same_frames() {
+    let Some((ffmpeg, ffprobe)) = toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mp4");
+    assert!(make_source(&ffmpeg, &src, "25", 3, true).await, "could not build the 25p source");
+    let t = Transcoder::new(&ffmpeg, &ffprobe);
+    let target = LoudnessTarget::default();
+
+    // (A) the one-call path.
+    let (mxf_a, _) = t
+        .transcode_with_target(1, &src, &dir.path().join("a"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode A: {e:#}"));
+    // (D) measured first, encoded afterwards.
+    let p = t.probe_for_transcode(1, &src).await.expect("probe");
+    let measured = t.measure_for_transcode(&p, &src, &target).await.expect("measure");
+    assert!(measured.loudness.is_some(), "the sine source was not measured");
+    assert!(measured.size_bytes > 0, "the source size was not read");
+    let (mxf_d, _) = t
+        .transcode_measured(1, &p, &measured, &src, &dir.path().join("d"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode D: {e:#}"));
+    let fa = framemd5(&ffmpeg, &mxf_a).await;
+    assert_eq!(fa, framemd5(&ffmpeg, &mxf_d).await, "measuring before the encode changed the output");
+
+    // (E) built-in negative control: without the measurement the audio is
+    // not normalised, and the frames differ.
+    let unmeasured = Measured { loudness: None, ..measured };
+    let (mxf_e, _) = t
+        .transcode_measured(1, &p, &unmeasured, &src, &dir.path().join("e"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode E: {e:#}"));
+    assert_ne!(framemd5(&ffmpeg, &mxf_e).await, fa, "framemd5 cannot tell a normalised encode from an unnormalised one");
 }

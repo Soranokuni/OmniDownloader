@@ -1842,6 +1842,138 @@ async fn run_daemon(
         omni_core::egress_proxy::set_allow(config.security.egress_allow_networks());
         drop(omni_core::egress_proxy::start_open(omni_core::egress_proxy::allow()).await);
         health.set(omni_core::health::checks::EGRESS, omni_core::egress_proxy::check(chrono::Utc::now()));
+        // Before the first request, so the `accounts` line and the setup window are right.
+        omni_core::selftest::check_default_admin(&repo, &health);
+
+        // 1. Start Embedded Web Server
+        // Before the self-tests (P18.25), so the desk is up while they run. Only the
+        // server moves: the mail watcher, recovery and the workers still start after
+        // them, and the admin panel's tool installs wait for them (`startup_hold`).
+        // One LLM assist for the watcher, the admin panel and the health check;
+        // the panel swaps it when the settings are saved (plan P4.22).
+        let live_llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
+        // The mailbox the watcher reads, which the admin panel swaps when the mail settings
+        // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
+        let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));
+        // Site canaries (plan P10.4): shared by the nightly check, the workers'
+        // daytime trigger and the admin's «Run now», so only one runs at a time.
+        let canary_env = Arc::new(
+            canary::CanaryEnv::new(repo.clone(), health.clone(), bin_dir.clone(), config.ytdl_channel.clone())
+                .with_scratch(temp_path.clone())
+                .with_pacer(broadcast_engine.pacer())
+                .with_ffmpeg(ytdl_ffmpeg.clone()),
+        );
+        // The workers ask the scheduler for an early yt-dlp update when a platform starts failing (P11.4d).
+        let (early_ytdl, early_ytdl_rx) = early_update::EarlyYtdlUpdate::new(config.ytdl_auto_update_nightly);
+        canary_env.set_early_ytdl(early_ytdl.clone());
+        // The admin's Test URL: a dry run of the ladder; its world is set once the workers' exists.
+        let url_tester = Arc::new(repair::AdminTester::new());
+        omni_core::cookies::refresh_health(&repo, &health);
+        // The Prometheus recorder (P6.5): installed once, and only when switched on.
+        // Off, nothing is recorded and `/metrics` is a 404.
+        let metrics_handle = if config.metrics.enabled { install_metrics_recorder() } else { None };
+        if let Some(handle) = metrics_handle.clone() {
+            // Histograms need their housekeeping now and then, or they grow without bound.
+            let mut upkeep_rx = shutdown_tx.subscribe();
+            let (upkeep_faults, upkeep_health) = (faults.clone(), health.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    tokio::select! {
+                        _ = upkeep_rx.recv() => break,
+                        _ = tick.tick() => {
+                            guarded(&upkeep_faults, &upkeep_health, "metrics upkeep", async { handle.run_upkeep() }).await;
+                        }
+                    }
+                }
+            });
+        }
+        // The repair mode the workers read per job and the panel's switch sets (P11.9).
+        let repair_live_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
+        // The MCR desks connected to the live stream, whose presence runs the approval clocks (P11.10).
+        let desks = omni_core::held::DeskPresence::new();
+        // The free space of temp, the watchfolder and the archive as the disk sampler
+        // (6c) last read it (P17.12): the worker loop, the status route and `/metrics` read it.
+        let disk_watch = omni_core::disk_watch::DiskWatch::new();
+        let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
+            .with_repair_mode(repair_live_mode.clone())
+            .with_disk_watch(disk_watch.clone())
+            .with_desks(desks.clone())
+            .with_url_tester(url_tester.clone())
+            .with_cookie_tester(Arc::new(CookieJarTester {
+                repo: repo.clone(),
+                bin_dir: bin_dir.clone(),
+                temp_path: temp_path.clone(),
+                pacer: broadcast_engine.pacer(),
+                ffmpeg: Some(ytdl_ffmpeg),
+            }))
+            .with_site_runner(Arc::new(canary::AdminRunner::new(canary_env.clone())))
+            .with_benchmark_starter(Arc::new(benchmark::Starter::new(Arc::new(benchmark::Benchmark::new(
+                repo.clone(),
+                paths.clone(),
+                Arc::new(benchmark::RealStages::new(repo.clone(), bench_tools, paths.benchmark_temp()).with_pacer(broadcast_engine.pacer())),
+                "daemon",
+            ).with_gate(update_gate.clone())))))
+            .with_secret_store(secret_store.clone())
+            .with_health(health.clone())
+            .with_llm(live_llm.clone())
+            .with_mail(live_mail.clone())
+            .with_delivery(omni_web::admin_delivery::LiveDelivery::new(delivery_paths.clone(), paths.clone()))
+            .with_busy_jobs(busy_jobs.clone())
+            .with_update_gate(update_gate.clone())
+            .with_tool_dirs(bin_dir.clone(), tools_missing_at_start)
+            .with_tool_overrides(tool_overrides.clone())
+            .with_tool_installer(tool_installer.clone())
+            .with_canary_lock(canary_env.run_lock_handle())
+            .with_temp_dir(temp_path.clone())
+            .with_events(events.clone());
+        if let Some(r) = &log_redactions {
+            web_state = web_state.with_redactions(r.clone());
+        }
+        // «Επανεκκίνηση υπηρεσίας» (P13.2) only when this is the Windows service.
+        if service_mode {
+            match std::env::current_exe() {
+                Ok(exe) => web_state = web_state.with_restarter(Arc::new(ServiceRestart { exe })),
+                Err(e) => warn!("The admin panel's restart is off: this program's path is unknown ({e})"),
+            }
+        }
+        if let Some(handle) = metrics_handle {
+            web_state = web_state.with_metrics(
+                handle,
+                omni_web::state::MetricsSources {
+                    workers_max: config.max_concurrent_downloads.clamp(1, 10) + config.max_concurrent_transcodes.clamp(1, 8),
+                },
+            );
+        }
+        web_state.end_default_admin_sessions();
+        // The lines the self-tests below write are amber "checking…" until they
+        // do (P18.25): never green before they ran, never red for a restart.
+        health.mark_checking(&[
+            omni_core::health::checks::TOOLS,
+            omni_core::health::checks::WATCHFOLDER,
+            omni_core::health::checks::DISK,
+            omni_core::health::checks::ENCODER,
+            omni_core::health::checks::PINNED_TOOLS,
+        ]);
+        // No tool install from the admin panel until the self-tests have run the tools.
+        let startup_hold = tool_installer.hold_for_startup();
+        let web_host = config.web_host.clone();
+        let web_port = config.web_port;
+        let web_rx = shutdown_tx.subscribe();
+        // A server that cannot start (port taken, address not up yet, certificate
+        // unreadable) is tried again; an outage of a minute goes to the Event Log (P17.4).
+        let mut web_alerts = alerts::WebAlerts::default();
+        let web_redactions = log_redactions.clone();
+        let web_event_log = service_mode;
+
+        tokio::spawn(async move {
+            WebServer::run_until_stopped(web_state, &web_host, web_port, web_rx, omni_web::server::Retry::daemon(), |event| {
+                if let Some(alert) = web_alerts.on(&event, web_redactions.as_ref()) {
+                    alerts::write(&alert, web_event_log);
+                }
+            })
+            .await;
+        });
 
         // Everything the self-test finds used to surface as a *job* failure,
         // attributed to whatever link happened to be at the front of the queue —
@@ -1854,7 +1986,6 @@ async fn run_daemon(
                 .get(omni_core::health::checks::WATCHFOLDER)
                 .is_some_and(|c| c.state == omni_core::health::Health::Ok),
         );
-        omni_core::selftest::check_default_admin(&repo, &health);
         // The archive volume's free space, bounded like the watchfolder probe (P17.20): `None` is unknown.
         let archive_free = {
             let root = archive_settings.root.clone();
@@ -1894,6 +2025,15 @@ async fn run_daemon(
                 );
             }
         }
+        // The «pinned tools» health line; the panel's installs refresh it and share the hash cache.
+        {
+            let override_map: std::collections::HashMap<String, PathBuf> = tool_overrides.iter().cloned().collect();
+            let (mgr, st) = (DependencyManager::new(&bin_dir), tool_installer.clone());
+            let joined = tokio::task::spawn_blocking(move || mgr.pinned_tools_check(&st, &override_map)).await;
+            health.set(omni_core::health::checks::PINNED_TOOLS, pinned_tools_line(joined));
+        }
+        // The self-tests are done with the tools: the admin panel may install again.
+        drop(startup_hold);
 
         // Deno for YouTube (plan P6.8): reported now, and fetched in the
         // background when it is missing, so a fresh install or a deleted
@@ -1977,130 +2117,6 @@ async fn run_daemon(
                 );
             }
         }
-
-        // 1. Start Embedded Web Server
-        // One LLM assist for the watcher, the admin panel and the health check;
-        // the panel swaps it when the settings are saved (plan P4.22).
-        let live_llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
-        // The mailbox the watcher reads, which the admin panel swaps when the mail settings
-        // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
-        let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));
-        // Site canaries (plan P10.4): shared by the nightly check, the workers'
-        // daytime trigger and the admin's «Run now», so only one runs at a time.
-        let canary_env = Arc::new(
-            canary::CanaryEnv::new(repo.clone(), health.clone(), bin_dir.clone(), config.ytdl_channel.clone())
-                .with_scratch(temp_path.clone())
-                .with_pacer(broadcast_engine.pacer())
-                .with_ffmpeg(ytdl_ffmpeg.clone()),
-        );
-        // The workers ask the scheduler for an early yt-dlp update when a platform starts failing (P11.4d).
-        let (early_ytdl, early_ytdl_rx) = early_update::EarlyYtdlUpdate::new(config.ytdl_auto_update_nightly);
-        canary_env.set_early_ytdl(early_ytdl.clone());
-        // The admin's Test URL: a dry run of the ladder; its world is set once the workers' exists.
-        let url_tester = Arc::new(repair::AdminTester::new());
-        omni_core::cookies::refresh_health(&repo, &health);
-        // The «pinned tools» health line; the panel's installs refresh it and share the hash cache.
-        {
-            let override_map: std::collections::HashMap<String, PathBuf> = tool_overrides.iter().cloned().collect();
-            let (mgr, st) = (DependencyManager::new(&bin_dir), tool_installer.clone());
-            if let Ok(check) = tokio::task::spawn_blocking(move || mgr.pinned_tools_check(&st, &override_map)).await {
-                health.set(omni_core::health::checks::PINNED_TOOLS, check);
-            }
-        }
-        // The Prometheus recorder (P6.5): installed once, and only when switched on.
-        // Off, nothing is recorded and `/metrics` is a 404.
-        let metrics_handle = if config.metrics.enabled { install_metrics_recorder() } else { None };
-        if let Some(handle) = metrics_handle.clone() {
-            // Histograms need their housekeeping now and then, or they grow without bound.
-            let mut upkeep_rx = shutdown_tx.subscribe();
-            let (upkeep_faults, upkeep_health) = (faults.clone(), health.clone());
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(60));
-                loop {
-                    tokio::select! {
-                        _ = upkeep_rx.recv() => break,
-                        _ = tick.tick() => {
-                            guarded(&upkeep_faults, &upkeep_health, "metrics upkeep", async { handle.run_upkeep() }).await;
-                        }
-                    }
-                }
-            });
-        }
-        // The repair mode the workers read per job and the panel's switch sets (P11.9).
-        let repair_live_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
-        // The MCR desks connected to the live stream, whose presence runs the approval clocks (P11.10).
-        let desks = omni_core::held::DeskPresence::new();
-        // The free space of temp, the watchfolder and the archive as the disk sampler
-        // (6c) last read it (P17.12): the worker loop, the status route and `/metrics` read it.
-        let disk_watch = omni_core::disk_watch::DiskWatch::new();
-        let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
-            .with_repair_mode(repair_live_mode.clone())
-            .with_disk_watch(disk_watch.clone())
-            .with_desks(desks.clone())
-            .with_url_tester(url_tester.clone())
-            .with_cookie_tester(Arc::new(CookieJarTester {
-                repo: repo.clone(),
-                bin_dir: bin_dir.clone(),
-                temp_path: temp_path.clone(),
-                pacer: broadcast_engine.pacer(),
-                ffmpeg: Some(ytdl_ffmpeg),
-            }))
-            .with_site_runner(Arc::new(canary::AdminRunner::new(canary_env.clone())))
-            .with_benchmark_starter(Arc::new(benchmark::Starter::new(Arc::new(benchmark::Benchmark::new(
-                repo.clone(),
-                paths.clone(),
-                Arc::new(benchmark::RealStages::new(repo.clone(), bench_tools, paths.benchmark_temp()).with_pacer(broadcast_engine.pacer())),
-                "daemon",
-            ).with_gate(update_gate.clone())))))
-            .with_secret_store(secret_store.clone())
-            .with_health(health.clone())
-            .with_llm(live_llm.clone())
-            .with_mail(live_mail.clone())
-            .with_delivery(omni_web::admin_delivery::LiveDelivery::new(delivery_paths.clone(), paths.clone()))
-            .with_busy_jobs(busy_jobs.clone())
-            .with_update_gate(update_gate.clone())
-            .with_tool_dirs(bin_dir.clone(), tools_missing_at_start)
-            .with_tool_overrides(tool_overrides)
-            .with_tool_installer(tool_installer)
-            .with_canary_lock(canary_env.run_lock_handle())
-            .with_temp_dir(temp_path.clone())
-            .with_events(events.clone());
-        if let Some(r) = &log_redactions {
-            web_state = web_state.with_redactions(r.clone());
-        }
-        // «Επανεκκίνηση υπηρεσίας» (P13.2) only when this is the Windows service.
-        if service_mode {
-            match std::env::current_exe() {
-                Ok(exe) => web_state = web_state.with_restarter(Arc::new(ServiceRestart { exe })),
-                Err(e) => warn!("The admin panel's restart is off: this program's path is unknown ({e})"),
-            }
-        }
-        if let Some(handle) = metrics_handle {
-            web_state = web_state.with_metrics(
-                handle,
-                omni_web::state::MetricsSources {
-                    workers_max: config.max_concurrent_downloads.clamp(1, 10) + config.max_concurrent_transcodes.clamp(1, 8),
-                },
-            );
-        }
-        web_state.end_default_admin_sessions();
-        let web_host = config.web_host.clone();
-        let web_port = config.web_port;
-        let web_rx = shutdown_tx.subscribe();
-        // A server that cannot start (port taken, address not up yet, certificate
-        // unreadable) is tried again; an outage of a minute goes to the Event Log (P17.4).
-        let mut web_alerts = alerts::WebAlerts::default();
-        let web_redactions = log_redactions.clone();
-        let web_event_log = service_mode;
-
-        tokio::spawn(async move {
-            WebServer::run_until_stopped(web_state, &web_host, web_port, web_rx, omni_web::server::Retry::daemon(), |event| {
-                if let Some(alert) = web_alerts.on(&event, web_redactions.as_ref()) {
-                    alerts::write(&alert, web_event_log);
-                }
-            })
-            .await;
-        });
 
         // 2. Start Email Monitoring Watchdog
         // The Office 365 mailbox through Microsoft Graph; see EmailWatcher::new. Started
@@ -2983,6 +2999,15 @@ where
 /// must not stay on its start-up placeholder.
 fn one_shot_failed() -> omni_core::health::Check {
     omni_core::health::Check::degraded("could not be checked: internal error, see the log")
+}
+
+/// The «pinned tools» line from its blocking check (P18.25): a check that
+/// panicked is amber, never the "checking…" placeholder left for ever.
+fn pinned_tools_line(joined: Result<omni_core::health::Check, tokio::task::JoinError>) -> omni_core::health::Check {
+    joined.unwrap_or_else(|e| {
+        error!("The pinned-tools check could not run: {e}");
+        one_shot_failed()
+    })
 }
 
 /// A ready video waiting, or one step running, longer than this is a warning.
@@ -5163,6 +5188,53 @@ mod tests {
             let n = fn_text(&watcher, "    ", name).matches("panic_as_error(caught(").count();
             assert_eq!(n, 2, "`{name}` has {n} panic_as_error(caught(…)) instead of 2 (the fetch and the reading of a mail)");
         }
+    }
+
+    /// P18.25: the desk comes up before the start-up self-tests, and nothing
+    /// that takes or runs a job starts before they end: the mail watcher and
+    /// the worker loop stay after the encoder self-test, the default-admin
+    /// logic and the "checking" lines come before the first request, and the
+    /// admin installs are held until the pinned-tools check.
+    #[test]
+    fn the_desk_comes_up_before_the_self_tests_and_no_job_starts_before_them() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let at = |needle: &str| daemon.find(needle).unwrap_or_else(|| panic!("`{needle}` not in run_daemon"));
+        let web = at("WebServer::run_until_stopped(");
+        for (before, what) in [
+            ("check_default_admin(", "the default-admin check"),
+            ("end_default_admin_sessions(", "the end of the default admin's sessions"),
+            ("mark_checking(", "the \"checking\" placeholders"),
+            ("hold_for_startup(", "the hold on admin tool installs"),
+        ] {
+            assert!(at(before) < web, "{what} comes after the web server starts");
+        }
+        assert!(web < at("selftest::run("), "the web server starts after the self-tests (it moved back)");
+        assert!(at("encoder_self_test(") < at("start_polling_loop("), "the mail watcher starts before the encoder self-test");
+        assert!(at("encoder_self_test(") < at("let worker_loop = tokio::spawn("), "the worker loop starts before the encoder self-test");
+        assert!(at("selftest::run(") < at("start_polling_loop("), "the mail watcher starts before the tool and watchfolder self-test");
+        assert!(at("pinned_tools_check(") > web, "the pinned-tools check runs before the desk is up");
+        assert!(at("encoder_self_test(") < at("pinned_tools_check("), "the pinned-tools check runs before the encoder self-test");
+        let release = at("drop(startup_hold)");
+        assert!(at("pinned_tools_check(") < release && release < at("start_polling_loop("), "the install hold is released at the wrong place");
+        assert_eq!(daemon.matches("hold_for_startup(").count(), 1);
+        assert!(at("recover_with_retries(") < at("let worker_loop = tokio::spawn("), "the worker loop starts before recovery");
+    }
+
+    /// P18.25 review F2: a pinned-tools check that panicked does not leave its
+    /// line on "checking…" for ever.
+    #[tokio::test]
+    async fn a_pinned_tools_check_that_panicked_is_amber_not_checking() {
+        let ok = super::pinned_tools_line(Ok(omni_core::health::Check::ok("pinned builds")));
+        assert_eq!((ok.state, ok.detail.as_deref()), (omni_core::health::Health::Ok, Some("pinned builds")));
+        let joined = tokio::task::spawn_blocking(|| -> omni_core::health::Check { panic!("hash read failed") }).await;
+        let line = super::pinned_tools_line(joined);
+        assert_eq!(line.state, omni_core::health::Health::Degraded);
+        assert!(!line.is_checking(), "{line:?}");
+        assert!(line.detail.as_deref().is_some_and(|d| d.contains("could not be checked")), "{line:?}");
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        assert!(daemon.contains("pinned_tools_line(joined)"), "run_daemon drops a failed pinned-tools check");
     }
 
     /// P17.21: every scheduler tick (the first at start) re-arms a run a stop

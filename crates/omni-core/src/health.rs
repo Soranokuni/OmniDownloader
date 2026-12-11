@@ -49,6 +49,9 @@ impl Health {
     }
 }
 
+/// The detail of a start-up line not checked yet (P18.25).
+const CHECKING_DETAIL: &str = "checking… (start-up self-test running)";
+
 /// One named subsystem check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Check {
@@ -102,6 +105,24 @@ impl Check {
             last_ok: None,
             last_error: None,
         }
+    }
+
+    /// A start-up self-test that has not finished yet (P18.25): the desk is up
+    /// before the self-tests, and a line nobody has checked is amber, never
+    /// green (an empty state reads as `ok`) and never red (`/api/health` would
+    /// answer 503 and page a monitor on every restart).
+    pub fn checking() -> Self {
+        Self {
+            state: Health::Degraded,
+            detail: Some(CHECKING_DETAIL.to_string()),
+            last_ok: None,
+            last_error: None,
+        }
+    }
+
+    /// Whether this is still the [`Check::checking`] placeholder.
+    pub fn is_checking(&self) -> bool {
+        self.state == Health::Degraded && self.detail.as_deref() == Some(CHECKING_DETAIL)
     }
 
     pub fn with_error(mut self, error: impl Into<String>) -> Self {
@@ -199,7 +220,7 @@ impl HealthState {
 
     /// Record a check only if it would change the reported state or detail.
     ///
-    /// The mail watcher polls every 20 seconds; rewriting an identical `ok`
+    /// The mail watcher polls every 10 seconds by default; rewriting an identical `ok`
     /// each time would churn `last_ok` and make "when did this last work?"
     /// meaningless during an outage — the timestamp would keep advancing while
     /// nothing worked. This keeps the original success time.
@@ -211,6 +232,16 @@ impl HealthState {
                 }
             }
             guard.insert(name.to_string(), check);
+        }
+    }
+
+    /// Set [`Check::checking`] for each named line that has no result yet
+    /// (P18.25). A line already set is never overwritten.
+    pub fn mark_checking(&self, names: &[&str]) {
+        if let Ok(mut guard) = self.inner.checks.write() {
+            for name in names {
+                guard.entry(name.to_string()).or_insert_with(Check::checking);
+            }
         }
     }
 
@@ -274,16 +305,24 @@ impl HealthState {
     /// directory" is a fact about the server that an anonymous caller does not
     /// need. A monitor needs to know *that* something is wrong and who to page;
     /// the operator opens the panel to find out what.
+    ///
+    /// `"starting": true` while a start-up self-test has not written its line
+    /// yet (P18.25), so Setup waits for the real verdict; absent afterwards.
     pub fn summary(&self) -> serde_json::Value {
-        let states: BTreeMap<String, &'static str> = self
-            .all()
+        let all = self.all();
+        let starting = all.values().any(Check::is_checking);
+        let states: BTreeMap<String, &'static str> = all
             .into_iter()
             .map(|(name, c)| (name, c.state.as_str()))
             .collect();
-        serde_json::json!({
+        let mut out = serde_json::json!({
             "status": self.overall().as_str(),
             "checks": states,
-        })
+        });
+        if starting {
+            out["starting"] = serde_json::Value::Bool(true);
+        }
+        out
     }
 }
 
@@ -376,6 +415,61 @@ mod tests {
         assert!(!summary.contains("ffmpeg.exe"), "{summary}");
         assert!(!summary.contains("OmniDownloader"), "{summary}");
         assert!(!summary.contains("ingest@example.gr"), "{summary}");
+    }
+
+    const START_UP: [&str; 5] = [checks::TOOLS, checks::WATCHFOLDER, checks::DISK, checks::ENCODER, checks::PINNED_TOOLS];
+
+    #[test]
+    fn checking_lines_are_amber_never_green() {
+        // P18.25: the desk is up while the self-tests run; nothing checked must not read as ok.
+        let h = HealthState::new();
+        h.mark_checking(&START_UP);
+        assert_eq!(h.overall(), Health::Degraded);
+        for name in START_UP {
+            let c = h.get(name).unwrap_or_else(|| panic!("{name} has no placeholder"));
+            assert_eq!(c.state, Health::Degraded, "{name}");
+            assert!(c.detail.as_deref().is_some_and(|d| d.contains("checking")), "{name}: {c:?}");
+            assert!(c.last_ok.is_none(), "{name} claims a success");
+        }
+        assert!(h.summary().to_string().contains("\"status\":\"degraded\""));
+    }
+
+    #[test]
+    fn mark_checking_never_overwrites_a_result() {
+        let h = HealthState::new();
+        h.set(checks::TOOLS, Check::ok("4 tools present"));
+        h.set(checks::ENCODER, Check::down("ffmpeg rejected an option"));
+        h.mark_checking(&START_UP);
+        assert_eq!(h.get(checks::TOOLS).unwrap().state, Health::Ok);
+        assert_eq!(h.get(checks::TOOLS).unwrap().detail.as_deref(), Some("4 tools present"));
+        assert_eq!(h.get(checks::ENCODER).unwrap().state, Health::Down);
+        assert_eq!(h.get(checks::WATCHFOLDER).unwrap().state, Health::Degraded);
+    }
+
+    #[test]
+    fn a_self_test_result_replaces_its_placeholder() {
+        let h = HealthState::new();
+        assert!(h.summary().get("starting").is_none(), "a state with no placeholder says starting");
+        h.mark_checking(&START_UP);
+        assert_eq!(h.summary()["starting"], true, "Setup would take the placeholders as the verdict");
+        h.set(checks::TOOLS, Check::ok("4 tools present"));
+        h.set(checks::WATCHFOLDER, Check::ok("writable"));
+        h.set_if_changed(checks::DISK, Check::ok("temp: 50 GB free"));
+        h.set(checks::ENCODER, Check::down("ffmpeg rejected an option"));
+        assert_eq!(h.summary()["starting"], true, "one line is still checking");
+        h.set(checks::PINNED_TOOLS, Check::ok("pinned builds"));
+        assert!(h.summary().get("starting").is_none(), "starting outlives the self-tests: {}", h.summary());
+        h.set(checks::TOOLS, Check::ok("4 tools present"));
+        h.set(checks::WATCHFOLDER, Check::ok("writable"));
+        h.set_if_changed(checks::DISK, Check::ok("temp: 50 GB free"));
+        h.set(checks::ENCODER, Check::ok("test clip verified"));
+        h.set(checks::PINNED_TOOLS, Check::ok("pinned builds"));
+        for name in START_UP {
+            let c = h.get(name).unwrap();
+            assert_eq!(c.state, Health::Ok, "{name}");
+            assert!(!c.detail.as_deref().unwrap_or("").contains("checking"), "{name}: {c:?}");
+        }
+        assert_eq!(h.overall(), Health::Ok);
     }
 
     #[test]

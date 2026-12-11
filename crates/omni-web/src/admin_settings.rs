@@ -518,6 +518,9 @@ pub async fn api_admin_save_watchfolder(
     State(state): State<AppState>,
     Json(payload): Json<WatchfolderPayload>,
 ) -> JsonResult {
+    // The start-up self-test probes the watchfolder it was started with and
+    // sets the workers' view of it from that (P18.25): no swap under it.
+    crate::admin_tools::refuse_during_startup_checks(&state)?;
     let day_folders = day_folders_wanted(&state, &payload).await;
     let watch = test_watchfolder(&state, &payload.path, day_folders).await.map_err(ApiError::bad_request)?;
     let (changed, resolved) = {
