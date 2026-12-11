@@ -178,7 +178,7 @@ pub struct EmailWatcher {
     /// under [`guarded`], so a panic in it does not end the loop.
     faults: Option<TaskFaults>,
     /// Failed processing attempts per message id, since start-up.
-    attempts: Arc<Mutex<HashMap<String, u32>>>,
+    attempts: Arc<Mutex<HashMap<String, Attempts>>>,
     /// The messages whose fetch failed with a [`Temporary`] error (P17.8), per
     /// path and message id: when they may be fetched again, and since when they
     /// fail; past `retry.max_age_mins` such an error counts as an attempt.
@@ -362,7 +362,7 @@ impl EmailWatcher {
 
     /// The failed attempts per message id. A poisoned lock is still used: one
     /// caught panic must not make every later poll panic too (P17.3).
-    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Attempts>> {
         self.attempts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -391,6 +391,60 @@ impl EmailWatcher {
         due.is_some_and(|next| now < next)
     }
 
+    /// How long a message is retried after its first failure: `retry.max_age_mins`,
+    /// clamped as the jobs' retries are.
+    fn retry_limit(&self) -> chrono::Duration {
+        chrono::Duration::minutes(self.config.retry.max_age_mins.clamp(30, 360))
+    }
+
+    /// A retry that first failed at `first` is still within [`Self::retry_limit`],
+    /// plus the longest pacing wait: the fetch that finds it past the limit and
+    /// counts it (so it ends recorded FAILED, not dropped unseen) still runs.
+    fn within_retry_limit(&self, first: DateTime<Utc>) -> bool {
+        let grace = chrono::Duration::from_std(PACING_MAX).unwrap_or(chrono::Duration::minutes(10));
+        (self.clock)() - first <= self.retry_limit() + grace
+    }
+
+    /// This process is retrying the listed message `id` (P18.19): a failed
+    /// attempt counted, or a temporary fetch error being paced, that first
+    /// failed within the retry limit. Past it the mail is not exempt from the
+    /// today floor any more, however long the listing has been failing.
+    fn retrying(&self, id: &str) -> bool {
+        self.attempts().get(id).is_some_and(|a| self.within_retry_limit(a.first))
+            || self.temporary_fetches().get(&(Lane::Listing, id.to_string())).is_some_and(|p| self.within_retry_limit(p.first))
+    }
+
+    /// This process is retrying any listed message, as [`Self::retrying`].
+    fn retrying_any(&self) -> bool {
+        self.attempts().values().any(|a| self.within_retry_limit(a.first))
+            || self.temporary_fetches().iter().any(|((lane, _), p)| *lane == Lane::Listing && self.within_retry_limit(p.first))
+    }
+
+    /// Forget the listed messages past the retry limit that first failed before
+    /// `floor` (P18.19): received before their first failure, so before `floor`,
+    /// and no longer exempt, they are never read again. A source that filters by
+    /// received time (Graph) never lists them again to be dropped when met.
+    /// A message still retried on either path keeps both entries: its pacing
+    /// entry counts it past the limit.
+    fn forget_stale_retries(&self, floor: DateTime<Utc>) {
+        let mut ids: Vec<String> = self.attempts().keys().cloned().collect();
+        ids.extend(self.temporary_fetches().keys().filter(|(lane, _)| *lane == Lane::Listing).map(|(_, id)| id.clone()));
+        for id in ids {
+            let firsts = [
+                self.attempts().get(&id).map(|a| a.first),
+                self.temporary_fetches().get(&(Lane::Listing, id.clone())).map(|p| p.first),
+            ];
+            if !self.retrying(&id) && firsts.into_iter().flatten().all(|first| first < floor) {
+                self.attempts().remove(&id);
+                self.forget_temporary(Lane::Listing, &id);
+                // Not silently (review C2): the message id only, never its subject or sender.
+                let text = format!("Message {id} not read: its retry limit passed before today");
+                warn!("EmailWatcher: {text}");
+                let _ = self.repo.log_audit("WARN", "EMAIL", &text);
+            }
+        }
+    }
+
     /// The message `id` was fetched, is gone, or was given up on: no more pacing.
     fn forget_temporary(&self, lane: Lane, id: &str) {
         self.temporary_fetches().remove(&(lane, id.to_string()));
@@ -412,7 +466,7 @@ impl EmailWatcher {
             p.next_try = now + pacing_wait(p.tries, t);
             (p.first, p.tries)
         };
-        let limit = chrono::Duration::minutes(self.config.retry.max_age_mins.clamp(30, 360));
+        let limit = self.retry_limit();
         if now - first > limit {
             warn!("EmailWatcher: message {id} has not been readable for over {} min; counted as a failed attempt", limit.num_minutes());
             return FetchFailure::PastLimit;
@@ -750,11 +804,17 @@ impl EmailWatcher {
             _ if polled_at_midnight => today - CHECKPOINT_OVERLAP,
             _ => today,
         };
+        // A mail this process is still retrying is not "mail from before
+        // today" (P18.19): it keeps its retries across midnight. Only it is
+        // exempt from the today floor; the other floors still apply to it.
+        let retry_floor = received_floor.max(record_floor);
+        self.forget_stale_retries(floor);
+        let (list_since, list_received) = if self.retrying_any() { (since, retry_floor) } else { (since.max(floor), retry_floor.max(floor)) };
         let since = since.max(floor);
-        let received_floor = received_floor.max(record_floor).max(floor);
+        let received_floor = retry_floor.max(floor);
         // The source filters by received time too where it can (Graph); each
         // mail's received time is checked again below, for a source that cannot.
-        let headers = self.source.list_changed_received_since(since, received_floor, LIST_LIMIT).await?;
+        let headers = self.source.list_changed_received_since(list_since, list_received, LIST_LIMIT).await?;
         let mut report = PollReport {
             listed: headers.len(),
             ..Default::default()
@@ -779,7 +839,8 @@ impl EmailWatcher {
                 info!("EmailWatcher: stopping; the mails not yet read wait for the next start");
                 break;
             }
-            let settled = match self.handle(h, received_floor, undated_too_old, &mut report, &mut in_a_row).await? {
+            let floor = if self.retrying(&h.id) { retry_floor } else { received_floor };
+            let settled = match self.handle(h, floor, undated_too_old, &mut report, &mut in_a_row).await? {
                 Step::Settled => true,
                 Step::Held => false,
                 Step::EndPoll(e) => {
@@ -835,6 +896,9 @@ impl EmailWatcher {
         // do, whatever the mailbox says about read state.
         if self.repo.get_processed_mail(&key)?.is_some() {
             report.already_seen += 1;
+            // Settled: nothing of it is retried any more (P18.19).
+            self.attempts().remove(&h.id);
+            self.forget_temporary(Lane::Listing, &h.id);
             return Ok(Step::Settled);
         }
         if h.received_at.map_or(undated_too_old, |r| r < received_floor) {
@@ -846,6 +910,9 @@ impl EmailWatcher {
                 h.received_at.map(|r| r.to_rfc3339()).unwrap_or_default()
             );
             report.too_old += 1;
+            // Settled for good: nothing keeps it on the held line (P18.19).
+            self.attempts().remove(&h.id);
+            self.forget_temporary(Lane::Listing, &h.id);
             return Ok(Step::Settled);
         }
         // Its fetch failed temporarily and the next try is not due (P17.8):
@@ -893,7 +960,10 @@ impl EmailWatcher {
             },
         };
         match result {
-            Ok((_, Handled::GaveUpEarlier)) => Ok(Step::Settled),
+            Ok((_, Handled::GaveUpEarlier)) => {
+                self.attempts().remove(&h.id);
+                Ok(Step::Settled)
+            }
             Ok((mail, Handled::Done)) => {
                 self.attempts().remove(&h.id);
                 if let Err(e) = self.source.mark_processed(&mail.id, MailOutcome::Processed).await {
@@ -913,10 +983,14 @@ impl EmailWatcher {
     /// it is now settled.
     async fn note_failure(&self, h: &MailHeader, key: &str, e: &anyhow::Error, report: &mut PollReport) -> bool {
         let n = {
+            // From the mail's first temporary failure when it has one (P18.19): its
+            // exemption from the today floor is bounded once, not restarted here.
+            let paced = self.temporary_fetches().get(&(Lane::Listing, h.id.clone())).map(|p| p.first);
+            let first = paced.unwrap_or_else(|| (self.clock)());
             let mut attempts = self.attempts();
-            let n = attempts.entry(h.id.clone()).or_insert(0);
-            *n += 1;
-            *n
+            let a = attempts.entry(h.id.clone()).or_insert(Attempts { n: 0, first });
+            a.n += 1;
+            a.n
         };
         error!(
             "EmailWatcher: processing '{}' failed (attempt {n}/{MAX_PROCESS_ATTEMPTS}): {e:#}",
@@ -1022,6 +1096,9 @@ impl EmailWatcher {
 
         let roster = self.repo.list_journalists()?;
         let groups = self.repo.list_groups()?;
+        // Where the mail comes from (P18.18): recorded with every mail, so a later
+        // copy of it (a forward, a re-send) is told by it.
+        let origin = crate::parser::mail_origin(mail, &roster);
 
         // Mail ignore rules (P18.13), before any job is made and before the LLM. Never on a
         // reading a person asked for («Επεξεργασία κανονικά»), and never on a mail an
@@ -1030,9 +1107,15 @@ impl EmailWatcher {
             let rules = self.repo.list_mail_ignore_rules()?;
             let det = crate::parser::parse(mail, &roster, &self.config.parser);
             if let Some(rule) = crate::ignore_rules::first_match(mail, &det, &rules, &roster) {
-                return self.record_ignored(mail, &det, rule);
+                return self.record_ignored(mail, &det, rule, origin);
             }
         }
+
+        // Earlier copies of the same mail (P18.18); never on a reading a person asked for.
+        let earlier = match (&origin, reading) {
+            (Some(o), Reading::First | Reading::AutomaticAgain) => self.earlier_copies(mail, &key, o)?,
+            _ => Vec::new(),
+        };
 
         let parsed =
             crate::assist::interpret(mail, &roster, &groups, &self.config.parser, Some(self.assist.current().as_ref())).await;
@@ -1041,8 +1124,47 @@ impl EmailWatcher {
             .find(|j| j.surname == parsed.journalist.surname)
             .map(|j| j.default_priority)
             .unwrap_or(0);
-        let mut records = self.enqueue_parsed(mail, &parsed, default_priority, reading)?;
+        // A name written in the mail (subject, «ΣΤΟ ΟΝΟΜΑ», the LLM's confirmed
+        // proposal) says whose story this copy is; then only the second rule decides.
+        use crate::parser::Resolution;
+        let named = matches!(
+            parsed.journalist.how,
+            Resolution::Subject | Resolution::BodyOverride | Resolution::BodyOverrideSender | Resolution::LlmAssist
+        );
+        let owner = StoryOwner {
+            in_origin: !named && origin.as_ref().and_then(|o| o.journalist.as_deref()).is_some_and(|j| j != "MCR"),
+            journalist: Some(parsed.journalist.surname.clone())
+                .filter(|s| s != "MCR" && parsed.journalist.how != crate::parser::Resolution::Unresolved),
+        };
+        let (mut records, same_as_earlier) = self.enqueue_parsed(mail, &parsed, default_priority, reading, &earlier, &owner)?;
         self.fetch_attachments(mail, &mut records).await;
+        if let Some(first) = same_as_earlier.first() {
+            // No URL in the log or the audit: the site only, per link.
+            let sites: Vec<String> = same_as_earlier
+                .iter()
+                .map(|s| match &s.url {
+                    Some(u) => omni_core::urlnorm::site_for_log(u),
+                    None => "attachment".into(),
+                })
+                .collect();
+            info!(
+                "EmailWatcher: {key}: {} link(s) same as earlier mail {} ({}), not queued again",
+                same_as_earlier.len(),
+                first.mail,
+                sites.join(", ")
+            );
+            let _ = self.repo.log_audit(
+                "INFO",
+                "EMAIL",
+                &format!(
+                    "Email '{}' from {}: {} link(s) same as earlier mail {}, not queued again",
+                    mail.subject,
+                    mail.from_address,
+                    same_as_earlier.len(),
+                    first.mail
+                ),
+            );
+        }
 
         info!(
             "EmailWatcher: {} → {} ({:?}), {} job(s), {} new",
@@ -1078,17 +1200,102 @@ impl EmailWatcher {
             attachments_json: (!mail.attachments.is_empty())
                 .then(|| serde_json::to_string(&mail.attachments))
                 .transpose()?,
-            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary::of(&parsed))?),
+            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary {
+                origin,
+                same_as_earlier,
+                ..crate::mail_view::MailParseSummary::of(&parsed)
+            })?),
             ignored_rule_id: None,
             ignored_rule_name: None,
         })?;
         Ok(Handled::Done)
     }
 
+    /// The recorded mails within [`DEFAULT_DEDUP_WINDOW_HOURS`] of `mail` that
+    /// are the same mail (P18.18): their stored origin is the same as
+    /// `origin`. Newest first; never `mail` itself (`key`), so a re-read of an
+    /// interrupted mail never finds its own links here. A mail recorded before
+    /// origins were kept has none and never matches.
+    fn earlier_copies(&self, mail: &InboundMail, key: &str, origin: &crate::parser::MailOrigin) -> Result<Vec<EarlierCopy>> {
+        // Mail time to mail time, so a replayed `.eml` behaves as in production.
+        let at = mail.received_at.unwrap_or_else(|| (self.poll_clock)());
+        let near = self.repo.mails_near(at, DEFAULT_DEDUP_WINDOW_HOURS, key)?;
+        Ok(near
+            .into_iter()
+            .filter(|m| {
+                m.parse_json
+                    .as_deref()
+                    .and_then(|p| serde_json::from_str::<crate::mail_view::MailParseSummary>(p).ok())
+                    .and_then(|s| s.origin)
+                    .is_some_and(|o| o.same_as(origin))
+            })
+            .map(|m| EarlierCopy {
+                from: m.from_name.filter(|n| !n.trim().is_empty()).or(m.from_address),
+                at: m.received_at.or(m.processed_at),
+                attachments: m.attachments_json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default(),
+                key: m.internet_message_id,
+            })
+            .collect())
+    }
+
+    /// The job an earlier copy of the same mail made for `job` (P18.18): a
+    /// link by its address; an attached video by the earlier mail's
+    /// attachment of the same file name and size; and only a job `owner`
+    /// says is this mail's story too. `None`: queue it as usual.
+    fn earlier_job(
+        &self,
+        mail: &InboundMail,
+        job: &crate::parser::ParsedJob,
+        earlier: &[EarlierCopy],
+        owner: &StoryOwner,
+    ) -> Result<Option<crate::mail_view::SameAsEarlier>> {
+        let found = |e: &EarlierCopy, job_id: i64, url: Option<String>, attachment_id: Option<String>| {
+            crate::mail_view::SameAsEarlier { url, attachment_id, job_id, mail: e.key.clone(), from: e.from.clone(), at: e.at }
+        };
+        // The earlier job is this mail's story too: the origin names a journalist,
+        // or this mail resolves to the journalist of that job.
+        let ours = |id: i64| -> Result<bool> {
+            Ok(owner.in_origin || self.repo.get_job(id)?.is_some_and(|j| owner.journalist.as_deref() == Some(j.journalist.as_str())))
+        };
+        match &job.attachment_id {
+            None => {
+                for e in earlier {
+                    if let Some((id, _)) = self.repo.job_of_mail(&e.key, &job.url)? {
+                        if ours(id)? {
+                            return Ok(Some(found(e, id, Some(job.url.clone()), None)));
+                        }
+                    }
+                }
+            }
+            Some(att_id) => {
+                let Some(meta) = mail.attachments.iter().find(|a| a.id == *att_id) else {
+                    return Ok(None);
+                };
+                for e in earlier {
+                    for theirs in e.attachments.iter().filter(|a| a.name == meta.name && a.size == meta.size) {
+                        let url = crate::parser::attachment_url(&e.key, &theirs.id);
+                        if let Some((id, _)) = self.repo.job_of_mail(&e.key, &url)? {
+                            if ours(id)? {
+                                return Ok(Some(found(e, id, None, Some(att_id.clone()))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Record `mail` as ignored by `rule` (P18.13): nothing queued, no
     /// attachment downloaded, the mail's text and what the parser saw kept
     /// for the «Αγνοημένα» list, and the rule's count moved on.
-    fn record_ignored(&self, mail: &InboundMail, det: &ParsedEmail, rule: &MailIgnoreRule) -> Result<Handled> {
+    fn record_ignored(
+        &self,
+        mail: &InboundMail,
+        det: &ParsedEmail,
+        rule: &MailIgnoreRule,
+        origin: Option<crate::parser::MailOrigin>,
+    ) -> Result<Handled> {
         info!("EmailWatcher: '{}' from {} ignored by mail rule #{}", mail.subject, mail.from_address, rule.id);
         self.repo.record_processed_mail(&ProcessedMail {
             internet_message_id: mail_key(mail),
@@ -1106,7 +1313,10 @@ impl EmailWatcher {
             attachments_json: (!mail.attachments.is_empty())
                 .then(|| serde_json::to_string(&mail.attachments))
                 .transpose()?,
-            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary::of(det))?),
+            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary {
+                origin,
+                ..crate::mail_view::MailParseSummary::of(det)
+            })?),
             ignored_rule_id: Some(rule.id),
             ignored_rule_name: Some(rule.name.clone()),
         })?;
@@ -1201,7 +1411,9 @@ impl EmailWatcher {
         parsed: &ParsedEmail,
         default_priority: i32,
         reading: Reading,
-    ) -> Result<Vec<QueuedFromMail>> {
+        earlier: &[EarlierCopy],
+        owner: &StoryOwner,
+    ) -> Result<(Vec<QueuedFromMail>, Vec<crate::mail_view::SameAsEarlier>)> {
         let journalist = &parsed.journalist.surname;
         let mut notes = format!("Email: {}", mail.subject);
         if !parsed.warnings.is_empty() {
@@ -1212,6 +1424,7 @@ impl EmailWatcher {
         let priority = default_priority + if parsed.urgent { URGENT_PRIORITY_BOOST } else { 0 };
 
         let mut out = Vec::new();
+        let mut same_as_earlier = Vec::new();
         for job in parsed.jobs() {
             let slug = omni_core::slug::compose(&job.index_str, journalist, &job.keyword);
             // Attachment jobs are parked as MANUAL_DOWNLOAD until their file
@@ -1254,6 +1467,26 @@ impl EmailWatcher {
                 Reading::First | Reading::AutomaticAgain => self.repo.job_of_mail(&mail_key(mail), &job.url)?,
                 Reading::OperatorAgain => None,
             };
+            // A forward or a re-send of a mail already taken in (P18.18): a link (or
+            // attached video) gets no job when an earlier mail of the same origin made
+            // one for it, in any status, and that origin names a roster journalist or
+            // this mail resolves to the journalist of that job; this mail's own job
+            // (above) wins. Only the call to `enqueue` is skipped; no job is made any
+            // other way. The check and `enqueue` are not one transaction: a second
+            // process reading the other copy at the same moment (`mail-ingest` beside
+            // the daemon) can at worst make the one extra job of before, never lose one.
+            if made.is_none() {
+                if let Some(same) = self.earlier_job(mail, job, earlier, owner)? {
+                    info!(
+                        "EmailWatcher: a link on {} came with earlier mail {} as job #{}",
+                        same.url.as_deref().map(omni_core::urlnorm::site_for_log).unwrap_or_else(|| "attachment".into()),
+                        same.mail,
+                        same.job_id
+                    );
+                    same_as_earlier.push(same);
+                    continue;
+                }
+            }
             let (result, status) = match made {
                 Some((existing_id, now)) => {
                     info!(
@@ -1289,8 +1522,28 @@ impl EmailWatcher {
                 attachment_id: job.attachment_id.clone(),
             });
         }
-        Ok(out)
+        Ok((out, same_as_earlier))
     }
+}
+
+/// Whose story the mail being read is, for [`EmailWatcher::earlier_job`] (P18.18).
+struct StoryOwner {
+    /// Its origin names a roster journalist (not the MCR desk): a journalist's
+    /// mail re-sent or forwarded, whoever passed it on, and the mail itself
+    /// names nobody explicitly (subject, «ΣΤΟ ΟΝΟΜΑ», LLM).
+    in_origin: bool,
+    /// The journalist the parser resolved for it; `None` when unresolved or the desk.
+    journalist: Option<String>,
+}
+
+/// A recorded mail that is the same mail as the one being read (P18.18).
+struct EarlierCopy {
+    key: String,
+    /// Its sender's name, else address.
+    from: Option<String>,
+    /// When it arrived, else when it was handled.
+    at: Option<DateTime<Utc>>,
+    attachments: Vec<crate::mail::AttachmentMeta>,
 }
 
 /// Priority added to jobs from a mail whose subject is urgent (plan P4.5).
@@ -1324,6 +1577,15 @@ enum Lane {
     Listing,
     /// A request to read a mail again ([`EmailWatcher::reprocess_requested`]).
     Reread,
+}
+
+/// The failed processing attempts of a message (P18.19: since when, for the
+/// bound on its exemption from the today floor).
+#[derive(Debug, Clone, Copy)]
+struct Attempts {
+    n: u32,
+    /// The first failed attempt, on [`EmailWatcher::clock`].
+    first: DateTime<Utc>,
 }
 
 /// A message whose fetch failed temporarily (P17.8).
@@ -2072,6 +2334,170 @@ mod tests {
         let detail = line.detail.unwrap_or_default();
         assert!(detail.contains("client secret expires"), "{detail}");
         assert!(!detail.contains("could not be fetched"), "{detail}");
+    }
+
+    /// P18.19 (T3): a mail this process was retrying that is still too old by
+    /// the floors it is not exempt from (here received 4 days ago, before the
+    /// mark's 72 h window) is settled as too old, and leaves no attempts or
+    /// pacing entry behind: the `mail` line does not stay amber for it.
+    /// Negative control: without the two removals in the too-old branch of
+    /// `handle`, `held_mail_check` still reports the mail.
+    #[tokio::test]
+    async fn a_mail_dropped_as_too_old_leaves_no_held_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        repo.set_mail_checkpoint("list:test", noon() - chrono::Duration::hours(1)).unwrap();
+        let headers = vec![header(1, Some(chrono::Duration::days(4)))];
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }))
+            .with_poll_clock(Arc::new(noon))
+            .with_clock(Arc::new(noon));
+        hold(&watcher, Lane::Listing, "id1", noon() - chrono::Duration::minutes(40));
+        watcher.attempts().insert("id1".into(), Attempts { n: 1, first: noon() - chrono::Duration::minutes(40) });
+        assert!(watcher.held_mail_check().is_some(), "the hold is shown");
+
+        let r = watcher.poll_changed().await.unwrap();
+        assert_eq!((r.too_old, r.fetched), (1, 0), "{r:?}");
+        assert!(watcher.held_mail_check().is_none(), "a mail dropped as too old is still shown as held");
+        assert!(watcher.attempts().is_empty());
+        assert!(watcher.temporary_fetches().is_empty());
+    }
+
+    /// Lists one mail whatever the bounds asked (a source that filters by
+    /// nothing); the listing fails while `listing_down`, the fetch times out
+    /// while `fetch_down` (P18.19).
+    struct Night {
+        mail: InboundMail,
+        listing_down: std::sync::atomic::AtomicBool,
+        fetch_down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MailSource for Night {
+        fn describe(&self) -> String {
+            "night".into()
+        }
+        fn checkpoint_key(&self) -> String {
+            "night:test".into()
+        }
+        fn is_configured(&self) -> bool {
+            true
+        }
+        async fn list_changed(&self, _: DateTime<Utc>, _: usize) -> Result<Vec<MailHeader>> {
+            if self.listing_down.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("the listing failed");
+            }
+            Ok(vec![MailHeader {
+                id: self.mail.id.clone(),
+                internet_message_id: self.mail.internet_message_id.clone(),
+                subject: self.mail.subject.clone(),
+                from_address: self.mail.from_address.clone(),
+                received_at: self.mail.received_at,
+                modified_at: self.mail.received_at.unwrap(),
+            }])
+        }
+        async fn fetch_mail(&self, _: &str) -> Result<InboundMail> {
+            if self.fetch_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, "the mailbox timed out")));
+            }
+            Ok(self.mail.clone())
+        }
+        async fn mark_processed(&self, _: &str, _: MailOutcome) -> Result<()> {
+            Ok(())
+        }
+        async fn download_attachment(&self, _: &str, _: &str, _: &std::path::Path) -> Result<PathBuf> {
+            anyhow::bail!("none")
+        }
+        async fn reply(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn health(&self) -> crate::source::MailHealth {
+            crate::source::MailHealth { ok: true, detail: "night".into() }
+        }
+    }
+
+    /// P18.19 review A1: a mail of 23:35 whose fetch timed out at 23:36, then
+    /// every listing from 23:51 to 09:00 failed (so no fetch ran and the retry
+    /// limit was never checked). At 09:00, past the limit, it is not exempt from
+    /// the today floor any more: counted too old, not read, nothing left held.
+    /// Negative control: `within_retry_limit` always true reads it at 09:00.
+    #[tokio::test]
+    async fn a_retry_exempts_from_the_today_floor_only_within_the_retry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let midnight = local_midnight(noon());
+        repo.set_mail_checkpoint("night:test", midnight - chrono::Duration::hours(2)).unwrap();
+        let source = Arc::new(Night {
+            mail: InboundMail {
+                id: "night-1".into(),
+                internet_message_id: "<night-1@news.example>".into(),
+                from_address: "stranger@elsewhere.example".into(),
+                subject: "Πλάνα".into(),
+                received_at: Some(midnight - chrono::Duration::minutes(25)),
+                body_text: "Καλημέρα\n".into(),
+                ..Default::default()
+            },
+            listing_down: std::sync::atomic::AtomicBool::new(false),
+            fetch_down: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (now, clock) = hand_clock();
+        let mut config = AppConfig::default();
+        config.llm.mode = omni_core::config::LlmMode::Off;
+        config.retry.max_age_mins = 360;
+        let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock.clone()).with_poll_clock(clock);
+        let at = |t: DateTime<Utc>| *now.lock().unwrap() = t;
+
+        at(midnight - chrono::Duration::minutes(24));
+        assert_eq!(watcher.poll_changed().await.unwrap().retrying, 1);
+        at(midnight - chrono::Duration::minutes(10));
+        watcher.poll_changed().await.unwrap();
+        source.listing_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        for minutes in (-9..=9 * 60).step_by(60) {
+            at(midnight + chrono::Duration::minutes(minutes));
+            assert!(watcher.poll_changed().await.is_err());
+        }
+
+        source.listing_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        source.fetch_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        at(midnight + chrono::Duration::hours(9));
+        let r = watcher.poll_changed().await.unwrap();
+        assert_eq!((r.too_old, r.fetched, r.processed), (1, 0, 0), "{r:?}");
+        assert!(repo.get_processed_mail("<night-1@news.example>").unwrap().is_none(), "read 9 hours late");
+        assert!(repo.get_all_jobs().unwrap().is_empty());
+        assert!(watcher.attempts().is_empty() && watcher.temporary_fetches().is_empty());
+        assert!(watcher.held_mail_check().is_none());
+    }
+
+    /// P18.19 review A2: a mail met as already handled leaves no retry entry
+    /// behind, and an entry past the retry limit no longer keeps the listing wide.
+    #[tokio::test]
+    async fn a_settled_or_stale_retry_no_longer_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        repo.set_mail_checkpoint("list:test", noon() - chrono::Duration::hours(1)).unwrap();
+        repo.record_processed_mail(&ProcessedMail {
+            internet_message_id: "<m1@news.example>".into(),
+            outcome: "JOBS".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let headers = vec![header(1, Some(chrono::Duration::minutes(30)))];
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }))
+            .with_poll_clock(Arc::new(noon))
+            .with_clock(Arc::new(noon));
+        hold(&watcher, Lane::Listing, "id1", noon() - chrono::Duration::minutes(20));
+        watcher.attempts().insert("id1".into(), Attempts { n: 1, first: noon() - chrono::Duration::minutes(20) });
+        assert!(watcher.retrying_any());
+        let r = watcher.poll_changed().await.unwrap();
+        assert_eq!(r.already_seen, 1, "{r:?}");
+        assert!(watcher.attempts().is_empty() && watcher.temporary_fetches().is_empty());
+        assert!(!watcher.retrying_any());
+
+        // Past the limit (2 h by default): kept for its own count, but no longer retrying.
+        hold(&watcher, Lane::Listing, "id9", noon() - chrono::Duration::hours(3));
+        watcher.attempts().insert("id8".into(), Attempts { n: 1, first: noon() - chrono::Duration::hours(3) });
+        assert!(!watcher.retrying_any() && !watcher.retrying("id9") && !watcher.retrying("id8"));
+        hold(&watcher, Lane::Listing, "id7", noon() - chrono::Duration::minutes(5));
+        assert!(watcher.retrying_any() && watcher.retrying("id7"));
     }
 
     #[test]

@@ -210,6 +210,10 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             EntryState::Failed
         } else if ignored {
             EntryState::Ignored
+        } else if js.is_empty() && removed == 0 && summary.as_ref().is_some_and(|s| !s.same_as_earlier.is_empty()) {
+            // Every video of it came in with an earlier copy of the same mail (P18.18):
+            // that mail's jobs are where they are followed; this one is done.
+            EntryState::Done
         } else {
             state_after_removal(&js, removed)
         } {

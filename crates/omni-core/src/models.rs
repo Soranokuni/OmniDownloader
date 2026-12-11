@@ -271,6 +271,11 @@ pub struct Job {
     /// The first `error_code` the job ever had; kept when a retry clears `error_code`.
     #[serde(default)]
     pub first_error_code: Option<String>,
+    /// The same video queued earlier for another journalist (P18.18): the
+    /// earliest such job inside the dedup window. Only a mark; this job runs
+    /// and is delivered under its own name as any other.
+    #[serde(default)]
+    pub same_video_as: Option<i64>,
 
     /// Stored timestamp, `None` when the row predates real timestamps or the
     /// value is unreadable. Never substituted with "now" (defect D-11): the MCR
@@ -896,6 +901,19 @@ pub struct InboxMailRow {
     pub ignored_rule_name: Option<String>,
     /// MCR's «Απόρριψη» (P18.14): listed only under «Αρχειοθετημένα».
     pub archived_at: Option<DateTime<Utc>>,
+}
+
+/// A handled mail near another in time (P18.18): what the watcher needs to
+/// tell whether a new mail is the same mail again.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NearbyMail {
+    pub internet_message_id: String,
+    pub received_at: Option<DateTime<Utc>>,
+    pub processed_at: Option<DateTime<Utc>>,
+    pub from_address: Option<String>,
+    pub from_name: Option<String>,
+    pub parse_json: Option<String>,
+    pub attachments_json: Option<String>,
 }
 
 /// One job as the MCR mail view's list needs it (plan P7.7).

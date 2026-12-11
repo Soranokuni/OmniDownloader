@@ -475,3 +475,46 @@ fn an_archived_mail_is_listed_only_under_archived() {
     assert_eq!(e.state, EntryState::Attention);
     assert_eq!((all.counts.all, all.counts.archived), (3, 2));
 }
+
+/// P18.18 (T12): a forward whose every link came in with the earlier mail has
+/// no job of its own: it is Done (not Empty, "no links"), needs no person,
+/// never chimes, and «Καθαρισμός λίστας» counts it as finished.
+#[test]
+fn a_mail_whose_links_all_came_with_an_earlier_copy_is_done() {
+    let (_d, repo) = repo();
+    let ids = mail(&repo, "<orig@x>", "ΣΕΙΣΜΟΣ", 50, &[("https://youtu.be/s1", JobStatus::RequiresReview)]);
+    let same = serde_json::json!({
+        "journalist": "GEORGIOU", "how": "forwarded", "outcome": "JOBS",
+        "same_as_earlier": [{"url": "https://youtu.be/s1", "job_id": ids[0], "mail": "<orig@x>", "from": "Ελένη Γεωργίου"}],
+    });
+    let record = |key: &str, parse_json: String| {
+        repo.record_processed_mail(&ProcessedMail {
+            internet_message_id: key.into(),
+            outcome: "JOBS".into(),
+            from_address: Some("k.dimitriou@example.gr".into()),
+            subject: Some("Πρ: ΣΕΙΣΜΟΣ".into()),
+            jobs_json: "[]".into(),
+            received_at: Some(Utc::now() - Duration::minutes(40)),
+            parse_json: Some(parse_json),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    record("<fwd@x>", same.to_string());
+    // The same record without the field: no links found, as before.
+    record("<plain@x>", r#"{"journalist":"GEORGIOU","how":"sender","outcome":"JOBS"}"#.into());
+
+    let entries = list(&repo);
+    let state = |k: &str| entries.iter().find(|e| e.key == k).unwrap().state;
+    assert_eq!(state("<fwd@x>"), EntryState::Done);
+    assert_eq!(state("<plain@x>"), EntryState::Empty);
+    assert_eq!(state("<orig@x>"), EntryState::Attention, "the earlier mail keeps its own state");
+    let page = inbox::page(entries.clone(), InboxFilter::All, "", 1, 20);
+    assert_eq!((page.counts.attention, page.counts.done), (1, 1), "{:?}", page.counts);
+    let since = Utc::now() - Duration::days(1);
+    assert!(inbox::settlements(&entries, since).iter().all(|s| s.id != "mail:<fwd@x>"), "a forward with no job chimes");
+    let finished =
+        repo.finished_mail(omni_core::repository::FinishedScope::default(), inbox::stored_links_wait_past_limit).unwrap();
+    assert!(finished.keys.contains(&"<fwd@x>".to_string()), "{:?}", finished.keys);
+    assert!(!finished.keys.contains(&"<orig@x>".to_string()));
+}

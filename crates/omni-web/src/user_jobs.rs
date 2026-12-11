@@ -239,7 +239,8 @@ pub async fn api_get_my_jobs(RequireUser(user): RequireUser, State(state): State
     Ok(Json(serde_json::json!({ "jobs": jobs })))
 }
 
-/// Keys that say something about the server rather than about the video.
+/// Keys that say something about the server, or about another user's job,
+/// rather than about the video.
 const SERVER_ONLY_KEYS: &[&str] = &[
     "file_path",
     "source_path",
@@ -250,6 +251,8 @@ const SERVER_ONLY_KEYS: &[&str] = &[
     "stage_timings_json",
     "email_message_id",
     "url_normalized",
+    // Another journalist's job id (P18.18): its existence is not the caller's to see.
+    "same_video_as",
 ];
 
 fn job_for_user(job: &omni_core::models::Job) -> serde_json::Value {

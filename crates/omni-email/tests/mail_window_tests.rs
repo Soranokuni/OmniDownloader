@@ -37,6 +37,8 @@ struct Mailbox {
     asked: Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>,
     /// Every mail was changed at this time too (read in Outlook during the outage).
     touched: Option<DateTime<Utc>>,
+    /// Ids whose fetch times out (a temporary error) for now.
+    failing: Mutex<Vec<String>>,
 }
 
 impl Mailbox {
@@ -88,6 +90,9 @@ impl MailSource for Mailbox {
         self.list_changed(since, max).await
     }
     async fn fetch_mail(&self, id: &str) -> Result<InboundMail> {
+        if self.failing.lock().unwrap().iter().any(|f| f == id) {
+            return Err(anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, "the mailbox timed out")));
+        }
         match self.mails.lock().unwrap().iter().find(|m| m.id == id) {
             Some(m) => Ok(m.clone()),
             None => Err(anyhow::Error::new(MailGone(id.to_string()))),
@@ -301,4 +306,167 @@ async fn a_quiet_mailbox_polled_at_midnight_reads_the_last_mail_of_yesterday() {
             assert_eq!((since, received), (midnight - Duration::minutes(15), midnight - Duration::minutes(15)));
         }
     }
+}
+
+/// A mail of yesterday 23:35 with a link, from a journalist on the roster.
+fn late_mail_with_link(midnight: DateTime<Utc>) -> InboundMail {
+    InboundMail {
+        body_text: "1. ΣΕΙΣΜΟΣ ΣΤΑ ΧΑΝΙΑ\nhttps://www.youtube.com/watch?v=w0019".into(),
+        ..mail(1, midnight - Duration::minutes(25))
+    }
+}
+
+/// A repo with the sender on the roster and a mark of 22:00 yesterday; a
+/// watcher whose two clocks (pacing and poll) both read `clock`.
+fn retry_setup(
+    midnight: DateTime<Utc>,
+    source: Arc<Mailbox>,
+    max_age_mins: i64,
+) -> (tempfile::TempDir, Repository, EmailWatcher, Arc<Mutex<DateTime<Utc>>>) {
+    let (d, repo) = new_repo();
+    repo.save_journalist("STAVROU", "Kostas Stavrou", &["k.stavrou@example.gr".into()], 5).unwrap();
+    repo.set_mail_checkpoint("window:ingest@example.gr", midnight - Duration::hours(2)).unwrap();
+    let clock = Arc::new(Mutex::new(midnight - Duration::minutes(24)));
+    let (a, b) = (clock.clone(), clock.clone());
+    let mut config = AppConfig::default();
+    config.llm.mode = omni_core::config::LlmMode::Off;
+    config.retry.max_age_mins = max_age_mins;
+    let w = EmailWatcher::with_source(config, repo.clone(), source)
+        .with_clock(Arc::new(move || *a.lock().unwrap()))
+        .with_poll_clock(Arc::new(move || *b.lock().unwrap()));
+    (d, repo, w, clock)
+}
+
+/// P18.19 (T1): a mail of 23:35 whose fetch times out at 23:36 and 23:50 is
+/// still being retried when midnight passes; at 00:01 the fetch works, and
+/// its job is queued and its mail recorded, not dropped as too old.
+/// Negative control: `retrying` and `retrying_any` in watcher.rs returning
+/// false (no exemption) leaves the mail unread.
+#[tokio::test]
+async fn a_mail_held_for_a_temporary_error_before_midnight_is_still_read_after_it() {
+    let midnight = today_at(0, 0);
+    let source = Mailbox::with(vec![late_mail_with_link(midnight)]);
+    source.failing.lock().unwrap().push("w1".into());
+    let (_d, repo, w, clock) = retry_setup(midnight, source.clone(), 360);
+
+    let r = w.poll_once().await.unwrap();
+    assert_eq!((r.retrying, r.processed), (1, 0), "23:36: {r:?}");
+    *clock.lock().unwrap() = midnight - Duration::minutes(10);
+    let r = w.poll_once().await.unwrap();
+    assert_eq!((r.retrying, r.processed), (1, 0), "23:50: {r:?}");
+    assert!(!handled(&repo, 1));
+
+    source.failing.lock().unwrap().clear();
+    *clock.lock().unwrap() = midnight + Duration::minutes(1);
+    let r = w.poll_once().await.unwrap();
+    assert_eq!((r.too_old, r.processed), (0, 1), "00:01: {r:?}");
+    assert!(handled(&repo, 1), "the mail retried across midnight was dropped");
+    let jobs = repo.get_all_jobs().unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].url, "https://www.youtube.com/watch?v=w0019");
+}
+
+/// P18.19 (T2): while a mail is retried across midnight, a mail of yesterday
+/// 23:40 that this process never saw (before the 23:45 overlap of a watcher
+/// that polled at 23:50) is still skipped at 00:01 (P18.16).
+/// Negative control: dropping the today floor for every mail in `handle`
+/// (passing `retry_floor` for all) reads it.
+#[tokio::test]
+async fn a_mail_of_yesterday_never_seen_is_skipped_while_another_is_retried() {
+    let midnight = today_at(0, 0);
+    let source = Mailbox::with(vec![late_mail_with_link(midnight)]);
+    source.failing.lock().unwrap().push("w1".into());
+    let (_d, repo, w, clock) = retry_setup(midnight, source.clone(), 360);
+    w.poll_once().await.unwrap();
+    *clock.lock().unwrap() = midnight - Duration::minutes(10);
+    w.poll_once().await.unwrap();
+
+    // Received at 23:40, first listed after midnight (a mailbox slow to show it).
+    source.mails.lock().unwrap().push(mail(2, midnight - Duration::minutes(20)));
+    source.failing.lock().unwrap().clear();
+    *clock.lock().unwrap() = midnight + Duration::minutes(1);
+    let r = w.poll_once().await.unwrap();
+    assert_eq!((r.too_old, r.processed), (1, 1), "{r:?}");
+    assert!(handled(&repo, 1), "the retried mail was dropped");
+    assert!(!handled(&repo, 2), "a mail of yesterday never seen before midnight was read");
+}
+
+/// P18.19 (T4, reworked by review C2/C3): a mail of 23:35 that keeps timing
+/// out across midnight is not retried for ever. Its exemption from the today
+/// floor ends once, at its first failure + the retry limit + the longest
+/// pacing wait; then it is dropped as mail from before today, with a WARN
+/// audit row naming only its message id, never read, and left alone. (Before
+/// C3 the conversion to counted attempts restarted the bound and it ended
+/// recorded FAILED after midnight.) Polls 11 and 15 minutes apart.
+#[tokio::test]
+async fn a_mail_that_keeps_failing_across_midnight_is_dropped_with_an_audit_row() {
+    for every in [11, 15] {
+        let midnight = today_at(0, 0);
+        let source = Mailbox::with(vec![late_mail_with_link(midnight)]);
+        source.failing.lock().unwrap().push("w1".into());
+        let (_d, repo, w, clock) = retry_setup(midnight, source.clone(), 30);
+        let first_failure = *clock.lock().unwrap();
+        let bound = first_failure + Duration::minutes(30 + 10);
+
+        let dropped = |repo: &Repository| {
+            repo.get_recent_audit_logs(50)
+                .unwrap()
+                .into_iter()
+                .find(|a| a.message == "Message w1 not read: its retry limit passed before today")
+        };
+        let mut dropped_at = None;
+        for poll in 0..30 {
+            let r = w.poll_once().await.unwrap();
+            assert_eq!((r.processed, r.failed), (0, 0), "every {every}, poll {poll}: {r:?}");
+            if let Some(row) = dropped(&repo) {
+                assert_eq!((row.level.as_str(), row.category.as_str()), ("WARN", "EMAIL"));
+                dropped_at = Some(*clock.lock().unwrap());
+                break;
+            }
+            *clock.lock().unwrap() += Duration::minutes(every);
+        }
+        let at = dropped_at.expect("the mail was retried for ever, or dropped without an audit row");
+        assert!(at > bound && at - bound <= Duration::minutes(every), "every {every}: dropped at {at}, bound {bound}");
+        assert!(!handled(&repo, 1), "every {every}: read after midnight");
+        assert!(repo.get_all_jobs().unwrap().is_empty());
+
+        *clock.lock().unwrap() += Duration::minutes(every);
+        let r = w.poll_once().await.unwrap();
+        assert_eq!((r.fetched, r.failed, r.retrying), (0, 0, 0), "every {every}: {r:?}");
+    }
+}
+
+/// P18.19 review C3: a mail whose fetch first failed at 23:50 and whose
+/// failures became counted attempts after midnight is exempt from the today
+/// floor only until 23:50 + the limit + the longest pacing wait, once: at the
+/// first poll past that it is counted too old and never read, even though the
+/// mailbox answers again.
+/// Negative control: seeding the attempts' first failure with "now" in
+/// `note_failure` keeps it exempt and reads it.
+#[tokio::test]
+async fn counted_attempts_do_not_restart_the_exemption() {
+    let midnight = today_at(0, 0);
+    let mut late = late_mail_with_link(midnight);
+    // Received before the 15-minute overlap of midnight; listed late, first fetched at 23:50.
+    late.received_at = Some(midnight - Duration::minutes(30));
+    let source = Arc::new(Mailbox { mails: Mutex::new(vec![late]), touched: Some(midnight - Duration::minutes(5)), ..Default::default() });
+    source.failing.lock().unwrap().push("w1".into());
+    let (_d, repo, w, clock) = retry_setup(midnight, source.clone(), 90);
+    let first_failure = midnight - Duration::minutes(10);
+    let bound = first_failure + Duration::minutes(90 + 10);
+
+    let mut t = first_failure;
+    // Every 10 minutes: paced; at 01:30 (past the 90-minute limit) counted.
+    while t <= bound {
+        *clock.lock().unwrap() = t;
+        let r = w.poll_once().await.unwrap();
+        assert_eq!((r.processed, r.failed, r.too_old), (0, 0, 0), "{t}: {r:?}");
+        t += Duration::minutes(10);
+    }
+    source.failing.lock().unwrap().clear();
+    *clock.lock().unwrap() = bound + Duration::minutes(1);
+    let r = w.poll_once().await.unwrap();
+    assert_eq!((r.too_old, r.processed), (1, 0), "{r:?}");
+    assert!(!handled(&repo, 1), "read the morning after");
+    assert!(repo.get_all_jobs().unwrap().is_empty());
 }

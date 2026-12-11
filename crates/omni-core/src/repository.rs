@@ -1530,12 +1530,17 @@ impl Repository {
     /// The duplicate rules of [`Self::enqueue`] (plan P1.1), shared with
     /// [`Self::second_chance`] (P11.5) so the two cannot drift: another job with
     /// the link `normalized` that is queued or running, or waits for MCR's
-    /// approval for this same journalist (`Active`); or one delivered for this
+    /// approval, for this same journalist (`Active`); or one delivered for this
     /// journalist inside `dedup_window_hours` (`Recent`; a zero window has none).
     /// `except` is left out of both (the job being re-queued). With
     /// `any_journalist_for_completed`, a delivery for any journalist counts as
-    /// `Recent` (a second chance must not deliver a video MCR already delivered
-    /// under another name); `enqueue` passes `false`.
+    /// `Recent` and a job queued or running for any journalist as `Active` (a
+    /// second chance must not deliver a video MCR already delivered under
+    /// another name); `enqueue` passes `false`. With `false`, another
+    /// journalist's job never blocks (P18.18, owner 2026-12-11: each journalist
+    /// gets the video in their own folder under their own name), except that a
+    /// queued or running job blocks as before when either side is the `MCR`
+    /// placeholder of an unresolved mail, whose journalist is not known.
     fn duplicate_of(
         conn: &rusqlite::Connection,
         normalized: &str,
@@ -1553,11 +1558,12 @@ impl Repository {
         let active: Option<i64> = conn
             .query_row(
                 "SELECT id FROM queue
-                 WHERE url_normalized = ? AND id <> ?
-                   AND (status IN ('PENDING','RUNNING')
-                        OR (status = 'AWAITING_APPROVAL' AND journalist = ?))
+                 WHERE url_normalized = ?1 AND id <> ?2
+                   AND ((status IN ('PENDING','RUNNING')
+                         AND (?4 OR journalist = ?3 OR journalist = 'MCR' OR ?3 = 'MCR'))
+                        OR (status = 'AWAITING_APPROVAL' AND journalist = ?3))
                  ORDER BY id ASC LIMIT 1",
-                params![normalized, except, journalist],
+                params![normalized, except, journalist, any_journalist_for_completed],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1626,15 +1632,20 @@ impl Repository {
     /// normal thing for a newsroom to do -- two journalists forward the same
     /// story, or an email is re-sent after a correction:
     ///
-    /// * an active job with the same normalized URL -> `DuplicateActive`;
-    ///   queuing it again would put two identical files in the watchfolder.
+    /// * an active job with the same normalized URL for the same journalist ->
+    ///   `DuplicateActive`; queuing it again would put two identical files in
+    ///   their folder.
     /// * the same URL completed for the same journalist inside
     ///   `dedup_window_hours` -> `DuplicateRecent`; the reply tells them it is
     ///   already delivered.
     /// * otherwise a new job.
     ///
-    /// A *different* journalist re-queuing a completed URL is deliberately not a
-    /// duplicate: they need their own slug in their own folder.
+    /// A *different* journalist queuing the same URL is deliberately not a
+    /// duplicate, whatever the first job's state (P18.18, owner 2026-12-11):
+    /// they need their own slug in their own folder. Their job is marked
+    /// `same_video_as` the earliest other journalist's job for that URL inside
+    /// the window, and runs as any other. See [`Self::duplicate_of`] for the
+    /// `MCR` placeholder.
     ///
     /// Priority is raised to the journalist's default if that is higher
     /// (defect D-20 -- `journalists.default_priority` was never applied).
@@ -1689,6 +1700,21 @@ impl Repository {
             .unwrap_or(0);
         let priority = job.priority.max(default_priority);
 
+        // The same video queued for another journalist inside the window (P18.18): the
+        // earliest such job, never a removed one; the `MCR` placeholder is nobody known.
+        let same_video_as: Option<i64> = if dedup_window_hours > 0 && journalist != "MCR" {
+            let cutoff = timestamps::format(Utc::now() - Duration::hours(dedup_window_hours));
+            tx.query_row(
+                "SELECT MIN(id) FROM queue
+                 WHERE url_normalized = ?1 AND journalist <> ?2 AND journalist <> 'MCR'
+                   AND removed_at IS NULL AND created_at >= ?3",
+                params![normalized, journalist, cutoff],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
+
         let now = timestamps::now_string();
         tx.execute(
             r#"
@@ -1696,8 +1722,8 @@ impl Repository {
                 url, url_normalized, slug, journalist, keyword, index_str, priority,
                 status, stage, submitted_by_user_id, notes, email_source,
                 email_message_id, extraction_method, group_code, max_videos, parent_job_id,
-                created_at, updated_at, human_touched, touch_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, human_touched, touch_reason, same_video_as
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 job.url,
@@ -1720,7 +1746,8 @@ impl Repository {
                 now,
                 // MCR queued an offered video or a skipped mail link by hand (P11.0).
                 job.queued_by_operator,
-                job.queued_by_operator.then_some("queued")
+                job.queued_by_operator.then_some("queued"),
+                same_video_as
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -5304,6 +5331,7 @@ impl Repository {
             human_touched: row.get::<_, Option<i64>>("human_touched").ok().flatten().unwrap_or(0) != 0,
             touch_reason: row.get("touch_reason").ok().flatten(),
             first_error_code: row.get("first_error_code").ok().flatten(),
+            same_video_as: row.get("same_video_as").ok().flatten(),
 
             created_at: timestamps::parse_opt(row.get("created_at").ok()),
             updated_at: timestamps::parse_opt(row.get("updated_at").ok()),
@@ -7387,6 +7415,39 @@ impl Repository {
             });
             (id, parsed)
         }))
+    }
+
+    /// The handled mails whose time (received, else handled) is within
+    /// `window_hours` of `at` on either side, other than `except_key`, newest
+    /// first (P18.18). Archived and ignored mail are included. Reads only.
+    pub fn mails_near(&self, at: DateTime<Utc>, window_hours: i64, except_key: &str) -> Result<Vec<crate::models::NearbyMail>> {
+        if window_hours <= 0 {
+            return Ok(Vec::new());
+        }
+        let window = chrono::Duration::hours(window_hours);
+        let conn = self.pool.get()?;
+        // Spelled as `idx_processed_mail_when` is, so the index serves it.
+        let mut stmt = conn.prepare(
+            "SELECT internet_message_id, received_at, processed_at, from_address, from_name, parse_json, attachments_json
+             FROM processed_mail
+             WHERE COALESCE(received_at, processed_at) BETWEEN ?1 AND ?2 AND internet_message_id <> ?3
+             ORDER BY COALESCE(received_at, processed_at) DESC, internet_message_id",
+        )?;
+        let rows = stmt.query_map(
+            params![timestamps::format(at - window), timestamps::format(at + window), except_key],
+            |r| {
+                Ok(crate::models::NearbyMail {
+                    internet_message_id: r.get(0)?,
+                    received_at: timestamps::parse_opt(r.get(1)?),
+                    processed_at: timestamps::parse_opt(r.get(2)?),
+                    from_address: r.get(3)?,
+                    from_name: r.get(4)?,
+                    parse_json: r.get(5)?,
+                    attachments_json: r.get(6)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// The jobs mail `email_message_id` made itself, oldest first (P17.7): the
@@ -10237,6 +10298,46 @@ impl Repository {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// P18.18: `mails_near` lists the mail on both sides of `at` within the
+    /// window, newest first, archived mail too; never `except_key`, nothing
+    /// outside the window, nothing for a window of 0.
+    #[test]
+    fn mails_near_lists_the_mail_within_the_window_on_both_sides() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        use chrono::SubsecRound;
+        let at = (Utc::now() - chrono::Duration::days(3)).trunc_subsecs(3);
+        let record = |key: &str, received: Option<DateTime<Utc>>| {
+            repo.record_processed_mail(&ProcessedMail {
+                internet_message_id: key.into(),
+                outcome: "JOBS".into(),
+                from_address: Some("a.sender@example.test".into()),
+                received_at: received,
+                parse_json: Some("{}".into()),
+                ..Default::default()
+            })
+        };
+        record("<before@example.test>", Some(at - chrono::Duration::hours(23)))?;
+        record("<after@example.test>", Some(at + chrono::Duration::hours(2)))?;
+        record("<self@example.test>", Some(at))?;
+        record("<too-old@example.test>", Some(at - chrono::Duration::hours(25)))?;
+        record("<too-new@example.test>", Some(at + chrono::Duration::hours(25)))?;
+        // No received time: its handled time (now) counts, days after `at`.
+        record("<undated@example.test>", None)?;
+        record("<archived@example.test>", Some(at - chrono::Duration::hours(1)))?;
+        assert!(matches!(repo.archive_mail("<archived@example.test>", "desk")?, ArchiveOutcome::Archived(_)));
+
+        let keys: Vec<String> =
+            repo.mails_near(at, DEFAULT_DEDUP_WINDOW_HOURS, "<self@example.test>")?.into_iter().map(|m| m.internet_message_id).collect();
+        assert_eq!(keys, ["<after@example.test>", "<archived@example.test>", "<before@example.test>"]);
+        let near = repo.mails_near(at, DEFAULT_DEDUP_WINDOW_HOURS, "<x@example.test>")?;
+        assert_eq!(near.len(), 4, "{near:?}");
+        assert_eq!(near[1].received_at, Some(at), "{near:?}");
+        assert_eq!(near[1].from_address.as_deref(), Some("a.sender@example.test"));
+        assert!(repo.mails_near(at, 0, "<x@example.test>")?.is_empty());
+        Ok(())
+    }
 
     /// P11.2b test 2: a share that does not answer the start-up look in time is
     /// not "no marker": the job waits for the watchfolder with its marker, and is

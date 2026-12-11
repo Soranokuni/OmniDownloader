@@ -47,6 +47,36 @@ pub struct MailParseSummary {
     pub over_limit: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SectionSummary>,
+    /// Where the mail comes from (P18.18), set by the watcher: a later copy of
+    /// the same mail is told by it. `None` on mail recorded before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<parser::MailOrigin>,
+    /// Links and attached videos an earlier copy of the same mail already
+    /// made a job for (P18.18): not queued again, and not in `jobs_json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_as_earlier: Vec<SameAsEarlier>,
+}
+
+/// A link (or attached video) of a mail that an earlier copy of the same mail
+/// already made a job for (P18.18).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SameAsEarlier {
+    /// The link, as the parser gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// This mail's attachment id, for an attached video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    /// The earlier mail's job.
+    pub job_id: i64,
+    /// The earlier mail's key.
+    pub mail: String,
+    /// Its sender's name, else address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// When it arrived, else when it was handled; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One numbered section of the mail: the number the journalist wrote, the
@@ -84,6 +114,8 @@ impl MailParseSummary {
                     max_videos: s.jobs.iter().find_map(|j| j.max_videos),
                 })
                 .collect(),
+            origin: None,
+            same_as_earlier: Vec::new(),
         }
     }
 
@@ -252,6 +284,19 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
     let link_key = |u: &str| urlnorm::normalize(parser::without_annotation(u));
     // Links past the per-mail limit (P17.67).
     let over: HashSet<String> = summary.iter().flat_map(|s| s.over_limit.iter()).map(|u| link_key(u)).collect();
+    // Links an earlier copy of the same mail already queued (P18.18).
+    let same: HashMap<String, i64> = summary
+        .iter()
+        .flat_map(|s| s.same_as_earlier.iter())
+        .filter_map(|e| e.url.as_deref().map(|u| (link_key(u), e.job_id)))
+        .collect();
+    let why = |url: &str, key: &str, role: LineRole, removed: bool, over_limit: bool| match same.get(key) {
+        Some(id) if !removed => Skip {
+            reason: format!("Ίδιο με προηγούμενο email: υπάρχει ήδη η εργασία #{id}. Δεν μπήκε ξανά στην ουρά."),
+            can_queue: true,
+        },
+        _ => skip_for(url, role, removed, over_limit, flags, cfg),
+    };
     let mut recorded: Vec<(String, i64)> = Vec::new();
     let mut by_attachment: HashMap<String, Vec<i64>> = HashMap::new();
     for q in &queued {
@@ -297,7 +342,7 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
                 let key = link_key(url);
                 let (ids, removed) = filed_under(&key);
                 let over_limit = over.contains(&key);
-                let skip = ids.is_empty().then(|| skip_for(url, line.role, removed, over_limit, flags, cfg));
+                let skip = ids.is_empty().then(|| why(url, &key, line.role, removed, over_limit));
                 links.push(LinkView { id: id.clone(), url: url.clone(), role: line.role, jobs: ids, skip });
                 segs.push(Segment::Link { l: id, t: line.text[range.clone()].to_string() });
                 at = range.end;
@@ -318,13 +363,15 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
     // the text's links, so MCR can still queue them (P17.67).
     if let Some(s) = &summary {
         let mut shown: HashSet<String> = links.iter().map(|l| link_key(&l.url)).collect();
-        for url in &s.over_limit {
+        // So are the links an earlier copy of the same mail queued (P18.18).
+        let earlier = s.same_as_earlier.iter().filter_map(|e| e.url.as_ref());
+        for url in s.over_limit.iter().chain(earlier) {
             let key = link_key(url);
             if !shown.insert(key.clone()) {
                 continue;
             }
             let (ids, removed) = filed_under(&key);
-            let skip = ids.is_empty().then(|| skip_for(url, LineRole::Read, removed, true, flags, cfg));
+            let skip = ids.is_empty().then(|| why(url, &key, LineRole::Read, removed, over.contains(&key)));
             links.push(LinkView { id: format!("l{}", links.len() + 1), url: url.clone(), role: LineRole::Read, jobs: ids, skip });
         }
     }
@@ -531,6 +578,33 @@ fn notes(mail: &ProcessedMail, summary: Option<&MailParseSummary>, has_jobs: boo
     };
     if s.urgent {
         out.push(info("Επείγον: τα βίντεο αυτού του email μπήκαν μπροστά στην ουρά.".into()));
+    }
+    // A copy of a mail already taken in (P18.18).
+    if let Some(first) = s.same_as_earlier.first() {
+        let from = first.from.as_deref().filter(|f| !f.trim().is_empty()).unwrap_or(first.mail.as_str());
+        // No time known: none shown, never "now".
+        let when = first
+            .at
+            .map(|at| format!(" ({})", at.with_timezone(&chrono::Local).format("%d/%m %H:%M")))
+            .unwrap_or_default();
+        let links = s.same_as_earlier.iter().filter(|e| e.url.is_some()).count();
+        if !has_jobs {
+            out.push(info(format!("Ίδιο με το email από {from}{when}: δεν μπήκε κανένα νέο βίντεο στην ουρά.")));
+        } else if links > 0 {
+            out.push(info(format!(
+                "{links} από τους συνδέσμους είναι ίδιοι με το email από {from}{when} και δεν μπήκαν ξανά στην ουρά."
+            )));
+        }
+        let metas: Vec<AttachmentMeta> =
+            mail.attachments_json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+        for e in &s.same_as_earlier {
+            let Some(id) = e.attachment_id.as_deref() else {
+                continue;
+            };
+            let name = metas.iter().find(|a| a.id == id).map(|a| a.name.as_str()).unwrap_or(id);
+            let from = e.from.as_deref().filter(|f| !f.trim().is_empty()).unwrap_or(e.mail.as_str());
+            out.push(info(format!("Το συνημμένο «{name}» είναι ίδιο με του email από {from}: εργασία #{}.", e.job_id)));
+        }
     }
     for sec in &s.sections {
         if let Some(n) = sec.max_videos {

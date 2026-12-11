@@ -1013,6 +1013,15 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         CREATE INDEX IF NOT EXISTS idx_mail_archive_jobs_job ON mail_archive_jobs(job_id);
         "#,
     ),
+    (
+        46,
+        // P18.18 (owner 2026-12-11): a job queued while another journalist's job for the same
+        // link exists inside the dedup window is the same video, delivered again under its own
+        // name: the earliest such job's id, set when it is queued. Only a mark; NULL otherwise.
+        r#"
+        ALTER TABLE queue ADD COLUMN same_video_as INTEGER;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

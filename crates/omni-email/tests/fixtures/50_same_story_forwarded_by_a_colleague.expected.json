@@ -1,0 +1,44 @@
+{
+  "ignored_urls": [],
+  "journalist": {
+    "how": "forwarded",
+    "surname": "PAPADAKI"
+  },
+  "outcome": "JOBS",
+  "sections": [
+    {
+      "index_str": "1",
+      "jobs": [
+        {
+          "confidence": 0.95,
+          "index_str": "1",
+          "keyword": "SEISMOS",
+          "marker": false,
+          "status": "PENDING",
+          "tier": "tier1",
+          "url": "https://www.youtube.com/watch?v=Fixture4901"
+        }
+      ],
+      "keyword": "SEISMOS",
+      "title": "ΣΕΙΣΜΟΣ"
+    },
+    {
+      "index_str": "2",
+      "jobs": [
+        {
+          "confidence": 1.0,
+          "index_str": "2",
+          "keyword": "ZIMIES",
+          "marker": false,
+          "status": "MANUAL_DOWNLOAD",
+          "tier": "locker",
+          "url": "https://we.tl/t-Fixture4902"
+        }
+      ],
+      "keyword": "ZIMIES",
+      "title": "ΖΗΜΙΕΣ"
+    }
+  ],
+  "urgent": false,
+  "warnings": []
+}

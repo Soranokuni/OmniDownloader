@@ -607,14 +607,15 @@ fn forward_author(parties: &str, roster: &Roster) -> Option<String> {
     }
 }
 
-fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
-    let mut senders = Vec::new();
-    let mut everyone: HashSet<String> = HashSet::new();
-    for party in mail.to.iter().chain(&mail.cc) {
-        if let Some(s) = recipient(party, roster) {
-            everyone.insert(s);
-        }
-    }
+/// A mail's body lines with the roles the parser gives them, and whether the
+/// mail is a real forward (D2, P18.18).
+struct ForwardReading {
+    lines: Vec<String>,
+    roles: Vec<LineRole>,
+    forwarded: bool,
+}
+
+fn forward_reading(mail: &InboundMail) -> ForwardReading {
     let body = mail.readable_body().replace(INVISIBLE, "");
     let body = RE_CID_PLACEHOLDER.replace_all(&body, "");
     let lines: Vec<&str> = body.lines().collect();
@@ -632,6 +633,18 @@ fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
         .is_some_and(|i| lines[..i].iter().all(|l| l.trim().is_empty()));
     let forwarded =
         is_forward(&mail.subject) || block_at_top || lines.iter().any(|l| RE_FORWARD_MARKER.is_match(l.trim()));
+    ForwardReading { lines: lines.iter().map(|l| l.to_string()).collect(), roles, forwarded }
+}
+
+fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
+    let mut senders = Vec::new();
+    let mut everyone: HashSet<String> = HashSet::new();
+    for party in mail.to.iter().chain(&mail.cc) {
+        if let Some(s) = recipient(party, roster) {
+            everyone.insert(s);
+        }
+    }
+    let ForwardReading { lines, roles, forwarded } = forward_reading(mail);
     let mut forwarded_author: Option<Option<String>> = None;
     for (line, role) in lines.iter().zip(roles) {
         let Some(c) = RE_QUOTED_PARTIES.captures(line.trim()) else {
@@ -661,6 +674,82 @@ fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
         everyone.extend(people);
     }
     QuotedPeople { senders, everyone, forwarded_author: forwarded_author.flatten() }
+}
+
+/// Where a mail comes from (P18.18): who wrote it first and its subject
+/// without `Fw:`/`Re:` prefixes. A forward's origin is the deepest forwarded
+/// header block (the original author of a forward chain); any other mail's is
+/// its own sender. Text is lower-cased, trimmed and its inner spaces joined;
+/// `journalist` is the roster surname as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journalist: Option<String>,
+    pub subject: String,
+}
+
+impl MailOrigin {
+    /// The same mail: the same subject, and the same address (both known), or
+    /// when an address is missing the same roster person or the same written
+    /// name. Nothing else, no fuzzy match.
+    pub fn same_as(&self, other: &MailOrigin) -> bool {
+        if self.subject != other.subject {
+            return false;
+        }
+        let both = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a == b);
+        match (&self.address, &other.address) {
+            (Some(a), Some(b)) => a == b,
+            _ => both(&self.journalist, &other.journalist) || both(&self.name, &other.name),
+        }
+    }
+}
+
+/// Lower case, trimmed, inner whitespace one space; `None` when empty.
+fn origin_text(s: &str) -> Option<String> {
+    let t = s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    (!t.is_empty()).then_some(t)
+}
+
+static RE_HEADER_SUBJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\*?(subject|θέμα)\s*:\s*(.*)$").unwrap());
+
+/// The [`MailOrigin`] of `mail` (P18.18). `None` when it cannot be told
+/// without guessing: no subject left after the prefixes, or a forward whose
+/// deepest `From:` line or `Subject:` line is missing or names nobody.
+pub fn mail_origin(mail: &InboundMail, roster: &[Journalist]) -> Option<MailOrigin> {
+    let roster = Roster::new(roster);
+    let reading = forward_reading(mail);
+    let (address, name, journalist, subject) = if reading.forwarded {
+        let lines = &reading.lines;
+        let roles = &reading.roles;
+        let from_at = (0..lines.len())
+            .rev()
+            .find(|&i| roles[i] == LineRole::Forwarded && RE_HEADER_FROM.is_match(lines[i].trim()))?;
+        let parties = RE_QUOTED_PARTIES.captures(lines[from_at].trim())?.get(2)?.as_str().to_string();
+        let subject = (from_at + 1..lines.len())
+            .take_while(|&i| roles[i] == LineRole::Forwarded && !RE_HEADER_FROM.is_match(lines[i].trim()))
+            .find_map(|i| RE_HEADER_SUBJECT.captures(lines[i].trim()).map(|c| c[2].to_string()))?;
+        let party = parties.split([';', ',']).next().unwrap_or_default();
+        let clean = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || "*<>\"'()[]".contains(c)).to_string();
+        let (address, name) = match RE_ADDRESS.find(party) {
+            Some(m) => (Some(m.as_str().to_string()), clean(&name_beside(party, m.as_str()))),
+            None => (None, clean(party)),
+        };
+        (address, name, forward_author(&parties, &roster), subject)
+    } else {
+        let journalist = roster.by_sender(&mail.from_address);
+        (Some(mail.from_address.clone()), mail.from_name.clone(), journalist, mail.subject.clone())
+    };
+    let origin = MailOrigin {
+        address: address.as_deref().and_then(origin_text),
+        name: origin_text(&name),
+        journalist,
+        subject: origin_text(&bare_subject(&subject))?,
+    };
+    (origin.address.is_some() || origin.name.is_some()).then_some(origin)
 }
 
 /// The one of `candidates` the mail's headers name, when exactly one is.
@@ -2619,15 +2708,19 @@ fn subject_title(subject: &str, roster: &Roster, journalist: &str, own: &[String
         keyword_from_text_with(&words.join(" "), own)
     };
     let keyword = keyword_from_text_with(&kept.join(" "), own).or_else(unlisted_recipient)?;
+    Some((bare_subject(subject), keyword))
+}
+
+/// `subject` trimmed, without its `RE:`/`FW:`/`ΠΡ:` prefixes, as written.
+pub fn bare_subject(subject: &str) -> String {
     let mut display = subject.trim().to_string();
     loop {
         let next = RE_SUBJECT_PREFIX_ORIGINAL.replace(&display, "").into_owned();
         if next == display {
-            break;
+            return display;
         }
         display = next;
     }
-    Some((display, keyword))
 }
 
 /// The body the parser reads: invisible characters, quoted replies and the
@@ -5056,5 +5149,67 @@ https://youtu.be/sent-on";
         // With no link above, it is still a marker without one.
         let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", "1. ΑΓΩΝΑΣ\nΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ\n\n2. ΑΛΛΟ\nhttps://www.youtube.com/watch?v=p18above002"), &roster(), &ParserConfig::default());
         assert!(p.has_warning(warnings::MARKER_WITHOUT_URL), "{:?}", p.warnings);
+    }
+
+    fn fixture(raw: &[u8]) -> InboundMail {
+        InboundMail::from_rfc822("fixture", raw).unwrap()
+    }
+
+    /// P18.18: a colleague's forward of a journalist's mail has the origin of
+    /// that mail: her address, her name on the roster, the same bare subject.
+    #[test]
+    fn p18_18_a_forward_has_the_origin_of_the_mail_it_forwards() {
+        let r = roster();
+        let original = mail_origin(&fixture(include_bytes!("../tests/fixtures/49_story_from_a_journalist.eml")), &r).unwrap();
+        let forward =
+            mail_origin(&fixture(include_bytes!("../tests/fixtures/50_same_story_forwarded_by_a_colleague.eml")), &r).unwrap();
+        assert_eq!(original.address.as_deref(), Some("a.papadaki@example.gr"));
+        assert_eq!(original.journalist.as_deref(), Some("PAPADAKI"));
+        assert_eq!(original.subject, "σεισμος στο ηρακλειο");
+        assert_eq!(forward.address, original.address);
+        assert_eq!(forward.name.as_deref(), Some("anna papadaki"));
+        assert_eq!(forward.subject, original.subject);
+        assert!(forward.same_as(&original) && original.same_as(&forward));
+        // A desk relay of a forward: the deepest author, the subject under her.
+        let relay =
+            mail_origin(&fixture(include_bytes!("../tests/fixtures/26_desk_relay_of_a_journalists_forward.eml")), &r).unwrap();
+        assert_eq!(relay.address.as_deref(), Some("g.nikolaou@example.gr"));
+        assert_eq!(relay.journalist.as_deref(), Some("NIKOLAOU"));
+        assert_eq!(relay.subject, "για σταυρίδη");
+    }
+
+    /// P18.18: a reply that quotes a colleague's mail under its own text is
+    /// not a forward: its origin is its own sender.
+    #[test]
+    fn p18_18_a_reply_with_a_quoted_mail_keeps_its_own_origin() {
+        let body = "Εδώ το νέο: https://www.youtube.com/watch?v=p1818r001\n\n\
+                    Από: Giorgos Nikolaou <g.nikolaou@example.gr>\nΣτάλθηκε: Πέμπτη\nΘέμα: ΣΕΙΣΜΟΣ\n\nhttps://www.youtube.com/watch?v=p1818r002";
+        let o = mail_origin(&mail("Re: ΣΕΙΣΜΟΣ", "a.papadaki@example.gr", body), &roster()).unwrap();
+        assert_eq!(o.address.as_deref(), Some("a.papadaki@example.gr"));
+        assert_eq!(o.subject, "σεισμος");
+    }
+
+    /// P18.18: no subject, no match; a different subject or another address is
+    /// another mail; a From line with only a name matches by the roster person.
+    #[test]
+    fn p18_18_origins_match_only_exactly() {
+        let r = roster();
+        assert!(mail_origin(&mail("", "a.papadaki@example.gr", "x"), &r).is_none());
+        assert!(mail_origin(&mail("Fw: RE:", "a.papadaki@example.gr", "x"), &r).is_none());
+        let a = mail_origin(&mail("ΣΕΙΣΜΟΣ", "a.papadaki@example.gr", "x"), &r).unwrap();
+        let other_subject = mail_origin(&mail("ΣΕΙΣΜΟΣ ΣΤΑ ΧΑΝΙΑ", "a.papadaki@example.gr", "x"), &r).unwrap();
+        let other_sender = mail_origin(&mail("ΣΕΙΣΜΟΣ", "g.nikolaou@example.gr", "x"), &r).unwrap();
+        assert!(!a.same_as(&other_subject) && !a.same_as(&other_sender));
+        assert!(a.same_as(&mail_origin(&mail("RE: Fw:  σεισμος ", "A.Papadaki@example.gr", "x"), &r).unwrap()));
+        // Exchange shows a colleague by name only, surname first.
+        let by_name = "Δείτε\n\nΑπό: Παπαδάκη Άννα\nΣτάλθηκε: Πέμπτη\nΘέμα: ΣΕΙΣΜΟΣ\n\nhttps://www.youtube.com/watch?v=p1818n001";
+        let f = mail_origin(&mail("Πρ: ΣΕΙΣΜΟΣ", "k.dimitriou@example.gr", by_name), &r).unwrap();
+        assert_eq!((f.address.as_deref(), f.journalist.as_deref()), (None, Some("PAPADAKI")));
+        assert!(f.same_as(&a));
+        // A name the roster cannot place does not match (D5): no guessing.
+        let unknown = by_name.replace("Παπαδάκη Άννα", "Μαρία Αγνώστου");
+        assert!(!mail_origin(&mail("Πρ: ΣΕΙΣΜΟΣ", "k.dimitriou@example.gr", &unknown), &r).unwrap().same_as(&a));
+        // A forward with no header block to read cannot be placed.
+        assert!(mail_origin(&mail("Fw: ΣΕΙΣΜΟΣ", "k.dimitriou@example.gr", "https://www.youtube.com/watch?v=p1818n002"), &r).is_none());
     }
 }

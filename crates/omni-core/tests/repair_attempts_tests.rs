@@ -52,16 +52,24 @@ fn a_link_sent_again_while_its_first_copy_awaits_approval_is_a_duplicate_for_the
     Ok(())
 }
 
-/// PENDING and RUNNING stay duplicates for every journalist, as before.
+/// PENDING and RUNNING stay duplicates for the same journalist and for the
+/// `MCR` placeholder of an unresolved mail. Another journalist gets their own
+/// job (P18.18, owner 2026-12-11; until then this test pinned
+/// `DuplicateActive` for every journalist).
 #[test]
-fn a_queued_or_running_copy_is_a_duplicate_whoever_sends_it() -> Result<()> {
+fn a_queued_or_running_copy_is_a_duplicate_for_the_same_journalist_only() -> Result<()> {
     let dir = TempDir::new()?;
     let repo = repo(&dir);
     let url = "https://news.example/story-9";
     let first = queue(&repo, url, 1).job_id();
-    assert!(matches!(queue_for(&repo, url, 2, "PETROU"), Enqueued::DuplicateActive { existing_id } if existing_id == first));
-    repo.lease_job("w", 180)?.expect("leased");
-    assert!(matches!(queue_for(&repo, url, 3, "PETROU"), Enqueued::DuplicateActive { existing_id } if existing_id == first));
+    assert!(matches!(queue(&repo, url, 2), Enqueued::DuplicateActive { existing_id } if existing_id == first));
+    assert!(matches!(queue_for(&repo, url, 2, "MCR"), Enqueued::DuplicateActive { existing_id } if existing_id == first));
+    let petrou = queue_for(&repo, url, 2, "PETROU");
+    assert!(matches!(petrou, Enqueued::Created { .. }), "{petrou:?}");
+    assert!(repo.lease_job_by_id(first, "w", 180)?);
+    assert!(matches!(queue(&repo, url, 3), Enqueued::DuplicateActive { existing_id } if existing_id == first));
+    assert!(matches!(queue_for(&repo, url, 3, "MCR"), Enqueued::DuplicateActive { .. }));
+    assert!(matches!(queue_for(&repo, url, 3, "PETROU"), Enqueued::DuplicateActive { existing_id } if existing_id == petrou.job_id()));
     Ok(())
 }
 
