@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Example Sports: the coach after the match</title>
+</head>
+<body>
+<!--
+  Invented page, invented UUIDs. Every Connatix address here has an /ads/
+  segment on purpose: the sniff's "*/ads/*" CDP pattern, which the vendor pass
+  does not lift, then blocks each load in both sniffs, so the test never
+  reaches the network. The browser still reports each request, which is all
+  the sniff scores. The media path shape is invented. The media addresses are
+  built in the script, as a player builds them, so the sniff's markup scan for
+  manifest addresses does not see them in the page text.
+-->
+<header>
+  <nav class="main-menu">
+    <a href="/">Home</a>
+    <a href="/football">Football</a>
+    <a href="https://www.youtube.com/watch?v=hEaDeRsHoW1">Our weekly show</a>
+  </nav>
+</header>
+<main>
+  <article class="article">
+    <h1>The coach after the match</h1>
+    <p>An invented report about an invented football match, written for a test page.
+       The team played well in the first half and the coach spoke to reporters after the game.</p>
+    <div data-customer-id="aaaaaaaa-0000-4000-8000-000000000001"
+         data-player-id="bbbbbbbb-0000-4000-8000-000000000002"
+         data-video="aaaaaaaa-1111-4222-8333-444444444444"
+         id="aaaaaaaa-1111-4222-8333-444444444444"></div>
+    <script src="https://assets.connatix.com/ads/Elements/cccccccc-0000-4000-8000-000000000003/video.js"
+            data-video="aaaaaaaa-1111-4222-8333-444444444444"></script>
+    <script>
+      // What the editorial player would request: its own media.
+      fetch('https://vid.connatix.com/' + 'aaaaaaaa-1111-4222-8333-444444444444/ads/v3/playlist' + '.m3u8').catch(() => {});
+    </script>
+    <p>The second half was quieter. More invented text so the article has a body of its own.</p>
+    <!-- A promotional banner in the article column: a plain link to another story's video, not an embed. -->
+    <a class="promo-banner" href="https://www.youtube.com/watch?v=bAnNeRlInK1" target="_blank" rel="noopener noreferrer"><picture><img alt="Our new show"></picture></a>
+    <div class="read-also"><strong>READ ALSO</strong>
+      <ul class="underline-animate"><li><a href="https://www.youtube.com/watch?v=bAnNeRlInK1" target="_blank">The headline of another invented story</a></li></ul>
+    </div>
+    <div id="cafe0000-recommended-player"></div>
+    <script>
+      try {
+        cnx({ playerId: 'dddddddd-0000-4000-8000-000000000004', playlistId: 'eeeeeeee-0000-4000-8000-000000000005' })
+          .render('cafe0000-recommended-player');
+      } catch (e) {}
+      // What the recommendation player would request: another video's media.
+      fetch('https://vid.connatix.com/' + 'ffffffff-0000-4000-8000-000000000006/ads/v3/playlist' + '.m3u8').catch(() => {});
+    </script>
+  </article>
+</main>
+<footer><p>Example Sports, an invented site.</p></footer>
+</body>
+</html>

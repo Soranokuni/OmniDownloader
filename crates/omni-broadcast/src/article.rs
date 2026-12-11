@@ -1216,6 +1216,24 @@ mod tests {
         assert_eq!(p.offered[0].url, X2);
     }
 
+    /// P18.20 (live gazzetta run): the vendor pass's stream is the primary;
+    /// the banner link it found in the article column comes with no placement
+    /// and the menu link outside: both offered, nothing queued.
+    #[test]
+    fn beside_a_vendor_pass_stream_the_banner_and_menu_links_are_offered() {
+        let primary = "https://vid.connatix.com/11111111-2222-4333-8444-555555555555/mmid-22222222-3333-4444-8555-666666666666/playlist.m3u8";
+        let banner = "https://www.youtube.com/watch?v=bAnNeRlInK1";
+        let menu = "https://www.youtube.com/watch?v=mEnUlInKaa1";
+        let mut f = Facts::new();
+        f.insert(facts_key(primary), VideoFacts { in_article: Some(true), ..Default::default() });
+        f.insert(facts_key(banner), VideoFacts { link: true, in_article: None, ..Default::default() });
+        f.insert(facts_key(menu), VideoFacts { link: true, in_article: Some(false), ..Default::default() });
+        let p = plan_article_videos_facts(ARTICLE, primary, &s(&[primary, banner, menu]), "1", None, &f);
+        assert!(p.siblings.is_empty(), "{p:?}");
+        let offered: Vec<&str> = p.offered.iter().map(|o| o.url.as_str()).collect();
+        assert_eq!(offered, vec![banner, menu]);
+    }
+
 
     #[test]
     fn a_video_already_queued_as_a_sibling_is_not_taken_again() {
