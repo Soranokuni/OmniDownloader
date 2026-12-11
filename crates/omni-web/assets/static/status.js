@@ -13,7 +13,7 @@
  */
 
 import { el } from '/static/app.js?v=8';
-import { t } from '/static/text.js?v=18';
+import { t } from '/static/text.js?v=19';
 
 /** The colour families and their marks (a text glyph: no sprite needed, so a
  *  tag keeps it at any size). The badge classes are the tone names. */
@@ -70,9 +70,18 @@ const UNKNOWN = row('UNKNOWN', 'warn');
  *  own words and its own calm colour here, and never something to look at. */
 const PHOTO = row('PHOTO', 'photo');
 
+/** MCR's «Ολοκληρώθηκε» (P18.17): the job is CANCELLED on the server with
+ *  `done_at` set, and the system sends no file. Its own words, the done colour. */
+const DONE = row('DONE', 'ok');
+
 /** Whether a job is a photo link the worker closed. */
 export function isPhoto(job) {
   return !!job && job.status === 'CANCELLED' && job.error_code === 'IS_PHOTO';
+}
+
+/** Whether MCR closed the job with «Ολοκληρώθηκε». */
+export function isDone(job) {
+  return !!job && !!job.done_at;
 }
 
 /** The row for a status string. */
@@ -80,10 +89,52 @@ export function statusInfo(status) {
   return STATUS[status] || UNKNOWN;
 }
 
-/** The row for a job: its status's, or the photo's. Every badge, tag and
- *  colour of a job goes through here, so the photo override is in one place. */
+/** The row for a job: its status's, MCR's «Ολοκληρώθηκε», or the photo's.
+ *  Every badge, tag and colour of a job goes through here, so the overrides
+ *  are in one place. */
 export function jobInfo(job) {
+  if (isDone(job)) return DONE;
   return isPhoto(job) ? PHOTO : statusInfo(job && job.status);
+}
+
+/* The state of a whole row (P18.17), for its tint and whether it folds to
+ * one line: one function for every list. Colour is never the only signal:
+ * the row keeps its status badge, with its mark and its word. */
+export const ROW_STATES = ['done', 'failed', 'mcr', 'work', 'off'];
+
+/** Most urgent first: a mail takes the first state any of its videos has. */
+const ROW_ORDER = ['failed', 'mcr', 'work', 'done', 'off'];
+
+/**
+ * A job row's state: 'done' (delivered, put into Dalet by hand, or closed by
+ * MCR), 'failed', 'mcr' (waits for a person: review, manual download,
+ * approval, late), 'work' (queued, running, waiting to retry or for the
+ * watchfolder) or 'off' (cancelled, a photo, removed or archived).
+ */
+export function rowState(job) {
+  if (!job) return 'mcr';
+  if (job.removed_at) return 'off';
+  if (isDone(job) || job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL') return 'done';
+  if (job.status === 'CANCELLED') return 'off';
+  if (job.status === 'FAILED') return 'failed';
+  if (job.status === 'PENDING' || job.status === 'RUNNING') return job.late ? 'mcr' : 'work';
+  // Review, manual download, approval, and a status this page does not know yet.
+  return 'mcr';
+}
+
+/** The most urgent of some row states; 'off' when there are none. */
+export function mostUrgent(states) {
+  return ROW_ORDER.find((s) => states.includes(s)) || 'off';
+}
+
+/** The class of a row in `state`: `row-done`, `row-failed`, … */
+export function rowClass(state) {
+  return `row-${state}`;
+}
+
+/** Whether a row in `state` folds to one line until it is opened. */
+export function isCompactState(state) {
+  return state === 'done' || state === 'off';
 }
 
 /** The colour family of a job's state. */

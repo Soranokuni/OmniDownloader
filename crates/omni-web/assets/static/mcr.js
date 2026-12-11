@@ -15,25 +15,26 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=20';
+import { toast } from '/static/toast.js?v=21';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
-  redownloadJob as deskRedownload, applyJobEvent, markDoneJob as deskMarkDone, queueOffer as deskQueueOffer,
+  redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-} from '/static/desk.js?v=37';
-import { deferAction, visible } from '/static/undo.js?v=21';
-import { infoDialog } from '/static/dialog.js?v=20';
-import { STATUS, statusBadge } from '/static/status.js?v=20';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=19';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=45';
+  canFinish, canArchive, sameVideoNode,
+} from '/static/desk.js?v=38';
+import { deferAction, visible } from '/static/undo.js?v=22';
+import { infoDialog } from '/static/dialog.js?v=21';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=21';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=20';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=46';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=32';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=32';
-import { t, tn, applyText } from '/static/text.js?v=18';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=18';
+} from '/static/notify.js?v=33';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=33';
+import { t, tn, applyText } from '/static/text.js?v=19';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=19';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -572,8 +573,8 @@ function queueSig(job) {
 function activeCard(job) {
   const progress = Number(job.progress) || 0;
   const running = job.status === 'RUNNING';
-  // J/K reach it (P12.8); its actions are its own buttons.
-  return navCard(el('div', { class: 'card stack' },
+  // J/K reach it (P12.8); its actions are its own buttons. The tint of its state (P18.17).
+  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}` },
     el('div', { class: 'job-head' },
       el('div', { class: 'row head-row' },
         el('span', { class: 'job-id' }, String(job.id)),
@@ -581,6 +582,7 @@ function activeCard(job) {
           el('h3', { class: 'job-name' }, fileName(job)),
           el('p', { class: 'job-url', title: job.url }, job.url),
           mailLink(job),
+          sameVideoNode(job),
         ),
       ),
       el('div', { class: 'row tight' },
@@ -597,6 +599,8 @@ function activeCard(job) {
           title: t('queue.cancel.title'),
           onClick: () => cancelJob(job),
         }, t('action.cancel')),
+        // P18.17: closed, the system sends no file; it stays on the desk with «Αναίρεση».
+        canFinish(job) ? finishButton(job, refresh) : null,
         // P18.12: cancel and hide; it stays in its mail behind «Εμφάνιση αφαιρεμένων».
         el('button', { class: 'btn', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
       ),
@@ -625,7 +629,7 @@ function activeCard(job) {
 }
 
 function deliveredCard(job) {
-  return navCard(el('div', { class: 'card' },
+  return navCard(el('div', { class: `card ${rowClass(rowState(job))}` },
     el('div', { class: 'job-head' },
       el('div', { class: 'row head-row' },
         el('span', { class: 'job-id' }, String(job.id)),
@@ -635,6 +639,7 @@ function deliveredCard(job) {
             t('queue.delivered_line', { at: fmtTime(job.completed_at || job.updated_at), length: fmtDuration(job.duration_secs), name: job.journalist }),
             limitNote(job)),
           mailLink(job),
+          sameVideoNode(job),
         ),
       ),
       el('div', { class: 'row tight' },
@@ -861,7 +866,7 @@ async function loadApproval() {
   try {
     const data = await fetchPage('approval', { counts: '0' });
     syncApproval(document.getElementById('approval-section'), data.jobs || [], {
-      mailLink, historyPanel, markDone: (job) => deskMarkDone(job, refresh), refresh,
+      mailLink, historyPanel, finish: (job) => deskFinish(job, refresh), refresh,
     });
   } catch (e) { failed(e); }
 }
@@ -1081,7 +1086,8 @@ function reviewCard(job) {
         }, t('review.override.use'))));
   };
   const retry = (cls) => el('button', { class: cls, type: 'button', onClick: () => retryJob(job) }, t('action.retry'));
-  const markDone = (cls) => el('button', { class: cls, type: 'button', onClick: () => markDoneJob(job) }, t('desk.markdone.button'));
+  // «Ολοκληρώθηκε» (P18.17): for a job waiting for a person, put into Dalet by hand.
+  const markDone = (cls) => finishButton(job, refresh, cls);
 
   let main;
   if (primary === 'override' && !locker) main = overrideForm();
@@ -1094,6 +1100,7 @@ function reviewCard(job) {
       !locker && primary !== 'retry' ? retry('btn') : null,
       primary !== 'markdone' && !locker ? markDone('btn') : null,
       canRename(job) ? el('button', { class: 'btn', type: 'button', onClick: () => renameJob(job) }, t('action.rename')) : null,
+      canArchive(job) ? archiveButton(job, refresh) : null,
       job.removed_at
         ? el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(job) }, t('action.restore'))
         : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
@@ -1109,7 +1116,7 @@ function reviewCard(job) {
         : null)
     : null;
 
-  const card = el('div', { class: 'card attention stack', 'data-job': String(job.id) },
+  const card = el('div', { class: `card attention stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
       el('div', { class: 'row head-row' },
         el('span', { class: 'job-id' }, String(job.id)),
@@ -1119,6 +1126,7 @@ function reviewCard(job) {
           el('p', { class: 'job-meta under-name' },
             t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
           mailLink(job),
+          sameVideoNode(job),
         ),
       ),
       el('div', { class: 'row tight' },
@@ -1157,7 +1165,6 @@ const renameJob = (job) => {
   refresh();
 };
 const renameFormFor = (job) => (renameOpen.has(job.id) ? renameForm(job, refresh, refresh) : null);
-const markDoneJob = (job) => deskMarkDone(job, refresh);
 
 /* ------------------------------------------------------------------ *
  * Completed

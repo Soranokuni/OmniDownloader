@@ -438,6 +438,21 @@ const MATRIX: &[Row] = &[
     ),
     (
         "POST",
+        "/api/jobs/1/done",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
+    ),
+    (
+        "POST",
+        "/api/jobs/1/undone",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
+    ),
+    (
+        "POST",
+        "/api/jobs/1/archive",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
+    ),
+    (
+        "POST",
         "/api/jobs/clear-finished",
         &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
     ),

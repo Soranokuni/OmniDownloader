@@ -241,6 +241,16 @@ pub struct Job {
     /// `cleared_at` is set with it. `None`: not removed.
     #[serde(default)]
     pub removed_at: Option<DateTime<Utc>>,
+    /// MCR's «Ολοκληρώθηκε» (P18.17): the job was closed as CANCELLED and
+    /// the system sends no file. `None`: not marked.
+    #[serde(default)]
+    pub done_at: Option<DateTime<Utc>>,
+    /// Who marked it (`Principal::audit_label`).
+    #[serde(default)]
+    pub done_by: Option<String>,
+    /// Why `removed_at` is set: `None` = «Αφαίρεση», `archive` = «Αρχειοθέτηση» (P18.17).
+    #[serde(default)]
+    pub removed_kind: Option<String>,
     /// The finished, verified video waits for an unreachable watchfolder
     /// (P11.2a): the next lease delivers `ready_path` and nothing else.
     #[serde(default)]
@@ -936,6 +946,10 @@ pub struct InboxJobRow {
     pub error_code: Option<String>,
     /// MCR removed it (P18.12): the Email tab leaves it out of the mail's entry.
     pub removed: bool,
+    /// MCR's «Ολοκληρώθηκε» (P18.17).
+    pub done_at: Option<DateTime<Utc>>,
+    /// Hidden by «Αρχειοθέτηση» (P18.17); `removed` is true too.
+    pub archived: bool,
 }
 
 /// A job to be queued (plan P1.1).

@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 37),
-        ("inbox.js", 45),
-        ("approval.js", 32),
-        ("notify.js", 32),
-        ("mcr.js", 75),
-        ("status.js", 20),
+        ("desk.js", 38),
+        ("inbox.js", 46),
+        ("approval.js", 33),
+        ("notify.js", 33),
+        ("mcr.js", 76),
+        ("status.js", 21),
         ("status.css", 12),
-        ("worklist.js", 19),
-        ("undo.js", 21),
-        ("dialog.js", 20),
-        ("keys.js", 18),
-        ("sound.js", 17),
-        ("board.js", 15),
-        ("user.js", 31),
-        ("toast.js", 20),
-        ("text.js", 18),
-        ("text.el.js", 18),
+        ("worklist.js", 20),
+        ("undo.js", 22),
+        ("dialog.js", 21),
+        ("keys.js", 19),
+        ("sound.js", 18),
+        ("board.js", 16),
+        ("user.js", 32),
+        ("toast.js", 21),
+        ("text.js", 19),
+        ("text.el.js", 19),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -772,12 +772,17 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
     let history = mcr.split("function historyPanel(job)").nth(1).and_then(|s| s.split("\n}\n").next()).expect("historyPanel");
     let panel = format!("{history}\n{card}");
     // The words the card and its history panel show: the texts of the keys they look up.
-    let shown: Vec<&str> = panel
+    let mut shown: Vec<&str> = panel
         .split("t('")
         .skip(1)
         .filter_map(|s| s.split('\'').next())
         .filter_map(|key| words.get(key).map(String::as_str))
         .collect();
+    // P18.17: «Ολοκληρώθηκε» is desk.js's one button, drawn by the card.
+    if card.contains("finishButton(job, refresh, cls)") {
+        assert!(function_body(&assets["static/desk.js"], "finishButton").contains("t('action.done')"));
+        shown.push(words["action.done"].as_str());
+    }
     let quoted = |text: &str| -> Vec<String> {
         text.split('«').skip(1).filter_map(|s| s.split('»').next()).map(str::to_string).collect()
     };
@@ -856,9 +861,12 @@ fn the_desk_uses_no_native_dialogs() {
     assert!(code("inbox.js").contains("d.jobs = visible('email',"), "the Email tab shows a job being removed");
 
     // On air or closed for good: the page's dialog.
-    for name in ["markDoneJob", "redownloadJob"] {
+    // «Ολοκληρώθηκε» asks only when it puts a video into Dalet by hand (no undo, P18.17).
+    for name in ["finishJob", "redownloadJob"] {
         assert!(function_body(&desk, name).contains("await confirmDialog({"), "{name} does not ask in the dialog");
     }
+    assert!(function_body(&desk, "finishJob").contains("finishKind(job) === 'manual_delivery' && !(await confirmDialog({"));
+    assert!(function_body(&desk, "finishJob").contains("undoToast("), "closing a job has no «Αναίρεση»");
     assert!(function_body(&desk, "wrongVideoJob").contains("await confirmWrongVideo("), "«Λάθος βίντεο» (delivered) does not ask");
     let approval = code("approval.js");
     assert!(
@@ -1737,8 +1745,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=31"), "user.html does not import user.js?v=31");
-    assert!(!page.contains("/static/user.js?v=30"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=32"), "user.html does not import user.js?v=32");
+    assert!(!page.contains("/static/user.js?v=31"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1784,8 +1792,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=58"), "admin.html does not import admin.js?v=58");
-    assert!(!admin.contains("/static/admin.js?v=57"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=59"), "admin.html does not import admin.js?v=59");
+    assert!(!admin.contains("/static/admin.js?v=58"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1910,7 +1918,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["27".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["28".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2390,9 +2398,12 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(filters.contains("['archived', 'none'],"), "no «Αρχειοθετημένα» filter");
     assert!(function_body(inbox, "isUnread").contains("if (e.state === 'archived') return false;"), "an archived mail counts as unread");
     assert!(function_body(inbox, "createCard").contains("class: 'mail-quick'"), "no quick button beside the mail head");
-    assert!(function_body(inbox, "paintHead").contains("archiveButtons(e.kind, e.key, e.state === 'archived')"), "the row has no «Απόρριψη»");
+    assert!(function_body(inbox, "paintHead").contains("quickButtons(e)"), "the row has no quick button");
+    // P18.17: «Απόρριψη» on a mail not finished, «Επαναφορά» on one MCR archived.
+    let quick = function_body(inbox, "quickButtons");
+    assert!(quick.contains("return mailButtons(e.kind, e.key, false);") && quick.contains("mailButtons(e.kind, e.key, true)"), "the row has no «Απόρριψη»");
     assert!(function_body(inbox, "detailNode").contains("archiveNode(d)"), "the open mail has no «Απόρριψη»");
-    let buttons = function_body(inbox, "archiveButtons");
+    let buttons = function_body(inbox, "mailButtons");
     assert!(buttons.contains("t('mail.archive.button')") && buttons.contains("t('action.restore')"), "«Απόρριψη» / «Επαναφορά» missing");
     assert!(buttons.contains("title: t('mail.archive.title')"), "«Απόρριψη» has no title");
     let archive = function_body(inbox, "archiveMail");
@@ -2455,4 +2466,81 @@ fn clearing_the_mail_list_is_wired_and_worded() {
         assert!(words.contains_key(key), "text.el.js has no `{key}`");
     }
     assert_eq!(words["mail.clean.button"], "Καθαρισμός λίστας");
+}
+
+/// P18.17: «Ολοκληρώθηκε» and «Αρχειοθέτηση» beside «Αφαίρεση» on the Email
+/// tab's cards; archive is never offered for a job in work; the polled
+/// signatures carry the new fields (P12.3); the one-line rules are in app.css;
+/// the admin report has words for the new touch reasons.
+#[test]
+fn job_cards_offer_done_and_archive_beside_remove() {
+    let assets = all_assets();
+    let inbox = &assets["static/inbox.js"];
+    let desk = &assets["static/desk.js"];
+    let more = function_body(inbox, "moreNode");
+    assert!(more.contains("finishButton(") && more.contains("archiveButton("), "the card has no «Ολοκληρώθηκε» / «Αρχειοθέτηση»");
+    assert!(function_body(desk, "finishButton").contains("finishJob(job, after)"));
+    assert!(function_body(desk, "archiveButton").contains("archiveJob(job, after)"));
+    assert!(function_body(desk, "finishJob").contains("`/api/jobs/${job.id}/done`"), "«Ολοκληρώθηκε» does not call /done");
+    assert!(function_body(desk, "archiveJob").contains("`/api/jobs/${job.id}/archive`"));
+    assert!(!desk.contains("/mark-done") && !inbox.contains("/mark-done") && !assets["static/mcr.js"].contains("/mark-done"), "the desk still calls /mark-done");
+    let archivable = desk.split("const ARCHIVABLE = [").nth(1).and_then(|s| s.split("];").next()).expect("ARCHIVABLE");
+    for live in ["PENDING", "RUNNING", "AWAITING_APPROVAL"] {
+        assert!(!archivable.contains(live), "archive is offered for {live}");
+    }
+    let sig = inbox.split("const jobSig = (j) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("jobSig");
+    for field in ["j.done_at", "j.removed_kind", "j.same_video_as"] {
+        assert!(sig.contains(field), "jobSig misses {field}: a poll would not redraw the card");
+    }
+    assert!(function_body(inbox, "railShape").contains("j.removed_kind"), "railShape misses removed_kind");
+    let css = &assets["static/app.css"];
+    assert!(css.contains(".mail.compact ") && css.contains(".jcard.compact "), "no one-line rules");
+    let overview = &assets["static/admin-overview.js"];
+    let reasons = overview.split("const TOUCH_REASONS = [").nth(1).and_then(|s| s.split("];").next()).unwrap();
+    assert!(reasons.contains("'marked_done'") && reasons.contains("'archive'"), "{reasons}");
+    for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
+        let words = dictionary(&assets, dict);
+        for key in ["admin.touch.marked_done", "admin.touch.archive"] {
+            assert!(words.contains_key(key), "{dict} has no {key}");
+        }
+    }
+    let words = desk_dictionary(&assets);
+    assert_eq!(words["action.done"], "Ολοκληρώθηκε");
+    assert_eq!(words["action.archive"], "Αρχειοθέτηση");
+    assert_eq!(words["desk.done.title_manual"], "Το βίντεο μπήκε στο Dalet με το χέρι.");
+    assert_eq!(words["desk.done.title_closed"], "Κλείσιμο: το σύστημα δεν θα δώσει αρχείο για αυτό το βίντεο.");
+    assert_eq!(words["desk.same_video"], "Ίδιο βίντεο με #{n}");
+    // The one button replaces «Το έβαλα στο Dalet» everywhere (lead decision 2).
+    for module in ["desk.js", "inbox.js", "mcr.js", "approval.js"] {
+        assert!(!assets[&format!("static/{module}")].contains("desk.markdone.button"), "{module} still draws «Το έβαλα στο Dalet»");
+    }
+}
+
+/// P18.17 UI: the state of a row comes from one function in status.js that
+/// names all five states, every list uses it, and app.css colours each one
+/// (with a dark-only palette, the tints are in the one scheme).
+#[test]
+fn every_row_takes_its_colour_from_one_state_function() {
+    let assets = all_assets();
+    let status = &assets["static/status.js"];
+    let states = status.split("export const ROW_STATES = [").nth(1).and_then(|s| s.split("];").next()).expect("ROW_STATES");
+    let body = function_body(status, "rowState");
+    let css = &assets["static/app.css"];
+    for state in ["done", "failed", "mcr", "work", "off"] {
+        assert!(states.contains(&format!("'{state}'")), "ROW_STATES lacks {state}");
+        assert!(body.contains(&format!("return '{state}'")) || body.contains(&format!("? '{state}'")) || body.contains(&format!(": '{state}'")), "rowState never says {state}");
+        assert!(css.contains(&format!(".row-{state}")), "app.css has no .row-{state}");
+    }
+    assert!(!css.contains("prefers-color-scheme"), "a second colour scheme needs its own tints");
+    // Used by every list that draws a job row.
+    let inbox = &assets["static/inbox.js"];
+    assert!(function_body(inbox, "paintJob").contains("rowState(j)") && function_body(inbox, "entryRowState").contains("map(rowState)"));
+    let mcr = &assets["static/mcr.js"];
+    for card in ["activeCard", "deliveredCard", "reviewCard"] {
+        assert!(function_body(mcr, card).contains("rowClass(rowState(job))"), "{card} is not tinted by rowState");
+    }
+    // Compact before the signature check, so a fold does not wait for a change (P12.3).
+    let head = function_body(inbox, "paintHead");
+    assert!(head.find("classList.toggle('compact', compact)").unwrap() < head.find("if (sig === c.sig) return;").unwrap());
+    assert!(function_body(inbox, "close").contains("paintHead(c)"), "a closed mail does not fold back");
 }

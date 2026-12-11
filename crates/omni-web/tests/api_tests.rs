@@ -2412,6 +2412,133 @@ async fn removing_a_job_stops_its_worker_and_cleans_only_its_workspace() -> Resu
     Ok(())
 }
 
+/// P18.17 «Ολοκληρώθηκε»: a running job's tool stops at once (concurrency risk 1), the row
+/// stays on the desk marked, and «Αναίρεση» waits while the worker still stops (risk 9). A job
+/// no worker holds loses its workspace and capture, never its attachment. A job waiting for a
+/// person is put into Dalet by hand, as `/mark-done` does. Delivered and delivering are refused.
+/// Negative control: dropping the `after_removal` call leaves the token alive and this fails.
+#[tokio::test]
+async fn marking_done_stops_its_worker_and_keeps_the_row_on_the_desk() -> Result<()> {
+    let app = App::new()?;
+    let new = |n: usize| omni_core::models::NewJob::new(format!("https://example.gr/dn{n}"), format!("{n}_NIKOLAOU_DN"), "NIKOLAOU");
+
+    // Running, from a mail: closed, the token fires, the row stays, audit and event name it.
+    let running = seed_mail(&app, "<done1@example.gr>", "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=done0000001", "https://www.youtube.com/watch?v=done0000001")?;
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(running));
+    let guard = app.busy.guard(running, "test-worker");
+    let token = guard.token();
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/done"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!((json["kind"].as_str(), json["was"].as_str()), (Some("closed"), Some("RUNNING")), "{json}");
+    assert!(token.is_cancelled(), "the worker's tool would run on");
+    let row = app.repo.get_job(running)?.unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.done_at.is_some() && row.removed_at.is_none() && row.cleared_at.is_none());
+    assert!(app.repo.get_recent_audit_logs(10)?.iter().any(|a| a.message.contains(&format!("Job #{running}: marked done"))));
+    assert!(app.repo.get_job_events(running, 100)?.iter().any(|e| e.message.starts_with("Marked done by")));
+    let (status, view) =
+        app.send("GET", &format!("/api/mails/view?key={}", q("<done1@example.gr>")), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let marked = view["jobs"].as_array().unwrap().iter().find(|j| j["id"] == running).unwrap().clone();
+    assert!(marked["done_at"].is_string() && marked["done_by"].is_string(), "{marked}");
+    // «Αναίρεση» while the worker still stops: refused; then it works once.
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/undone"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("STILL_STOPPING")), "{json}");
+    assert!(app.repo.get_job(running)?.unwrap().done_at.is_some());
+    drop(guard);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/undone"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(app.repo.get_job(running)?.unwrap().status, JobStatus::Cancelled, "the undo runs nothing");
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/undone"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_DONE")), "{json}");
+
+    // Waiting, no worker: its workspace and capture go, the attachment stays.
+    let waiting = app.repo.enqueue(&new(2), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    let root = app._dir.path();
+    let part = root.join("temp").join("jobs").join(waiting.to_string()).join("x.part");
+    let capture = root.join("temp").join("captures").join(waiting.to_string()).join("f");
+    let attachment = root.join("attachments").join(waiting.to_string()).join("source.mp4");
+    for f in [&part, &capture, &attachment] {
+        std::fs::create_dir_all(f.parent().unwrap())?;
+        std::fs::write(f, b"x")?;
+    }
+    let (status, json) = app.send("POST", &format!("/api/jobs/{waiting}/done"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["kind"].as_str()), (StatusCode::OK, Some("closed")), "{json}");
+    assert!(!part.exists(), "the workspace was left behind");
+    assert!(!capture.exists(), "the locker capture was left behind");
+    assert!(attachment.exists(), "the mail attachment, the job's only source, was removed");
+
+    // Waiting for a person: put into Dalet by hand, exactly as `/mark-done`.
+    let review = app.repo.enqueue(&new(3), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(review));
+    assert!(app.repo.finish(review, "test-worker", JobStatus::RequiresReview, Some("NO_VIDEO"), None, None)?);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/done"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["kind"].as_str()), (StatusCode::OK, Some("manual_delivery")), "{json}");
+    assert_eq!(app.repo.get_job(review)?.unwrap().status, JobStatus::CompletedManual);
+    assert!(app.repo.get_job_events(review, 100)?.iter().any(|e| e.message.starts_with("Finished as COMPLETED_MANUAL: put into Dalet by hand by")));
+    assert!(app.repo.get_recent_audit_logs(10)?.iter().any(|a| a.message.contains(&format!("Job #{review}: marked as put into Dalet by hand"))));
+
+    // Delivered: refused; delivering: too late, nothing changes.
+    let (status, json) = app.send("POST", &format!("/api/jobs/{review}/done"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_MARKABLE")), "{json}");
+    let delivering = app.repo.enqueue(&new(4), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(delivering));
+    assert!(app.repo.set_stage(delivering, "test-worker", omni_core::models::JobStage::Deliver)?);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{delivering}/done"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("TOO_LATE")), "{json}");
+    assert!(app.repo.owns_lease(delivering, "test-worker")?);
+
+    // In review as DELIVERY_UNCONFIRMED with the marker kept (P18.17 review B1): the hint
+    // says «Ολοκληρώθηκε», and it works.
+    let unconfirmed = app.repo.enqueue(&new(5), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(unconfirmed));
+    assert!(app.repo.set_stage(unconfirmed, "test-worker", omni_core::models::JobStage::Deliver)?);
+    let watch = app._dir.path().join("watch").join("5_NIKOLAOU_DN.mxf");
+    assert!(app.repo.mark_delivering(unconfirmed, "test-worker", &watch.to_string_lossy(), 4096)?);
+    let ready = app._dir.path().join("temp").join("jobs").join(unconfirmed.to_string()).join("out.mxf");
+    assert!(app.repo.park_for_delivery(unconfirmed, "test-worker", &ready.to_string_lossy(), 4096, "00", 1.0)?);
+    assert!(app.repo.review_waiting_delivery(unconfirmed, "test-worker", "DELIVERY_UNCONFIRMED", "unconfirmed")?);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{unconfirmed}/done"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["kind"].as_str(), json["was"].as_str()), (StatusCode::OK, Some("manual_delivery"), Some("REQUIRES_REVIEW")), "{json}");
+    let row = app.repo.get_job(unconfirmed)?.unwrap();
+    assert_eq!((row.status, row.delivery_wait), (JobStatus::CompletedManual, false));
+    Ok(())
+}
+
+/// P18.17 «Αρχειοθέτηση»: refused for a job in work; a finished one is hidden with
+/// nothing deleted (its workspace stays) and «Επαναφορά» shows it again.
+#[tokio::test]
+async fn archiving_a_job_deletes_and_stops_nothing() -> Result<()> {
+    let app = App::new()?;
+    let new = |n: usize| omni_core::models::NewJob::new(format!("https://example.gr/ar{n}"), format!("{n}_NIKOLAOU_AR"), "NIKOLAOU");
+    let delivered = app.repo.enqueue(&new(1), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(delivered));
+    assert!(app.repo.finish(delivered, "test-worker", JobStatus::Completed, None, None, Some("W:/watch/1_NIKOLAOU_AR.mxf"))?);
+    let pending = app.repo.enqueue(&new(2), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+
+    let (status, json) = app.send("POST", &format!("/api/jobs/{pending}/archive"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("IN_WORK")), "{json}");
+    assert!(app.repo.get_job(pending)?.unwrap().removed_at.is_none());
+
+    let kept = app._dir.path().join("temp").join("jobs").join(delivered.to_string()).join("x");
+    std::fs::create_dir_all(kept.parent().unwrap())?;
+    std::fs::write(&kept, b"x")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{delivered}/archive"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["was"].as_str()), (StatusCode::OK, Some("COMPLETED")), "{json}");
+    assert!(kept.exists(), "archive deleted a file");
+    let (_, one) = app.send("GET", &format!("/api/jobs/{delivered}"), &app.mcr_token, None).await?;
+    assert_eq!(one["job"]["removed_kind"], "archive", "{one}");
+    assert_eq!(one["job"]["status"], "COMPLETED");
+    let (status, json) = app.send("POST", &format!("/api/jobs/{delivered}/archive"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_ARCHIVABLE")), "{json}");
+
+    let (status, json) = app.send("POST", &format!("/api/jobs/{delivered}/restore"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let row = app.repo.get_job(delivered)?.unwrap();
+    assert!(row.removed_at.is_none() && row.removed_kind.is_none());
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Mail ignore rules (P18.13)
 // ---------------------------------------------------------------------------

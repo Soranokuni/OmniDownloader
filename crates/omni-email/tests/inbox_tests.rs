@@ -518,3 +518,89 @@ fn a_mail_whose_links_all_came_with_an_earlier_copy_is_done() {
     assert!(finished.keys.contains(&"<fwd@x>".to_string()), "{:?}", finished.keys);
     assert!(!finished.keys.contains(&"<orig@x>".to_string()));
 }
+
+// ---- P18.17: «Ολοκληρώθηκε» and «Αρχειοθέτηση» ----
+
+/// A mail is done by itself when every video is delivered; a video MCR closed
+/// with «Ολοκληρώθηκε» counts as done too, never as waiting.
+/// Negative control: making `state_of` say Done only when some video has
+/// `done_at` turns the all-delivered mail Active... and this test fails.
+#[test]
+fn an_entry_is_done_by_itself_when_every_video_is_delivered() {
+    let (_d, repo) = repo();
+    mail(&repo, "<half@x>", "ΚΑΙΡΟΣ", 50, &[("https://youtu.be/h1", JobStatus::Completed), ("https://youtu.be/h2", JobStatus::Running)]);
+    mail(&repo, "<all@x>", "ΣΕΙΣΜΟΣ", 40, &[("https://youtu.be/a1", JobStatus::Completed), ("https://youtu.be/a2", JobStatus::Completed)]);
+    let closed = mail(&repo, "<closed@x>", "ΠΥΡΚΑΓΙΑ", 30, &[("https://youtu.be/c1", JobStatus::Completed), ("https://youtu.be/c2", JobStatus::Pending)]);
+    assert!(matches!(
+        repo.mark_job_done(closed[1], "mcr-test").unwrap(),
+        omni_core::repository::DoneOutcome::Closed { .. }
+    ));
+    let entries = list(&repo);
+    let state = |key: &str| entries.iter().find(|e| e.key == key).unwrap().state;
+    assert_eq!(state("<half@x>"), EntryState::Active);
+    assert_eq!(state("<all@x>"), EntryState::Done, "every video delivered: done with nobody pressing anything");
+    assert_eq!(state("<closed@x>"), EntryState::Done);
+    let e = entries.iter().find(|e| e.key == "<closed@x>").unwrap();
+    assert!(e.jobs.iter().any(|j| j.done_at.is_some()), "the entry's job carries done_at");
+}
+
+/// A mail whose every visible video MCR archived is listed under
+/// «Αρχειοθετημένα» (by computation: the mail row is not archived).
+#[test]
+fn an_entry_whose_visible_videos_are_all_archived_is_listed_as_archived() {
+    use omni_core::repository::JobArchiveOutcome;
+    let (_d, repo) = repo();
+    let one = mail(&repo, "<one@x>", "ΚΑΙΡΟΣ", 50, &[("https://youtu.be/o1", JobStatus::Completed)]);
+    let two = mail(&repo, "<two@x>", "ΣΕΙΣΜΟΣ", 40, &[("https://youtu.be/t1", JobStatus::Completed), ("https://youtu.be/t2", JobStatus::Running)]);
+    let rm = mail(&repo, "<rm@x>", "ΠΥΡΚΑΓΙΑ", 30, &[("https://youtu.be/r1", JobStatus::RequiresReview)]);
+    for id in [one[0], two[0]] {
+        assert!(matches!(repo.archive_job(id).unwrap(), JobArchiveOutcome::Archived { .. }));
+    }
+    assert!(matches!(repo.remove_job(rm[0]).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    let manual = repo.enqueue(&NewJob::new("https://www.ertnews.gr/video/x/", "1_MCR_X", "MCR"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    set_status(&repo, manual, JobStatus::Completed);
+    assert!(matches!(repo.archive_job(manual).unwrap(), JobArchiveOutcome::Archived { .. }));
+
+    let entries = list(&repo);
+    let get = |key: &str| entries.iter().find(|e| e.key == key).unwrap().clone();
+    let e = get("<one@x>");
+    assert_eq!((e.state, e.mail_archived, e.archived_jobs, e.removed, e.jobs.len()), (EntryState::Archived, false, 1, 0, 0));
+    for filter in [InboxFilter::All, InboxFilter::Active, InboxFilter::Attention, InboxFilter::Done, InboxFilter::Empty, InboxFilter::Ignored] {
+        assert!(!filter.admits(e.state), "{filter:?} lists it");
+    }
+    assert!(InboxFilter::Archived.admits(e.state));
+    let e = get("<two@x>");
+    assert_eq!((e.state, e.jobs.len(), e.archived_jobs), (EntryState::Active, 1, 1));
+    let e = get("<rm@x>");
+    assert_eq!((e.state, e.removed, e.archived_jobs), (EntryState::Done, 1, 0), "P18.12 unchanged");
+    let e = get(&manual.to_string());
+    assert_eq!((e.kind, e.state, e.mail_archived), (EntryKind::Manual, EntryState::Archived, false));
+
+    let page = inbox::page(list(&repo), InboxFilter::All, "", 1, 20);
+    assert_eq!(page.counts.all, 2, "{:?}", page.counts);
+    assert_eq!(page.counts.archived, 2);
+
+    // Links still waiting past the limit: the mail waits for MCR, archived videos or not.
+    let mut row = repo.get_processed_mail("<one@x>").unwrap().unwrap();
+    row.parse_json = Some(
+        serde_json::json!({ "journalist": "GEORGIOU", "how": "sender", "outcome": "JOBS",
+                            "warnings": [{ "code": "TOO_MANY_LINKS", "detail": "1" }],
+                            "over_limit": ["https://youtu.be/o9"] })
+        .to_string(),
+    );
+    repo.record_processed_mail(&row).unwrap();
+    assert_eq!(list(&repo).into_iter().find(|e| e.key == "<one@x>").unwrap().state, EntryState::Attention);
+}
+
+/// A mail with a video MCR closed never chimes, even when the rest is delivered.
+#[test]
+fn a_marked_done_video_never_chimes() {
+    let (_d, repo) = repo();
+    let closed = mail(&repo, "<closed@x>", "ΚΑΙΡΟΣ", 50, &[("https://youtu.be/c1", JobStatus::Completed), ("https://youtu.be/c2", JobStatus::Pending)]);
+    repo.mark_job_done(closed[1], "mcr-test").unwrap();
+    mail(&repo, "<ok@x>", "ΣΕΙΣΜΟΣ", 40, &[("https://youtu.be/k1", JobStatus::Completed)]);
+    let s = inbox::settlements(&list(&repo), Utc::now() - Duration::hours(48));
+    assert!(s.iter().all(|x| x.id != "mail:<closed@x>"), "{s:?}");
+    let ok = s.iter().find(|x| x.id == "mail:<ok@x>").expect("a delivered mail still chimes");
+    assert!(ok.settled && ok.ok);
+}

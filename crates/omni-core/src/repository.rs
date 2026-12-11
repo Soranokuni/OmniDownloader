@@ -151,7 +151,8 @@ pub const INBOX_MAIL_SQL: &str =
 pub const INBOX_JOB_SQL: &str =
     "SELECT id, url, slug, journalist, index_str, status, stage, progress, email_message_id,
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
-            removed_at IS NOT NULL AS removed
+            removed_at IS NOT NULL AS removed, done_at,
+            (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
 /// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
@@ -697,6 +698,34 @@ pub enum RemoveOutcome {
     TooLate,
     /// Delivered, already removed, or no such job.
     NotRemovable,
+}
+
+/// What MCR's «Ολοκληρώθηκε» ([`Repository::mark_job_done`], P18.17) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneOutcome {
+    /// The job waited for a person (review, a manual download, a failure, an
+    /// approval): recorded as put into Dalet by hand, COMPLETED_MANUAL, exactly
+    /// as [`Repository::mark_completed_manually`] does. No undo.
+    ManualDelivery { was: JobStatus },
+    /// The job waited, ran or was cancelled: it is CANCELLED with `done_at`, and
+    /// the system sends no file. [`Repository::unmark_job_done`] takes the mark back.
+    Closed { was: JobStatus },
+    /// The file is on its way to the watchfolder, or may already be there (a
+    /// delivery whose result is unknown): nothing was changed.
+    TooLate,
+    /// Delivered, removed, already marked, or no such job: nothing was changed.
+    NotMarkable,
+}
+
+/// What MCR's «Αρχειοθέτηση» of one job ([`Repository::archive_job`], P18.17) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobArchiveOutcome {
+    /// Hidden; status, lease and files untouched. `was` is its status.
+    Archived { was: JobStatus },
+    /// It waits, runs or waits for approval: nothing was changed.
+    InWork,
+    /// Already removed or archived, or no such job.
+    NotArchivable,
 }
 
 /// A job [`Repository::archive_mail`] removed (P18.14), and its status before.
@@ -4277,7 +4306,7 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL,
+                file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
                 -- The new run is not reset to untouched: the re-download is itself a person's
                 -- act, so its own outcome row counts as touched (P11.0).
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'redownload'),
@@ -4331,13 +4360,15 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                completed_at = NULL, cleared_at = NULL, removed_at = NULL, url = COALESCE(?, url),
+                completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL, url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, ?),
                 retry_from = ?, updated_at = ?
             WHERE id = ? AND status IN ('PENDING','REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','CANCELLED','AWAITING_APPROVAL')
+              -- MCR closed it with «Ολοκληρώθηκε» (P18.17): «Αναίρεση» first.
+              AND done_at IS NULL
             "#,
             params![
                 new_url,
@@ -4571,31 +4602,47 @@ impl Repository {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let waiting = Self::waits_for_watchfolder(&tx, id)?;
+        let n = Self::mark_completed_manually_in(&tx, id, &now)?;
+        tx.commit()?;
+        if n > 0 {
+            count_finished(JobStatus::CompletedManual);
+        }
+        Ok(n > 0)
+    }
+
+    /// The statuses [`Self::mark_completed_manually`] accepts: the job waits for a person.
+    fn manual_delivery_accepts(status: JobStatus) -> bool {
+        matches!(
+            status,
+            JobStatus::RequiresReview | JobStatus::ManualDownload | JobStatus::Failed | JobStatus::AwaitingApproval
+        )
+    }
+
+    /// [`Self::mark_completed_manually`] inside the caller's transaction, so
+    /// «Ολοκληρώθηκε» ([`Self::mark_job_done`], P18.17) records it the same
+    /// way. Rows changed (0 or 1).
+    fn mark_completed_manually_in(tx: &rusqlite::Connection, id: i64, now: &str) -> Result<usize> {
+        let waiting = Self::waits_for_watchfolder(tx, id)?;
         let n = tx.execute(
             r#"
             UPDATE queue
             SET status = 'COMPLETED_MANUAL', stage = 'DONE', progress = 100.0, speed = '0 Mbps', eta = '--:--',
                 lease_owner = NULL, lease_expires_at = NULL, not_before = NULL,
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
-                completed_at = ?, delivered_at = ?, updated_at = ?, cleared_at = NULL, removed_at = NULL,
+                completed_at = ?, delivered_at = ?, updated_at = ?, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'manual_done')
             WHERE id = ? AND status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','AWAITING_APPROVAL')
             "#,
             params![now, now, now, id],
         )?;
         if n > 0 && waiting {
-            Self::close_waiting_auto_delivery(&tx, id, &now)?;
+            Self::close_waiting_auto_delivery(tx, id, now)?;
         }
         // The status guard above makes this once per ending.
         if n > 0 {
-            record_outcome_best_effort(&tx, id, "delivered_manual", &now, false);
+            record_outcome_best_effort(tx, id, "delivered_manual", now, false);
         }
-        tx.commit()?;
-        if n > 0 {
-            count_finished(JobStatus::CompletedManual);
-        }
-        Ok(n > 0)
+        Ok(n)
     }
 
     /// MCR cancels a video that waits or downloads (plan P7.20). The row and
@@ -4617,17 +4664,39 @@ impl Repository {
         let row: Option<(String, String)> = tx
             .query_row("SELECT status, stage FROM queue WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        let unknown = Self::delivery_unknown(&tx, id)?;
         drop(tx);
         Ok(match row {
             Some((status, stage)) if status == "RUNNING" && matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => CancelOutcome::TooLate,
+            Some((status, _)) if unknown && matches!(status.as_str(), "PENDING" | "RUNNING" | "AWAITING_APPROVAL") => {
+                CancelOutcome::TooLate
+            }
             _ => CancelOutcome::NotCancellable,
         })
+    }
+
+    /// The job waits for the watchfolder after a rename whose result is not
+    /// known (`delivery_wait = 1` with its `delivering_to` marker kept): its
+    /// file may already be in Dalet. A desk action leaves it alone (R2): the
+    /// worker's marker check settles it when the share answers. The same
+    /// predicate is in [`Self::cancel_in`]'s guard.
+    fn delivery_unknown(conn: &rusqlite::Connection, id: i64) -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT delivery_wait = 1 AND delivering_to IS NOT NULL FROM queue WHERE id = ?",
+                params![id],
+                |r| r.get::<_, Option<bool>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(false))
     }
 
     /// The cancel of [`Self::cancel_job`] and [`Self::remove_job`] inside the
     /// caller's transaction: a waiting or running job (not yet delivering)
     /// becomes CANCELLED with its lease taken away, and gets its one
-    /// `cancelled` outcome row. The number of rows changed (0 or 1).
+    /// `cancelled` outcome row. A job whose delivery result is unknown is
+    /// left alone (R2). The number of rows changed (0 or 1).
     fn cancel_in(tx: &rusqlite::Connection, id: i64, now: &str) -> Result<usize> {
         let waiting = Self::waits_for_watchfolder(tx, id)?;
         let n = tx.execute(
@@ -4638,6 +4707,7 @@ impl Repository {
                 completed_at = ?, updated_at = ?,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'cancel')
             WHERE id = ? AND (status IN ('PENDING','AWAITING_APPROVAL') OR (status = 'RUNNING' AND stage NOT IN ('DELIVER','ARCHIVE','DONE')))
+              AND NOT (delivery_wait = 1 AND delivering_to IS NOT NULL)
             "#,
             params![now, now, id],
         )?;
@@ -4699,6 +4769,11 @@ impl Repository {
         let Some(was) = JobStatus::parse(&status) else {
             return Ok(RemoveOutcome::NotRemovable);
         };
+        // R2: its file may already be in Dalet; a job that waits or runs stays visible until the
+        // marker check settles it. A job in review (DELIVERY_UNCONFIRMED) is removable, as before.
+        if Self::removal_cancels(was) && Self::delivery_unknown(tx, id)? {
+            return Ok(RemoveOutcome::TooLate);
+        }
         match was {
             JobStatus::Running if matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => return Ok(RemoveOutcome::TooLate),
             JobStatus::Pending | JobStatus::AwaitingApproval | JobStatus::Running => {
@@ -4716,7 +4791,7 @@ impl Repository {
             _ => return Ok(RemoveOutcome::NotRemovable),
         }
         tx.execute(
-            "UPDATE queue SET cleared_at = ?1, removed_at = ?1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE queue SET cleared_at = ?1, removed_at = ?1, removed_kind = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
         Ok(RemoveOutcome::Removed { was })
@@ -4739,10 +4814,152 @@ impl Repository {
     /// removed again since is another person's decision). Rows changed.
     fn restore_in(conn: &rusqlite::Connection, id: i64, now: &str, removed_at: Option<&str>) -> Result<usize> {
         Ok(conn.execute(
-            "UPDATE queue SET removed_at = NULL, cleared_at = NULL, updated_at = ?1
+            "UPDATE queue SET removed_at = NULL, removed_kind = NULL, cleared_at = NULL, updated_at = ?1
              WHERE id = ?2 AND removed_at IS NOT NULL AND (?3 IS NULL OR removed_at = ?3)",
             params![now, id, removed_at],
         )?)
+    }
+
+    /// MCR's «Ολοκληρώθηκε» (P18.17), one button for two things, decided
+    /// here in one IMMEDIATE transaction by the job's status:
+    /// - waiting for a person (review, manual download, failed, approval):
+    ///   put into Dalet by hand, exactly [`Self::mark_completed_manually`];
+    /// - waiting, running (not yet delivering) or cancelled: closed. The job
+    ///   is cancelled as «Αφαίρεση» cancels it (a worker still running it loses
+    ///   its lease and can record no delivery), marked `done_at` / `done_by`,
+    ///   and stays on the desk. Its outcome row (`cancelled`) carries the touch
+    ///   `marked_done`.
+    ///
+    /// Refused (`TooLate`) while the file goes to the watchfolder or when its
+    /// delivery result is unknown (R2); a delivered, removed or already marked
+    /// job is `NotMarkable`. Nothing is written unless the job was marked.
+    pub fn mark_job_done(&self, id: i64, actor: &str) -> Result<DoneOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, bool, bool)> = tx
+            .query_row(
+                "SELECT status, stage, removed_at IS NOT NULL, done_at IS NOT NULL FROM queue WHERE id = ?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((status, stage, removed, done)) = row else {
+            return Ok(DoneOutcome::NotMarkable);
+        };
+        let Some(was) = JobStatus::parse(&status) else {
+            return Ok(DoneOutcome::NotMarkable);
+        };
+        if removed || done {
+            return Ok(DoneOutcome::NotMarkable);
+        }
+        // R2 is for a job that waits or runs; one in review with the marker kept
+        // (DELIVERY_UNCONFIRMED) is put into Dalet by hand, as before (its hint says so).
+        if !Self::manual_delivery_accepts(was)
+            && (Self::delivery_unknown(&tx, id)?
+                || (was == JobStatus::Running && matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE")))
+        {
+            return Ok(DoneOutcome::TooLate);
+        }
+        if Self::manual_delivery_accepts(was) {
+            if Self::mark_completed_manually_in(&tx, id, &now)? == 0 {
+                return Ok(DoneOutcome::NotMarkable);
+            }
+            tx.commit()?;
+            count_finished(JobStatus::CompletedManual);
+            self.log_audit("INFO", "QUEUE", &format!("Marked done Job #{id} by {actor}: put into Dalet by hand"))?;
+            return Ok(DoneOutcome::ManualDelivery { was });
+        }
+        match was {
+            JobStatus::Pending | JobStatus::Running => {
+                // The touch first, so the outcome row the cancel writes carries it.
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'marked_done') WHERE id = ?",
+                    params![id],
+                )?;
+                if Self::cancel_in(&tx, id, &now)? == 0 {
+                    // Not reachable inside the IMMEDIATE transaction; dropping `tx` rolls the touch back.
+                    return Ok(DoneOutcome::NotMarkable);
+                }
+            }
+            JobStatus::Cancelled => {
+                // Ended before: it has its outcome row already.
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'marked_done') WHERE id = ?",
+                    params![id],
+                )?;
+            }
+            _ => return Ok(DoneOutcome::NotMarkable),
+        }
+        tx.execute(
+            "UPDATE queue SET done_at = ?1, done_by = ?2, updated_at = ?1 WHERE id = ?3 AND done_at IS NULL",
+            params![now, actor, id],
+        )?;
+        tx.commit()?;
+        if was != JobStatus::Cancelled {
+            count_finished(JobStatus::Cancelled);
+        }
+        self.log_audit("INFO", "QUEUE", &format!("Marked done Job #{id} by {actor}"))?;
+        Ok(DoneOutcome::Closed { was })
+    }
+
+    /// «Αναίρεση» of «Ολοκληρώθηκε» (P18.17): the mark goes; the job stays
+    /// CANCELLED («Δοκιμή ξανά» runs it). `false` when it is not marked, or
+    /// is hidden (restore it first).
+    pub fn unmark_job_done(&self, id: i64, actor: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET done_at = NULL, done_by = NULL, updated_at = ?
+             WHERE id = ? AND done_at IS NOT NULL AND removed_at IS NULL",
+            params![timestamps::now_string(), id],
+        )?;
+        if n > 0 {
+            self.log_audit("INFO", "QUEUE", &format!("Unmarked done Job #{id} by {actor}"))?;
+        }
+        Ok(n > 0)
+    }
+
+    /// MCR's «Αρχειοθέτηση» of one job (P18.17): hidden from the lists like
+    /// «Αφαίρεση», but nothing is stopped, cancelled or deleted. Only a job
+    /// that neither waits nor runs: delivered, cancelled (or marked done), or
+    /// one that waits for a person (which is then touched, so no second chance
+    /// revives it). «Επαναφορά» ([`Self::restore_job`]) shows it again. One
+    /// IMMEDIATE transaction.
+    pub fn archive_job(&self, id: i64) -> Result<JobArchiveOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, bool)> = tx
+            .query_row("SELECT status, removed_at IS NOT NULL FROM queue WHERE id = ?", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((status, removed)) = row else {
+            return Ok(JobArchiveOutcome::NotArchivable);
+        };
+        let Some(was) = JobStatus::parse(&status) else {
+            return Ok(JobArchiveOutcome::NotArchivable);
+        };
+        if removed {
+            return Ok(JobArchiveOutcome::NotArchivable);
+        }
+        match was {
+            JobStatus::Pending | JobStatus::Running | JobStatus::AwaitingApproval => return Ok(JobArchiveOutcome::InWork),
+            JobStatus::Completed | JobStatus::CompletedManual | JobStatus::Cancelled => {}
+            JobStatus::RequiresReview | JobStatus::ManualDownload | JobStatus::Failed => {
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'archive') WHERE id = ?",
+                    params![id],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE queue SET removed_at = ?1, cleared_at = ?1, removed_kind = 'archive', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        tx.commit()?;
+        self.log_audit("INFO", "QUEUE", &format!("Archived Job #{id}"))?;
+        Ok(JobArchiveOutcome::Archived { was })
     }
 
     // ==========================================
@@ -5068,6 +5285,8 @@ impl Repository {
                 completed_at = ?, updated_at = ?,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'cancel')
             WHERE id = ? AND submitted_by_user_id = ? AND status = 'PENDING'
+              -- R2: its file may already be in Dalet; the marker check settles it.
+              AND NOT (delivery_wait = 1 AND delivering_to IS NOT NULL)
             "#,
             params![now, now, id, user_id],
         )?;
@@ -5322,6 +5541,9 @@ impl Repository {
             completed_at: timestamps::parse_opt(row.get("completed_at").ok().flatten()),
             cleared_at: timestamps::parse_opt(row.get("cleared_at").ok().flatten()),
             removed_at: timestamps::parse_opt(row.get("removed_at").ok().flatten()),
+            done_at: timestamps::parse_opt(row.get("done_at").ok().flatten()),
+            done_by: row.get("done_by").ok().flatten(),
+            removed_kind: row.get("removed_kind").ok().flatten(),
             delivery_wait: row.get::<_, Option<i64>>("delivery_wait").ok().flatten().unwrap_or(0) != 0,
             ready_path: row.get("ready_path").ok().flatten(),
             ready_bytes: row.get("ready_bytes").ok().flatten(),
@@ -7362,6 +7584,8 @@ impl Repository {
                 created_at: timestamps::parse_opt(r.get("created_at").ok().flatten()),
                 error_code: r.get("error_code")?,
                 removed: r.get::<_, Option<bool>>("removed")?.unwrap_or(false),
+                done_at: timestamps::parse_opt(r.get("done_at").ok().flatten()),
+                archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

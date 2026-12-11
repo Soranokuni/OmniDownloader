@@ -17,20 +17,21 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=20';
+import { toast } from '/static/toast.js?v=21';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
-  waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
-  renameForm, renameOpen, autoDeliveredNode,
-} from '/static/desk.js?v=37';
-import { visible, undoToast } from '/static/undo.js?v=21';
+  waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
+  renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
+} from '/static/desk.js?v=38';
+import { visible, undoToast } from '/static/undo.js?v=22';
 import {
-  STATUS, jobInfo, tone, needsAttention, isPhoto, statusBadge, statusTag, legendNode, markNode,
-} from '/static/status.js?v=20';
-import { whyText } from '/static/worklist.js?v=19';
-import { t, tn } from '/static/text.js?v=18';
-import { navCard } from '/static/keys.js?v=18';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=20';
+  STATUS, jobInfo, tone, needsAttention, isPhoto, isDone, statusBadge, statusTag, legendNode, markNode,
+  rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
+} from '/static/status.js?v=21';
+import { whyText } from '/static/worklist.js?v=20';
+import { t, tn } from '/static/text.js?v=19';
+import { navCard } from '/static/keys.js?v=19';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=21';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -57,6 +58,11 @@ let selected = null;
 const overrideOpen = new Set();
 /** The open mail shows the videos MCR removed (P18.12). */
 let removedShown = false;
+/** The open mail shows the videos MCR archived one by one (P18.17). */
+let archivedShown = false;
+/** Finished videos opened out of their one line, by job id, for the page's
+ *  lifetime: a poll does not fold them again (P18.17). */
+const expandedJobs = new Set();
 /** Job id -> its timeline, fetched when it is selected. */
 const timelines = new Map();
 /** Job ids whose technical details are unfolded. */
@@ -113,7 +119,8 @@ function summary(e) {
   const c = { ok: 0, run: 0, wait: 0, warn: 0, bad: 0, approval: 0, off: 0, photo: 0 };
   for (const j of js) c[tone(j)] += 1;
   const head = el('b', {}, tn('mail.videos', js.length));
-  if (c.ok === js.length) return [head, tn('mail.sum.all_done', js.length)];
+  // Closed by MCR (P18.17) counts as done, in its own words.
+  if (c.ok === js.length) return [head, tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length)];
   const parts = [];
   if (c.bad) parts.push(tn('mail.sum.failed', c.bad));
   if (c.approval) parts.push(`${c.approval} ${STATUS.AWAITING_APPROVAL.phrase}`);
@@ -420,23 +427,41 @@ function initials(e) {
   return words.slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?';
 }
 
+/** The state of a mail's row (P18.17): the most urgent of its videos'. A mail
+ *  that could not be read is failed; an ignored one, or one with no video
+ *  left, is grey; links still waiting past the limit wait for MCR. */
+function entryRowState(e) {
+  if (e.state === 'failed') return 'failed';
+  if (e.state === 'ignored') return 'off';
+  const states = (e.jobs || []).map(rowState);
+  if ((e.state === 'attention' || e.state === 'approval') && !states.includes('failed')) states.push('mcr');
+  return mostUrgent(states);
+}
+
 function paintHead(c) {
   const e = c.entry;
   if (!e) return;
   const id = entryId(e);
   const isOpen = !!open && open.id === id;
   const unread = isUnread(e);
+  const row = entryRowState(e);
+  // A finished mail is one line until it is opened (P18.17); toggled before the
+  // signature check, so opening and closing it fold it without a rebuild.
+  const compact = isCompactState(row) && !isOpen;
   c.card.dataset.state = e.state;
+  for (const s of ROW_STATES) c.card.classList.toggle(rowClass(s), s === row);
+  c.card.classList.toggle('compact', compact);
   c.card.classList.toggle('unread', unread);
   c.card.classList.toggle('ignored', e.state === 'ignored');
   c.card.classList.toggle('archived', e.state === 'archived');
   c.card.classList.toggle('open', isOpen);
   c.head.setAttribute('aria-expanded', String(isOpen));
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
-    e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule]);
+    e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule,
+    compact, e.mail_archived, e.archived_jobs]);
   if (sig === c.sig) return;
   c.sig = sig;
-  c.quick.replaceChildren(...archiveButtons(e.kind, e.key, e.state === 'archived'));
+  c.quick.replaceChildren(...quickButtons(e));
 
   const who = e.kind === 'manual'
     ? t('mail.manual_by', { name: e.added_by_name || 'MCR' })
@@ -465,10 +490,27 @@ function paintHead(c) {
       el('span', { class: 'mail-subject' }, e.subject || t('mail.no_subject')),
       el('span', { class: 'mail-preview' }, e.preview || ''),
     ),
-    el('span', { class: 'mail-status' }, segbar(e), el('span', { class: 'mail-sum' }, summary(e))),
+    compact ? compactStatus(e, row) : el('span', { class: 'mail-status' }, segbar(e), el('span', { class: 'mail-sum' }, summary(e))),
     el('span', { class: 'mail-time', title: fmtTime(e.at) }, clock(e.at)),
     icon('chevron-down', 'chev'),
   );
+}
+
+/** A one-line mail's status (P18.17): the mark and the count of its videos
+ *  that are done («3/3»), or its summary when it has none. */
+function compactStatus(e, row) {
+  const js = e.jobs || [];
+  if (!js.length) return el('span', { class: 'mail-status' }, el('span', { class: 'mail-sum' }, summary(e)));
+  const done = js.filter((j) => rowState(j) === 'done').length;
+  const photos = js.filter((j) => tone(j) === 'photo').length;
+  const off = js.length - done - photos;
+  // Colour is never the only signal: the mark, the count and the words.
+  const words = [];
+  if (done === js.length) words.push(tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length));
+  if (off > 0) words.push(` · ${tn('mail.sum.cancelled', off)}`);
+  if (photos > 0) words.push(` · ${tn('mail.sum.photo', photos)}`);
+  return el('span', { class: 'mail-status' },
+    el('span', { class: 'mail-sum' }, markNode(row === 'done' ? 'ok' : 'off'), t('mail.done_count', { done, total: js.length }), ...words));
 }
 
 /** One segment per video: the mail's progress at a glance. */
@@ -537,9 +579,12 @@ function close() {
   selected = null;
   overrideOpen.clear();
   removedShown = false;
+  archivedShown = false;
   if (!c) return;
   c.card.classList.remove('open');
   c.head.setAttribute('aria-expanded', 'false');
+  // A finished mail folds back to its one line (P18.17).
+  if (c.entry) paintHead(c);
   setTimeout(() => {
     if (!c.card.classList.contains('open')) c.inner.replaceChildren();
   }, 320);
@@ -698,9 +743,49 @@ async function reprocess(button, done = 'mail.reprocess.done') {
  * «Απόρριψη» of a whole mail (P18.14)
  * ------------------------------------------------------------------ */
 
-/** The quick button of a mail: «Απόρριψη», or «Επαναφορά» once archived.
- *  None for a link added by hand: it is not a mail. */
-function archiveButtons(kind, key, archived) {
+/** The quick button of a list line (P18.17): none for a link added by hand
+ *  (it is not a mail); «Επαναφορά» for a mail MCR archived (none when only its
+ *  videos were archived: each has its own «Επαναφορά»); «Αρχειοθέτηση» for a
+ *  finished mail, which stops nothing; otherwise «Απόρριψη». */
+function quickButtons(e) {
+  if (e.kind === 'manual') return [];
+  if (e.state === 'archived') return e.mail_archived ? mailButtons(e.kind, e.key, true) : [];
+  if (e.state === 'done') {
+    return [el('button', {
+      class: 'btn', type: 'button', title: t('mail.archive_done.title'),
+      onClick: (ev) => archiveDoneMail(ev.currentTarget, e.key),
+    }, t('mail.archive_done.button'))];
+  }
+  return mailButtons(e.kind, e.key, false);
+}
+
+/** «Αρχειοθέτηση» of a finished mail: the «Καθαρισμός λίστας» of one mail,
+ *  so the server archives it only while it is still finished. «Αναίρεση»
+ *  lists it again. */
+async function archiveDoneMail(button, key) {
+  button.disabled = true;
+  let r;
+  try {
+    r = await api('/api/mails/archive-finished', { method: 'POST', body: { keys: [key] } });
+  } catch (e) {
+    toast(e.message, 'bad');
+    button.disabled = false;
+    return;
+  }
+  afterAction();
+  if (!(r?.keys || []).includes(key)) return;
+  undoToast(t('mail.archive.done'), async () => {
+    try {
+      await api('/api/mails/unarchive-batch', { method: 'POST', body: { keys: [key] } });
+      toast(t('mail.unarchive.done'), 'ok');
+    } catch (e) { toast(e.message, 'bad'); }
+    afterAction();
+  });
+}
+
+/** The mail's «Απόρριψη», or «Επαναφορά» once archived. None for a link
+ *  added by hand: it is not a mail. */
+function mailButtons(kind, key, archived) {
   if (kind === 'manual') return [];
   return [archived
     ? el('button', {
@@ -717,7 +802,7 @@ function archiveButtons(kind, key, archived) {
 function archiveNode(d) {
   const archived = !!d.archived_at;
   return el('div', { class: 'md-actions row' },
-    ...archiveButtons(d.kind, d.key, archived),
+    ...mailButtons(d.kind, d.key, archived),
     el('span', { class: 'note' }, archived ? t('mail.archived.text') : t('mail.archive.title')));
 }
 
@@ -1011,7 +1096,8 @@ function paintChip(chip) {
 function paintRail(rail) {
   const d = detail;
   const shown = d.jobs.filter((j) => !j.removed_at);
-  const removed = d.jobs.filter((j) => j.removed_at);
+  const removed = d.jobs.filter((j) => j.removed_at && j.removed_kind !== 'archive');
+  const archived = d.jobs.filter((j) => j.removed_at && j.removed_kind === 'archive');
   const nodes = [el('div', { class: 'pane-title' }, el('span', {},
     t(d.kind === 'manual' ? 'mail.rail.link' : 'mail.rail.mail', { n: shown.length })))];
   if (!shown.length) nodes.push(el('p', { class: 'empty-mail' }, t('mail.rail.none')));
@@ -1019,18 +1105,20 @@ function paintRail(rail) {
     nodes.push(jobCard(j));
     for (const o of d.offers.filter((x) => x.job_id === j.id)) nodes.push(offerCard(j, o));
   }
-  // Videos MCR removed (P18.12): one line, and greyed cards when it is open.
-  if (removed.length) {
-    const open = removedShown;
+  // Videos MCR removed (P18.12) or archived (P18.17): one line each, and greyed cards when it is open.
+  const hiddenGroup = (jobs, isOpen, setOpen, hide, show) => {
+    if (!jobs.length) return;
     nodes.push(el('button', {
-      class: 'btn rail-sep', type: 'button', 'aria-expanded': String(open),
+      class: 'btn rail-sep', type: 'button', 'aria-expanded': String(isOpen),
       onClick: () => {
-        removedShown = !open;
+        setOpen(!isOpen);
         paintRail(rail);
       },
-    }, open ? t('mail.removed.hide') : t('mail.removed.show', { n: removed.length })));
-    if (open) for (const j of removed) nodes.push(jobCard(j));
-  }
+    }, isOpen ? t(hide) : t(show, { n: jobs.length })));
+    if (isOpen) for (const j of jobs) nodes.push(jobCard(j));
+  };
+  hiddenGroup(removed, removedShown, (v) => { removedShown = v; }, 'mail.removed.hide', 'mail.removed.show');
+  hiddenGroup(archived, archivedShown, (v) => { archivedShown = v; }, 'mail.archived_jobs.hide', 'mail.archived_jobs.show');
   const skipped = [];
   const urls = new Set();
   for (const l of d.links) {
@@ -1049,8 +1137,9 @@ function paintRail(rail) {
 /** What, if it changes, means the rail is rebuilt rather than patched. */
 function railShape() {
   return JSON.stringify([
-    detail.jobs.map((j) => [j.id, j.place, !!j.removed_at]),
+    detail.jobs.map((j) => [j.id, j.place, !!j.removed_at, j.removed_kind]),
     removedShown,
+    archivedShown,
     detail.offers.map((o) => o.url),
     detail.links.filter((l) => !l.jobs.length && l.skip).map((l) => l.url),
     detail.next_index,
@@ -1066,7 +1155,10 @@ function jobCard(j) {
   card.addEventListener('mouseenter', () => hover({ job: id }, true));
   card.addEventListener('mouseleave', () => hover({ job: id }, false));
   card.addEventListener('click', (ev) => {
-    if (!ev.target.closest('button, input, a, summary, details')) select({ job: id }, 'rail');
+    if (ev.target.closest('button, input, a, summary, details')) return;
+    // A one-line card opens out and stays open across polls (P18.17).
+    if (card.classList.contains('compact')) expandedJobs.add(id);
+    select({ job: id }, 'rail');
   });
   paintJob(card, j, true);
   return card;
@@ -1074,11 +1166,17 @@ function jobCard(j) {
 
 const jobSig = (j) => JSON.stringify([j.status, j.stage, pct(j), j.speed, j.eta, j.error_code, j.hint, j.file_path,
   j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair,
-  j.removed_at]);
+  j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late]);
 
 function paintJob(card, j, force) {
   const sel = !!selected && selected.job === j.id;
-  const sig = `${jobSig(j)}|${sel}|${overrideOpen.has(j.id)}|${renameOpen.has(j.id)}|${sel ? (timelines.get(j.id) || []).length : ''}`;
+  const state = rowState(j);
+  const auto = autoDeliveredNode(j, afterAction);
+  // A finished video is one line (P18.17) until it is opened, selected or has
+  // something to decide (a pending «Λάθος βίντεο», an open field).
+  const compact = isCompactState(state) && !sel && !auto && !expandedJobs.has(j.id)
+    && !overrideOpen.has(j.id) && !renameOpen.has(j.id);
+  const sig = `${jobSig(j)}|${sel}|${compact}|${overrideOpen.has(j.id)}|${renameOpen.has(j.id)}|${sel ? (timelines.get(j.id) || []).length : ''}`;
   if (!force && card.dataset.sig === sig) return;
   // Never rebuild a card under a field being typed in.
   if (!force && card.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
@@ -1086,21 +1184,38 @@ function paintJob(card, j, force) {
   card.classList.toggle('child', !!j.place.parent);
   card.classList.toggle('sel', sel);
   card.classList.toggle('off', !!j.removed_at);
+  card.classList.toggle('compact', compact);
+  for (const s of ROW_STATES) card.classList.toggle(rowClass(s), s === state);
   const hadFocus = !!card.querySelector('.jc-name') && card.querySelector('.jc-name') === document.activeElement;
 
   const done = j.status === 'COMPLETED' || j.status === 'COMPLETED_MANUAL';
   const name = done ? deliveredName(j) : fileName(j);
-  const parts = [
-    el('div', { class: 'jc-top' },
-      statusTag(j, j.index_str),
-      // The card's own button (P12.8): selects it, with its history and the link in the text.
-      el('button', {
-        class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel),
-        onClick: () => select({ job: j.id }, 'rail'),
-      }, name),
-      j.removed_at ? el('span', { class: 'badge' }, t('mail.removed.tag')) : railBadge(j)),
-    subLine(j),
-  ];
+  let badge = railBadge(j);
+  if (j.removed_at) badge = el('span', { class: 'badge' }, t(j.removed_kind === 'archive' ? 'mail.archived.badge' : 'mail.removed.tag'));
+  const top = el('div', { class: 'jc-top' },
+    statusTag(j, j.index_str),
+    // The card's own button (P12.8): selects it, with its history and the link in the text;
+    // on a one-line card it opens it out (P18.17).
+    el('button', {
+      class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel), 'aria-expanded': String(!compact),
+      onClick: () => {
+        if (compact) expandedJobs.add(j.id);
+        else if (sel) expandedJobs.delete(j.id);
+        select({ job: j.id }, 'rail');
+      },
+    }, name),
+    sameVideoNode(j),
+    compact ? el('span', { class: 'jc-when' }, clock(j.done_at || j.completed_at || j.delivered_at)) : null,
+    badge);
+  if (compact) {
+    // One line, its actions still on it (small; a touch screen has no hover).
+    const more = moreNode(j, false, true);
+    card.replaceChildren(top, ...(more ? [more] : []));
+    if (hadFocus) card.querySelector('.jc-name')?.focus({ preventScroll: true });
+    return;
+  }
+  const parts = [top, subLine(j)];
+  if (j.done_at) parts.push(el('div', { class: 'jc-found' }, t('mail.job.done_by', { who: j.done_by || 'MCR', at: clock(j.done_at) })));
   if (j.status === 'RUNNING') {
     parts.push(el('div', { class: 'progress jc-progress' }, el('span', { style: `width:${Math.max(2, pct(j))}%` })));
   }
@@ -1108,9 +1223,8 @@ function paintJob(card, j, force) {
   if (origin) parts.push(origin);
   const limit = limitNote(j);
   if (limit) parts.push(el('div', { class: 'jc-found' }, limit));
-  const auto = autoDeliveredNode(j, afterAction);
   if (auto) parts.push(auto);
-  const more = moreNode(j, sel);
+  const more = moreNode(j, sel, false);
   if (more) parts.push(more);
   card.replaceChildren(...parts);
   if (hadFocus) card.querySelector('.jc-name')?.focus({ preventScroll: true });
@@ -1176,8 +1290,12 @@ function originLine(j) {
   return null;
 }
 
-function moreNode(j, sel) {
-  const box = el('div', { class: 'jc-more' });
+function moreNode(j, sel, compact) {
+  const box = el('div', { class: compact ? 'jc-more jc-compact' : 'jc-more' });
+  // «Ολοκληρώθηκε» and «Αρχειοθέτηση» (P18.17), beside «Αφαίρεση».
+  const finish = (cls = 'btn') => (canFinish(j) ? finishButton(j, afterAction, cls) : null);
+  const archive = () => (canArchive(j) ? archiveButton(j, afterAction) : null);
+  const remove = (cls = 'btn btn-danger') => el('button', { class: cls, type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'));
   const href = safeHref(j.url);
   const openLink = href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: j.url }, icon('external-link'), t('mail.open')) : null;
   // «Άλλος σύνδεσμος»: the button that opens the card's own field, and the field.
@@ -1202,10 +1320,17 @@ function moreNode(j, sel) {
       el('button', { class: 'btn btn-warn', type: 'button', onClick: submit }, t('mail.other_link.use'))));
   };
   if (j.removed_at) {
-    // Removed by MCR (P18.12): only «Επαναφορά»; nothing runs from here.
+    // Removed or archived by MCR (P18.12, P18.17): only «Επαναφορά»; nothing runs from here.
     box.append(el('div', { class: 'jc-actions' },
       openLink,
       el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(j, afterAction) }, t('action.restore'))));
+  } else if (j.done_at) {
+    // Closed by MCR (P18.17): «Αναίρεση» takes the mark back; the job stays stopped.
+    box.append(el('div', { class: 'jc-actions' },
+      openLink,
+      el('button', { class: 'btn', type: 'button', onClick: () => unfinishJob(j, afterAction) }, t('action.undo_done')),
+      archive(),
+      remove()));
   } else if (isPhoto(j)) {
     // P15.12a: a photo link (P15.5). Not something to look at (never in
     // needsAttention), but the hint asks the journalist for the video's link,
@@ -1214,7 +1339,9 @@ function moreNode(j, sel) {
       el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')),
       otherLinkButton(),
       openLink,
-      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))));
+      finish(),
+      archive(),
+      remove()));
     otherLinkForm();
   } else if (needsAttention(j)) {
     const locker = j.status === 'MANUAL_DOWNLOAD';
@@ -1226,10 +1353,11 @@ function moreNode(j, sel) {
     box.append(el('div', { class: 'jc-actions' },
       locker ? null : el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')),
       locker ? null : otherLinkButton(),
-      el('button', { class: locker ? 'btn btn-primary' : 'btn', type: 'button', onClick: () => markDoneJob(j, afterAction) }, t('desk.markdone.button')),
+      finish(locker ? 'btn btn-primary' : 'btn'),
       openLink,
       canRename(j) ? renameButton(j) : null,
-      el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))));
+      archive(),
+      remove()));
     if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
     otherLinkForm();
   } else if (j.status !== 'AWAITING_APPROVAL') {
@@ -1241,12 +1369,12 @@ function moreNode(j, sel) {
       canRename(j) ? renameButton(j) : null,
       j.status === 'CANCELLED' ? el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')) : null,
       done
-        ? el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button'))
+        ? [el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button')), archive()]
         : live
           // A running video can be removed too (P18.12): it stops at once, as on «Ακύρωση».
           ? [el('button', { class: 'btn btn-danger', type: 'button', onClick: () => cancelJob(j, afterAction) }, t('action.cancel')),
-            el('button', { class: 'btn', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))]
-          : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'))));
+            finish(), remove('btn')]
+          : [finish(), archive(), remove()]));
     if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
   }
   if (sel) box.append(historyNode(j.id));

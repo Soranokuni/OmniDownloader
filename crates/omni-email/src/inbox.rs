@@ -44,7 +44,8 @@ pub enum EntryState {
     /// «Αγνοημένα» filter lists it.
     Ignored,
     /// MCR's «Απόρριψη» (P18.14): only the «Αρχειοθετημένα» filter lists it,
-    /// whatever its videos are doing.
+    /// whatever its videos are doing. Also an entry whose last visible video
+    /// MCR archived (P18.17).
     Archived,
 }
 
@@ -89,6 +90,8 @@ pub struct EntryJob {
     pub parent_job_id: Option<i64>,
     /// Only for the colour of a photo (CANCELLED with IS_PHOTO, P15.5).
     pub error_code: Option<String>,
+    /// MCR's «Ολοκληρώθηκε» (P18.17): CANCELLED, and done.
+    pub done_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +121,13 @@ pub struct Entry {
     /// Videos MCR removed (P18.12): left out of `jobs` and of `state`; the
     /// mail view shows them behind «Εμφάνιση αφαιρεμένων».
     pub removed: usize,
+    /// Videos MCR archived one by one (P18.17): left out of `jobs` like the
+    /// removed ones; the mail view shows them behind «Εμφάνιση αρχειοθετημένων».
+    pub archived_jobs: usize,
+    /// The mail itself is archived (`processed_mail.archived_at`); false for a
+    /// manual entry. An entry can be Archived without it (P18.17: every
+    /// visible video archived), and then has no mail-level «Επαναφορά».
+    pub mail_archived: bool,
     /// The name of the ignore rule that matched the mail (P18.13), as stored then.
     pub ignored_rule: Option<String>,
     /// Lowercase text the search looks in, in both scripts.
@@ -191,7 +201,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
         for j in by_mail.get(m.internet_message_id.as_str()).into_iter().flatten() {
             gather(j.id, &by_id, &children, &mut seen, &mut js);
         }
-        let removed = take_removed(&mut js);
+        let (removed, archived_jobs) = take_removed(&mut js);
         let summary: Option<MailParseSummary> = m.parse_json.as_deref().and_then(|p| serde_json::from_str(p).ok());
         let subject = m.subject.clone().unwrap_or_default();
         let preview = m.body_head.as_deref().map(|b| preview(b, &subject, PREVIEW_CHARS)).unwrap_or_default();
@@ -202,7 +212,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             .map(|v| v.len())
             .unwrap_or(0);
         // Ignored (P18.13) while it has no job; once MCR queued one from it by hand, its jobs decide.
-        let ignored = m.outcome == crate::watcher::IGNORED_OUTCOME && js.is_empty() && removed == 0;
+        let ignored = m.outcome == crate::watcher::IGNORED_OUTCOME && js.is_empty() && removed == 0 && archived_jobs == 0;
         let state = match if m.archived_at.is_some() {
             // Archived (P18.14) before anything else: its videos no longer decide where it is listed.
             EntryState::Archived
@@ -210,15 +220,19 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             EntryState::Failed
         } else if ignored {
             EntryState::Ignored
-        } else if js.is_empty() && removed == 0 && summary.as_ref().is_some_and(|s| !s.same_as_earlier.is_empty()) {
+        } else if js.is_empty() && removed == 0 && archived_jobs == 0 && summary.as_ref().is_some_and(|s| !s.same_as_earlier.is_empty()) {
             // Every video of it came in with an earlier copy of the same mail (P18.18):
             // that mail's jobs are where they are followed; this one is done.
             EntryState::Done
         } else {
-            state_after_removal(&js, removed)
+            state_after_removal(&js, removed, archived_jobs)
         } {
-            // Links past the limit still wait for MCR (P17.67): not done yet.
+            // Links past the limit still wait for MCR (P17.67): not done yet. A mail MCR
+            // archived itself stays archived; one archived by its videos (P18.17) does not.
             EntryState::Done if links_wait_past_limit(summary.as_ref(), &queued) => EntryState::Attention,
+            EntryState::Archived if m.archived_at.is_none() && links_wait_past_limit(summary.as_ref(), &queued) => {
+                EntryState::Attention
+            }
             s => s,
         };
         let journalist = summary
@@ -251,6 +265,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             added_by: None,
             jobs: js.iter().map(|j| entry_job(j)).collect(),
             removed,
+            archived_jobs,
+            mail_archived: m.archived_at.is_some(),
             ignored_rule: m.ignored_rule_name.clone().filter(|_| m.outcome == crate::watcher::IGNORED_OUTCOME),
             journalist,
             haystack,
@@ -264,7 +280,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
         let mut seen = HashSet::new();
         let mut js: Vec<&InboxJobRow> = Vec::new();
         gather(j.id, &by_id, &children, &mut seen, &mut js);
-        let removed = take_removed(&mut js);
+        let (removed, archived_jobs) = take_removed(&mut js);
         out.push(Entry {
             kind: EntryKind::Manual,
             key: j.id.to_string(),
@@ -277,7 +293,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             group_code: j.group_code.clone(),
             urgent: false,
             outcome: None,
-            state: state_after_removal(&js, removed),
+            state: state_after_removal(&js, removed, archived_jobs),
             preview: j.url.clone(),
             attachments: 0,
             added_by: j.submitted_by_user_id,
@@ -286,6 +302,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             ),
             jobs: js.iter().map(|x| entry_job(x)).collect(),
             removed,
+            archived_jobs,
+            mail_archived: false,
             ignored_rule: None,
         });
     }
@@ -318,8 +336,14 @@ pub fn settlements(entries: &[Entry], since: DateTime<Utc>) -> Vec<Settlement> {
     use JobStatus::*;
     entries
         .iter()
-        // An archived mail (P18.14) was decided by a person: it never chimes.
-        .filter(|e| !e.jobs.is_empty() && e.state != EntryState::Archived && e.at.is_some_and(|at| at >= since))
+        // An archived mail (P18.14) was decided by a person: it never chimes; nor
+        // does one with a video MCR closed with «Ολοκληρώθηκε» (P18.17).
+        .filter(|e| {
+            !e.jobs.is_empty()
+                && e.state != EntryState::Archived
+                && !e.jobs.iter().any(|j| j.done_at.is_some())
+                && e.at.is_some_and(|at| at >= since)
+        })
         .map(|e| {
             let status = |j: &EntryJob| JobStatus::parse(&j.status);
             Settlement {
@@ -420,17 +444,22 @@ fn gather<'a>(
     }
 }
 
-/// Take the jobs MCR removed (P18.12) out of an entry's list; how many.
-fn take_removed(js: &mut Vec<&InboxJobRow>) -> usize {
+/// Take the jobs MCR removed (P18.12) or archived (P18.17) out of an
+/// entry's list: (removed, archived).
+fn take_removed(js: &mut Vec<&InboxJobRow>) -> (usize, usize) {
+    let archived = js.iter().filter(|j| j.removed && j.archived).count();
     let before = js.len();
     js.retain(|j| !j.removed);
-    before - js.len()
+    (before - js.len() - archived, archived)
 }
 
-/// [`state_of`] the jobs still listed; an entry whose every video MCR removed
+/// [`state_of`] the jobs still listed. An entry with no video left that MCR
+/// archived one (P18.17) is Archived; one whose every video MCR removed
 /// (P18.12) was decided by a person, so it is Done, not «no video».
-fn state_after_removal(js: &[&InboxJobRow], removed: usize) -> EntryState {
-    if js.is_empty() && removed > 0 {
+fn state_after_removal(js: &[&InboxJobRow], removed: usize, archived: usize) -> EntryState {
+    if js.is_empty() && archived > 0 {
+        EntryState::Archived
+    } else if js.is_empty() && removed > 0 {
         EntryState::Done
     } else {
         state_of(js)
@@ -446,6 +475,7 @@ fn entry_job(j: &InboxJobRow) -> EntryJob {
         progress: j.progress,
         parent_job_id: j.parent_job_id,
         error_code: j.error_code.clone(),
+        done_at: j.done_at,
     }
 }
 

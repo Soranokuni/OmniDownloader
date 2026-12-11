@@ -1022,6 +1022,19 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN same_video_as INTEGER;
         "#,
     ),
+    (
+        47,
+        // MCR's «Ολοκληρώθηκε» (P18.17): `done_at` / `done_by` set = a person closed the job and
+        // the system sends no file; the job was ended as CANCELLED by the cancel of «Αφαίρεση»
+        // (P18.12). NULL: not marked. `removed_kind`: why `removed_at` is set. NULL = «Αφαίρεση»
+        // (P18.12 and every older row); 'archive' = «Αρχειοθέτηση» (P18.17: hidden, nothing
+        // cancelled). Cleared with `removed_at`.
+        r#"
+        ALTER TABLE queue ADD COLUMN done_at TEXT;
+        ALTER TABLE queue ADD COLUMN done_by TEXT;
+        ALTER TABLE queue ADD COLUMN removed_kind TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

@@ -1318,8 +1318,8 @@ These limits apply:
 
 - One time for each cause, a maximum of one time for a site, and three times
   in total.
-- Never for a job that a person acted on («Δοκιμή ξανά», cancel, «Το έβαλα στο
-  Dalet», reject, wrong video, a queued offered video…).
+- Never for a job that a person acted on («Δοκιμή ξανά», cancel,
+  «Ολοκληρώθηκε», «Αρχειοθέτηση», reject, wrong video, a queued offered video…).
 - Never for a job whose link is already in the queue, or was delivered again
   in the meantime.
 - Only while the job is younger than this window. The age is counted as for
@@ -2082,7 +2082,7 @@ not change. Look at job #N first.
 | `HELD_FILE_CHANGED` | no | The held file changed. The service did not deliver it. |
 | `REPAIR_EXHAUSTED` | no | Repair used all its time or tries. |
 | `NON_PUBLIC_ADDRESS` | no | The link, or a stream behind it, is an internal address. The service did not download it (see `egress_allow_networks`). |
-| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end, and the service cannot confirm that the file arrived. The service never runs the job again by itself. Look in Dalet for the file name of the job (on the card or in the job history). If the file is there, click «Το έβαλα στο Dalet». If it is not there, click «Δοκιμή ξανά» (§11.1). |
+| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end, and the service cannot confirm that the file arrived. The service never runs the job again by itself. Look in Dalet for the file name of the job (on the card or in the job history). If the file is there, click «Ολοκληρώθηκε». If it is not there, click «Δοκιμή ξανά» (§11.1). |
 | `PIPELINE_FAILED` | no | An unexpected error. See the job history. |
 
 ---
@@ -2220,7 +2220,7 @@ air.
 1. Get the file name of the job, from the card or the job history (for example
    `3_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
-3. If the file is there, click «Το έβαλα στο Dalet».
+3. If the file is there, click «Ολοκληρώθηκε».
 4. If the file is not there, click «Δοκιμή ξανά».
 
 You cannot rename a waiting video.

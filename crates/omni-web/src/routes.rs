@@ -1609,6 +1609,122 @@ pub async fn api_restore_job(
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
+/// MCR's «Ολοκληρώθηκε» (P18.17): one button, two meanings, decided by the
+/// repository in one transaction. A job that waits for a person is recorded
+/// as put into Dalet by hand (`kind: manual_delivery`, as `/mark-done` does);
+/// a job that waits, runs or was cancelled is closed (`kind: closed`): it
+/// stops as on «Αφαίρεση» (the tool now, the workspace of a job no worker
+/// holds), stays on the desk, and `/undone` takes the mark back. The mail
+/// attachment, a held video and the watchfolder are never touched.
+pub async fn api_done_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::repository::DoneOutcome;
+    let outcome = state
+        .repo
+        .mark_job_done(job_id, &principal.audit_label())
+        .map_err(internal_error("Could not mark the job as done."))?;
+    match outcome {
+        DoneOutcome::ManualDelivery { was } => {
+            // What `/mark-done` writes, word for word.
+            let _ = state.repo.record_event(
+                job_id,
+                "INFO",
+                None,
+                &format!("Finished as COMPLETED_MANUAL: put into Dalet by hand by {}", principal.audit_label()),
+            );
+            audit_action(&state, &principal, &format!("Job #{job_id}: marked as put into Dalet by hand"));
+            state.broadcast_job_event("job_updated", job_id);
+            Ok(Json(serde_json::json!({ "status": "ok", "kind": "manual_delivery", "was": was.as_str() })))
+        }
+        DoneOutcome::Closed { was } => {
+            audit_action(&state, &principal, &format!("Job #{job_id}: marked done"));
+            after_removal(&state, &principal, job_id, was, "Marked done").await;
+            // `was`: the status before, so the desk's «Αναίρεση» runs again only a video that was live.
+            Ok(Json(serde_json::json!({ "status": "ok", "kind": "closed", "was": was.as_str() })))
+        }
+        DoneOutcome::TooLate => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "TOO_LATE",
+            "Το αρχείο παραδίδεται αυτή τη στιγμή στο Dalet· δεν σημειώνεται πια ως ολοκληρωμένο.",
+        )),
+        DoneOutcome::NotMarkable => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "NOT_MARKABLE",
+            "Ένα βίντεο που παραδόθηκε, αφαιρέθηκε ή είναι ήδη ολοκληρωμένο δεν σημειώνεται.",
+        )),
+    }
+}
+
+/// «Αναίρεση» of «Ολοκληρώθηκε» (P18.17): the mark goes, the job stays
+/// stopped («Δοκιμή ξανά» runs it). Refused while its worker still stops.
+pub async fn api_undone_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    refuse_while_stopping(&state, job_id)?;
+    let unmarked = state
+        .repo
+        .unmark_job_done(job_id, &principal.audit_label())
+        .map_err(internal_error("Could not take back the mark."))?;
+    if !unmarked {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "NOT_DONE",
+            "Αυτό το βίντεο δεν είναι σημειωμένο ως ολοκληρωμένο.",
+        ));
+    }
+    let _ = state
+        .repo
+        .record_event(job_id, "INFO", None, &format!("Unmarked done by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: unmarked done"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// MCR's «Αρχειοθέτηση» of one job (P18.17): hidden from the lists, nothing
+/// stopped or deleted (no workspace cleanup, no tool stopped); only for a
+/// job that neither waits nor runs. «Επαναφορά» is `/restore`.
+pub async fn api_archive_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::repository::JobArchiveOutcome;
+    let outcome = state
+        .repo
+        .archive_job(job_id)
+        .map_err(internal_error("Could not archive the job."))?;
+    let was = match outcome {
+        JobArchiveOutcome::Archived { was } => was,
+        JobArchiveOutcome::InWork => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "IN_WORK",
+                "Ένα βίντεο που περιμένει, εκτελείται ή περιμένει έγκριση δεν αρχειοθετείται. Πατήστε «Αφαίρεση» για να σταματήσει, ή περιμένετε να τελειώσει.",
+            ));
+        }
+        JobArchiveOutcome::NotArchivable => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "NOT_ARCHIVABLE",
+                "Αυτό το βίντεο είναι ήδη εκτός λίστας (αφαιρέθηκε ή αρχειοθετήθηκε).",
+            ));
+        }
+    };
+    let _ = state
+        .repo
+        .record_event(job_id, "INFO", None, &format!("Archived by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: archived"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    Ok(Json(serde_json::json!({ "status": "ok", "was": was.as_str() })))
+}
+
 /// Record who did a destructive thing.
 ///
 /// An allowlisted client logs as `open-mcr <ip>` — less than a name, but it is

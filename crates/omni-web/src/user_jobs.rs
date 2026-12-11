@@ -253,6 +253,8 @@ const SERVER_ONLY_KEYS: &[&str] = &[
     "url_normalized",
     // Another journalist's job id (P18.18): its existence is not the caller's to see.
     "same_video_as",
+    // Who in MCR closed it (P18.17): an operator's name or an allowlisted desk's address.
+    "done_by",
 ];
 
 fn job_for_user(job: &omni_core::models::Job) -> serde_json::Value {

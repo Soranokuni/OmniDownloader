@@ -258,7 +258,12 @@ fn a_rerun_clears_the_wait_the_file_and_the_marker() {
 #[test]
 fn cancel_and_retry_end_the_wait() {
     let f = Fixture::new();
-    let id = f.parked_pending(1);
+    // Nothing renamed yet (no marker): the cancel ends the wait.
+    let id = f.queue(1);
+    assert_eq!(f.repo.lease_job(OWNER, 3600).unwrap().expect("leased").id, id);
+    assert!(f.repo.set_stage(id, OWNER, JobStage::Deliver).unwrap());
+    assert!(f.repo.park_for_delivery(id, OWNER, &f.ready_path(id), 4096, SHA, 12.5).unwrap());
+    assert!(f.repo.requeue_waiting_delivery(id, OWNER, Duration::zero(), "waits").unwrap());
     assert_eq!(f.repo.cancel_job(id).unwrap(), CancelOutcome::Cancelled);
     let job = f.repo.get_job(id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Cancelled);
@@ -278,6 +283,14 @@ fn cancel_and_retry_end_the_wait() {
     let id = f.parked_pending(3);
     f.repo.lease_job_when(OWNER, 3600, true).unwrap().unwrap();
     assert_eq!(f.repo.cancel_job(id).unwrap(), CancelOutcome::TooLate);
+
+    // R2 (P18.17): a wait whose rename was tried (marker kept) may already be in Dalet:
+    // the cancel is refused and the wait kept, until the marker check settles it.
+    let tried = f.parked_pending(4);
+    assert_eq!(f.repo.cancel_job(tried).unwrap(), CancelOutcome::TooLate);
+    let job = f.repo.get_job(tried).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Pending);
+    assert!(job.delivery_wait && job.ready_path.is_some());
 }
 
 /// Finding 1: a waiting job's file is made and its clip named, so MCR's
@@ -503,4 +516,68 @@ fn the_marker_check_says_what_the_watchfolder_holds() {
     f.repo.lease_job(OWNER, 3600).unwrap().unwrap();
     assert!(f.repo.mark_delivering(other, OWNER, &gone.to_string_lossy(), 1).unwrap());
     assert!(matches!(f.repo.check_delivery_marker(other).unwrap(), Some(MarkerCheck::Unknown { .. })));
+}
+
+/// P18.17 review B1: R2 is for a job that waits or runs. A job in review as
+/// DELIVERY_UNCONFIRMED keeps its marker, and MCR still settles it as before:
+/// «Ολοκληρώθηκε» puts it into Dalet by hand (its hint says so) and ends the
+/// wait; «Αφαίρεση» removes it. A waiting job with the marker stays refused.
+/// Negative control: the R2 check without the status condition makes the
+/// first two asserts TooLate.
+#[test]
+fn a_delivery_unconfirmed_review_can_still_be_closed_or_removed_by_mcr() {
+    use omni_core::repository::{DoneOutcome, RemoveOutcome};
+    let f = Fixture::new();
+    let review = |n: u32| {
+        let id = f.parked_pending(n);
+        f.repo.lease_job_when(OWNER, 3600, true).unwrap().unwrap();
+        assert!(f.repo.review_waiting_delivery(id, OWNER, "DELIVERY_UNCONFIRMED", "unconfirmed").unwrap());
+        assert_eq!(f.marker(id).0, Some(f.marker_path(n)), "the marker is kept in review");
+        id
+    };
+    let a = review(1);
+    assert_eq!(f.repo.mark_job_done(a, "mcr-test").unwrap(), DoneOutcome::ManualDelivery { was: JobStatus::RequiresReview });
+    let job = f.repo.get_job(a).unwrap().unwrap();
+    assert_eq!((job.status, job.delivery_wait), (JobStatus::CompletedManual, false), "the wait ends");
+    assert_eq!(job.ready_path, None);
+
+    let b = review(2);
+    assert_eq!(f.repo.remove_job(b).unwrap(), RemoveOutcome::Removed { was: JobStatus::RequiresReview });
+    assert_eq!(f.repo.get_job(b).unwrap().unwrap().status, JobStatus::RequiresReview);
+    let c = review(3);
+    assert_eq!(f.repo.cancel_job(c).unwrap(), CancelOutcome::NotCancellable, "a review is not cancelled, and not «too late»");
+
+    // R2 still holds for a waiting job with the marker.
+    let p = f.parked_pending(4);
+    assert_eq!(f.repo.mark_job_done(p, "mcr-test").unwrap(), DoneOutcome::TooLate);
+    assert_eq!(f.repo.remove_job(p).unwrap(), RemoveOutcome::TooLate);
+    assert_eq!(f.repo.cancel_job(p).unwrap(), CancelOutcome::TooLate);
+    let row = f.repo.get_job(p).unwrap().unwrap();
+    assert_eq!((row.status, row.delivery_wait, row.removed_at, row.done_at), (JobStatus::Pending, true, None, None));
+}
+
+/// P18.17 review B2: the journalist's own cancel (/user) leaves a waiting job
+/// whose delivery result is unknown, as MCR's does; an ordinary pending job is
+/// still cancelled. Negative control: dropping the R2 predicate from
+/// `cancel_own_pending` cancels the first job and this fails.
+#[test]
+fn a_journalists_own_cancel_leaves_a_job_whose_delivery_result_is_unknown() {
+    use omni_core::repository::OwnCancelOutcome;
+    let f = Fixture::new();
+    let user = f.repo.create_user("reporter@example.test", "pw", omni_core::models::UserRole::User, "Reporter Test", Some("ANNA")).unwrap();
+    let own = |id: i64| {
+        let conn = rusqlite::Connection::open(f.dir.path().join("omni.db")).unwrap();
+        conn.execute("UPDATE queue SET submitted_by_user_id = ? WHERE id = ?", [user, id]).unwrap();
+    };
+    let parked = f.parked_pending(1);
+    own(parked);
+    assert_eq!(f.repo.cancel_own_pending(parked, user).unwrap(), OwnCancelOutcome::NotCancellable);
+    let row = f.repo.get_job(parked).unwrap().unwrap();
+    assert_eq!((row.status, row.delivery_wait), (JobStatus::Pending, true), "the row is unchanged");
+    assert_eq!(f.marker(parked).0, Some(f.marker_path(1)));
+
+    let plain = f.queue(2);
+    own(plain);
+    assert_eq!(f.repo.cancel_own_pending(plain, user).unwrap(), OwnCancelOutcome::Cancelled);
+    assert_eq!(f.repo.get_job(plain).unwrap().unwrap().status, JobStatus::Cancelled);
 }

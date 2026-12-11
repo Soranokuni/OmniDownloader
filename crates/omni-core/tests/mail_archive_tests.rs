@@ -258,3 +258,52 @@ fn an_archived_mail_gets_no_reprocess_request() {
     repo.request_mail_reprocess(key, "it@example.gr").unwrap();
     assert_eq!(repo.pending_mail_reprocess().unwrap().len(), 1);
 }
+
+/// P18.17, concurrency risk 12: a video archived one by one is not touched by
+/// the mail's «Απόρριψη» (counted as already removed) nor brought back by its
+/// «Επαναφορά»; «Αφαίρεση» and «Αρχειοθέτηση» refuse each other's job.
+#[test]
+fn archive_remove_and_mail_archive_do_not_mix() {
+    use omni_core::repository::JobArchiveOutcome;
+    let (_d, repo) = repo();
+    let key = "<mix@example.gr>";
+    mail(&repo, key, "JOBS");
+    let delivered = finished(&repo, key, 1, JobStatus::Completed);
+    let review = finished(&repo, key, 2, JobStatus::RequiresReview);
+
+    assert!(matches!(repo.archive_job(delivered).unwrap(), JobArchiveOutcome::Archived { .. }));
+    assert_eq!(repo.remove_job(delivered).unwrap(), RemoveOutcome::NotRemovable, "remove after archive");
+    assert!(matches!(repo.remove_job(review).unwrap(), RemoveOutcome::Removed { .. }));
+    assert_eq!(repo.archive_job(review).unwrap(), JobArchiveOutcome::NotArchivable, "archive after remove");
+
+    let report = archived(repo.archive_mail(key, "mcr").unwrap());
+    assert_eq!(report.already_removed, 2, "{report:?}");
+    assert!(report.removed.is_empty());
+    repo.unarchive_mail(key, "mcr").unwrap();
+    let row = repo.get_job(delivered).unwrap().unwrap();
+    assert!(row.removed_at.is_some(), "the mail's «Επαναφορά» restored a video archived on its own");
+    assert_eq!(row.removed_kind.as_deref(), Some("archive"));
+}
+
+/// R2 (b): «Απόρριψη» of a mail leaves a video whose delivery result is
+/// unknown visible and waiting, and reports it as one it could not stop.
+#[test]
+fn a_mail_abort_leaves_a_video_whose_delivery_result_is_unknown() {
+    let (dir, repo) = repo();
+    let key = "<unknown@example.gr>";
+    mail(&repo, key, "JOBS");
+    let id = running(&repo, key, 1, JobStage::Deliver);
+    let watch = dir.path().join("watch").join("1_KOUTSAKI_PYRKAGIA.mxf");
+    assert!(repo.mark_delivering(id, OWNER, &watch.to_string_lossy(), 4096).unwrap());
+    let ready = dir.path().join("temp").join("jobs").join(id.to_string()).join("out.mxf");
+    assert!(repo.park_for_delivery(id, OWNER, &ready.to_string_lossy(), 4096, "00", 1.0).unwrap());
+    assert!(repo.requeue_waiting_delivery(id, OWNER, chrono::Duration::zero(), "waits").unwrap());
+    let waiting = job(&repo, Some(key), 2);
+
+    let report = archived(repo.archive_mail(key, "mcr").unwrap());
+    assert_eq!(report.delivering, 1, "{report:?}");
+    assert_eq!(report.removed, vec![ArchivedJob { id: waiting, was: JobStatus::Pending }]);
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((row.status, row.delivery_wait), (JobStatus::Pending, true));
+    assert!(row.removed_at.is_none() && row.cleared_at.is_none());
+}
