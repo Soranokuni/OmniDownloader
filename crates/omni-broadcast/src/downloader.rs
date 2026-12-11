@@ -599,6 +599,16 @@ pub fn hardening_args(ffmpeg: Option<&Path>) -> Vec<String> {
     args
 }
 
+/// What a yt-dlp run is given for `url` (P18.29): video K of a post with several
+/// ([`omni_core::urlnorm::post_item`]) is the post's address without our
+/// fragment and `--playlist-items K`; any other link is itself and `1`.
+fn target(url: &str) -> (&str, String) {
+    match omni_core::urlnorm::post_item(url) {
+        Some((base, k)) => (base, k.to_string()),
+        None => (url, "1".to_string()),
+    }
+}
+
 impl Downloader {
     /// A downloader whose runs on a video platform wait for their turn in
     /// `pacer` (P11.4): the daemon's engine's, shared by everything that runs
@@ -728,6 +738,7 @@ impl Downloader {
     /// Pure, so the format selection and the hardening flags are unit-testable
     /// without a network.
     pub fn build_args(url: &str, output_dir: &Path, opts: &DownloadOpts<'_>) -> Vec<String> {
+        let (url, item) = target(url);
         let h = opts.max_height;
         let mut args = hardening_args(opts.ffmpeg);
         args.extend::<Vec<String>>(vec![
@@ -746,9 +757,10 @@ impl Downloader {
             // extractor reads as a playlist of its embeds: an iefimerida.gr
             // article with four Streamable videos downloaded all four into
             // one job and delivered one of them. The page's other videos are
-            // queued as their own jobs (`page_videos`).
+            // queued as their own jobs (`page_videos`). Video K of an X post
+            // with several is its own job too, and takes its K (P18.29).
             "--playlist-items".into(),
-            "1".into(),
+            item,
             // A live or upcoming video is skipped, not recorded: yt-dlp
             // downloads a live YouTube stream without error and the job sat in
             // DOWNLOAD until the timeout (protothema, 2026-10-17). `?` lets a
@@ -1046,13 +1058,14 @@ impl Downloader {
 
     /// [`Self::probe`]'s arguments.
     fn probe_args(&self, url: &str) -> Vec<String> {
+        let (url, item) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
         args.extend(
             [
                 "--simulate",
                 "--no-playlist",
                 "--playlist-items",
-                "1",
+                item.as_str(),
                 "--no-warnings",
                 "--socket-timeout",
                 "30",
@@ -1099,6 +1112,7 @@ impl Downloader {
 
     /// [`Self::page_videos`]'s arguments.
     fn page_videos_args(&self, url: &str) -> Vec<String> {
+        let (url, _) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
         args.extend(["--flat-playlist", "-J", "--no-warnings", "--socket-timeout", "30"].iter().map(|s| s.to_string()));
         args.extend(js_runtime_args(self.deno.as_deref()));
@@ -1165,13 +1179,14 @@ impl Downloader {
 
     /// [`Self::probe_media_until`]'s arguments.
     fn probe_media_args(&self, url: &str) -> Vec<String> {
+        let (url, item) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
         args.extend(
             [
                 "--simulate",
                 "--no-playlist",
                 "--playlist-items",
-                "1",
+                item.as_str(),
                 "--no-warnings",
                 "--socket-timeout",
                 "15",
@@ -1215,13 +1230,14 @@ impl Downloader {
 
     /// [`Self::probe_candidate`]'s arguments.
     fn probe_candidate_args(&self, url: &str, referer: Option<&str>, user_agent: Option<&str>, cookie_header: Option<&str>) -> Vec<String> {
+        let (url, item) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
         args.extend(
             [
                 "--simulate",
                 "--no-playlist",
                 "--playlist-items",
-                "1",
+                item.as_str(),
                 "--no-warnings",
                 "--socket-timeout",
                 "15",
@@ -1252,26 +1268,30 @@ impl Downloader {
     }
 }
 
-/// The merged probe's `--print` (P18.23): the length probe's four fields, then
-/// the post probe's extractor and id. The id is last, so a `|` in it stays in it.
-const FACTS_TEMPLATE: &str = "%(duration)s|%(height)s|%(is_live)s|%(live_status)s|%(extractor)s|%(id)s";
+/// The merged probe's `--print` (P18.23): the length probe's four fields, the
+/// number of videos yt-dlp lists for the link (P18.29: an X post with several
+/// is a playlist of them; one video is `NA`), then the post probe's extractor
+/// and id. The id is last, so a `|` in it stays in it.
+const FACTS_TEMPLATE: &str = "%(duration)s|%(height)s|%(is_live)s|%(live_status)s|%(playlist_count)s|%(extractor)s|%(id)s";
 
 /// [`FACTS_TEMPLATE`] output: the first non-empty line, read as
 /// [`parse_platform_line`] reads its four fields and [`parse_probe_line`] its
-/// extractor and id. Fewer than six fields is nothing.
-pub fn parse_facts_line(stdout: &str) -> (Option<PlatformInfo>, Option<Probed>) {
+/// extractor and id, and the number of entries when yt-dlp gave one (1 or
+/// more). Fewer than seven fields is nothing.
+pub fn parse_facts_line(stdout: &str) -> (Option<PlatformInfo>, Option<Probed>, Option<u32>) {
     let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
-        return (None, None);
+        return (None, None, None);
     };
-    let f: Vec<&str> = line.splitn(6, '|').collect();
-    if f.len() < 6 {
-        return (None, None);
+    let f: Vec<&str> = line.splitn(7, '|').collect();
+    if f.len() < 7 {
+        return (None, None, None);
     }
     let platform = platform_fields([f[0].trim(), f[1].trim(), f[2].trim(), f[3].trim()]);
-    let (extractor, id) = (f[4].trim(), f[5].trim());
+    let entries = f[4].trim().parse::<u32>().ok().filter(|n| *n >= 1);
+    let (extractor, id) = (f[5].trim(), f[6].trim());
     let post = (!extractor.is_empty() && extractor != "NA" && !id.is_empty() && id != "NA")
         .then(|| Probed { extractor: extractor.to_string(), id: id.to_string() });
-    (Some(platform), post)
+    (Some(platform), post, entries)
 }
 
 /// The sniffer's session for a probe of a stream that is not a platform's.
@@ -1293,6 +1313,8 @@ pub struct ProbeAnswer {
     pub cancelled: bool,
     pub platform: Option<PlatformInfo>,
     pub post: Option<Probed>,
+    /// How many entries yt-dlp lists for the link, when it said (P18.29).
+    pub entries: Option<u32>,
     /// The whole stderr tail, classified.
     pub code_tail: ErrorCode,
     /// The first error line (scrubbed of the jar's values), classified.
@@ -1309,6 +1331,7 @@ impl ProbeAnswer {
             cancelled: false,
             platform: None,
             post: None,
+            entries: None,
             code_tail: ErrorCode::PipelineFailed,
             code_first_line: ErrorCode::PipelineFailed,
         }
@@ -1346,6 +1369,21 @@ pub fn length(a: &ProbeAnswer) -> Option<PlatformInfo> {
         a.platform.clone()
     } else {
         None
+    }
+}
+
+/// How many videos an X post holds (P18.29), as the merged probe read it: the
+/// entries yt-dlp's twitter extractor lists (videos only, photos are not
+/// entries), 1 when it gave no number or another extractor answered (a real
+/// playlist is never counted). `Err`: the probe could not tell.
+pub fn post_count(a: &ProbeAnswer) -> Result<u32, ErrorCode> {
+    if a.success {
+        let twitter = a.post.as_ref().is_some_and(|p| p.extractor.eq_ignore_ascii_case("twitter"));
+        Ok(if twitter { a.entries.unwrap_or(1) } else { 1 })
+    } else if !a.ran {
+        Err(ErrorCode::PipelineFailed)
+    } else {
+        Err(a.code_tail)
     }
 }
 
@@ -1426,7 +1464,7 @@ impl Downloader {
 
     /// What a merged probe's run said, read once for every caller.
     fn facts_answer(&self, o: &RunOutcome) -> ProbeAnswer {
-        let (platform, post) = if o.success { parse_facts_line(&o.stdout) } else { (None, None) };
+        let (platform, post, entries) = if o.success { parse_facts_line(&o.stdout) } else { (None, None, None) };
         ProbeAnswer {
             ran: true,
             success: o.success,
@@ -1434,6 +1472,7 @@ impl Downloader {
             cancelled: o.cancelled,
             platform,
             post,
+            entries,
             code_tail: classify_download_error(&o.stderr_tail),
             code_first_line: classify_download_error(&self.scrubbed(first_error_line(&o.stderr_tail))),
         }
@@ -1441,9 +1480,10 @@ impl Downloader {
 
     /// [`Self::probe_facts`]'s arguments.
     fn probe_facts_args(&self, url: &str, session: Option<ProbeSession<'_>>, socket_timeout_secs: u32) -> Vec<String> {
+        let (url, item) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
         args.extend(
-            ["--simulate", "--no-playlist", "--playlist-items", "1", "--no-warnings", "--socket-timeout"]
+            ["--simulate", "--no-playlist", "--playlist-items", item.as_str(), "--no-warnings", "--socket-timeout"]
                 .iter()
                 .map(|s| s.to_string()),
         );
@@ -1512,13 +1552,14 @@ impl Downloader {
 
     /// [`Self::probe_info`]'s arguments.
     fn probe_info_args(&self, url: &str) -> Vec<String> {
+        let (url, item) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
         args.extend(
             [
                 "--simulate",
                 "--no-playlist",
                 "--playlist-items",
-                "1",
+                item.as_str(),
                 "--no-warnings",
                 "--socket-timeout",
                 "15",
@@ -2434,6 +2475,88 @@ mod tests {
                 assert_eq!(args.last().unwrap(), url, "{name}: the link stays last");
             }
         }
+    }
+
+    /// P18.29: a post link that is not one video of several (and every other link)
+    /// is downloaded and probed with the very arguments it had before; written
+    /// down before the item's change.
+    #[test]
+    fn a_single_post_link_keeps_its_arguments_byte_for_byte() {
+        let url = "https://x.com/someone/status/123";
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<String>>();
+        let out = Path::new("C:/temp/jobs/7").join("source.%(ext)s").to_string_lossy().into_owned();
+        let mut download = s(&[
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--encoding",
+            "utf-8",
+            "-f",
+            "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "--merge-output-format",
+            "mp4",
+            "--no-playlist",
+            "--playlist-items",
+            "1",
+            "--match-filters",
+            "!is_live & live_status!=?is_upcoming",
+            "--retries",
+            "5",
+            "--fragment-retries",
+            "10",
+            "--retry-sleep",
+            "exp=1:30",
+            "--socket-timeout",
+            "30",
+            "--concurrent-fragments",
+            "4",
+            "--no-continue",
+            "--no-mtime",
+            "--force-overwrites",
+            "--progress",
+            "--newline",
+            "--no-warnings",
+            "--no-color",
+            "--progress-template",
+            "download:OMNIPROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s",
+            "--print",
+            "after_move:filepath",
+            "-o",
+        ]);
+        download.push(out);
+        download.push(url.to_string());
+        assert_eq!(Downloader::build_args(url, Path::new("C:/temp/jobs/7"), &DownloadOpts::default()), download);
+
+        let dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        let simulate = |timeout: &str, print: &str| {
+            s(&[
+                "--ignore-config",
+                "--no-plugin-dirs",
+                "--encoding",
+                "utf-8",
+                "--simulate",
+                "--no-playlist",
+                "--playlist-items",
+                "1",
+                "--no-warnings",
+                "--socket-timeout",
+                timeout,
+                "--print",
+                print,
+                url,
+            ])
+        };
+        assert_eq!(dl.probe_media_args(url), simulate("15", "%(duration)s|%(height)s|%(is_live)s|%(live_status)s"));
+        assert_eq!(
+            dl.probe_candidate_args(url, Some("https://r.example"), Some("UA"), Some("a=1")),
+            simulate("15", "%(duration)s|%(height)s|%(is_live)s|%(live_status)s"),
+            "a platform's candidate takes no session"
+        );
+        assert_eq!(dl.probe_args(url), simulate("30", "%(extractor)s %(id)s"));
+        assert_eq!(dl.probe_info_args(url), simulate("15", "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s"));
+        assert_eq!(
+            dl.page_videos_args(url),
+            s(&["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--flat-playlist", "-J", "--no-warnings", "--socket-timeout", "30", url])
+        );
     }
 
     #[test]
@@ -3670,27 +3793,83 @@ mod platform_probe_tests {
         Downloader::new("yt-dlp", None, &HostPacer::default()).facts_answer(&o)
     }
 
-    const FULL_LINE: &str = "154.5|720|False|not_live|twitter|1234\n";
+    const FULL_LINE: &str = "154.5|720|False|not_live|NA|twitter|1234\n";
 
-    /// P18.23: the merged line's six fields, its first four read as the length probe reads them.
+    /// P18.23: the merged line's fields, its first four read as the length probe reads them.
     #[test]
     fn parse_facts_line_reads_six_fields() {
-        let (p, post) = parse_facts_line(FULL_LINE);
+        let (p, post, _) = parse_facts_line(FULL_LINE);
         assert_eq!(p, Some(PlatformInfo { duration_secs: Some(154.5), height: Some(720), live: false }));
         assert_eq!(post, Some(Probed { extractor: "twitter".into(), id: "1234".into() }));
-        let (p, post) = parse_facts_line("\nNA|NA|NA|NA|youtube|NA\n");
+        let (p, post, _) = parse_facts_line("\nNA|NA|NA|NA|NA|youtube|NA\n");
         assert_eq!(p, Some(PlatformInfo { duration_secs: None, height: None, live: false }));
         assert_eq!(post, None, "an id yt-dlp does not know is no post");
-        let (_, post) = parse_facts_line("10|360|False|not_live|generic|a|b|c");
+        let (_, post, _) = parse_facts_line("10|360|False|not_live|NA|generic|a|b|c");
         assert_eq!(post, Some(Probed { extractor: "generic".into(), id: "a|b|c".into() }), "an id holding `|` stays whole");
-        assert_eq!(parse_facts_line("10|360|False|not_live|NA|1234").1, None, "extractor NA is no post");
-        assert_eq!(parse_facts_line("154.5|720|False|not_live"), (None, None), "the old four-field line is nothing");
-        assert_eq!(parse_facts_line(""), (None, None));
-        assert_eq!(parse_facts_line("garbage"), (None, None));
+        assert_eq!(parse_facts_line("10|360|False|not_live|NA|NA|1234").1, None, "extractor NA is no post");
+        assert_eq!(parse_facts_line("154.5|720|False|not_live"), (None, None, None), "the old four-field line is nothing");
+        assert_eq!(parse_facts_line(""), (None, None, None));
+        assert_eq!(parse_facts_line("garbage"), (None, None, None));
         // Fields 1-4 read exactly as `parse_platform_line` reads them.
         for four in ["154.5|720|False|not_live", "NA|NA|True|is_live", "90|480|NA|is_upcoming", "90|480|NA|was_live", " 12 | -3 |False| not_live "] {
-            assert_eq!(parse_facts_line(&format!("{four}|youtube|abc")).0, parse_platform_line(four), "{four}");
+            assert_eq!(parse_facts_line(&format!("{four}|NA|youtube|abc")).0, parse_platform_line(four), "{four}");
         }
+    }
+
+    /// P18.29: the count of a post's videos rides in the merged line.
+    #[test]
+    fn the_merged_line_carries_the_number_of_videos() {
+        let (p, post, n) = parse_facts_line("4.266|720|NA|NA|4|twitter|1577719286659006464\n");
+        assert_eq!(n, Some(4));
+        assert_eq!(p, Some(PlatformInfo { duration_secs: Some(4.266), height: Some(720), live: false }));
+        assert_eq!(post, Some(Probed { extractor: "twitter".into(), id: "1577719286659006464".into() }));
+        assert_eq!(parse_facts_line("4.266|720|NA|NA|NA|twitter|1").2, None, "one video: yt-dlp says NA");
+        assert_eq!(parse_facts_line("4.266|720|NA|NA|0|twitter|1").2, None);
+        assert_eq!(parse_facts_line("4.266|720|NA|NA||twitter|1").2, None);
+        assert_eq!(parse_facts_line("154.5|720|False|not_live|twitter|1234"), (None, None, None), "the old six-field line is nothing");
+        let (_, post, n) = parse_facts_line("10|360|False|not_live|3|generic|a|b|c");
+        assert_eq!((post.map(|p| p.id), n), (Some("a|b|c".to_string()), Some(3)), "an id holding `|` stays whole");
+    }
+
+    /// P18.29: only yt-dlp's twitter extractor's count is a number of videos to
+    /// queue; a real playlist, a single video and a failed probe are not.
+    #[test]
+    fn a_post_count_is_twitters_only() {
+        let ok = |line: &str| answer_of(facts_run(true, false, line, ""));
+        assert_eq!(post_count(&ok("4.2|720|NA|NA|4|twitter|1900")), Ok(4));
+        assert_eq!(post_count(&ok("4.2|720|NA|NA|NA|twitter|1900")), Ok(1));
+        assert_eq!(post_count(&ok("60|1080|False|not_live|50|youtube|abc")), Ok(1), "a real playlist is never counted");
+        assert_eq!(post_count(&ok("60|1080|False|not_live|3|NA|NA")), Ok(1));
+        assert_eq!(post_count(&answer_of(facts_run(false, false, "", "ERROR: [twitter] 1: This post is unavailable"))), Err(ErrorCode::LoginRequired));
+        assert_eq!(post_count(&ProbeAnswer::not_run()), Err(ErrorCode::PipelineFailed));
+    }
+
+    /// P18.29: video K of a post is the post's address and `--playlist-items K` in
+    /// every yt-dlp run; our fragment never reaches yt-dlp.
+    #[test]
+    fn an_item_job_asks_yt_dlp_for_its_own_video_of_the_post() {
+        let item = "https://x.com/i/status/123#omni-item=3";
+        let base = "https://x.com/i/status/123";
+        let dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        let table: Vec<(&str, Vec<String>)> = vec![
+            ("download", Downloader::build_args(item, Path::new("C:/temp/jobs/7"), &DownloadOpts::default())),
+            ("probe", dl.probe_args(item)),
+            ("probe_media", dl.probe_media_args(item)),
+            ("probe_candidate", dl.probe_candidate_args(item, None, None, None)),
+            ("probe_facts", dl.probe_facts_args(item, None, 15)),
+            ("probe_info", dl.probe_info_args(item)),
+        ];
+        for (name, args) in table {
+            let i = args.iter().position(|a| a == "--playlist-items").expect(name);
+            assert_eq!(args[i + 1], "3", "{name}: {args:?}");
+            assert_eq!(args.last().unwrap(), base, "{name}");
+            assert!(!args.iter().any(|a| a.contains('#')), "{name}: {args:?}");
+        }
+        assert_eq!(dl.page_videos_args(item).last().unwrap(), base);
+        // The same post without our fragment is its first video, as before.
+        let plain = Downloader::build_args(base, Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
+        let i = plain.iter().position(|a| a == "--playlist-items").unwrap();
+        assert_eq!(plain[i + 1], "1");
     }
 
     /// P18.23: each of the three old probes' answers comes out of the one merged run
@@ -3702,9 +3881,9 @@ mod platform_probe_tests {
         let fail = |stderr: &str| answer_of(facts_run(false, false, "", stderr));
         let rows: Vec<(&str, ProbeAnswer, Option<bool>, Probe, Option<PlatformInfo>)> = vec![
             ("success", answer_of(facts_run(true, false, FULL_LINE, "")), Some(true), Probe::Ok, info(Some(154.5), Some(720), false)),
-            ("success, no extractor", answer_of(facts_run(true, false, "154.5|720|False|not_live|NA|NA", "")), None, Probe::Ok, info(Some(154.5), Some(720), false)),
-            ("success, no length", answer_of(facts_run(true, false, "NA|720|False|not_live|youtube|abc", "")), Some(true), Probe::Ok, info(None, Some(720), false)),
-            ("success, live", answer_of(facts_run(true, false, "NA|NA|True|is_live|youtube|abc", "")), Some(true), Probe::Live, info(None, None, true)),
+            ("success, no extractor", answer_of(facts_run(true, false, "154.5|720|False|not_live|NA|NA|NA", "")), None, Probe::Ok, info(Some(154.5), Some(720), false)),
+            ("success, no length", answer_of(facts_run(true, false, "NA|720|False|not_live|NA|youtube|abc", "")), Some(true), Probe::Ok, info(None, Some(720), false)),
+            ("success, live", answer_of(facts_run(true, false, "NA|NA|True|is_live|NA|youtube|abc", "")), Some(true), Probe::Live, info(None, None, true)),
             (
                 "timed out",
                 answer_of(facts_run(false, true, "", "ERROR: [twitter] 1: No video could be found in this tweet")),
@@ -3862,6 +4041,6 @@ mod platform_probe_tests {
         let at = plain.iter().position(|a| a == "--socket-timeout").unwrap();
         assert_eq!(plain[at + 1], "30");
         let at = plain.iter().position(|a| a == "--print").unwrap();
-        assert_eq!(plain[at + 1], "%(duration)s|%(height)s|%(is_live)s|%(live_status)s|%(extractor)s|%(id)s");
+        assert_eq!(plain[at + 1], "%(duration)s|%(height)s|%(is_live)s|%(live_status)s|%(playlist_count)s|%(extractor)s|%(id)s");
     }
 }

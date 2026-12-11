@@ -608,8 +608,8 @@ fn run_job_turns_a_direct_share_into_its_address_after_the_egress_check() {
     // page, no sniffer, no repair ladder, no site health, and its error is scrubbed.
     for gate in [
         "\n    let route = if locker_direct {\n        omni_broadcast::downloader::FirstAttempt::YtDlp",
-        "\n            Err(e) => !locker_direct && classify_pipeline_error(e).should_sniff(&orig_url),",
-        "\n                let ladder = if siblings_hold_the_rest || locker_direct {",
+        "\n            Err(e) => !locker_direct && !post_item && !has_post_items && classify_pipeline_error(e).should_sniff(&orig_url),",
+        "\n                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {",
         "\n        process_result = process_result.map_err(|e| scrub_locker_error(e, &locker_label));",
         "\n                let done_for_site = done && !locker_direct;",
         "\n            _size_guard = Some(engine.set_max_filesize(job_id, engine.locker_max_file_bytes()));",
@@ -1027,6 +1027,194 @@ fn the_capture_folder_goes_when_the_job_ends_and_stays_while_it_may_run_again() 
     discard_finished_capture(&r.repo, &r.engine, 9_999);
     assert!(!gone.exists());
     assert!(dir.exists(), "another job's folder is not touched");
+}
+
+/// A rig whose yt-dlp is a shim (P18.29): a merged probe (`--simulate`) prints
+/// `probe_line`, a download writes `download_error` to stderr and fails. The
+/// shim reads the arguments only up to the first flag after the hardening
+/// ones, which are plain words. Each run adds a line to `runs.txt`.
+fn rig_x_shim(probe_line: &str, download_error: &str) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let repo = Repository::new(root.join("omni.db")).unwrap();
+    let runs = root.join("runs.txt");
+    let err = root.join("stderr.txt");
+    std::fs::write(&err, format!("{download_error}\r\n")).unwrap();
+    let out = root.join("stdout.txt");
+    std::fs::write(&out, format!("{probe_line}\r\n")).unwrap();
+    let shim = root.join("fake-yt-dlp.cmd");
+    std::fs::write(
+        &shim,
+        format!(
+            "@echo off\r\n:next\r\nif \"%~1\"==\"--simulate\" goto probe\r\nif \"%~1\"==\"-f\" goto download\r\nif \"%~1\"==\"\" goto download\r\nshift\r\ngoto next\r\n\
+             :probe\r\necho probe>>\"{runs}\"\r\ntype \"{out}\"\r\nexit /b 0\r\n\
+             :download\r\necho download>>\"{runs}\"\r\ntype \"{err}\" 1>&2\r\nexit /b 1\r\n",
+            runs = runs.display(),
+            out = out.display(),
+            err = err.display()
+        ),
+    )
+    .unwrap();
+    let engine = BroadcastEngine::new(
+        repo.clone(),
+        shim,
+        root.join("no-ffmpeg.exe"),
+        root.join("no-ffprobe.exe"),
+        root.join("no-bmx.exe"),
+        root.join("temp"),
+        root.join("watch"),
+    )
+    .with_pacing(1, 0);
+    Rig { _dir: dir, root, repo, engine: Arc::new(engine) }
+}
+
+fn shim_runs(r: &Rig) -> Vec<String> {
+    std::fs::read_to_string(r.root.join("runs.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect()
+}
+
+/// P18.29 KEY (T15): a post the journalist sent that holds three videos is three
+/// jobs after one run of job 1, whatever job 1's own download does; job 1 run
+/// again (MCR's retry) queues nothing more. Lookups are refused; the shim is the
+/// only yt-dlp.
+#[tokio::test]
+async fn a_post_with_three_videos_queues_the_other_two_once() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_x_shim("4.2|720|NA|NA|3|twitter|1900000000000000001", "ERROR: [twitter] 1900000000000000001: No video could be found in this tweet");
+    let mut new = NewJob::new("https://x.com/someone/status/1900000000000000001", "1_ANNA_TEST", "ANNA");
+    new.keyword = "TEST".into();
+    let id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    r.run_job(r.lease(id)).await;
+    assert_eq!(shim_runs(&r), ["probe", "download"], "one count probe, then job 1's own download");
+
+    let all = r.repo.get_all_jobs().unwrap();
+    assert_eq!(all.len(), 3, "{all:?}");
+    let row = r.row(id);
+    assert_eq!((row.index_str.as_str(), row.slug.as_str()), ("1A", "1A_ANNA_TEST"));
+    let mut kids: Vec<(String, String)> = all.iter().filter(|j| j.parent_job_id == Some(id)).map(|j| (j.url.clone(), j.slug.clone())).collect();
+    kids.sort();
+    assert_eq!(
+        kids,
+        [
+            ("https://x.com/i/status/1900000000000000001#omni-item=2".to_string(), "1B_ANNA_TEST".to_string()),
+            ("https://x.com/i/status/1900000000000000001#omni-item=3".to_string(), "1C_ANNA_TEST".to_string()),
+        ]
+    );
+    assert_ne!(row.status, JobStatus::Pending, "job 1 ended its run");
+
+    // MCR runs job 1 again.
+    assert!(r.repo.retry_job(id, None).unwrap());
+    r.run_job(r.lease(id)).await;
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 3, "a retry of job 1 queued an item again");
+    assert_eq!(r.row(id).index_str, "1A");
+}
+
+/// P18.29 (T16): an item job whose download fails as UNSUPPORTED_URL (which
+/// `should_sniff` lets a post's job sniff) neither opens the post in the
+/// browser nor reaches the repair ladder: either could deliver video 1 under
+/// item K's name. Lookups are refused, so even a broken guard reaches no host.
+#[tokio::test]
+async fn an_item_job_is_a_download_only() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_x_shim("4.2|720|NA|NA|3|twitter|1", "ERROR: Unsupported URL: https://x.com/i/status/1900000000000000001");
+    assert!(ErrorCode::UnsupportedUrl.should_sniff("https://x.com/i/status/1900000000000000001"), "the failure a post's job would sniff");
+    let mut new = NewJob::new("https://x.com/i/status/1900000000000000001#omni-item=2", "1B_ANNA_TEST", "ANNA");
+    new.index_str = "1B".into();
+    let id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    r.run_job(r.lease(id)).await;
+
+    assert_eq!(shim_runs(&r), ["download"], "no count probe for an item");
+    let texts: Vec<String> = r.repo.get_job_events(id, 500).unwrap().into_iter().map(|e| e.message).collect();
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Link corrected")), "{texts:?}");
+    let attempts: i64 = rusqlite::Connection::open(r.root.join("omni.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM repair_attempts WHERE job_id = ?1", rusqlite::params![id], |row| row.get(0))
+        .unwrap();
+    assert_eq!(attempts, 0);
+    let row = r.row(id);
+    assert_eq!(row.url, "https://x.com/i/status/1900000000000000001#omni-item=2", "the row keeps the item");
+    assert_eq!(row.error_code.as_deref(), Some("UNSUPPORTED_URL"), "{row:?}");
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1, "an item queues nothing");
+}
+
+/// P18.29: the three gates of an item job in `run_job`, as written.
+#[test]
+fn run_job_keeps_an_item_job_a_download_only() {
+    let src = include_str!("worker.rs");
+    let run = &src[src.find("async fn run_job_steps(").unwrap()..];
+    for gate in [
+        "\n    let post_item = omni_core::urlnorm::post_item(&orig_url).is_some();",
+        "\n    let orig_url = if (orig_url.starts_with(\"http://\") || orig_url.starts_with(\"https://\")) && !post_item {",
+        "\n            Err(e) => !locker_direct && !post_item && !has_post_items && classify_pipeline_error(e).should_sniff(&orig_url),",
+        "\n                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {",
+    ] {
+        assert!(run.contains(gate), "{gate} missing");
+    }
+}
+
+/// Runs job `id` through `run_job` on a task of its own, so a sniffer that starts
+/// (it panics on the uninitialised adblocker before any browser runs) ends the
+/// task, not the test. The job's history after the run.
+async fn run_catching_a_sniff(r: &Rig, id: i64) -> Vec<String> {
+    let job = r.lease(id);
+    let (repo, engine, ctx, root) = (r.repo.clone(), r.engine.clone(), r.ctx(), r.root.clone());
+    let run = tokio::spawn(async move {
+        let health = HealthState::new();
+        let canary = Arc::new(canary::CanaryEnv::new(repo.clone(), health.clone(), root.join("bin"), "stable".into()));
+        let _ = run_job(&repo, &engine, OWNER, job, CancellationToken::new(), &root.join("evidence"), &ctx, &health, &canary).await;
+    });
+    let _ = run.await;
+    r.repo.get_job_events(id, 500).unwrap().into_iter().map(|e| e.message).collect()
+}
+
+const FORBIDDEN: &str = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+
+fn queue_post(r: &Rig) -> i64 {
+    let mut new = NewJob::new("https://x.com/someone/status/1900000000000000001", "1_ANNA_TEST", "ANNA");
+    new.keyword = "TEST".into();
+    r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id()
+}
+
+/// Job `id` leasable again: MCR's retry when it ended, as it is when the policy requeued it.
+fn run_again(r: &Rig, id: i64) {
+    if r.row(id).status != JobStatus::Pending {
+        assert!(r.repo.retry_job(id, None).unwrap());
+    }
+}
+
+/// P18.29 review: the parent of a post's items whose own download fails with
+/// HTTP 403 (which a post's job would sniff) does not open the post in the
+/// browser, which could take video 2 as video 1, on its first attempt nor on a
+/// retry whose count probe says nothing (the children alone tell).
+#[tokio::test]
+async fn the_parent_of_post_items_never_sniffs_the_post() {
+    omni_core::net::refuse_lookups_for_tests();
+    assert!(ErrorCode::Http403.should_sniff("https://x.com/i/status/1900000000000000001"));
+    let r = rig_x_shim("4.2|720|NA|NA|3|twitter|1900000000000000001", FORBIDDEN);
+    let id = queue_post(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 3);
+    assert_eq!(r.row(id).error_code.as_deref(), Some("HTTP_403"));
+
+    // The retry: the probe now names no count; the children exist.
+    std::fs::write(r.root.join("stdout.txt"), "x\r\n").unwrap();
+    run_again(&r, id);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 3, "children queued once");
+    assert_eq!(shim_runs(&r), ["probe", "download", "probe", "download"]);
+}
+
+/// P18.29 review, pin: a post with one video keeps today's fallback after HTTP 403.
+#[tokio::test]
+async fn a_single_video_post_still_sniffs_after_a_403() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_x_shim("4.2|720|NA|NA|NA|twitter|1900000000000000001", FORBIDDEN);
+    let id = queue_post(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert!(texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
 }
 
 /// P11.15b2: the nightly retention pass also sweeps `temp/captures`.

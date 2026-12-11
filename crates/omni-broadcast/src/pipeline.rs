@@ -1200,6 +1200,16 @@ impl BroadcastEngine {
         crate::downloader::length(&answer)
     }
 
+    /// How many videos the X post at `url` holds, as yt-dlp's twitter extractor
+    /// lists them without downloading (P18.29); 1 for one video or any other
+    /// site's link. `Err` when the probe could not tell. Answered from the
+    /// attempt's `ProbeCache` when the same URL was asked already.
+    pub async fn post_video_count(&self, cache: &ProbeCache, job_id: i64, url: &str) -> std::result::Result<u32, ErrorCode> {
+        let key = ProbeCache::key(url, false);
+        let answer = cache.answer(key, || self.probe_facts(job_id, url, None, 15, std::time::Duration::from_secs(30))).await;
+        crate::downloader::post_count(&answer)
+    }
+
     /// What yt-dlp says about one of the sniffer's candidates without downloading it (P3.15):
     /// live, gone, readable or unknown, asked with the sniffer's referer, user agent and cookies.
     /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
