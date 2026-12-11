@@ -4060,6 +4060,12 @@ async fn run_one_task(
                 Ok(_) => {}
                 Err(e) => warn!("Retention: self-heal reports not purged: {e:#}"),
             }
+            // The assist journal (P18.30): 90 days (and at most 20 000 rows, on write).
+            match repo.purge_assist_journal(chrono::Utc::now()) {
+                Ok(n) if n > 0 => info!("Retention: removed {n} old assist journal row(s)"),
+                Ok(_) => {}
+                Err(e) => warn!("Retention: assist journal not purged: {e:#}"),
+            }
             // The model rung's limits (P10.12): a bundle is remembered 24 h, a day's totals 90 days.
             {
                 let now = chrono::Utc::now();

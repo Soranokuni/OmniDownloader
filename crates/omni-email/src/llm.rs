@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -87,7 +87,62 @@ pub fn extract_json_object(content: &str) -> Result<serde_json::Value> {
             }
         }
     }
-    Err(anyhow!("LLM answer is not a JSON object: {}", content.chars().take(200).collect::<String>()))
+    // Never the answer itself: this error is logged (P18.30, HANDOFF §4.11).
+    Err(anyhow::Error::new(MalformedAnswer)
+        .context(format!("LLM answer is not a JSON object ({} characters)", content.chars().count())))
+}
+
+/// Marks an error as "the model answered, but not with a JSON object" (P18.30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalformedAnswer;
+
+impl std::fmt::Display for MalformedAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the answer is not a JSON object")
+    }
+}
+
+impl std::error::Error for MalformedAnswer {}
+
+/// Marks an error as "the provider answered with this HTTP status" (P18.30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpStatus(pub u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// What a failed call was, as an assist journal code (P18.30): `timeout`,
+/// `unreachable`, `malformed` or `http_error`.
+pub fn failure_kind(e: &anyhow::Error) -> &'static str {
+    for cause in e.chain() {
+        if let Some(r) = cause.downcast_ref::<reqwest::Error>() {
+            if r.is_timeout() {
+                return "timeout";
+            }
+            if r.is_connect() {
+                return "unreachable";
+            }
+            if r.is_decode() {
+                return "malformed";
+            }
+        }
+        if cause.downcast_ref::<MalformedAnswer>().is_some() {
+            return "malformed";
+        }
+        if cause.downcast_ref::<HttpStatus>().is_some() {
+            return "http_error";
+        }
+    }
+    "http_error"
+}
+
+fn malformed(message: String) -> anyhow::Error {
+    anyhow::Error::new(MalformedAnswer).context(message)
 }
 
 /// Whether `base_url` is on this machine or the station network. Anything
@@ -234,7 +289,7 @@ impl LlmClient {
             500..=599 => "the provider had an internal error",
             _ => "the provider rejected the request",
         };
-        anyhow!("LLM HTTP {status}: {hint}. {detail}")
+        anyhow::Error::new(HttpStatus(status.as_u16())).context(format!("LLM HTTP {status}: {hint}. {detail}"))
     }
 
     /// One chat completion that must answer with a JSON object.
@@ -334,16 +389,16 @@ impl LlmClient {
                 return Err(self.explain(status, &body));
             }
             let data: serde_json::Value = resp.json().await.context("LLM answer is not JSON")?;
-            let choice = data.pointer("/choices/0").ok_or_else(|| anyhow!("LLM answer has no choices"))?;
+            let choice = data.pointer("/choices/0").ok_or_else(|| malformed("LLM answer has no choices".into()))?;
             let content = message_text(choice.pointer("/message/content"));
             if content.trim().is_empty() {
                 if choice.pointer("/finish_reason").and_then(|v| v.as_str()) == Some("length") {
-                    bail!(
+                    return Err(malformed(format!(
                         "the model used its whole budget of {max_tokens} tokens without answering (thinking?): \
                          turn on \"Disable thinking\" or raise the token limit"
-                    );
+                    )));
                 }
-                bail!("LLM answer is empty");
+                return Err(malformed("LLM answer is empty".into()));
             }
             let count = |p: &str| data.pointer(p).and_then(|v| v.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
             let usage = Usage { prompt_tokens: count("/usage/prompt_tokens"), completion_tokens: count("/usage/completion_tokens") };
@@ -400,5 +455,47 @@ fn message_text(content: Option<&serde_json::Value>) -> String {
             .collect::<Vec<_>>()
             .join(""),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P18.30: a failed call is told apart for the assist journal.
+    #[tokio::test]
+    async fn a_failure_is_named_by_its_kind() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket); // never answered
+            }
+        });
+        let schema = serde_json::json!({"type": "object"});
+        let hung = LlmClient::with_timeout(&format!("http://{addr}/v1"), "m", Duration::from_secs(1));
+        let e = hung.chat_json("s", "u", &schema, 10).await.unwrap_err();
+        assert_eq!(failure_kind(&e), "timeout", "{e:#}");
+
+        let closed = LlmClient::with_timeout("http://127.0.0.1:9/v1", "m", Duration::from_secs(5));
+        let e = closed.chat_json("s", "u", &schema, 10).await.unwrap_err();
+        assert_eq!(failure_kind(&e), "unreachable", "{e:#}");
+
+        assert_eq!(failure_kind(&extract_json_object("not json").unwrap_err()), "malformed");
+        assert_eq!(failure_kind(&malformed("LLM answer is empty".into())), "malformed");
+        let http = anyhow::Error::new(HttpStatus(401)).context("LLM HTTP 401 Unauthorized");
+        assert_eq!(failure_kind(&http), "http_error");
+        assert_eq!(failure_kind(&anyhow::anyhow!("something else")), "http_error");
+    }
+
+    /// P18.30 (HANDOFF §4.11): the error of a malformed answer, which is
+    /// logged, carries its length and never its text.
+    #[test]
+    fn a_malformed_answer_is_not_in_its_error() {
+        let e = extract_json_object("MARKER9 not json at all").unwrap_err();
+        let text = format!("{e:#} {e:?}");
+        assert!(!text.contains("MARKER9"), "{text}");
+        assert!(text.contains("LLM answer is not a JSON object (23 characters)"), "{text}");
     }
 }

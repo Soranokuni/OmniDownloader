@@ -1784,8 +1784,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=58"), "admin.html does not import admin.js?v=58");
-    assert!(!admin.contains("/static/admin.js?v=57"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=59"), "admin.html does not import admin.js?v=59");
+    assert!(!admin.contains("/static/admin.js?v=58"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1910,7 +1910,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["27".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["28".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2455,4 +2455,54 @@ fn clearing_the_mail_list_is_wired_and_worded() {
         assert!(words.contains_key(key), "text.el.js has no `{key}`");
     }
     assert_eq!(words["mail.clean.button"], "Καθαρισμός λίστας");
+}
+
+/// P18.30: the assist journal card in /admin «Συντήρηση»: after the recent
+/// mail, wired to its two routes, every code worded in both languages.
+#[test]
+fn the_assist_journal_is_wired_and_worded() {
+    let assets = all_assets();
+    let admin = assets.get("static/admin-maintenance.js").expect("admin-maintenance.js shipped");
+    assert!(admin.contains("api('/api/admin/assist-journal?"), "the card never asks the server");
+    let load = function_body(admin, "loadAssistJournal");
+    assert!(!load.contains("innerHTML"), "markup from a string");
+    assert!(function_body(admin, "init").contains("loadAssistJournal();"), "not loaded with the section");
+
+    let page = assets.get("admin.html").expect("admin.html shipped");
+    let card = page.find("id=\"assist-journal\"").expect("no assist journal card");
+    assert!(card > page.find("data-keywords=\"recent mail reprocess\"").unwrap(), "the card is not after the recent mail");
+    for id in ["href=\"/api/admin/assist-journal.csv\"", "id=\"assist-body\"", "id=\"assist-counts\"", "id=\"assist-trigger\"", "id=\"assist-outcome\"", "id=\"assist-refresh\""] {
+        assert!(page[card..].contains(id), "the card lacks {id}");
+    }
+
+    // The codes the page offers are the server's.
+    for (list, js) in [
+        (omni_core::models::ASSIST_TRIGGERS, "const ASSIST_TRIGGERS = ["),
+        (omni_core::models::ASSIST_CALLS, "const ASSIST_CALLS = ["),
+        (omni_core::models::ASSIST_JOURNALIST_OUTCOMES, "const ASSIST_JOURNALIST = ["),
+    ] {
+        let line = admin.split(js).nth(1).and_then(|s| s.split("];").next()).unwrap_or_else(|| panic!("no {js}"));
+        let quoted: Vec<String> = list.iter().map(|c| format!("'{c}'")).collect();
+        assert_eq!(line, quoted.join(", "), "{js}");
+    }
+
+    let mut keys: Vec<String> = [
+        "title", "about", "csv", "all", "empty", "filter_trigger", "filter_outcome", "col.when", "col.triggers",
+        "col.rules", "col.call", "col.model", "col.word", "col.ms", "col.mcr", "counts.days", "counts.triggers",
+        "counts.calls", "counts.journalist", "counts.words", "counts.renames", "counts.median", "counts.none",
+    ]
+    .iter()
+    .map(|k| format!("admin.assist.{k}"))
+    .collect();
+    keys.extend(omni_core::models::ASSIST_TRIGGERS.iter().map(|c| format!("admin.assist.trigger.{c}")));
+    keys.extend(omni_core::models::ASSIST_CALLS.iter().map(|c| format!("admin.assist.call.{c}")));
+    keys.extend(omni_core::models::ASSIST_JOURNALIST_OUTCOMES.iter().map(|c| format!("admin.assist.j.{c}")));
+    for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
+        let words = dictionary(&assets, dict);
+        for key in &keys {
+            assert!(words.contains_key(key), "{dict} has no `{key}`");
+        }
+    }
+    assert_eq!(dictionary(&assets, "static/admin-text.el.js")["admin.assist.title"], "Ημερολόγιο βοηθού (LLM)");
+    assert_eq!(dictionary(&assets, "static/admin-text.en.js")["admin.assist.title"], "Assist journal (LLM)");
 }

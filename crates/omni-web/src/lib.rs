@@ -1,3 +1,4 @@
+pub mod admin_assist;
 pub mod admin_bench;
 pub mod admin_cookies;
 pub mod admin_delivery;

@@ -206,6 +206,9 @@ pub struct OpenFor {
     /// «ΓΙΑ» and the words as written in the mail: letters, spaces, dots and
     /// hyphens only, at most 60 characters.
     pub phrase: String,
+    /// X alone, as written (P18.30): the assist journal keeps it, bounded
+    /// by `omni_core::models::journal_word`.
+    pub word: String,
     /// The roster surnames X can be (sorted), when several; else empty.
     pub candidates: Vec<String>,
 }
@@ -1043,11 +1046,13 @@ fn for_phrases(line: &str, roster: &Roster) -> Vec<ForPhrase> {
         let surname_like = !never_a_person(w1)
             && (looks_like_surname(w1, on_roster) || looks_like_surname(&name_skeleton(w1), on_roster));
         let open = (!decided && surname_like).then(|| {
-            let as_written = words.iter().enumerate().find_map(|(i, (r, k))| {
+            let span = words.iter().enumerate().find_map(|(i, (r, k))| {
                 (k == "GIA")
-                    .then(|| words[i + 1..].iter().take(4).find(|(_, k2)| k2 == w1).map(|(r2, _)| &text[r.start..r2.end]))
+                    .then(|| words[i + 1..].iter().take(4).find(|(_, k2)| k2 == w1).map(|(r2, _)| (r.start, r2.clone())))
                     .flatten()
             });
+            let as_written = span.as_ref().map(|(start, r2)| &text[*start..r2.end]);
+            let word = span.as_ref().map_or_else(|| w1.to_string(), |(_, r2)| text[r2.clone()].to_string());
             let phrase: String = as_written
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("ΓΙΑ {w1}"))
@@ -1057,6 +1062,7 @@ fn for_phrases(line: &str, roster: &Roster) -> Vec<ForPhrase> {
                 .collect();
             OpenFor {
                 phrase: phrase.trim().to_string(),
+                word,
                 candidates: match &found {
                     Lookup::Ambiguous(all) => all.clone(),
                     _ => Vec::new(),
@@ -5885,12 +5891,14 @@ https://youtu.be/sent-on";
         let open = |subject: &str, body: &str| open_for(&r, subject, body);
         let o = open("ΣΥΝΕΝΤΕΥΞΗ ΓΙΑ ΚΑΛΟΓΕΡΑΚΗ", LINK).expect("open");
         assert_eq!((o.phrase.as_str(), o.candidates.len()), ("ΓΙΑ ΚΑΛΟΓΕΡΑΚΗ", 0));
+        assert_eq!(o.word, "ΚΑΛΟΓΕΡΑΚΗ", "X alone, as written (P18.30)");
         // E for η is not in the table.
         assert_eq!(open("ΓΙΑ DEMETRIOU", LINK).map(|o| o.phrase), Some("ΓΙΑ DEMETRIOU".into()));
         assert_eq!(who(&r, "ΓΙΑ DEMETRIOU", LINK), ("PAPADAKI".to_string(), Resolution::Sender));
         // In the text, as written.
         let o = open("ΒΙΝΤΕΟ", &format!("Πλάνα για τον Καλογεράκη, 10:30!\n{LINK}")).expect("open in the text");
         assert_eq!(o.phrase, "για τον Καλογεράκη");
+        assert_eq!(o.word, "Καλογεράκη");
         // Never longer than 60 characters.
         let long = format!("ΓΙΑ {}ΑΚΗ", "Κ".repeat(80));
         assert_eq!(open(&long, LINK).expect("open").phrase.chars().count(), 60);

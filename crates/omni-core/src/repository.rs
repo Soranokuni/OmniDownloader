@@ -2621,6 +2621,15 @@ impl Repository {
                AND delivery_wait = 0",
             params![keyword, slug, timestamps::now_string(), job_id],
         )?;
+        drop(conn);
+        // The assist journal counts a mail's renames (P18.30). Best effort: the rename stands.
+        if changed == 1 && job.keyword != keyword {
+            if let Some(mail_key) = job.email_message_id.as_deref() {
+                if let Err(e) = self.note_assist_rename(mail_key, &job.journalist, &job.keyword, keyword) {
+                    warn!("assist journal: rename not noted: {e:#}");
+                }
+            }
+        }
         Ok((changed == 1).then_some((job.slug, slug)))
     }
 
@@ -10291,6 +10300,180 @@ impl Repository {
             params![timestamps::format(now), ok as i64, detail, sample_url, domain],
         )?;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- assist journal (P18.30)
+
+/// Days an assist journal row is kept (P18.30): as long as the handled-mail record.
+pub const ASSIST_JOURNAL_KEEP_DAYS: i64 = 90;
+/// At most this many rows; the oldest go first, on write.
+pub const ASSIST_JOURNAL_MAX_ROWS: i64 = 20_000;
+
+/// A roster surname or a house-form keyword, or nothing: at most 40
+/// characters, letters, digits, `_` and `-` only. Whatever else reaches the
+/// journal (an address, a sentence) is dropped, never stored.
+fn journal_name(s: Option<&str>) -> Option<String> {
+    let s = s?.trim();
+    let ok = !s.is_empty() && s.chars().count() <= 40 && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    ok.then(|| s.to_string())
+}
+
+/// The newest `cap` rows stay.
+fn cap_assist_journal(tx: &rusqlite::Transaction<'_>, cap: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM assist_journal WHERE id IN
+           (SELECT id FROM assist_journal ORDER BY id DESC LIMIT -1 OFFSET ?)",
+        params![cap.max(0)],
+    )?;
+    Ok(())
+}
+
+impl Repository {
+    /// One mail where the rules were not enough (P18.30), by its key: a
+    /// re-read of the mail replaces the row's assist columns and never
+    /// touches what MCR's renames noted. Every value is checked again here
+    /// (stable codes, roster surnames, one bounded word), so nothing from a
+    /// mail or a model answer is stored even if a caller passes it. An
+    /// unknown call code is an error and writes nothing.
+    pub fn record_assist_journal(&self, mail_key: &str, e: &crate::models::AssistJournalEntry, now: DateTime<Utc>) -> Result<()> {
+        self.write_assist_journal(mail_key, e, now, ASSIST_JOURNAL_MAX_ROWS)
+    }
+
+    /// [`Self::record_assist_journal`] with a smaller cap (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_assist_journal_capped(
+        &self,
+        mail_key: &str,
+        e: &crate::models::AssistJournalEntry,
+        now: DateTime<Utc>,
+        cap: i64,
+    ) -> Result<()> {
+        self.write_assist_journal(mail_key, e, now, cap)
+    }
+
+    fn write_assist_journal(
+        &self,
+        mail_key: &str,
+        e: &crate::models::AssistJournalEntry,
+        now: DateTime<Utc>,
+        cap: i64,
+    ) -> Result<()> {
+        use crate::models::{journal_word, ASSIST_CALLS, ASSIST_JOURNALIST_OUTCOMES, ASSIST_TRIGGERS};
+        if !ASSIST_CALLS.contains(&e.call_outcome.as_str()) {
+            anyhow::bail!("assist journal: unknown call outcome");
+        }
+        let mut triggers: Vec<&str> =
+            e.triggers.iter().map(String::as_str).filter(|t| ASSIST_TRIGGERS.contains(t)).collect();
+        triggers.sort_unstable();
+        triggers.dedup();
+        let journalist_outcome =
+            e.journalist_outcome.as_deref().filter(|o| ASSIST_JOURNALIST_OUTCOMES.contains(o)).map(str::to_string);
+        let rules_how = e
+            .rules_how
+            .as_deref()
+            .filter(|h| h.len() <= 40 && !h.is_empty() && h.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .map(str::to_string);
+        let for_word = e.for_word.as_deref().and_then(journal_word);
+        let latency = e.latency_ms.map(|ms| ms.min(i64::MAX as u64) as i64);
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO assist_journal (mail_key, recorded_at, triggers, rules_how, rules_journalist, call_outcome,
+               journalist_outcome, llm_journalist, keywords_set, rejected, latency_ms, for_word)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(mail_key) DO UPDATE SET recorded_at = excluded.recorded_at, triggers = excluded.triggers,
+               rules_how = excluded.rules_how, rules_journalist = excluded.rules_journalist,
+               call_outcome = excluded.call_outcome, journalist_outcome = excluded.journalist_outcome,
+               llm_journalist = excluded.llm_journalist, keywords_set = excluded.keywords_set,
+               rejected = excluded.rejected, latency_ms = excluded.latency_ms, for_word = excluded.for_word",
+            params![
+                mail_key,
+                timestamps::format(now),
+                triggers.join(","),
+                rules_how,
+                journal_name(e.rules_journalist.as_deref()),
+                e.call_outcome,
+                journalist_outcome,
+                journal_name(e.llm_journalist.as_deref()),
+                i64::from(e.keywords_set),
+                i64::from(e.rejected),
+                latency,
+                for_word
+            ],
+        )?;
+        cap_assist_journal(&tx, cap)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// MCR renamed a job of a mail (P18.30): count it on the mail's row, made
+    /// here when the model was never asked. Never touches the assist columns.
+    fn note_assist_rename(&self, mail_key: &str, journalist: &str, from: &str, to: &str) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO assist_journal (mail_key, recorded_at, triggers, rules_journalist, call_outcome,
+               mcr_renames, mcr_keyword_from, mcr_keyword_to, mcr_at)
+             VALUES (?1, ?2, 'desk', ?3, 'not_called', 1, ?4, ?5, ?2)
+             ON CONFLICT(mail_key) DO UPDATE SET mcr_renames = mcr_renames + 1,
+               mcr_keyword_from = excluded.mcr_keyword_from, mcr_keyword_to = excluded.mcr_keyword_to,
+               mcr_at = excluded.mcr_at",
+            params![
+                mail_key,
+                timestamps::now_string(),
+                journal_name(Some(journalist).filter(|j| *j != "MCR")),
+                journal_name(Some(from)),
+                journal_name(Some(to))
+            ],
+        )?;
+        cap_assist_journal(&tx, ASSIST_JOURNAL_MAX_ROWS)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The journal recorded at or after `since`, newest first, at most
+    /// `limit` rows. Never the mail key.
+    pub fn assist_journal(&self, since: DateTime<Utc>, limit: i64) -> Result<Vec<crate::models::AssistJournalRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, recorded_at, triggers, rules_how, rules_journalist, call_outcome, journalist_outcome,
+                    llm_journalist, keywords_set, rejected, latency_ms, for_word, mcr_renames, mcr_keyword_from,
+                    mcr_keyword_to, mcr_at
+               FROM assist_journal WHERE recorded_at >= ?
+              ORDER BY recorded_at DESC, id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![timestamps::format(since), limit.max(0)], |r| {
+            let triggers: String = r.get(2)?;
+            Ok(crate::models::AssistJournalRow {
+                id: r.get(0)?,
+                recorded_at: timestamps::parse_opt(r.get(1)?),
+                entry: crate::models::AssistJournalEntry {
+                    triggers: triggers.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+                    rules_how: r.get(3)?,
+                    rules_journalist: r.get(4)?,
+                    call_outcome: r.get(5)?,
+                    journalist_outcome: r.get(6)?,
+                    llm_journalist: r.get(7)?,
+                    keywords_set: r.get::<_, i64>(8)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    rejected: r.get::<_, i64>(9)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    latency_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                    for_word: r.get(11)?,
+                },
+                mcr_renames: r.get::<_, i64>(12)?.clamp(0, i64::from(u32::MAX)) as u32,
+                mcr_keyword_from: r.get(13)?,
+                mcr_keyword_to: r.get(14)?,
+                mcr_at: timestamps::parse_opt(r.get(15)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The nightly retention (P18.30): rows older than [`ASSIST_JOURNAL_KEEP_DAYS`].
+    pub fn purge_assist_journal(&self, now: DateTime<Utc>) -> Result<usize> {
+        let conn = self.pool.get()?;
+        let cutoff = timestamps::format(now - Duration::days(ASSIST_JOURNAL_KEEP_DAYS));
+        Ok(conn.execute("DELETE FROM assist_journal WHERE recorded_at < ?", params![cutoff])?)
     }
 }
 

@@ -1117,8 +1117,14 @@ impl EmailWatcher {
             _ => Vec::new(),
         };
 
-        let parsed =
-            crate::assist::interpret(mail, &roster, &groups, &self.config.parser, Some(self.assist.current().as_ref())).await;
+        let (parsed, journal) = crate::assist::interpret_with_record(
+            mail,
+            &roster,
+            &groups,
+            &self.config.parser,
+            Some(self.assist.current().as_ref()),
+        )
+        .await;
         let default_priority = roster
             .iter()
             .find(|j| j.surname == parsed.journalist.surname)
@@ -1186,6 +1192,15 @@ impl EmailWatcher {
                 "EMAIL",
                 &format!("Email '{}' from {}: {}", mail.subject, mail.from_address, codes.join(", ")),
             );
+        }
+
+        // The assist journal (P18.30), before the mail's record: a crash in
+        // between reads the mail again and updates the same row. Best effort:
+        // the mail goes on whatever happens to the journal.
+        if let Some(entry) = &journal {
+            if let Err(e) = self.repo.record_assist_journal(&key, entry, Utc::now()) {
+                warn!("EmailWatcher: assist journal row not written; the mail goes on: {e:#}");
+            }
         }
 
         self.repo.record_processed_mail(&ProcessedMail {

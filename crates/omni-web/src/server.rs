@@ -187,6 +187,9 @@ impl WebServer {
             .route("/api/admin/mail-rules/:id", post(api_admin_update_mail_rule))
             .route("/api/admin/mail-rules/:id/enabled", post(api_admin_mail_rule_enabled))
             .route("/api/admin/mail-rules/:id/delete", post(api_admin_delete_mail_rule))
+            // The assist journal (P18.30): read-only.
+            .route("/api/admin/assist-journal", get(crate::admin_assist::api_admin_assist_journal))
+            .route("/api/admin/assist-journal.csv", get(crate::admin_assist::api_admin_assist_journal_csv))
             // ---- Static assets (public; they contain no data) ----
             .route("/static/*file", get(serve_static))
             .layer(axum::middleware::from_fn(csrf_guard))

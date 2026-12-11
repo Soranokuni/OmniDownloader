@@ -650,6 +650,47 @@ async fn the_prompt_separates_the_mail_and_names_the_phrase() {
     for needle in ["Εύη = Ευαγγελία", "never the recipient journalist's name", "PAPADAKH = PAPADAKI", "«ΓΙΑ ΤΟ ΔΕΛΤΙΟ»"] {
         assert!(system.contains(needle), "{needle}");
     }
+    // P18.30: the whole system message, the newsroom conventions included.
+    assert_eq!(system, omni_email::assist::system_prompt());
+    assert!(system.contains("Newsroom conventions"), "{system}");
+}
+
+/// P18.30: `triggers` names why a mail is worth a call, whatever the mode,
+/// and `wanted` is exactly "the mode is on and a trigger holds".
+#[test]
+fn the_triggers_give_the_old_wanted_truth_table() {
+    let r = roster();
+    let cfg = ParserConfig::default();
+    let on = assist("http://127.0.0.1:9/v1");
+    let off = Assist::new("http://127.0.0.1:9/v1", "test-model", LlmConfig { mode: LlmMode::Off, ..Default::default() });
+    let polish = Assist::new(
+        "http://127.0.0.1:9/v1",
+        "test-model",
+        LlmConfig { mode: LlmMode::Assist, keyword_polish: true, ..Default::default() },
+    );
+    let cases: Vec<(InboundMail, Vec<omni_core::taxonomy::Group>, Vec<&str>)> = vec![
+        (mail("someone@example.org", "Βίντεο σύσκεψης", UNROUTED), vec![], vec!["routed_unresolved"]),
+        // ΣΥΝΕΝΤΕΥΞΗ names a kind of material, not the story: its keyword is uncertain too.
+        (open_for_mail(), vec![], vec!["keyword_uncertain", "open_for"]),
+        (mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ ΓΙΑ DEMETRIOU", FOR_LINK), vec![], vec!["open_for"]),
+        (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", NO_KEYWORD), vec![], vec!["keyword_missing", "keyword_uncertain"]),
+        (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", "1. ΠΑΡΕΛΑΣΗ\nhttps://youtu.be/as0004"), vec![], vec![]),
+        (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", "1. ΠΑΡΕΛΑΣΗ\nhttps://youtu.be/as0004"), shows(), vec!["group"]),
+        (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", "no link at all"), shows(), vec![]),
+    ];
+    for (m, groups, want) in cases {
+        let mut p = parser::parse(&m, &r, &cfg);
+        omni_email::groups::resolve_group(&m, &mut p, &r, &groups);
+        let body = m.readable_body();
+        let t = on.triggers(&m, &p, &body, &groups);
+        assert_eq!(t, want, "{}", m.subject);
+        assert_eq!(on.wanted(&m, &p, &body, &groups), !want.is_empty(), "{}", m.subject);
+        assert_eq!(off.triggers(&m, &p, &body, &groups), want, "the mode does not change the triggers");
+        assert!(!off.wanted(&m, &p, &body, &groups));
+        let polished = polish.triggers(&m, &p, &body, &groups);
+        assert_eq!(polished.contains(&"keyword_polish"), p.jobs().next().is_some(), "{}", m.subject);
+        assert_eq!(polish.wanted(&m, &p, &body, &groups), p.jobs().next().is_some(), "{}", m.subject);
+    }
 }
 
 #[tokio::test]

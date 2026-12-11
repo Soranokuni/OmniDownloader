@@ -198,16 +198,18 @@ fn racing_enqueues_make_one_job_per_journalist() -> Result<()> {
 #[test]
 fn an_old_database_upgrades_and_its_rows_have_no_mark() -> Result<()> {
     use omni_core::migrations::{target_version, MIGRATIONS};
-    let (v, sql) = MIGRATIONS.last().unwrap();
-    assert_eq!(*v, target_version());
-    assert!(sql.contains("ALTER TABLE queue ADD COLUMN same_video_as INTEGER"), "{sql}");
+    // The migration that adds the mark; later ones (P18.30's journal) may follow it.
+    let (mark, _) = MIGRATIONS
+        .iter()
+        .find(|(_, sql)| sql.contains("ALTER TABLE queue ADD COLUMN same_video_as INTEGER"))
+        .expect("the same_video_as migration");
 
     let dir = TempDir::new()?;
     let db = dir.path().join("omni.db");
     {
         let conn = rusqlite::Connection::open(&db)?;
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")?;
-        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < target_version()) {
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| v < mark) {
             conn.execute_batch(sql)?;
             conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v])?;
         }

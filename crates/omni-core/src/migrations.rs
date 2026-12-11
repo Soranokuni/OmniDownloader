@@ -1022,6 +1022,37 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN same_video_as INTEGER;
         "#,
     ),
+    (
+        47,
+        // P18.30: the assist journal. One row per mail where the rules were not enough (the
+        // LLM assist was asked, or would have been with the model off) or whose keyword MCR
+        // later renamed. Stable codes, roster surnames, house-form keywords and one bounded
+        // «ΓΙΑ X» word only: never a prompt, a model answer as written, a subject, a body or
+        // an address. `mail_key` is the mail's key so a re-read updates the same row; it has
+        // no foreign key because the row is written before the handled-mail record.
+        r#"
+        CREATE TABLE IF NOT EXISTS assist_journal (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            mail_key           TEXT NOT NULL UNIQUE,
+            recorded_at        TEXT NOT NULL,
+            triggers           TEXT NOT NULL,
+            rules_how          TEXT,
+            rules_journalist   TEXT,
+            call_outcome       TEXT NOT NULL,
+            journalist_outcome TEXT,
+            llm_journalist     TEXT,
+            keywords_set       INTEGER NOT NULL DEFAULT 0,
+            rejected           INTEGER NOT NULL DEFAULT 0,
+            latency_ms         INTEGER,
+            for_word           TEXT,
+            mcr_renames        INTEGER NOT NULL DEFAULT 0,
+            mcr_keyword_from   TEXT,
+            mcr_keyword_to     TEXT,
+            mcr_at             TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_assist_journal_at ON assist_journal(recorded_at);
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
