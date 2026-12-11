@@ -1,12 +1,84 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.1.2 (2026-12-10)  
+**Latest version:** 1.1.3 (2026-12-11)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.1.3
+
+**Date:** 2026-12-11
+
+The on-air output format did not change. To upgrade, run the new Setup on the
+server ([Administrator Guide](ADMIN_GUIDE.md) §2.2).
+
+### 1. «Απόρριψη» on a mail
+
+- «Απόρριψη» (Discard) is a new button on each mail of the «Εισερχόμενα» tab.
+  One click is sufficient. No window opens.
+- It stops and hides each video of the mail that is not finished. It moves
+  the mail to the new filter «Αρχειοθετημένα» (Archived).
+- The videos that the system delivered stay in the watchfolder. A video that
+  the system delivers to Dalet at that time does not stop. The message tells
+  you this.
+- Nothing is deleted.
+- «Αναίρεση» (Undo) on the message at the bottom puts the mail back. The
+  videos that waited or ran go back into the queue.
+- On an archived mail, «Επαναφορά» (Restore) puts the mail back, with
+  exactly the videos that «Απόρριψη» stopped. These videos stay «Ακυρώθηκε»
+  until you push «Δοκιμή ξανά».
+- While a mail is archived, the system does not read it again, and you
+  cannot queue a link from it. This also applies to **Reprocess** in /admin.
+  Do «Επαναφορά» first.
+
+### 2. «Καθαρισμός λίστας»
+
+- «Καθαρισμός λίστας» (Clean the list) is a new button at the top of the
+  «Εισερχόμενα» tab. It moves each *finished* mail to «Αρχειοθετημένα».
+- A window first shows the number of mails. You must confirm.
+- A mail is finished when each of its videos is delivered, cancelled,
+  removed, or failed and cleared by MCR. A mail with no videos is also
+  finished. The mail itself must have no failure and no links that wait past
+  the limit of 100 videos.
+- A mail stays in the list if it has a video that waits, downloads, goes to
+  Dalet, needs a check, or failed and is not cleared. A mail that failed, or
+  that has links that wait past the limit, also stays.
+- It stops nothing, deletes nothing and changes no video.
+- «Αναίρεση» on the message puts back all the mails of that batch.
+
+### 3. Nightly archive of finished mail
+
+- A new maintenance task, `mail_archive`, runs each night at 00:30. It moves
+  to «Αρχειοθετημένα» each finished mail with no activity since before
+  today.
+- Thus the main list shows today, and the mail that is not finished.
+- The database keeps all mail and all jobs.
+
+### 4. The service reads mail only from today 00:00
+
+- After an outage, a restart, an upgrade or a new install, the service
+  never reads mail that arrived before today 00:00 (local time).
+- A service that ran at midnight still reads the last minutes of the day
+  before.
+- Result: if a person moves a mail of an earlier day out of Junk, the
+  service does not read it. MCR does that mail by hand.
+- `omni-ingest mail-ingest --eml` has no such limit. A second reading that a
+  person asks for («Να διαβαστεί ξανά» on the desk, **Reprocess** in /admin)
+  also has no such limit.
+
+### 5. Upgrade
+
+- Setup keeps the settings, the users, the rules and all the job history.
+- After the upgrade, the service does not read old mail again.
+- The main list can show many old mails after the upgrade. Push «Καθαρισμός
+  λίστας», or wait for the nightly task.
+
+Refer to the User Guide §4.3 and the Administrator Guide §2.2, §5.2 and §7.
 
 ---
 

@@ -17,20 +17,20 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=19';
+import { toast } from '/static/toast.js?v=20';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, markDoneJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode,
-} from '/static/desk.js?v=36';
-import { visible } from '/static/undo.js?v=20';
+} from '/static/desk.js?v=37';
+import { visible, undoToast } from '/static/undo.js?v=21';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, statusBadge, statusTag, legendNode, markNode,
-} from '/static/status.js?v=19';
-import { whyText } from '/static/worklist.js?v=18';
-import { t, tn } from '/static/text.js?v=17';
-import { navCard } from '/static/keys.js?v=17';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=19';
+} from '/static/status.js?v=20';
+import { whyText } from '/static/worklist.js?v=19';
+import { t, tn } from '/static/text.js?v=18';
+import { navCard } from '/static/keys.js?v=18';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=20';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -175,6 +175,8 @@ const seen = loadSeen();
 function isUnread(e) {
   // An ignored mail (P18.13) is never news.
   if (e.state === 'ignored') return false;
+  // Nor is one MCR archived (P18.14).
+  if (e.state === 'archived') return false;
   const at = Date.parse(e.at || '');
   return !Number.isNaN(at) && at > seen.since && !seen.ids.has(entryId(e));
 }
@@ -201,6 +203,10 @@ function updateUnreadBadge() {
 export function initInbox(h) {
   hooks = { ...hooks, ...h };
   const search = document.getElementById('inbox-search');
+  search.after(el('button', {
+    class: 'btn', type: 'button', title: t('mail.clean.title'),
+    onClick: (ev) => cleanList(ev.currentTarget),
+  }, t('mail.clean.button')));
   let timer = null;
   search.addEventListener('input', () => {
     clearTimeout(timer);
@@ -284,6 +290,7 @@ const FILTERS = [
   ['attention', 'warn'],
   ['done', 'ok'],
   ['empty', 'none'],
+  ['archived', 'none'],
   ['ignored', 'none'],
 ];
 let filtersSig = '';
@@ -391,8 +398,10 @@ function createCard(id) {
   // J/K walk the mails too (keys.js); Enter on the head opens it, as a button does.
   navCard(head);
   const inner = el('div', { class: 'mail-x-inner' });
-  card.append(head, el('div', { class: 'mail-x' }, inner));
-  return { card, head, inner, entry: null, sig: '' };
+  // «Απόρριψη» / «Επαναφορά» (P18.14) beside the head, not in it: a button holds no button.
+  const quick = el('div', { class: 'mail-quick' });
+  card.append(el('div', { class: 'mail-top' }, head, quick), el('div', { class: 'mail-x' }, inner));
+  return { card, head, quick, inner, entry: null, sig: '' };
 }
 
 function moveFocus(ev) {
@@ -420,12 +429,14 @@ function paintHead(c) {
   c.card.dataset.state = e.state;
   c.card.classList.toggle('unread', unread);
   c.card.classList.toggle('ignored', e.state === 'ignored');
+  c.card.classList.toggle('archived', e.state === 'archived');
   c.card.classList.toggle('open', isOpen);
   c.head.setAttribute('aria-expanded', String(isOpen));
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
     e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule]);
   if (sig === c.sig) return;
   c.sig = sig;
+  c.quick.replaceChildren(...archiveButtons(e.kind, e.key, e.state === 'archived'));
 
   const who = e.kind === 'manual'
     ? t('mail.manual_by', { name: e.added_by_name || 'MCR' })
@@ -447,6 +458,7 @@ function paintHead(c) {
         e.group_code ? el('span', { class: 'badge', title: hooks.groupName(e.group_code) }, e.group_code) : null,
         e.urgent ? el('span', { class: 'badge bad' }, t('mail.urgent')) : null,
         e.state === 'ignored' ? el('span', { class: 'badge', title: e.ignored_rule || '' }, t('mail.ignored.badge')) : null,
+        e.state === 'archived' ? el('span', { class: 'badge' }, t('mail.archived.badge')) : null,
         e.attachments ? el('span', { class: 'clip', title: t('mail.attachments') }, icon('paperclip'), String(e.attachments)) : null,
         unread ? el('span', { class: 'new-pill' }, t('mail.new')) : null,
       ),
@@ -570,8 +582,10 @@ function detailNode(d) {
     root.append(el('div', { class: 'md-notes' }, d.notes.map((n) => el('div', { class: `note-line ${n.level === 'warn' ? 'warn' : ''}`.trim() },
       icon(n.level === 'warn' ? 'alert-triangle' : 'info'), el('span', {}, n.text)))));
   }
+  if (d.kind !== 'manual') root.append(archiveNode(d));
   if (d.outcome === 'FAILED') {
-    root.append(failedNode());
+    // An archived mail is read again only after «Επαναφορά» (the server refuses it).
+    if (!d.archived_at) root.append(failedNode());
     return root;
   }
   if (d.ignored_rule) root.append(ignoredNode(d));
@@ -676,6 +690,143 @@ async function reprocess(button, done = 'mail.reprocess.done') {
     toast(t(done), 'ok');
   } catch (e) {
     toast(e.message, 'bad');
+    button.disabled = false;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * «Απόρριψη» of a whole mail (P18.14)
+ * ------------------------------------------------------------------ */
+
+/** The quick button of a mail: «Απόρριψη», or «Επαναφορά» once archived.
+ *  None for a link added by hand: it is not a mail. */
+function archiveButtons(kind, key, archived) {
+  if (kind === 'manual') return [];
+  return [archived
+    ? el('button', {
+      class: 'btn', type: 'button', title: t('mail.unarchive.title'),
+      onClick: (ev) => unarchiveMail(ev.currentTarget, key),
+    }, t('action.restore'))
+    : el('button', {
+      class: 'btn btn-danger', type: 'button', title: t('mail.archive.title'),
+      onClick: (ev) => archiveMail(ev.currentTarget, key),
+    }, t('mail.archive.button'))];
+}
+
+/** The open mail's line: archived or not, with the same button. */
+function archiveNode(d) {
+  const archived = !!d.archived_at;
+  return el('div', { class: 'md-actions row' },
+    ...archiveButtons(d.kind, d.key, archived),
+    el('span', { class: 'note' }, archived ? t('mail.archived.text') : t('mail.archive.title')));
+}
+
+/**
+ * One click, no dialog: sent at once, so a running tool stops now. The
+ * server says which videos it stopped and what each was doing; «Αναίρεση»
+ * brings the mail back and runs again only the ones that waited or ran
+ * (as removeJob in desk.js does for one video).
+ */
+async function archiveMail(button, key) {
+  button.disabled = true;
+  let r;
+  try {
+    r = await api('/api/mails/archive', { method: 'POST', body: { key } });
+  } catch (e) {
+    toast(e.message, 'bad');
+    button.disabled = false;
+    return;
+  }
+  afterAction();
+  if (r?.already) return;
+  // The server's status before the archive, never this page's (it may be a refresh old).
+  const live = (r?.jobs || []).filter((j) => j.was === 'PENDING' || j.was === 'RUNNING');
+  const removed = Number(r?.removed) || 0;
+  let text = removed ? tn('mail.archive.done_jobs', removed) : t('mail.archive.done');
+  if (r?.delivering) text += tn('mail.archive.delivering', r.delivering);
+  undoToast(text, async () => {
+    try {
+      await unarchiveWhenStopped(key);
+    } catch (e) {
+      toast(e.message, 'bad');
+      afterAction();
+      return;
+    }
+    // Each video on its own: one that is still stopping does not keep the others back.
+    let failed = null;
+    for (const j of live) {
+      try { await api(`/api/jobs/${j.id}/retry`, { method: 'POST' }); } catch (e) { failed = failed || e; }
+    }
+    if (failed) toast(failed.message, 'bad');
+    else toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');
+    afterAction();
+  });
+}
+
+/** The undo's unarchive. A video that ran a moment ago may still be stopping
+ *  (the server answers STILL_STOPPING): ask again every second, for up to 10 s,
+ *  then give up with the server's message. */
+async function unarchiveWhenStopped(key) {
+  const until = Date.now() + 10000;
+  for (;;) {
+    try {
+      return await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    } catch (e) {
+      if (e.code !== 'STILL_STOPPING' || Date.now() + 1000 > until) throw e;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+
+/** «Επαναφορά» of an archived mail: listed again, its videos shown with the status they have. */
+async function unarchiveMail(button, key) {
+  button.disabled = true;
+  try {
+    await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    toast(t('mail.unarchive.done'), 'ok');
+  } catch (e) {
+    toast(e.message, 'bad');
+    button.disabled = false;
+  }
+  afterAction();
+}
+
+/**
+ * «Καθαρισμός λίστας» (P18.15): every email whose videos have all ended goes
+ * to «Αρχειοθετημένα»; nothing is stopped. The server counts first, MCR
+ * confirms that count, and only those emails (still finished) are archived.
+ * «Αναίρεση» lists exactly that batch again.
+ */
+async function cleanList(button) {
+  button.disabled = true;
+  try {
+    const p = await api('/api/mails/archive-finished', { method: 'POST', body: { preview: true } });
+    const keys = p?.keys || [];
+    if (!keys.length) {
+      toast(t('mail.clean.none'), 'ok');
+      return;
+    }
+    if (!(await confirmDialog({
+      title: t('mail.clean.button'),
+      body: [tn('mail.clean.confirm', keys.length), p.kept_open ? tn('mail.clean.kept', p.kept_open) : null],
+      confirm: t('mail.clean.button'),
+    }))) return;
+    const r = await api('/api/mails/archive-finished', { method: 'POST', body: { keys } });
+    afterAction();
+    const archived = r?.keys || [];
+    if (!archived.length) return;
+    undoToast(tn('mail.clean.done', archived.length), async () => {
+      try {
+        await api('/api/mails/unarchive-batch', { method: 'POST', body: { keys: archived } });
+        toast(t('mail.clean.undone'), 'ok');
+      } catch (e) {
+        toast(e.message, 'bad');
+      }
+      afterAction();
+    });
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
     button.disabled = false;
   }
 }

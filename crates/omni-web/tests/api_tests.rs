@@ -2608,3 +2608,198 @@ async fn the_administrator_manages_the_mail_rules() -> Result<()> {
     assert_eq!(app.repo.list_mail_ignore_rules()?.len(), 4);
     Ok(())
 }
+
+/// P18.14: «Απόρριψη» of a whole mail and its «Επαναφορά» through the API. The
+/// archive stops a running worker's tool at once, returns each removed job with
+/// its status before, and moves the mail to «Αρχειοθετημένα»; a journalist and
+/// a request without the panel's marker change nothing; «Επαναφορά» waits while
+/// a worker still stops, then restores exactly those jobs.
+#[tokio::test]
+async fn archiving_a_mail_round_trips_and_is_refused_without_mcr_or_the_marker() -> Result<()> {
+    let app = App::new()?;
+    let key = "<archive@example.gr>";
+    let new = |n: usize| {
+        let mut j = omni_core::models::NewJob::new(format!("https://example.gr/ar{n}"), format!("{n}_NIKOLAOU_AR"), "NIKOLAOU");
+        j.email_message_id = Some(key.into());
+        j
+    };
+    let window = omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS;
+    let delivered = app.repo.enqueue(&new(1), window)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(delivered));
+    assert!(app.repo.finish(delivered, "test-worker", JobStatus::Completed, None, None, Some("W:/watch/1_NIKOLAOU_AR.mxf"))?);
+    let running = app.repo.enqueue(&new(2), window)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(running));
+    let guard = app.busy.guard(running, "test-worker");
+    let token = guard.token();
+    let waiting = app.repo.enqueue(&new(3), window)?.job_id();
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        source_id: Some("graph-archive".into()),
+        outcome: "JOBS".into(),
+        from_address: Some("n.nikolaou@example.gr".into()),
+        subject: Some("ΚΑΚΟΚΑΙΡΙΑ".into()),
+        received_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    })?;
+    let body = || Some(json!({ "key": key }));
+
+    // A journalist cannot; nothing changes.
+    let (status, _) = app.send("POST", "/api/mails/archive", &app.user_token, body()).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Without the panel's marker (a cross-site form post): refused by the CSRF guard.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/mails/archive")
+        .header("cookie", format!("omni_session={}", app.mcr_token))
+        .header("host", "mcr.local")
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "key": key }).to_string()))?;
+    let res = app.router.clone().layer(MockConnectInfo(PEER.parse::<SocketAddr>().unwrap())).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(app.repo.mail_archived_at(key)?.is_none(), "archived without MCR or the marker");
+    assert!(!token.is_cancelled());
+
+    let (status, json) = app.send("POST", "/api/mails/archive", &app.mcr_token, body()).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!((json["removed"].as_u64(), json["delivering"].as_u64(), json["finished"].as_u64()), (Some(2), Some(0), Some(1)), "{json}");
+    assert_eq!(json["jobs"], json!([{ "id": running, "was": "RUNNING" }, { "id": waiting, "was": "PENDING" }]));
+    assert!(token.is_cancelled(), "the worker's tool would run on");
+    assert!(app.repo.get_job_events(running, 100)?.iter().any(|e| e.message.starts_with("Removed with its email by")));
+    assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains("'ΚΑΚΟΚΑΙΡΙΑ' archived")));
+    assert_eq!(app.repo.get_job(delivered)?.unwrap().status, JobStatus::Completed);
+
+    // The Email tab: only under «Αρχειοθετημένα»; the open mail offers «Επαναφορά», not a re-read.
+    let (_, all) = app.send("GET", "/api/mails?filter=all", &app.mcr_token, None).await?;
+    assert!(all["entries"].as_array().unwrap().iter().all(|e| e["key"] != key), "{all}");
+    assert_eq!(all["counts"]["archived"], 1);
+    let (_, archived) = app.send("GET", "/api/mails?filter=archived", &app.mcr_token, None).await?;
+    assert_eq!(archived["entries"][0]["key"], key);
+    assert_eq!(archived["entries"][0]["state"], "archived");
+    let (_, view) = app.send("GET", &format!("/api/mails/view?key={}", q(key)), &app.mcr_token, None).await?;
+    assert!(view["archived_at"].is_string(), "{view}");
+    assert_eq!(view["can_reprocess"], false);
+
+    // A second click changes nothing.
+    let (status, json) = app.send("POST", "/api/mails/archive", &app.mcr_token, body()).await?;
+    assert_eq!((status, json["already"].as_bool(), json["removed"].as_u64()), (StatusCode::OK, Some(true), Some(0)), "{json}");
+
+    // «Επαναφορά» while the worker still stops: refused, nothing changes.
+    let (status, json) = app.send("POST", "/api/mails/unarchive", &app.mcr_token, body()).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("STILL_STOPPING")), "{json}");
+    assert!(app.repo.mail_archived_at(key)?.is_some());
+    let (status, _) = app.send("POST", "/api/mails/unarchive", &app.user_token, body()).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    drop(guard);
+    let (status, json) = app.send("POST", "/api/mails/unarchive", &app.mcr_token, body()).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["restored"], json!([running, waiting]));
+    assert!(app.repo.mail_archived_at(key)?.is_none());
+    for id in [running, waiting] {
+        let row = app.repo.get_job(id)?.unwrap();
+        assert_eq!(row.status, JobStatus::Cancelled, "#{id}: restored as «Επαναφορά» does, not run");
+        assert!(row.removed_at.is_none(), "#{id}");
+    }
+    let (status, json) = app.send("POST", "/api/mails/unarchive", &app.mcr_token, body()).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_ARCHIVED")), "{json}");
+    let (status, _) = app.send("POST", "/api/mails/archive", &app.mcr_token, Some(json!({ "key": "<none@example.gr>" }))).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// «Καθαρισμός λίστας» (P18.15): the count first and nothing changes; then
+/// only the confirmed finished mail is archived, nothing is stopped, and the
+/// undo lists exactly that batch again. A journalist cannot.
+/// Negative control: archiving on the preview request (ignoring `preview`)
+/// fails the "the count changed nothing" check.
+#[tokio::test]
+async fn clearing_the_mail_list_archives_only_finished_mail_and_undoes() -> Result<()> {
+    let app = App::new()?;
+    let window = omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS;
+    let mail = |key: &str, outcome: &str| {
+        app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+            internet_message_id: key.into(),
+            source_id: Some(format!("graph-{key}")),
+            outcome: outcome.into(),
+            from_address: Some("e.daskalaki@example.gr".into()),
+            subject: Some("ΣΕΙΣΜΟΣ".into()),
+            received_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        })
+    };
+    let (done, open, empty) = ("<done@example.gr>", "<open@example.gr>", "<empty@example.gr>");
+    mail(done, "JOBS")?;
+    mail(open, "JOBS")?;
+    mail(empty, "NO_LINKS")?;
+    let mut j = omni_core::models::NewJob::new("https://example.gr/cl1", "1_DASKALAKI_CL", "DASKALAKI");
+    j.email_message_id = Some(done.into());
+    let delivered = app.repo.enqueue(&j, window)?.job_id();
+    assert_eq!(app.repo.lease_job("test-worker", 180)?.map(|j| j.id), Some(delivered));
+    assert!(app.repo.finish(delivered, "test-worker", JobStatus::Completed, None, None, Some("W:/watch/1_DASKALAKI_CL.mxf"))?);
+    let mut j = omni_core::models::NewJob::new("https://example.gr/cl2", "2_DASKALAKI_CL", "DASKALAKI");
+    j.email_message_id = Some(open.into());
+    let waiting = app.repo.enqueue(&j, window)?.job_id();
+
+    let (status, _) = app.send("POST", "/api/mails/archive-finished", &app.user_token, Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, preview) = app.send("POST", "/api/mails/archive-finished", &app.mcr_token, Some(json!({ "preview": true }))).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!((preview["finished"].as_u64(), preview["kept_open"].as_u64()), (Some(2), Some(1)), "{preview}");
+    for key in [done, open, empty] {
+        assert!(app.repo.mail_archived_at(key)?.is_none(), "the count changed {key}");
+    }
+
+    let keys = preview["keys"].clone();
+    let (status, json) = app.send("POST", "/api/mails/archive-finished", &app.mcr_token, Some(json!({ "keys": keys }))).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!((json["archived"].as_u64(), json["kept_open"].as_u64()), (Some(2), Some(1)), "{json}");
+    assert!(app.repo.mail_archived_at(done)?.is_some() && app.repo.mail_archived_at(empty)?.is_some());
+    assert!(app.repo.mail_archived_at(open)?.is_none());
+    assert_eq!(app.repo.get_job(waiting)?.unwrap().status, JobStatus::Pending, "a waiting video was stopped");
+    assert_eq!(app.repo.get_job(delivered)?.unwrap().status, JobStatus::Completed);
+    let (_, all) = app.send("GET", "/api/mails?filter=all", &app.mcr_token, None).await?;
+    assert_eq!(all["counts"]["archived"], 2, "{all}");
+
+    let (status, json) = app.send("POST", "/api/mails/unarchive-batch", &app.user_token, Some(json!({ "keys": json["keys"] }))).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    let (status, undo) = app.send("POST", "/api/mails/unarchive-batch", &app.mcr_token, Some(json!({ "keys": json!([done, empty]) }))).await?;
+    assert_eq!((status, undo["restored"].as_u64()), (StatusCode::OK, Some(2)), "{undo}");
+    for key in [done, open, empty] {
+        assert!(app.repo.mail_archived_at(key)?.is_none(), "{key} still archived");
+    }
+    Ok(())
+}
+
+/// P18.14 review: neither the MCR desk nor the administrator can ask for an
+/// archived mail to be read again (the re-read would forget the archive and
+/// queue its stopped links again); both say so in words, and nothing is queued.
+/// Negative control: without the `archived_at` check in `request_mail_reprocess`
+/// the administrator's request is accepted.
+#[tokio::test]
+async fn an_archived_mail_cannot_be_asked_to_be_read_again() -> Result<()> {
+    let app = App::new()?;
+    let key = "<archived-failed@example.gr>";
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        source_id: Some("graph-archived-failed".into()),
+        outcome: "FAILED".into(),
+        subject: Some("ΠΛΑΝΑ".into()),
+        received_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    })?;
+    let (status, _) = app.send("POST", "/api/mails/archive", &app.mcr_token, Some(json!({ "key": key }))).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, json) = app.send("POST", "/api/mails/reprocess", &app.mcr_token, Some(json!({ "key": key }))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(json["error"]["message"].as_str().unwrap_or("").contains("Αρχειοθετημένα"), "{json}");
+    let (status, json) = app
+        .send("POST", "/api/admin/mail/reprocess", &app.admin_token, Some(json!({ "internet_message_id": key })))
+        .await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("ARCHIVED")), "{json}");
+    assert!(json["error"]["message"].as_str().unwrap_or("").contains("Επαναφορά"), "{json}");
+    assert!(app.repo.pending_mail_reprocess()?.is_empty(), "a re-read was queued");
+    assert!(app.repo.mail_archived_at(key)?.is_some());
+    Ok(())
+}

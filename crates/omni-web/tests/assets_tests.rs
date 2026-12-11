@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 36),
-        ("inbox.js", 44),
-        ("approval.js", 31),
-        ("notify.js", 31),
-        ("mcr.js", 74),
-        ("status.js", 19),
+        ("desk.js", 37),
+        ("inbox.js", 45),
+        ("approval.js", 32),
+        ("notify.js", 32),
+        ("mcr.js", 75),
+        ("status.js", 20),
         ("status.css", 12),
-        ("worklist.js", 18),
-        ("undo.js", 20),
-        ("dialog.js", 19),
-        ("keys.js", 17),
-        ("sound.js", 16),
-        ("board.js", 14),
-        ("user.js", 30),
-        ("toast.js", 19),
-        ("text.js", 17),
-        ("text.el.js", 17),
+        ("worklist.js", 19),
+        ("undo.js", 21),
+        ("dialog.js", 20),
+        ("keys.js", 18),
+        ("sound.js", 17),
+        ("board.js", 15),
+        ("user.js", 31),
+        ("toast.js", 20),
+        ("text.js", 18),
+        ("text.el.js", 18),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -1737,8 +1737,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=30"), "user.html does not import user.js?v=30");
-    assert!(!page.contains("/static/user.js?v=29"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=31"), "user.html does not import user.js?v=31");
+    assert!(!page.contains("/static/user.js?v=30"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1784,8 +1784,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=57"), "admin.html does not import admin.js?v=57");
-    assert!(!admin.contains("/static/admin.js?v=56"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=58"), "admin.html does not import admin.js?v=58");
+    assert!(!admin.contains("/static/admin.js?v=57"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1910,7 +1910,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["26".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["27".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2377,4 +2377,82 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
             assert!(words.contains_key(&format!("admin.mailrules.{key}")), "{dict} has no `admin.mailrules.{key}`");
         }
     }
+}
+
+/// P18.14: «Απόρριψη» on every mail row and in the open mail, «Επαναφορά» on an
+/// archived one, the «Αρχειοθετημένα» filter, the undo that runs again only what
+/// the server said was live, and every word in the dictionary.
+#[test]
+fn the_mail_archive_is_wired_and_worded() {
+    let assets = all_assets();
+    let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let filters = inbox.split("const FILTERS = [").nth(1).and_then(|s| s.split("];").next()).expect("FILTERS");
+    assert!(filters.contains("['archived', 'none'],"), "no «Αρχειοθετημένα» filter");
+    assert!(function_body(inbox, "isUnread").contains("if (e.state === 'archived') return false;"), "an archived mail counts as unread");
+    assert!(function_body(inbox, "createCard").contains("class: 'mail-quick'"), "no quick button beside the mail head");
+    assert!(function_body(inbox, "paintHead").contains("archiveButtons(e.kind, e.key, e.state === 'archived')"), "the row has no «Απόρριψη»");
+    assert!(function_body(inbox, "detailNode").contains("archiveNode(d)"), "the open mail has no «Απόρριψη»");
+    let buttons = function_body(inbox, "archiveButtons");
+    assert!(buttons.contains("t('mail.archive.button')") && buttons.contains("t('action.restore')"), "«Απόρριψη» / «Επαναφορά» missing");
+    assert!(buttons.contains("title: t('mail.archive.title')"), "«Απόρριψη» has no title");
+    let archive = function_body(inbox, "archiveMail");
+    assert!(archive.contains("api('/api/mails/archive', { method: 'POST', body: { key } })"), "the mail is never archived");
+    assert!(archive.contains("await unarchiveWhenStopped(key);"), "the undo does not unarchive");
+    // A video that ran a moment ago may still be stopping: the undo asks again every second for 10 s.
+    let retry = function_body(inbox, "unarchiveWhenStopped");
+    assert!(retry.contains("api('/api/mails/unarchive', { method: 'POST', body: { key } })"), "the undo does not unarchive");
+    assert!(retry.contains("e.code !== 'STILL_STOPPING'"), "the undo does not wait for a stopping video");
+    assert!(retry.contains("Date.now() + 10000") && retry.contains("setTimeout(resolve, 1000)"), "not every 1 s for 10 s");
+    assert!(archive.contains("(r?.jobs || []).filter((j) => j.was === 'PENDING' || j.was === 'RUNNING')"), "the undo does not use the server's `was`");
+    assert!(archive.contains("undoToast("), "no «Αναίρεση»");
+    assert!(!archive.contains("confirmDialog") && !archive.contains("formDialog"), "«Απόρριψη» asks first");
+    assert!(function_body(inbox, "unarchiveMail").contains("api('/api/mails/unarchive', { method: 'POST', body: { key } })"));
+
+    let words = desk_dictionary(&assets);
+    for key in [
+        "filter.archived", "mail.archive.button", "mail.archive.title", "mail.archive.done", "mail.archive.done_jobs.one",
+        "mail.archive.done_jobs.other", "mail.archive.delivering.one", "mail.archive.delivering.other", "mail.archive.undone",
+        "mail.archived.badge", "mail.archived.text", "mail.unarchive.title", "mail.unarchive.done", "action.restore",
+    ] {
+        assert!(words.contains_key(key), "text.el.js has no `{key}`");
+    }
+    assert_eq!(words["filter.archived"], "Αρχειοθετημένα");
+    assert_eq!(words["mail.archive.button"], "Απόρριψη");
+    assert_eq!(
+        words["mail.archive.title"],
+        "Σταματά όλα τα βίντεο του email και το μεταφέρει στα Αρχειοθετημένα. Δεν διαγράφεται τίποτα."
+    );
+    assert_eq!(words["action.restore"], "Επαναφορά");
+}
+
+/// «Καθαρισμός λίστας» (P18.15): a button beside the search; the server counts
+/// first, MCR confirms that count, only the counted mails are sent, and
+/// «Αναίρεση» unarchives exactly the batch the server archived.
+/// Negative control: sending the archive without `keys` (everything finished
+/// at that moment, not the confirmed list) fails the body check.
+#[test]
+fn clearing_the_mail_list_is_wired_and_worded() {
+    let assets = all_assets();
+    let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let init = function_body(inbox, "initInbox");
+    assert!(init.contains("search.after(") && init.contains("onClick: (ev) => cleanList(ev.currentTarget)"), "no «Καθαρισμός λίστας» button");
+    assert!(init.contains("t('mail.clean.button')") && init.contains("title: t('mail.clean.title')"));
+    let clean = function_body(inbox, "cleanList");
+    let preview = clean.find("body: { preview: true }").expect("no count first");
+    let confirm = clean.find("confirmDialog(").expect("no confirmation");
+    let archive = clean.find("api('/api/mails/archive-finished', { method: 'POST', body: { keys } })").expect("the confirmed list is not what is sent");
+    assert!(preview < confirm && confirm < archive, "the confirmation does not come between the count and the archive");
+    assert!(clean.contains("tn('mail.clean.confirm', keys.length)"), "the confirmation does not show the count");
+    assert!(clean.contains("const archived = r?.keys || [];"), "the undo does not use the server's batch");
+    assert!(clean.contains("undoToast(") && clean.contains("body: { keys: archived }"), "the undo does not unarchive the batch");
+    assert!(clean.contains("api('/api/mails/unarchive-batch'"));
+
+    let words = desk_dictionary(&assets);
+    for key in [
+        "mail.clean.button", "mail.clean.title", "mail.clean.none", "mail.clean.confirm.one", "mail.clean.confirm.other",
+        "mail.clean.kept.one", "mail.clean.kept.other", "mail.clean.done.one", "mail.clean.done.other", "mail.clean.undone",
+    ] {
+        assert!(words.contains_key(key), "text.el.js has no `{key}`");
+    }
+    assert_eq!(words["mail.clean.button"], "Καθαρισμός λίστας");
 }

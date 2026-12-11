@@ -139,6 +139,19 @@ pub trait MailSource: Send + Sync {
     /// most `max`. Read-only: listing marks nothing.
     async fn list_changed(&self, since: DateTime<Utc>, max: usize) -> Result<Vec<MailHeader>>;
 
+    /// [`Self::list_changed`], and only mail received at or after
+    /// `received_since` (P18.16: never mail from before today 00:00). A source
+    /// that cannot filter by received time lists as `list_changed` does; the
+    /// watcher checks each mail's received time again either way.
+    async fn list_changed_received_since(
+        &self,
+        since: DateTime<Utc>,
+        _received_since: DateTime<Utc>,
+        max: usize,
+    ) -> Result<Vec<MailHeader>> {
+        self.list_changed(since, max).await
+    }
+
     /// The full message, attachment metadata included. A message that has
     /// vanished since the listing is a [`MailGone`] error.
     async fn fetch_mail(&self, id: &str) -> Result<InboundMail>;

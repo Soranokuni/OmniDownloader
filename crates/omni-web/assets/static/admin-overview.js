@@ -4,7 +4,7 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=8';
-import { t } from '/static/admin-text.js?v=15';
+import { t } from '/static/admin-text.js?v=16';
 
 // The autonomy report (P11.0): the soak test's figure and why people were needed.
 // Each touch reason has its words under `admin.touch.<reason>`.

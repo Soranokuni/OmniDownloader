@@ -27,6 +27,24 @@ pub fn now_string() -> String {
     format(Utc::now())
 }
 
+/// The start of the local day `now` falls in, in UTC (P18.16). Where the
+/// clocks jump at midnight the day has no 00:00: it starts at the first local
+/// minute that exists; where 00:00 happens twice, at the first.
+pub fn local_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    use chrono::{Local, LocalResult};
+    let day = now.with_timezone(&Local).date_naive();
+    let mut t = day.and_hms_opt(0, 0, 0).expect("00:00 is a valid time");
+    // No zone skips more than a few hours.
+    for _ in 0..(6 * 60) {
+        match Local.from_local_datetime(&t) {
+            LocalResult::Single(at) => return at.with_timezone(&Utc),
+            LocalResult::Ambiguous(first, _) => return first.with_timezone(&Utc),
+            LocalResult::None => t += chrono::Duration::minutes(1),
+        }
+    }
+    now
+}
+
 /// Parse a stored timestamp, tolerating the legacy `CURRENT_TIMESTAMP` shape.
 ///
 /// Returns `None` rather than `Utc::now()` for an unparseable value: a caller

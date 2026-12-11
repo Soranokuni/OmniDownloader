@@ -40,9 +40,18 @@ pub const CHECKPOINT_OVERLAP: chrono::Duration = chrono::Duration::minutes(15);
 pub const FIRST_RUN_LOOKBACK: chrono::Duration = chrono::Duration::hours(24);
 
 /// A mail received this long before the checkpoint is not ingested even when
-/// it shows up as changed (someone flagged or moved a month-old mail). Long
-/// enough for a Monday rescue of a Friday mail from Junk.
+/// it shows up as changed (someone flagged or moved a month-old mail). The
+/// window is now also capped at today 00:00 local time (P18.16, owner
+/// 2026-12-11): mail received before today is never read, after an outage or
+/// a restart either, nor a mail rescued from Junk days later. A watcher that
+/// was reading at midnight finishes yesterday's last minutes (to
+/// [`CHECKPOINT_OVERLAP`] before its checkpoint). Only a reading a
+/// person asks for (reprocess, `mail-ingest --eml`) is not bounded.
 pub const MAX_MAIL_AGE: chrono::Duration = chrono::Duration::hours(72);
+
+/// The start of the local day `now` falls in (P18.16); one rule with the
+/// nightly mail archive (P18.15).
+pub use omni_core::timestamps::local_midnight;
 
 /// Days short of `MAIL_KEEP_DAYS` that a mail must be received within to be ingested:
 /// the handled-mail record that stops a re-ingest is purged after `MAIL_KEEP_DAYS`.
@@ -180,6 +189,11 @@ pub struct EmailWatcher {
     temporary_fetches: Arc<Mutex<HashMap<(Lane, String), Paced>>>,
     /// The time used for [`Self::temporary_fetches`] only; `Utc::now` but in tests.
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// "Now" for a poll's floors (P18.16: today 00:00 local); `Utc::now` but in tests.
+    poll_clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// When this process last finished a poll without error (P18.16 review):
+    /// in memory only, so a restart starts with `None` and the strict floor.
+    last_good_poll: Arc<Mutex<Option<DateTime<Utc>>>>,
     /// Second opinion on journalist and keywords (plan P4.4).
     /// Shared with the admin panel, which may swap it (plan P4.22).
     assist: LiveAssist,
@@ -270,6 +284,8 @@ impl EmailWatcher {
             attempts: Arc::new(Mutex::new(HashMap::new())),
             temporary_fetches: Arc::new(Mutex::new(HashMap::new())),
             clock: Arc::new(Utc::now),
+            poll_clock: Arc::new(Utc::now),
+            last_good_poll: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
             stop_signal: None,
         }
@@ -353,6 +369,12 @@ impl EmailWatcher {
     /// Read the time for the limit on temporary fetch errors from `clock` (tests).
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Read "now" for a poll's floors, today 00:00 local among them, from `clock` (tests).
+    pub fn with_poll_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
+        self.poll_clock = clock;
         self
     }
 
@@ -647,7 +669,13 @@ impl EmailWatcher {
                 Reading::OperatorAgain
             };
             let previous = self.repo.get_processed_mail(&key)?;
-            self.repo.forget_processed_mail(&key)?;
+            // MCR archived it while it was being fetched (P18.14): the record is
+            // kept, the mail is not read, and the request is closed.
+            if !self.repo.forget_processed_mail(&key)? && previous.is_some() {
+                info!("EmailWatcher: reprocess of {key} dropped: the mail was archived in the meantime");
+                self.repo.finish_mail_reprocess(&key)?;
+                continue;
+            }
             match panic_as_error(caught(self.process_mail_as(&mail, reading)).await) {
                 Ok(_) => {
                     self.repo.finish_mail_reprocess(&key)?;
@@ -689,7 +717,7 @@ impl EmailWatcher {
 
     /// List what changed since the checkpoint and process what is new.
     async fn poll_changed(&self) -> Result<PollReport> {
-        let now = Utc::now();
+        let now = (self.poll_clock)();
         let key = self.source.checkpoint_key();
         let checkpoint = self.repo.get_mail_checkpoint(&key)?;
         let (since, received_floor) = match checkpoint {
@@ -700,11 +728,33 @@ impl EmailWatcher {
         // the safe part of that window could be re-ingested after its record is gone,
         // however old the checkpoint is (a poll that failed for months).
         let record_floor = now - chrono::Duration::days(MAIL_KEEP_DAYS - MAIL_RECORD_MARGIN_DAYS);
-        let received_floor = received_floor.max(record_floor);
-        // With no received time to judge by, a listing reaching back past that
-        // window cannot be trusted either.
+        // With no received time to judge by, a listing that would reach back past
+        // that window cannot be trusted either.
         let undated_too_old = since < record_floor;
-        let headers = self.source.list_changed(since, LIST_LIMIT).await?;
+        // Never mail from before today 00:00 local (P18.16): not after an
+        // outage, a restart or an upgrade, and not on a new install. A watcher
+        // that was reading at midnight (its checkpoint within the overlap of
+        // 00:00) still finishes yesterday's last minutes: the floor moves back
+        // to the overlap before its checkpoint, never further. On a quiet
+        // mailbox (an old checkpoint) a good poll of this process within the
+        // overlap of 00:00 says the same: the floor moves back to the overlap
+        // before midnight. Otherwise (an outage, a restart) the full floor.
+        let today = local_midnight(now);
+        let polled_at_midnight = self
+            .last_good_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t >= today - CHECKPOINT_OVERLAP);
+        let floor = match checkpoint {
+            Some(c) if c >= today - CHECKPOINT_OVERLAP => today.min(c - CHECKPOINT_OVERLAP),
+            _ if polled_at_midnight => today - CHECKPOINT_OVERLAP,
+            _ => today,
+        };
+        let since = since.max(floor);
+        let received_floor = received_floor.max(record_floor).max(floor);
+        // The source filters by received time too where it can (Graph); each
+        // mail's received time is checked again below, for a source that cannot.
+        let headers = self.source.list_changed_received_since(since, received_floor, LIST_LIMIT).await?;
         let mut report = PollReport {
             listed: headers.len(),
             ..Default::default()
@@ -750,9 +800,16 @@ impl EmailWatcher {
         }
         // The mailbox asked to wait or is not answering: the poll fails, so the
         // loop's backoff applies (and a `RetryAfter` in the chain is honoured).
+        if report.too_old > 0 {
+            info!(
+                "EmailWatcher: {} message(s) skipped as too old (received before {received_floor})",
+                report.too_old
+            );
+        }
         if let Some(e) = ended {
             return Err(e);
         }
+        *self.last_good_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         if report.fetched > 0 {
             info!(
                 "EmailWatcher: {} new message(s); {} processed, {} retrying, {} failed",
@@ -781,7 +838,8 @@ impl EmailWatcher {
             return Ok(Step::Settled);
         }
         if h.received_at.map_or(undated_too_old, |r| r < received_floor) {
-            info!(
+            // One INFO line per poll counts them (P18.16); the detail is for debugging.
+            debug!(
                 "EmailWatcher: not ingesting '{}' from {}: received {}, before {received_floor}",
                 h.subject,
                 h.from_address,
@@ -1526,14 +1584,22 @@ mod tests {
         }
     }
 
+    /// Noon today, local time: the "now" of the tests that poll, so a run just
+    /// after midnight finds the same day as one at noon (P18.16).
+    fn noon() -> DateTime<Utc> {
+        use chrono::TimeZone;
+        let day = Utc::now().with_timezone(&chrono::Local).date_naive();
+        chrono::Local.from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap()).earliest().unwrap().with_timezone(&Utc)
+    }
+
     fn header(n: u32, received_ago: Option<chrono::Duration>) -> MailHeader {
         MailHeader {
             id: format!("id{n}"),
             internet_message_id: format!("<m{n}@news.example>"),
             subject: format!("Subject {n}"),
             from_address: "sender@news.example".into(),
-            received_at: received_ago.map(|a| Utc::now() - a),
-            modified_at: Utc::now(),
+            received_at: received_ago.map(|a| noon() - a),
+            modified_at: noon(),
         }
     }
 
@@ -1541,8 +1607,9 @@ mod tests {
     async fn poll_with(headers: Vec<MailHeader>, checkpoint_age: chrono::Duration) -> PollReport {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::new(dir.path().join("omni.db")).unwrap();
-        repo.set_mail_checkpoint("list:test", Utc::now() - checkpoint_age).unwrap();
-        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }));
+        repo.set_mail_checkpoint("list:test", noon() - checkpoint_age).unwrap();
+        let watcher = EmailWatcher::with_source(AppConfig::default(), repo, Arc::new(ListSource { headers }))
+            .with_poll_clock(Arc::new(noon));
         watcher.poll_changed().await.unwrap()
     }
 
@@ -1938,19 +2005,20 @@ mod tests {
             internet_message_id: "<held-1@news.example>".into(),
             from_address: "stranger@elsewhere.example".into(),
             subject: "Πλάνα".into(),
-            received_at: Some(Utc::now() - chrono::Duration::minutes(5)),
+            received_at: Some(noon() - chrono::Duration::minutes(5)),
             body_text: "Καλημέρα\n".into(),
             ..Default::default()
         };
         let source = Arc::new(Flaky {
             mail,
-            modified_at: Utc::now() - chrono::Duration::minutes(5),
+            modified_at: noon() - chrono::Duration::minutes(5),
             down: std::sync::atomic::AtomicBool::new(true),
         });
         let (now, clock) = hand_clock();
         let watcher = EmailWatcher::with_source(AppConfig::default(), repo.clone(), source.clone())
             .with_health(health.clone())
-            .with_clock(clock);
+            .with_clock(clock)
+            .with_poll_clock(Arc::new(noon));
         let (mut backoff, every) = (Backoff::default(), Duration::from_secs(30));
         let start = *now.lock().unwrap();
 

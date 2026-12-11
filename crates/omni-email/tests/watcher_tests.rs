@@ -91,7 +91,7 @@ impl FakeSource {
             .map(|e| e.modified_at)
             .max()
             .map(|t| t + Duration::seconds(1))
-            .unwrap_or_else(|| (Utc::now() - Duration::hours(1)).trunc_subsecs(0));
+            .unwrap_or_else(|| (test_now() - Duration::hours(1)).trunc_subsecs(0));
         inbox.push(Entry { mail, modified_at });
     }
     fn arrive_at(&self, mail: InboundMail, modified_at: DateTime<Utc>) {
@@ -214,6 +214,25 @@ fn mail(id: &str, subject: &str, body: &str) -> InboundMail {
     }
 }
 
+/// Noon today, local time: the "now" of every poll here and the time base of
+/// the fake mailbox, so the suite reads the same day at any hour; a run just
+/// after midnight would otherwise see the fake's mail of "an hour ago" as
+/// yesterday's (P18.16).
+fn test_now() -> DateTime<Utc> {
+    use chrono::TimeZone;
+    let day = Utc::now().with_timezone(&chrono::Local).date_naive();
+    chrono::Local
+        .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
+        .earliest()
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+/// A watcher whose polls read "now" from [`test_now`].
+fn watcher_at(config: AppConfig, repo: Repository, source: Arc<dyn MailSource>) -> EmailWatcher {
+    EmailWatcher::with_source(config, repo, source).with_poll_clock(Arc::new(test_now))
+}
+
 /// LLM off: these tests are about the watcher, and must not reach a real
 /// Ollama that happens to be running on the machine.
 fn test_config() -> AppConfig {
@@ -244,7 +263,7 @@ async fn a_message_that_fails_processing_is_not_marked_until_retries_run_out() {
     let (dir, repo) = repo();
     break_queue(&dir);
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", BODY)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     for attempt in 1..MAX_PROCESS_ATTEMPTS {
         let r = watcher.poll_once().await.unwrap();
@@ -271,7 +290,7 @@ async fn a_message_that_fails_processing_is_not_marked_until_retries_run_out() {
 async fn a_parsed_message_queues_its_jobs_then_is_marked() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", BODY)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let r = watcher.poll_once().await.unwrap();
     assert_eq!(r.processed, 1);
@@ -305,7 +324,7 @@ async fn a_direct_locker_share_is_queued_for_the_pipeline_and_the_others_wait_fo
                 2. ΠΑΡΕΛΑΣΗ\nhttps://we.tl/t-w0002\n\n\
                 3. ΣΕΙΣΜΟΣ\nhttps://www.dropbox.com/sh/folder1/AAB?dl=0";
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", body)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
 
     let mut jobs = repo.get_all_jobs().unwrap();
@@ -331,7 +350,7 @@ async fn a_redelivered_message_is_not_queued_twice() {
     let (_dir, repo) = repo();
     let first = mail("m1", "ΘΕΜΑΤΑ", BODY);
     let source = FakeSource::with(vec![first.clone()]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     assert_eq!(repo.get_all_jobs().unwrap().len(), 2);
 
@@ -351,7 +370,7 @@ async fn a_redelivered_message_is_not_queued_twice() {
 async fn an_urgent_subject_raises_priority_above_the_journalist_default() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΕΚΤΑΚΤΟ: σεισμός", "https://youtu.be/w0003")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     let jobs = repo.get_all_jobs().unwrap();
     assert_eq!(jobs.len(), 1);
@@ -362,7 +381,7 @@ async fn an_urgent_subject_raises_priority_above_the_journalist_default() {
 async fn a_message_with_no_links_is_still_marked_processed() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "Καλημέρα", "Θα στείλω τα λινκ αργότερα.")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     assert!(repo.get_all_jobs().unwrap().is_empty());
     assert_eq!(source.marks(), vec![("m1".to_string(), MailOutcome::Processed)]);
@@ -383,7 +402,7 @@ fn mail_with_video(id: &str) -> InboundMail {
 async fn an_attached_video_is_saved_and_its_job_released_to_the_workers() {
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![mail_with_video("m1")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     watcher.poll_once().await.unwrap();
 
@@ -408,7 +427,7 @@ async fn a_failed_attachment_download_leaves_the_job_for_mcr_and_the_mail_proces
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![mail_with_video("m1")]);
     source.fail_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     watcher.poll_once().await.unwrap();
 
@@ -437,7 +456,7 @@ fn numbered(n: usize) -> InboundMail {
 async fn processed_mail_that_stays_unread_does_not_stall_new_mail() {
     let (_dir, repo) = repo();
     let source = FakeSource::with((0..60).map(numbered).collect());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let mut processed = 0;
     for _ in 0..4 {
@@ -454,7 +473,7 @@ async fn processed_mail_that_stays_unread_does_not_stall_new_mail() {
 
     // A poll lists from just before the checkpoint, not from the beginning.
     let last_since = *source.listings.lock().unwrap().last().unwrap();
-    assert!(last_since > Utc::now() - Duration::minutes(75), "listing restarted from {last_since}");
+    assert!(last_since > test_now() - Duration::minutes(75), "listing restarted from {last_since}");
     // Each mail was fetched once in all of that.
     assert_eq!(source.fetches().len(), 61);
 }
@@ -463,13 +482,13 @@ async fn processed_mail_that_stays_unread_does_not_stall_new_mail() {
 async fn a_restart_with_the_checkpoint_lost_queues_nothing_twice() {
     let (dir, repo) = repo();
     let source = FakeSource::with((0..5).map(numbered).collect());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     assert_eq!(repo.get_all_jobs().unwrap().len(), 5);
 
     let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
     conn.execute_batch("DELETE FROM mail_checkpoints;").unwrap();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     let r = watcher.poll_once().await.unwrap();
     assert_eq!((r.already_seen, r.fetched), (5, 0), "{r:?}");
     assert_eq!(repo.get_all_jobs().unwrap().len(), 5);
@@ -479,9 +498,9 @@ async fn a_restart_with_the_checkpoint_lost_queues_nothing_twice() {
 async fn the_first_poll_looks_back_a_day_and_no_further() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![]);
-    source.arrive_at(numbered(1), Utc::now() - FIRST_RUN_LOOKBACK - Duration::hours(6));
-    source.arrive_at(numbered(2), Utc::now() - Duration::hours(2));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    source.arrive_at(numbered(1), test_now() - FIRST_RUN_LOOKBACK - Duration::hours(6));
+    source.arrive_at(numbered(2), test_now() - Duration::hours(2));
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let r = watcher.poll_once().await.unwrap();
     assert_eq!((r.listed, r.processed), (1, 1), "{r:?}");
@@ -489,21 +508,24 @@ async fn the_first_poll_looks_back_a_day_and_no_further() {
     assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_some());
 }
 
-/// A journalist's mail lands in Junk on Friday; on Monday someone moves it
-/// to the Inbox. Its received time is days old; its change time is now.
+/// A mail lands in Junk yesterday; today someone moves it to the Inbox. Its
+/// change time is now, but it was received before today 00:00: it is not
+/// ingested (P18.16, owner 2026-12-11: never mail from yesterday), and not
+/// recorded as handled. Negative control: without the today floor on
+/// `received_floor` in `poll_changed` it is processed.
 #[tokio::test]
-async fn a_mail_rescued_from_junk_days_later_is_ingested() {
+async fn a_mail_rescued_from_junk_but_received_yesterday_is_not_ingested() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
 
     let mut rescued = numbered(2);
-    rescued.received_at = Some(Utc::now() - Duration::days(2));
+    rescued.received_at = Some(test_now() - Duration::days(1));
     source.arrive(rescued);
     let r = watcher.poll_once().await.unwrap();
-    assert_eq!(r.processed, 1, "{r:?}");
-    assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_some());
+    assert_eq!((r.too_old, r.fetched, r.processed), (1, 0, 0), "{r:?}");
+    assert!(repo.get_processed_mail("<r2@example.gr>").unwrap().is_none());
 }
 
 /// Someone flags a month-old mail: it shows as changed, but it is not news.
@@ -511,11 +533,11 @@ async fn a_mail_rescued_from_junk_days_later_is_ingested() {
 async fn an_old_mail_that_is_only_touched_is_not_ingested() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
 
     let mut old = numbered(2);
-    old.received_at = Some(Utc::now() - Duration::days(30));
+    old.received_at = Some(test_now() - Duration::days(30));
     source.arrive(old);
     let r = watcher.poll_once().await.unwrap();
     assert_eq!((r.too_old, r.fetched), (1, 0), "{r:?}");
@@ -527,7 +549,7 @@ async fn a_mail_still_being_retried_holds_the_checkpoint_but_not_the_mail_after_
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1), numbered(2)]);
     source.fail_fetch.lock().unwrap().insert("r1".into());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     let key = source.checkpoint_key();
 
     let r = watcher.poll_once().await.unwrap();
@@ -550,7 +572,7 @@ async fn a_mail_deleted_between_listing_and_fetch_is_skipped_not_retried() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1)]);
     source.vanished.lock().unwrap().insert("r1".into());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     let r = watcher.poll_once().await.unwrap();
     assert_eq!((r.retrying, r.failed, r.processed), (0, 0, 0), "{r:?}");
     assert!(repo.get_mail_checkpoint(&source.checkpoint_key()).unwrap().is_some());
@@ -569,7 +591,7 @@ async fn a_queued_job_carries_its_group_label_and_the_same_slug() {
     })
     .unwrap();
     let source = FakeSource::with(vec![mail("m1", "Για την πρωινή", BODY)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
 
     let mut jobs = repo.get_all_jobs().unwrap();
@@ -587,7 +609,7 @@ async fn a_queued_job_carries_its_group_label_and_the_same_slug() {
 async fn a_mail_asked_for_again_is_fetched_and_parsed_as_new_adding_only_what_is_missing() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", "1. ΤΕΣΤ\nκαμία σύνδεση ακόμα")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     assert_eq!(repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().outcome, "NO_LINKS");
 
@@ -614,7 +636,7 @@ async fn a_mail_asked_for_again_is_fetched_and_parsed_as_new_adding_only_what_is
 async fn a_reprocess_of_a_mail_that_left_the_mailbox_is_dropped_and_logged() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", BODY)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     source.vanished.lock().unwrap().insert("m1".into());
     repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
@@ -630,7 +652,7 @@ async fn a_suggested_recipient_reaches_the_job_notes_by_name() {
     let mut m = mail("m1", "VIRAL ΓΙΑ ΕΥΗ", "https://www.facebook.com/reel/sg0001");
     m.from_address = "someone@example.org".into();
     let source = FakeSource::with(vec![m]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     let job = repo.get_all_jobs().unwrap().pop().unwrap();
     assert!(job.notes.as_deref().unwrap_or("").contains("JOURNALIST_SUGGESTED: ΕΥΗ"), "{:?}", job.notes);
@@ -645,10 +667,10 @@ async fn a_handled_mail_keeps_its_text_headers_attachments_and_the_parsers_decis
     m.from_name = "Άννα Παπαδάκη".into();
     m.to = vec!["ingest@example.gr".into()];
     m.cc = vec!["master@example.gr".into()];
-    m.received_at = Some(Utc::now() - Duration::minutes(5));
+    m.received_at = Some(test_now() - Duration::minutes(5));
     m.attachments = vec![AttachmentMeta { id: "2".into(), name: "plano.mp4".into(), content_type: "video/mp4".into(), size: 1024 }];
     let source = FakeSource::with(vec![m]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
 
     let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
@@ -672,9 +694,9 @@ async fn a_mail_given_up_on_keeps_when_it_arrived() {
     let (dir, repo) = repo();
     break_queue(&dir);
     let mut m = mail("m1", "ΘΕΜΑΤΑ", BODY);
-    m.received_at = Some(Utc::now() - Duration::minutes(5));
+    m.received_at = Some(test_now() - Duration::minutes(5));
     let source = FakeSource::with(vec![m]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     for _ in 0..MAX_PROCESS_ATTEMPTS {
         watcher.poll_once().await.unwrap();
     }
@@ -695,7 +717,7 @@ async fn a_saved_mail_is_queued_like_one_from_the_mailbox_and_only_once() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/11_attachment_only.eml");
     let raw = std::fs::read(&path).unwrap();
     let source = Arc::new(EmlSource::new([("saved.eml".to_string(), raw)]));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
 
     let mail = source.fetch_mail("saved.eml").await.unwrap();
@@ -729,7 +751,7 @@ async fn a_transfer_notice_queues_nothing_and_a_delivery_waits_for_mcr() {
         ("own.eml".to_string(), fixture("32_transfernow_own_file_sent.eml")),
         ("delivery.eml".to_string(), fixture("34_swisstransfer_delivery.eml")),
     ]));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let own = source.fetch_mail("own.eml").await.unwrap();
     // P18.13: built-in rule (a) now ignores it, on by default.
@@ -743,7 +765,7 @@ async fn a_transfer_notice_queues_nothing_and_a_delivery_waits_for_mcr() {
     let (_dir2, repo) = self::repo();
     let off = repo.list_mail_ignore_rules().unwrap().into_iter().find(|r| r.builtin.as_deref() == Some("transfer_receipts")).unwrap();
     assert!(repo.set_mail_ignore_rule_enabled(off.id, false, "it@example.gr").unwrap());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     assert_eq!(watcher.ingest(&own).await.unwrap(), Ingested::Processed);
     assert!(repo.get_all_jobs().unwrap().is_empty(), "a notice about our own file queues nothing");
     let row = repo.get_processed_mail("<fixture-32@example.gr>").unwrap().unwrap();
@@ -772,7 +794,7 @@ async fn an_outsiders_unknown_site_is_held_and_a_colleagues_is_tried() {
         ("outsider.eml".to_string(), fixture("41_outsider_press_office_unknown_site.eml")),
         ("staff.eml".to_string(), fixture("42_staff_not_on_roster_unknown_site.eml")),
     ]));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let outsider = source.fetch_mail("outsider.eml").await.unwrap();
     assert_eq!(watcher.ingest(&outsider).await.unwrap(), Ingested::Processed);
@@ -794,7 +816,7 @@ async fn an_outsiders_unknown_site_is_held_and_a_colleagues_is_tried() {
 async fn a_dl_dropbox_share_is_still_a_direct_locker_job() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", "1. ΚΑΥΣΩΝΑΣ\nhttps://dl.dropbox.com/s/abc123/kafsonas.mp4")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
     let jobs = repo.get_all_jobs().unwrap();
     assert_eq!(jobs.len(), 1);
@@ -819,7 +841,7 @@ async fn the_locker_switches_decide_what_a_worker_takes() {
         config.locker.direct_shares = direct_shares;
         config.locker.browser_capture = browser_capture;
         let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", body)]);
-        let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone());
+        let watcher = watcher_at(config, repo.clone(), source.clone());
         assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
         let mut jobs = repo.get_all_jobs().unwrap();
         jobs.sort_by_key(|j| j.id);
@@ -842,7 +864,7 @@ async fn a_mail_that_panics_is_counted_and_given_up_while_the_others_go_on() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("p1", "ΘΕΜΑ", BODY), numbered(1)]);
     source.panic_fetch.lock().unwrap().insert("p1".into());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let first = watcher.poll_once().await.expect("the panic left the poll");
     assert_eq!((first.processed, first.retrying), (1, 1), "{first:?}");
@@ -871,7 +893,7 @@ async fn a_panic_while_reading_a_mail_fails_that_mail_only() {
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![mail_with_video("v1"), numbered(2)]);
     source.panic_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
 
     let first = watcher.poll_once().await.expect("the panic left the poll");
@@ -897,7 +919,7 @@ async fn a_panic_while_reading_a_mail_fails_that_mail_only() {
 async fn a_reread_that_panics_keeps_the_old_record_and_is_dropped_after_its_attempts() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", BODY)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
     source.panic_fetch.lock().unwrap().insert("m1".into());
     repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
@@ -954,7 +976,7 @@ fn recorded_ids(repo: &Repository, key: &str) -> Vec<i64> {
 async fn a_mail_read_again_after_its_record_failed_queues_nothing_twice() {
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![mail_with_locker_and_video("m1")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
 
     break_mail_record(&dir);
@@ -994,7 +1016,7 @@ async fn an_attachment_job_left_without_its_file_gets_it_on_the_next_reading() {
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![mail_with_video("m1")]);
     source.partial_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
 
     assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
@@ -1023,7 +1045,7 @@ async fn an_attachment_job_mcr_changed_is_not_downloaded_again() {
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![mail_with_video("m1")]);
     source.panic_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
     let id = jobs_sorted(&repo)[0].id;
@@ -1048,7 +1070,7 @@ async fn a_mail_given_up_on_lists_the_jobs_it_made_and_made_them_once() {
     m.body_text = "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=p177g001".into();
     let source = FakeSource::with(vec![m]);
     source.panic_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     for _ in 0..MAX_PROCESS_ATTEMPTS {
         watcher.poll_once().await.unwrap();
@@ -1069,7 +1091,7 @@ async fn a_second_reading_by_the_system_under_another_journalist_makes_no_second
     let mut m = mail("m1", "ΘΕΜΑΤΑ", "1. ΚΑΥΣΩΝΑΣ\nhttps://we.tl/t-p177j001");
     m.from_address = "e.mavraki@example.org".into();
     let source = FakeSource::with(vec![m]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     break_mail_record(&dir);
     assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
@@ -1094,7 +1116,7 @@ async fn a_second_reading_by_the_system_under_another_journalist_makes_no_second
 async fn an_operators_reprocess_queues_as_before() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", "1. ΚΑΥΣΩΝΑΣ\nhttps://we.tl/t-p177o001")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
     let first = jobs_sorted(&repo);
     assert_eq!((first.len(), first[0].status), (1, JobStatus::ManualDownload));
@@ -1115,7 +1137,7 @@ async fn a_stop_between_mails_finishes_the_mail_in_hand_and_takes_no_other() {
     let source = FakeSource::with((1..=3).map(numbered).collect());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     *source.stop_on_fetch.lock().unwrap() = Some(stop.clone());
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_stop(stop);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_stop(stop);
 
     let r = watcher.poll_once().await.expect("a stop is not a failed poll");
     assert_eq!((r.fetched, r.processed), (1, 1), "{r:?}");
@@ -1170,7 +1192,7 @@ async fn a_throttled_fetch_counts_no_attempt_and_its_wait_is_honoured() {
     let source = FakeSource::with(vec![numbered(1)]);
     source.fail_with("r1", FetchError::RetryAfter(300));
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
     let key = source.checkpoint_key();
 
     let e = watcher.poll_once().await.expect_err("the first throttled fetch did not end the poll");
@@ -1204,7 +1226,7 @@ async fn a_mail_the_mailbox_cannot_serve_does_not_block_the_mail_behind_it() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1), numbered(2)]);
     source.fail_with("r1", FetchError::Status(503));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     let key = source.checkpoint_key();
 
     let r = watcher.poll_once().await.expect("one unanswered fetch ended the poll");
@@ -1228,7 +1250,7 @@ async fn a_mailbox_that_is_not_answering_is_not_asked_for_every_mail() {
     for id in ["r1", "r2", "r3"] {
         source.fail_with(id, FetchError::Status(500));
     }
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let e = watcher.poll_once().await.expect_err("the poll did not fail");
     assert!(format!("{e:#}").contains("not answering"), "{e:#}");
@@ -1244,7 +1266,7 @@ async fn a_refused_fetch_still_counts_and_is_given_up_after_its_attempts() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1)]);
     source.fail_with("r1", FetchError::Status(400));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     for attempt in 1..MAX_PROCESS_ATTEMPTS {
         let r = watcher.poll_once().await.unwrap();
         assert_eq!((r.retrying, r.failed), (1, 0), "attempt {attempt}: {r:?}");
@@ -1271,7 +1293,7 @@ async fn a_mail_unreadable_for_longer_than_the_retry_limit_is_counted() {
         let now = now.clone();
         Arc::new(move || *now.lock().unwrap())
     };
-    let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock);
+    let watcher = watcher_at(config, repo.clone(), source.clone()).with_clock(clock);
 
     // Within the limit, to its last minute: nothing counted.
     for minute in [0, limit / 2, limit] {
@@ -1300,7 +1322,7 @@ async fn a_good_fetch_between_two_unanswered_ones_lets_the_poll_go_on() {
     let source = FakeSource::with((1..=3).map(numbered).collect());
     source.fail_with("r1", FetchError::Status(503));
     source.fail_with("r3", FetchError::Status(504));
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
 
     let r = watcher.poll_once().await.expect("the poll failed");
     assert_eq!((r.fetched, r.processed), (3, 1), "{r:?}");
@@ -1316,7 +1338,7 @@ async fn a_throttled_reread_notes_no_attempt_and_a_refused_one_is_counted() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", BODY), numbered(2)]);
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
     assert_eq!(watcher.poll_once().await.unwrap().processed, 2);
 
     source.fail_with("m1", FetchError::RetryAfter(60));
@@ -1359,7 +1381,7 @@ async fn two_mails_the_mailbox_cannot_serve_do_not_block_the_mail_behind_them() 
     source.fail_with("r1", FetchError::Status(503));
     source.fail_with("r2", FetchError::Status(503));
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
 
     let _ = watcher.poll_once().await;
     let second = watcher.poll_once().await.expect("the poll failed with nothing due but the good mail");
@@ -1381,7 +1403,7 @@ async fn the_wait_after_a_temporary_failure_grows_to_ten_minutes_and_honours_ret
     let source = FakeSource::with(vec![numbered(1)]);
     source.fail_with("r1", FetchError::Status(503));
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
 
     assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 1, "the first try");
     for wait in [60, 120, 240, 480, 600, 600] {
@@ -1395,7 +1417,7 @@ async fn the_wait_after_a_temporary_failure_grows_to_ten_minutes_and_honours_ret
     let source = FakeSource::with(vec![numbered(1)]);
     source.fail_with("r1", FetchError::RetryAfter(300));
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo2, source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo2, source.clone()).with_clock(clock.reader());
     assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 1);
     clock.advance(Duration::seconds(299));
     assert_eq!(fetched_in_one_poll(&watcher, &source, "r1").await, 0, "fetched before the server's 300 s");
@@ -1418,7 +1440,7 @@ async fn an_answered_fetch_between_two_unanswered_ones_lets_the_poll_go_on() {
             }
             _ => source.fail_with("r2", FetchError::Status(400)),
         }
-        let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+        let watcher = watcher_at(test_config(), repo.clone(), source.clone());
         let r = watcher.poll_once().await.unwrap_or_else(|e| panic!("{middle}: the poll ended: {e:#}"));
         assert_eq!(r.fetched, 3, "{middle}: {r:?}");
         assert_eq!(source.fetches(), vec!["r1".to_string(), "r2".to_string(), "r3".to_string()], "{middle}");
@@ -1433,7 +1455,7 @@ async fn rereads_the_mailbox_cannot_serve_do_not_stop_the_listing() {
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![numbered(1), numbered(2)]);
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
     assert_eq!(watcher.poll_once().await.unwrap().processed, 2);
 
     for id in ["r1", "r2"] {
@@ -1451,7 +1473,7 @@ async fn rereads_the_mailbox_cannot_serve_do_not_stop_the_listing() {
     let (_dir2, repo2) = self::repo();
     let source = FakeSource::with(vec![numbered(1)]);
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo2.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo2.clone(), source.clone()).with_clock(clock.reader());
     watcher.poll_once().await.unwrap();
     source.fail_with("r1", FetchError::RetryAfter(300));
     repo2.request_mail_reprocess("<r1@example.gr>", "it@station.test").unwrap();
@@ -1503,7 +1525,7 @@ async fn with_a_slow_poll_the_mail_behind_two_bad_ones_is_still_read() {
     config.mail.poll_interval_secs = 60;
     let every = std::time::Duration::from_secs(60);
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(config, repo.clone(), source.clone()).with_clock(clock.reader());
     let mut backoff = Backoff::default();
 
     for poll in 1..=10 {
@@ -1529,7 +1551,7 @@ async fn a_mail_that_always_asks_to_wait_does_not_hold_the_mail_behind_it() {
     source.fail_with("r1", FetchError::RetryAfter(600));
     let every = std::time::Duration::from_secs(20);
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
     let mut backoff = Backoff::default();
 
     let e = poll_like_the_daemon(&watcher, &mut backoff, &clock, every).await.expect_err("the first Retry-After did not end the poll");
@@ -1558,7 +1580,7 @@ async fn after_an_outage_the_known_mails_are_held_and_one_fresh_failure_does_not
         source.fail_with(id, FetchError::Status(500));
     }
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_clock(clock.reader());
 
     let e = watcher.poll_once().await.expect_err("the poll did not fail");
     assert!(format!("{e:#}").contains("not answering"), "{e:#}");
@@ -1582,7 +1604,7 @@ async fn a_header_already_seen_does_not_reset_the_limit_of_its_reread() {
     let config = test_config();
     let limit = config.retry.max_age_mins.clamp(30, 360);
     let clock = Clock::new();
-    let watcher = EmailWatcher::with_source(config, repo.clone(), source.clone()).with_clock(clock.reader());
+    let watcher = watcher_at(config, repo.clone(), source.clone()).with_clock(clock.reader());
     watcher.poll_once().await.unwrap();
 
     source.fail_with("r1", FetchError::Status(503));
@@ -1604,7 +1626,7 @@ async fn a_mail_past_the_link_limit_queues_the_first_hundred_and_a_reread_no_mor
     let body = (1..=105).map(yt).collect::<Vec<_>>().join("\n");
     let (_dir, repo) = repo();
     let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑΤΑ", &body)]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     watcher.poll_once().await.unwrap();
 
     let own = |repo: &Repository| {
@@ -1668,7 +1690,7 @@ async fn an_ignored_mail_queues_nothing_and_saves_no_attachment() {
     let (dir, repo) = repo();
     let rule = newsletter_rule(&repo);
     let source = FakeSource::with(vec![newsletter("m1")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     let r = watcher.poll_once().await.unwrap();
     assert_eq!(r.processed, 1, "{r:?}");
@@ -1693,7 +1715,7 @@ async fn an_ignored_mail_queues_nothing_and_saves_no_attachment() {
     let off = newsletter_rule(&repo2);
     assert!(repo2.set_mail_ignore_rule_enabled(off, false, "desk@example.gr").unwrap());
     let source2 = FakeSource::with(vec![newsletter("m1")]);
-    let watcher2 = EmailWatcher::with_source(test_config(), repo2.clone(), source2.clone())
+    let watcher2 = watcher_at(test_config(), repo2.clone(), source2.clone())
         .with_attachments_dir(dir2.path().join("attachments"));
     watcher2.poll_once().await.unwrap();
     assert_eq!(repo2.get_all_jobs().unwrap().len(), 2);
@@ -1710,7 +1732,7 @@ async fn processing_normally_bypasses_the_rules() {
     let (dir, repo) = repo();
     newsletter_rule(&repo);
     let source = FakeSource::with(vec![newsletter("m1")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     watcher.poll_once().await.unwrap();
     assert_eq!(repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().outcome, "IGNORED");
@@ -1732,7 +1754,7 @@ async fn processing_normally_bypasses_the_rules() {
 async fn a_rule_never_touches_existing_jobs() {
     let (dir, repo) = repo();
     let source = FakeSource::with(vec![newsletter("m1")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     watcher.poll_once().await.unwrap();
     let before: Vec<(i64, JobStatus)> = repo.get_all_jobs().unwrap().iter().map(|j| (j.id, j.status)).collect();
@@ -1769,7 +1791,7 @@ async fn a_half_read_mail_is_not_ignored_later() {
     let first = repo.enqueue(&made, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
 
     let source = FakeSource::with(vec![newsletter("m1")]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone())
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone())
         .with_attachments_dir(dir.path().join("attachments"));
     watcher.poll_once().await.unwrap();
     let row = repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap();
@@ -1790,11 +1812,56 @@ async fn a_pinterest_mail_without_jobs_is_ignored_by_the_social_rule() {
     m.from_address = "recommendations@explore.pinterest.com".into();
     m.list_unsubscribe = true;
     let source = FakeSource::with(vec![m]);
-    let watcher = EmailWatcher::with_source(test_config(), repo.clone(), source.clone());
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
     let r = watcher.poll_once().await.unwrap();
     assert_eq!(r.processed, 1, "{r:?}");
     assert!(repo.get_all_jobs().unwrap().is_empty());
     let social = repo.list_mail_ignore_rules().unwrap().into_iter().find(|r| r.builtin.as_deref() == Some("social_bulk")).unwrap();
     let row = repo.get_processed_mail("<pin1@example.gr>").unwrap().unwrap();
     assert_eq!((row.outcome.as_str(), row.ignored_rule_id), ("IGNORED", Some(social.id)), "{:?}", row.parse_json);
+}
+
+/// P18.14 review: MCR archives a mail while the watcher already holds a
+/// re-read request for it (read from the list, then a fetch of seconds). The
+/// request is inserted directly, as `request_mail_reprocess` now refuses an
+/// archived mail. The re-read must not forget the record: the archive and the
+/// jobs it removed are kept, no job is queued again, and the request is closed.
+/// Negative control: without `AND archived_at IS NULL` in
+/// `forget_processed_mail` the record goes, with the archive, and the links
+/// are queued again.
+#[tokio::test]
+async fn an_archived_mail_with_a_pending_reprocess_is_not_forgotten() {
+    let (dir, repo) = repo();
+    let key = "<m1@example.gr>";
+    let source = FakeSource::with(vec![mail("m1", "ΘΕΜΑ", BODY)]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let jobs = repo.get_all_jobs().unwrap().len();
+    assert!(jobs > 0);
+    match repo.archive_mail(key, "mcr").unwrap() {
+        omni_core::repository::ArchiveOutcome::Archived(report) => assert_eq!(report.removed.len(), jobs),
+        other => panic!("not archived: {other:?}"),
+    }
+    let err = repo.request_mail_reprocess(key, "it@station.test").unwrap_err();
+    assert!(err.is::<omni_core::repository::MailArchived>(), "{err:#}");
+    rusqlite::Connection::open(dir.path().join("omni.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO mail_reprocess (internet_message_id, source_id, requested_at, requested_by)
+             VALUES (?, 'm1', strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'it@station.test')",
+            [key],
+        )
+        .unwrap();
+
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!(r.reprocessed, 0, "{r:?}");
+    assert!(repo.pending_mail_reprocess().unwrap().is_empty(), "the request was not closed");
+    assert!(repo.mail_archived_at(key).unwrap().is_some(), "the archive was forgotten");
+    assert_eq!(repo.mail_archive_job_ids(key).unwrap().len(), jobs, "the archive's jobs were forgotten");
+    let all = repo.get_all_jobs().unwrap();
+    assert_eq!(all.len(), jobs, "the links were queued again");
+    assert!(
+        all.iter().all(|j| j.removed_at.is_some() && !matches!(j.status, JobStatus::Pending | JobStatus::Running)),
+        "a job came back to life"
+    );
 }

@@ -4215,6 +4215,22 @@ async fn run_one_task(
             Ok(TaskOutcome::Ok)
         }
 
+        omni_core::scheduler::MAIL_ARCHIVE_TASK => {
+            // Finished mail from before today leaves the Email tab's list (P18.15); nothing is
+            // stopped. The list's 3 s cache shows it without a signal.
+            let repo = repo.clone();
+            let done = tokio::task::spawn_blocking(move || repo.archive_finished_before_today(chrono::Utc::now(), "system", omni_email::inbox::stored_links_wait_past_limit))
+                .await
+                .context("the mail archive task did not finish")??;
+            info!(
+                "Maintenance [{}]: {} finished mail archived, {} still open",
+                omni_core::scheduler::MAIL_ARCHIVE_TASK,
+                done.keys.len(),
+                done.kept_open
+            );
+            Ok(TaskOutcome::Ok)
+        }
+
         other => {
             warn!("Maintenance: no handler for task {other}");
             Ok(TaskOutcome::Skipped)

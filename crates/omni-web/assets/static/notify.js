@@ -23,11 +23,11 @@
  */
 
 import { api, el } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=19';
-import { t, tn, has } from '/static/text.js?v=17';
+import { toast } from '/static/toast.js?v=20';
+import { t, tn, has } from '/static/text.js?v=18';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=16';
+} from '/static/sound.js?v=17';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;

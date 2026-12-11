@@ -594,8 +594,14 @@ body.desk-wide main { max-width: 1480px; }
 .mail[data-state="failed"]::before { background: var(--bad); }
 .mail[data-state="done"]::before { background: rgba(52, 211, 153, 0.45); }
 .mail.open { border-color: rgba(34, 211, 238, 0.28); }
-/* A mail an ignore rule matched (P18.13): greyed, still readable. */
-.mail.ignored { opacity: 0.6; }
+/* A mail an ignore rule matched (P18.13), or one MCR archived (P18.14): greyed, still readable. */
+.mail.ignored, .mail.archived { opacity: 0.6; }
+/* The head and the quick «Απόρριψη» / «Επαναφορά» beside it (P18.14). */
+.mail-top { display: flex; align-items: center; }
+.mail-top > .mail-head { flex: 1 1 auto; min-width: 0; }
+.mail-quick { flex: none; padding-right: 12px; }
+.mail-quick:empty { display: none; }
+.md-actions { gap: 12px; padding: 8px 20px 4px 74px; font-size: 13px; }
 .mail.arrived { animation: mail-arrive 0.6s ease-out, mail-glow 2.4s ease-out; }
 @keyframes mail-arrive { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 @keyframes mail-glow { 0% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.55); } 100% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0); } }
@@ -960,7 +966,7 @@ body.desk-wide main { max-width: 1480px; }
   .reader { grid-template-columns: 1fr; }
   .rail { border-left: 0; border-bottom: 1px solid var(--line); order: -1; }
   .rail-sticky { position: static; }
-  .letter-pane, .md-meta, .md-notes, .md-loading, .md-failed { padding-left: 20px; }
+  .letter-pane, .md-meta, .md-notes, .md-loading, .md-failed, .md-actions { padding-left: 20px; }
 }
 @media (max-width: 760px) {
   .mail-head { grid-template-columns: 32px minmax(0, 1fr) 44px; gap: 10px; padding: 10px 12px 10px 14px; }

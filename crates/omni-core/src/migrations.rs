@@ -995,6 +995,24 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE processed_mail ADD COLUMN ignored_rule_name TEXT;
         "#,
     ),
+    (
+        45,
+        // MCR's «Απόρριψη» of a whole mail (P18.14): `archived_at` set means the mail is listed only
+        // under «Αρχειοθετημένα». `mail_archive_jobs` holds the jobs that archive removed, with
+        // their status before and the `removed_at` it gave them, so «Επαναφορά» restores exactly
+        // those and never a job removed one by one. Rows exist only while the mail is archived.
+        r#"
+        ALTER TABLE processed_mail ADD COLUMN archived_at TEXT;
+        CREATE TABLE IF NOT EXISTS mail_archive_jobs (
+            internet_message_id TEXT NOT NULL REFERENCES processed_mail(internet_message_id) ON DELETE CASCADE,
+            job_id              INTEGER NOT NULL REFERENCES queue(id) ON DELETE CASCADE,
+            was                 TEXT NOT NULL,
+            removed_at          TEXT NOT NULL,
+            PRIMARY KEY (internet_message_id, job_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_archive_jobs_job ON mail_archive_jobs(job_id);
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

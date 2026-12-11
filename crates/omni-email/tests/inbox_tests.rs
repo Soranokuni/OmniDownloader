@@ -295,7 +295,9 @@ fn a_cancelled_video_is_an_operator_decision_not_a_failure() {
 
 /// P17.67: a mail whose queued videos are all delivered is not done while
 /// links past the per-mail limit still wait for MCR; once MCR has queued
-/// them (here delivered too), it is done as before.
+/// them (here delivered too), it is done as before. «Καθαρισμός λίστας»
+/// keeps it open by the same rule (P18.15). Negative control:
+/// `stored_links_wait_past_limit` returning `false` fails the first check.
 #[test]
 fn a_mail_with_links_past_the_limit_is_not_done_until_mcr_queues_them() {
     let (_d, repo) = repo();
@@ -313,6 +315,11 @@ fn a_mail_with_links_past_the_limit_is_not_done_until_mcr_queues_them() {
     let state = |repo: &Repository| list(repo).into_iter().find(|e| e.key == key).unwrap().state;
 
     assert_eq!(state(&repo), EntryState::Attention, "a link past the limit still waits");
+    // «Καθαρισμός λίστας» and the night keep it open by the same rule (P18.15).
+    let finished = |repo: &Repository| {
+        repo.finished_mail(omni_core::repository::FinishedScope::default(), inbox::stored_links_wait_past_limit).unwrap().keys.contains(&key.to_string())
+    };
+    assert!(!finished(&repo), "a mail with links waiting would be archived");
     let s = inbox::settlements(&list(&repo), since);
     assert!(!s.iter().find(|x| x.id == "mail:<flood@x>").unwrap().ok, "no «done» chime");
 
@@ -328,6 +335,7 @@ fn a_mail_with_links_past_the_limit_is_not_done_until_mcr_queues_them() {
     )
     .unwrap();
     assert_eq!(state(&repo), EntryState::Done, "every link past the limit has a job");
+    assert!(finished(&repo), "every link past the limit has a job: finished");
     let s = inbox::settlements(&list(&repo), since);
     assert!(s.iter().find(|x| x.id == "mail:<flood@x>").unwrap().ok);
 }
@@ -421,4 +429,49 @@ fn an_ignored_mail_is_listed_only_under_ignored() {
     let e = all.entries.iter().find(|e| e.key == "<ign2@x>").expect("a hand-queued ignored mail is in «Όλα»");
     assert_eq!((e.state, e.jobs.len()), (EntryState::Active, 1));
     assert_eq!((all.counts.all, all.counts.ignored), (2, 1));
+}
+
+/// P18.14: an archived mail is listed only under «Αρχειοθετημένα», whatever
+/// its videos do (a delivered one stays) and whatever it was (an ignored or a
+/// failed mail too); it is in no other count, the counts still add up, and it
+/// never chimes. «Επαναφορά» puts it back where its videos say.
+/// Negative control: «Όλα» admitting Archived fails the first check; the
+/// `archived_at` branch of `entries` removed fails the state checks.
+#[test]
+fn an_archived_mail_is_listed_only_under_archived() {
+    let (_d, repo) = repo();
+    mail(&repo, "<busy@x>", "ΣΕΙΣΜΟΣ", 50, &[("https://youtu.be/ar1", JobStatus::Pending)]);
+    let done = mail(&repo, "<done@x>", "ΚΑΙΡΟΣ", 40, &[("https://youtu.be/ar2", JobStatus::Completed), ("https://youtu.be/ar3", JobStatus::Pending)]);
+    mail(&repo, "<none@x>", "ΔΕΛΤΙΟ", 35, &[]);
+    ignored_mail(&repo, "<ign@x>", 30, "[]");
+    mail(&repo, "<bad@x>", "ΠΥΡΚΑΓΙΑ", 20, &[("https://youtu.be/ar4", JobStatus::RequiresReview)]);
+    for key in ["<done@x>", "<ign@x>", "<bad@x>"] {
+        assert!(matches!(repo.archive_mail(key, "mcr").unwrap(), omni_core::repository::ArchiveOutcome::Archived(_)), "{key}");
+    }
+
+    let all = inbox::page(list(&repo), InboxFilter::All, "", 1, 20);
+    assert_eq!(all.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["<none@x>", "<busy@x>"]);
+    let c = &all.counts;
+    assert_eq!((c.all, c.active, c.attention, c.done, c.empty, c.ignored, c.archived), (2, 1, 0, 0, 1, 0, 3));
+    assert_eq!(c.active + c.attention + c.done + c.empty, c.all, "the chips of «Όλα» do not add up");
+    assert_eq!(c.all + c.ignored + c.archived, list(&repo).len(), "an entry is in no count");
+
+    let archived = inbox::page(list(&repo), InboxFilter::Archived, "", 1, 20);
+    let keys: Vec<(&str, EntryState)> = archived.entries.iter().map(|e| (e.key.as_str(), e.state)).collect();
+    assert_eq!(keys, [("<bad@x>", EntryState::Archived), ("<ign@x>", EntryState::Archived), ("<done@x>", EntryState::Archived)]);
+    // The delivered video stays with its mail; the stopped one is behind «Εμφάνιση αφαιρεμένων».
+    let e = archived.entries.iter().find(|e| e.key == "<done@x>").unwrap();
+    assert_eq!((e.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), e.removed), (vec![done[0]], 1));
+    for f in [InboxFilter::Active, InboxFilter::Attention, InboxFilter::Done, InboxFilter::Empty, InboxFilter::Ignored] {
+        let page = inbox::page(list(&repo), f, "", 1, 20);
+        assert!(page.entries.iter().all(|e| e.state != EntryState::Archived), "{f:?} lists an archived mail");
+    }
+    let since = Utc::now() - Duration::days(1);
+    assert!(inbox::settlements(&list(&repo), since).iter().all(|s| s.id != "mail:<done@x>"), "an archived mail chimes");
+
+    repo.unarchive_mail("<bad@x>", "mcr").unwrap();
+    let all = inbox::page(list(&repo), InboxFilter::All, "", 1, 20);
+    let e = all.entries.iter().find(|e| e.key == "<bad@x>").expect("back in «Όλα»");
+    assert_eq!(e.state, EntryState::Attention);
+    assert_eq!((all.counts.all, all.counts.archived), (3, 2));
 }

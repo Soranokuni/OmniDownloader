@@ -1522,7 +1522,6 @@ pub async fn api_remove_job(
     AxumPath(job_id): AxumPath<i64>,
     State(state): State<AppState>,
 ) -> JsonResult {
-    use omni_core::models::JobStatus;
     use omni_core::repository::RemoveOutcome;
     let outcome = state
         .repo
@@ -1545,6 +1544,24 @@ pub async fn api_remove_job(
             ));
         }
     };
+    audit_action(&state, &principal, &format!("Job #{job_id}: removed"));
+    after_removal(&state, &principal, job_id, was, "Removed").await;
+    // `was`: the status before, so the desk's «Αναίρεση» runs again only a video that was live.
+    Ok(Json(serde_json::json!({ "status": "ok", "was": was.as_str() })))
+}
+
+/// What follows a removal the repository made, per job (P18.12; the archive
+/// of a mail, P18.14, runs it for each job it removed): the running tool is
+/// stopped now, the workspace of a job no worker holds is removed, and the
+/// job's timeline says who did it.
+async fn after_removal(
+    state: &AppState,
+    principal: &Principal,
+    job_id: i64,
+    was: omni_core::models::JobStatus,
+    verb: &str,
+) {
+    use omni_core::models::JobStatus;
     // Stop the running tool now, not at the worker's next stage (P1.15).
     state.busy_jobs.cancel(job_id);
     if was != JobStatus::Running && !state.busy_jobs.contains(job_id) {
@@ -1563,12 +1580,9 @@ pub async fn api_remove_job(
     }
     let _ = state
         .repo
-        .record_event(job_id, "WARN", None, &format!("Removed by {}", principal.audit_label()));
-    audit_action(&state, &principal, &format!("Job #{job_id}: removed"));
+        .record_event(job_id, "WARN", None, &format!("{verb} by {}", principal.audit_label()));
     state.inbox.invalidate();
     state.broadcast_job_event("job_updated", job_id);
-    // `was`: the status before, so the desk's «Αναίρεση» runs again only a video that was live.
-    Ok(Json(serde_json::json!({ "status": "ok", "was": was.as_str() })))
 }
 
 /// MCR's «Επαναφορά» (P18.12): a removed job is shown again with the status
@@ -2996,6 +3010,8 @@ pub async fn api_get_mail_view(
         "ignored_rule": (is_mail && mail.outcome == omni_email::watcher::IGNORED_OUTCOME)
             .then(|| serde_json::json!({ "id": mail.ignored_rule_id, "name": mail.ignored_rule_name })),
         "can_reprocess": is_mail && matches!(reprocess_refusal(&state, &mail), Ok(None)),
+        // «Απόρριψη» or, once archived, «Επαναφορά» (P18.14).
+        "archived_at": if is_mail { state.repo.mail_archived_at(&mail.internet_message_id).ok().flatten() } else { None },
         "key": query.key,
         "subject": mail.subject,
         "from_name": mail.from_name,
@@ -3039,6 +3055,8 @@ pub async fn api_mail_queue_link(
     let cfg = state.config.read().await.parser.clone();
     let locker_cfg = state.config.read().await.locker.clone();
     let (mail, jobs) = load_mail(&state, None, &payload.key)?;
+    // A video queued from an archived mail (P18.14) would run where nobody looks.
+    refuse_while_archived(&state, &mail.internet_message_id)?;
     let view = omni_email::mail_view::build(&mail, &jobs, &cfg);
     let wanted = payload.url.trim();
     let Some(link) = view.links.iter().find(|l| l.url == wanted) else {
@@ -3128,6 +3146,15 @@ pub struct MailKeyPayload {
 /// nothing is queued. Once MCR queued a link of an ignored mail by hand, a
 /// normal reading could queue that video a second time, so it is refused.
 fn reprocess_refusal(state: &AppState, mail: &omni_core::models::ProcessedMail) -> Result<Option<&'static str>, ApiError> {
+    // An archived mail (P18.14) is read again only after «Επαναφορά».
+    if state
+        .repo
+        .mail_archived_at(&mail.internet_message_id)
+        .map_err(internal_error("Could not read the mail."))?
+        .is_some()
+    {
+        return Ok(Some(ARCHIVED_REFUSAL));
+    }
     if mail.outcome == "FAILED" {
         return Ok(None);
     }
@@ -3167,7 +3194,7 @@ pub async fn api_mail_reprocess(
     state
         .repo
         .request_mail_reprocess(&mail.internet_message_id, &principal.audit_label())
-        .map_err(|_| ApiError::bad_request("Αυτό το email δεν μπορεί να διαβαστεί ξανά από το γραμματοκιβώτιο."))?;
+        .map_err(|e| reprocess_error(e, Some("Αυτό το email δεν μπορεί να διαβαστεί ξανά από το γραμματοκιβώτιο.")))?;
     state.inbox.invalidate();
     audit_action(
         &state,
@@ -3175,6 +3202,201 @@ pub async fn api_mail_reprocess(
         &format!("Reprocess of the email '{}' requested", mail.subject.unwrap_or_default()),
     );
     Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
+// ==========================================
+// «Απόρριψη» of a whole mail (P18.14)
+// ==========================================
+
+const ARCHIVED_REFUSAL: &str = "Αυτό το email είναι στα Αρχειοθετημένα. Πατήστε πρώτα «Επαναφορά».";
+
+/// A refused reprocess request: an archived mail (P18.14) gets its own words
+/// and a 409, anything else `otherwise` (or the error itself) as a bad request.
+fn reprocess_error(e: anyhow::Error, otherwise: Option<&str>) -> ApiError {
+    if e.chain().any(|c| c.is::<omni_core::repository::MailArchived>()) {
+        return ApiError::new(StatusCode::CONFLICT, "ARCHIVED", ARCHIVED_REFUSAL);
+    }
+    ApiError::bad_request(otherwise.map_or_else(|| e.to_string(), str::to_string))
+}
+
+/// Refuse an action that would queue or read again the mail `key` while it is archived.
+fn refuse_while_archived(state: &AppState, key: &str) -> Result<(), ApiError> {
+    let at = state.repo.mail_archived_at(key).map_err(internal_error("Could not read the mail."))?;
+    match at {
+        Some(_) => Err(ApiError::new(StatusCode::CONFLICT, "ARCHIVED", ARCHIVED_REFUSAL)),
+        None => Ok(()),
+    }
+}
+
+/// «Απόρριψη»: stop and hide every video of the mail and list it under
+/// «Αρχειοθετημένα»; nothing is deleted. Each removed job then goes through
+/// what a single «Αφαίρεση» does after the repository (its tool stops now,
+/// the workspace of a job no worker holds goes). A job already delivering
+/// and a delivered one are left alone. `jobs`: each removed job with its
+/// status before, so the desk's «Αναίρεση» runs again only what was live.
+pub async fn api_mail_archive(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<MailKeyPayload>,
+) -> JsonResult {
+    use omni_core::repository::ArchiveOutcome;
+    let key = payload.key.trim();
+    let outcome = state
+        .repo
+        .archive_mail(key, &principal.audit_label())
+        .map_err(internal_error("Could not archive the mail."))?;
+    let report = match outcome {
+        ArchiveOutcome::Archived(report) => report,
+        ArchiveOutcome::AlreadyArchived => {
+            // A second click, or another desk was first: nothing changed.
+            return Ok(Json(serde_json::json!({
+                "status": "ok", "already": true, "removed": 0, "delivering": 0, "finished": 0, "jobs": [],
+            })));
+        }
+        ArchiveOutcome::NoSuchMail => return Err(ApiError::not_found()),
+    };
+    for j in &report.removed {
+        after_removal(&state, &principal, j.id, j.was, "Removed with its email").await;
+    }
+    state.inbox.invalidate();
+    let subject = state.repo.get_processed_mail(key).ok().flatten().and_then(|m| m.subject).unwrap_or_default();
+    audit_action(
+        &state,
+        &principal,
+        &format!("The email '{subject}' archived: {} videos stopped and hidden", report.removed.len()),
+    );
+    let jobs: Vec<serde_json::Value> = report
+        .removed
+        .iter()
+        .map(|j| serde_json::json!({ "id": j.id, "was": j.was.as_str() }))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "already": false,
+        "removed": report.removed.len(),
+        "delivering": report.delivering,
+        "finished": report.finished,
+        "jobs": jobs,
+    })))
+}
+
+/// «Επαναφορά» of an archived mail: it is listed again, and the videos its
+/// archive removed are shown again with the status they have (a cancelled
+/// one runs again only by «Δοκιμή ξανά»). Refused while one of those videos
+/// is still stopping, as a single «Επαναφορά» is.
+pub async fn api_mail_unarchive(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<MailKeyPayload>,
+) -> JsonResult {
+    use omni_core::repository::UnarchiveOutcome;
+    let key = payload.key.trim();
+    for id in state.repo.mail_archive_job_ids(key).map_err(internal_error("Could not read the mail."))? {
+        refuse_while_stopping(&state, id)?;
+    }
+    let outcome = state
+        .repo
+        .unarchive_mail(key, &principal.audit_label())
+        .map_err(internal_error("Could not restore the mail."))?;
+    let restored = match outcome {
+        UnarchiveOutcome::Unarchived { restored } => restored,
+        UnarchiveOutcome::NotArchived => {
+            return Err(ApiError::new(StatusCode::CONFLICT, "NOT_ARCHIVED", "Αυτό το email δεν είναι στα Αρχειοθετημένα."));
+        }
+        UnarchiveOutcome::NoSuchMail => return Err(ApiError::not_found()),
+    };
+    state.inbox.invalidate();
+    for &id in &restored {
+        let _ = state
+            .repo
+            .record_event(id, "INFO", None, &format!("Restored with its email by {}", principal.audit_label()));
+        state.broadcast_job_event("job_updated", id);
+    }
+    let subject = state.repo.get_processed_mail(key).ok().flatten().and_then(|m| m.subject).unwrap_or_default();
+    audit_action(&state, &principal, &format!("The email '{subject}' restored from the archive"));
+    Ok(Json(serde_json::json!({ "status": "ok", "restored": restored })))
+}
+
+#[derive(Deserialize)]
+pub struct ArchiveFinishedPayload {
+    /// Only count, for the confirmation; nothing changes.
+    #[serde(default)]
+    preview: bool,
+    /// The mails the confirmation counted: only those still finished are
+    /// archived, so a mail that got a new video since stays.
+    #[serde(default)]
+    keys: Option<Vec<String>>,
+}
+
+/// «Καθαρισμός λίστας» (P18.15): every finished email of the Email tab's
+/// window goes to «Αρχειοθετημένα». Finished: all its videos delivered,
+/// cancelled, removed, or failed and cleared, or it made none; the email
+/// itself did not fail and has no links waiting past the limit. No video is
+/// touched; any other email stays (`kept_open`).
+pub async fn api_mail_archive_finished(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<ArchiveFinishedPayload>,
+) -> JsonResult {
+    use omni_core::repository::FinishedScope;
+    let (_, window) = mail_window(&state).await;
+    let scope = FinishedScope { since: Some(chrono::Utc::now() - chrono::Duration::days(window)), active_before: None };
+    if payload.preview {
+        let finished = state
+            .repo
+            .finished_mail(scope, omni_email::inbox::stored_links_wait_past_limit)
+            .map_err(internal_error("Could not read the mail list."))?;
+        return Ok(Json(serde_json::json!({
+            "status": "ok", "finished": finished.keys.len(), "kept_open": finished.kept_open, "keys": finished.keys,
+        })));
+    }
+    let done = state
+        .repo
+        .archive_finished_mail(scope, payload.keys.as_deref(), &principal.audit_label(), omni_email::inbox::stored_links_wait_past_limit)
+        .map_err(internal_error("Could not archive the finished mail."))?;
+    state.inbox.invalidate();
+    if !done.keys.is_empty() {
+        audit_action(&state, &principal, &format!("«Καθαρισμός λίστας»: {} finished emails archived", done.keys.len()));
+    }
+    Ok(Json(serde_json::json!({
+        "status": "ok", "archived": done.keys.len(), "kept_open": done.kept_open, "keys": done.keys,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct MailKeysPayload {
+    keys: Vec<String>,
+}
+
+/// «Αναίρεση» of «Καθαρισμός λίστας» (P18.15): the emails of that batch still
+/// archived are listed again, with the videos it hid.
+pub async fn api_mail_unarchive_batch(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<MailKeysPayload>,
+) -> JsonResult {
+    for key in &payload.keys {
+        for id in state.repo.mail_archive_job_ids(key).map_err(internal_error("Could not read the mail."))? {
+            refuse_while_stopping(&state, id)?;
+        }
+    }
+    let done = state
+        .repo
+        .unarchive_mails(&payload.keys, &principal.audit_label())
+        .map_err(internal_error("Could not restore the mail."))?;
+    state.inbox.invalidate();
+    for (_, restored) in &done {
+        for &id in restored {
+            let _ = state
+                .repo
+                .record_event(id, "INFO", None, &format!("Restored with its email by {}", principal.audit_label()));
+            state.broadcast_job_event("job_updated", id);
+        }
+    }
+    if !done.is_empty() {
+        audit_action(&state, &principal, &format!("«Καθαρισμός λίστας» undone: {} emails restored", done.len()));
+    }
+    Ok(Json(serde_json::json!({ "status": "ok", "restored": done.len() })))
 }
 
 #[derive(Deserialize)]
@@ -3407,7 +3629,7 @@ pub async fn api_admin_mail_reprocess(
     let m = state
         .repo
         .request_mail_reprocess(payload.internet_message_id.trim(), &admin.email)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(|e| reprocess_error(e, None))?;
     let _ = state.repo.log_audit(
         "INFO",
         "EMAIL",

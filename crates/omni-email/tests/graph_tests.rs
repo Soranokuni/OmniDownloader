@@ -43,6 +43,8 @@ struct Mock {
     next_link: Option<String>,
     /// displayName → id, keyed by parent id ("" = mailbox root).
     folders: Vec<(String, String, String)>,
+    /// Answer a listing that filters on receivedDateTime with 400 (P18.16 review).
+    refuse_received_filter: bool,
     /// Default (mutable) ids of mails moved: no longer found by that id.
     moved_away: Vec<String>,
 }
@@ -97,6 +99,9 @@ async fn handler(State(mock): State<Shared>, req: Request) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
+    if m.refuse_received_filter && path.ends_with("/mailFolders/Inbox/messages") && query_decoded.contains("receivedDateTime ge") {
+        return (StatusCode::BAD_REQUEST, r#"{"error":{"code":"InefficientFilter","message":"The restriction or sort order is too complex for this operation."}}"#).into_response();
+    }
     let base = "/v1.0/users/ingest@example.gr";
     let rest = path.strip_prefix(base).unwrap_or_else(|| panic!("unexpected path {path}"));
     if method == Method::GET && rest.strip_prefix("/messages/").is_some_and(|id| m.moved_away.iter().any(|g| g == id)) {
@@ -683,4 +688,41 @@ async fn test_access_names_the_fix_for_a_bad_secret_and_for_a_missing_permission
 
     let err = source(addr, "").test_access().await.unwrap_err().to_string();
     assert!(err.contains("client secret"), "{err}");
+}
+
+/// P18.16 review: if Exchange Online refuses `receivedDateTime ge` with 400,
+/// the same listing is made again by change time only, and the source
+/// remembers it: the next poll does not pay a failed request first. A source
+/// that accepts the filter keeps sending it.
+/// Negative control: without the fallback in `list_changed_received_since`
+/// the first listing fails with the 400.
+#[tokio::test]
+async fn a_refused_received_time_filter_falls_back_once_and_is_remembered() {
+    let (mock, addr) = start().await;
+    let src = source(addr, "s3cret");
+    let received = Utc.with_ymd_and_hms(2026, 9, 23, 21, 0, 0).unwrap();
+
+    let ok = src.list_changed_received_since(since(), received, 500).await.unwrap();
+    assert_eq!(ok.len(), 2);
+    {
+        let m = mock.lock().unwrap();
+        let calls = graph_calls(&m);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].query.contains("receivedDateTime ge 2026-09-23T21:00:00Z"), "{}", calls[0].query);
+    }
+
+    let (mock, addr) = start().await;
+    mock.lock().unwrap().refuse_received_filter = true;
+    let src = source(addr, "s3cret");
+    let first = src.list_changed_received_since(since(), received, 500).await.expect("the 400 is not retried without the clause");
+    assert_eq!(first.len(), 2);
+    let second = src.list_changed_received_since(since(), received, 500).await.unwrap();
+    assert_eq!(second.len(), 2);
+    let m = mock.lock().unwrap();
+    let lists: Vec<String> = graph_calls(&m).into_iter().map(|c| c.query).collect();
+    assert_eq!(lists.len(), 3, "{lists:?}");
+    assert!(lists[0].contains("receivedDateTime ge"), "{}", lists[0]);
+    for q in &lists[1..] {
+        assert!(!q.contains("receivedDateTime ge") && q.contains("lastModifiedDateTime ge 2026-09-24T07:45:00Z"), "{q}");
+    }
 }
