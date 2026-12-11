@@ -1124,12 +1124,17 @@ impl EmailWatcher {
             .find(|j| j.surname == parsed.journalist.surname)
             .map(|j| j.default_priority)
             .unwrap_or(0);
-        // A name written in the mail (subject, «ΣΤΟ ΟΝΟΜΑ», the LLM's confirmed
-        // proposal) says whose story this copy is; then only the second rule decides.
+        // A name written in the mail (subject, «ΣΤΟ ΟΝΟΜΑ», «ΓΙΑ X» in the
+        // text, the LLM's confirmed proposal) says whose story this copy is;
+        // then only the second rule decides.
         use crate::parser::Resolution;
         let named = matches!(
             parsed.journalist.how,
-            Resolution::Subject | Resolution::BodyOverride | Resolution::BodyOverrideSender | Resolution::LlmAssist
+            Resolution::Subject
+                | Resolution::BodyFor
+                | Resolution::BodyOverride
+                | Resolution::BodyOverrideSender
+                | Resolution::LlmAssist
         );
         let owner = StoryOwner {
             in_origin: !named && origin.as_ref().and_then(|o| o.journalist.as_deref()).is_some_and(|j| j != "MCR"),

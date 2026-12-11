@@ -40,6 +40,8 @@ fn roster() -> Vec<Journalist> {
         j("DIMITRIOU", "Kostas Dimitriou", &["k.dimitriou@example.gr"], &["ΔΗΜΗΤΡΙΟΥ", "ΚΩΣΤΑ"]),
         // Sends files from a private address through a transfer service (fixture 48).
         j("PAPADAKIS", "Nikos Papadakis", &["n.papadakis@example.gr"], &["ΠΑΠΑΔΑΚΗΣ"]),
+        // Named by colleagues' «ΓΙΑ …», also in greeklish (fixtures 51-54).
+        j("STAVRAKAKI", "Maria Stavrakaki", &["m.stavrakaki@example.test"], &["ΣΤΑΥΡΑΚΑΚΗ"]),
     ]
 }
 

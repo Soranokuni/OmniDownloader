@@ -236,6 +236,7 @@ pub fn how_el(how: Resolution) -> &'static str {
         Resolution::BodyOverride => "από το κείμενο («ΣΤΟ ΟΝΟΜΑ …»)",
         Resolution::BodyOverrideSender => "από το κείμενο («ΣΤΟ ΟΝΟΜΑ ΜΟΥ»)",
         Resolution::Subject => "από το θέμα του email",
+        Resolution::BodyFor => "από το κείμενο («ΓΙΑ …»)",
         Resolution::Sender => "από τη διεύθυνση του αποστολέα",
         Resolution::LockerSender => "από το όνομα του αποστολέα στην ειδοποίηση μεταφοράς",
         Resolution::Forwarded => "από το προωθημένο μήνυμα",

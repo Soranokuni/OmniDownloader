@@ -1,0 +1,44 @@
+{
+  "ignored_urls": [],
+  "journalist": {
+    "how": "sender",
+    "surname": "PAPADAKI"
+  },
+  "outcome": "JOBS",
+  "sections": [
+    {
+      "index_str": "1",
+      "jobs": [
+        {
+          "confidence": 0.95,
+          "index_str": "1",
+          "keyword": "FOTIACHANIA",
+          "marker": false,
+          "status": "PENDING",
+          "tier": "tier1",
+          "url": "https://www.youtube.com/watch?v=Fixture5401"
+        }
+      ],
+      "keyword": "FOTIACHANIA",
+      "title": "ΦΩΤΙΑ ΣΤΑ ΧΑΝΙΑ"
+    },
+    {
+      "index_str": "2",
+      "jobs": [
+        {
+          "confidence": 0.95,
+          "index_str": "2",
+          "keyword": "SEISMOSSTAVRAKAKI",
+          "marker": false,
+          "status": "PENDING",
+          "tier": "tier1",
+          "url": "https://www.youtube.com/watch?v=Fixture5402"
+        }
+      ],
+      "keyword": "SEISMOSSTAVRAKAKI",
+      "title": "ΣΕΙΣΜΟΣ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ"
+    }
+  ],
+  "urgent": false,
+  "warnings": []
+}

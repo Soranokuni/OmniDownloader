@@ -886,6 +886,20 @@ fn a_link_that_came_with_an_earlier_mail_is_listed_without_the_text() {
     }
 }
 
+/// P18.27: a journalist found by «ΓΙΑ X» in the text is stored as `body_for`
+/// and shown so; the older values read as before.
+#[test]
+fn a_journalist_named_by_gia_in_the_text_says_so() {
+    let stored = r#"{"journalist":"STAVRAKAKI","how":"body_for","outcome":"JOBS","sections":[{"index_str":"1"}]}"#;
+    let summary: MailParseSummary = serde_json::from_str(stored).unwrap();
+    assert_eq!(mail_view::how_el(summary.how), "από το κείμενο («ΓΙΑ …»)");
+    assert_eq!(serde_json::to_value(&summary).unwrap()["how"], "body_for");
+    for (old, label) in [("subject", "από το θέμα του email"), ("body_override", "από το κείμενο («ΣΤΟ ΟΝΟΜΑ …»)")] {
+        let s: MailParseSummary = serde_json::from_str(&stored.replace("body_for", old)).unwrap();
+        assert_eq!(mail_view::how_el(s.how), label);
+    }
+}
+
 /// P18.18 (T13): a summary stored before this item has neither field, and
 /// one without them is stored exactly as before: old rows read and view as
 /// they did.
