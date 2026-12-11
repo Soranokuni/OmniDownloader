@@ -100,9 +100,33 @@ pub fn lift_patterns(patterns: Vec<String>, pass: Option<&VendorPass>) -> Vec<St
 }
 
 /// The second sniff runs only when the first found no story video (no
-/// candidate that is not demoted) and the page has an editorial embed.
-pub fn needs_vendor_pass(found_rank0: bool, ids: &[String]) -> bool {
-    !found_rank0 && !ids.is_empty()
+/// candidate that is not demoted, or only plain link anchors) and the page
+/// has an editorial embed.
+pub fn needs_vendor_pass(found_story: bool, ids: &[String]) -> bool {
+    !found_story && !ids.is_empty()
+}
+
+/// Whether the file is named by a number (`0.m3u8`, `2.mp4`, `1080_h264.mp4`):
+/// one rendition of the video. A named manifest (`playlist.m3u8`) is the
+/// master that lists them.
+pub fn is_rendition_name(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    path.rsplit('/').next().unwrap_or("").bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+/// The one address a vendor pass gives for its video, of all the embed's
+/// media it saw (several renditions of one video): the highest `score`; at an
+/// equal score a master manifest before a numbered rendition; then the
+/// smallest address, so the choice never depends on the order of requests.
+pub fn best_media<'a>(urls: &[&'a String], score: impl Fn(&str) -> u32) -> Option<&'a String> {
+    urls.iter()
+        .copied()
+        .min_by(|a, b| {
+            score(b)
+                .cmp(&score(a))
+                .then(is_rendition_name(a).cmp(&is_rendition_name(b)))
+                .then(a.cmp(b))
+        })
 }
 
 /// A bonus for a rendition named by its height (`1080_h264.mp4` -> 9,
@@ -193,6 +217,24 @@ mod tests {
         assert!(!needs_vendor_pass(true, &ids), "a story video was found: no second sniff");
         assert!(!needs_vendor_pass(false, &[]), "no editorial embed: no second sniff");
         assert!(!needs_vendor_pass(true, &[]));
+    }
+
+    #[test]
+    fn the_master_playlist_is_the_one_address_whatever_the_order() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let score = |u: &str| if u.contains(".m3u8") { 100 } else { 40 + rendition_bonus(u) };
+        let all = s(&["https://v.example/a/0.m3u8", "https://v.example/a/2.m3u8", "https://v.example/a/playlist.m3u8", "https://v.example/a/1080_h264.mp4"]);
+        for rot in 0..all.len() {
+            let mut v: Vec<&String> = all.iter().collect();
+            v.rotate_left(rot);
+            assert_eq!(best_media(&v, score).unwrap(), "https://v.example/a/playlist.m3u8");
+        }
+        // Renditions only: the same one whatever the order.
+        let r = s(&["https://v.example/a/2.m3u8", "https://v.example/a/0.m3u8"]);
+        assert_eq!(best_media(&[&r[0], &r[1]], score), best_media(&[&r[1], &r[0]], score));
+        assert!(best_media(&[], score).is_none());
+        assert!(is_rendition_name("https://v.example/a/0.m3u8?t=1") && is_rendition_name("https://v.example/a/1080_h264.mp4"));
+        assert!(!is_rendition_name("https://v.example/a/playlist.m3u8") && !is_rendition_name("https://v.example/0/master.m3u8"));
     }
 
     #[test]

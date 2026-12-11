@@ -287,6 +287,15 @@ pub fn is_demoted(meta: &HashMap<String, StreamMeta>, url: &str) -> bool {
     meta.get(url).is_some_and(|m| m.rank(article_has_own) > 0)
 }
 
+/// Whether a sniff found a real story video (P18.20): a candidate that is not
+/// demoted and is not a plain link anchor (an `<a href>` to a platform page,
+/// such as a promotional banner in the article column). An embedded player,
+/// a `<video>`, or a network stream counts. Without one, an article's
+/// Connatix editorial embed gets the vendor pass.
+fn has_story_video<'a>(meta: &HashMap<String, StreamMeta>, mut urls: impl Iterator<Item = &'a String>) -> bool {
+    urls.any(|u| !is_demoted(meta, u) && !meta.get(u).is_some_and(|m| m.link))
+}
+
 /// A sniff's outcome together with what the browser saw (plan P10.1). The
 /// snapshot's page facts are only read when no stream was found.
 pub struct Sniffed {
@@ -796,7 +805,8 @@ impl StreamSniffer {
     }
 
     /// The normal extraction's sniff (P18.20): the usual sniff first; when it
-    /// found no story video (nothing that is not demoted) and the article has
+    /// found no story video (nothing that is not demoted, or only plain link
+    /// anchors: [`has_story_video`]) and the article has
     /// a Connatix editorial embed, one more sniff in the same browser with
     /// only the Connatix CDP pattern lifted, which may take only that embed's
     /// own media. The second gives only that media ([`pick_pass`]); without
@@ -806,8 +816,8 @@ impl StreamSniffer {
     async fn sniff_with_vendor_pass(browser: &Browser, target_url: &str, timeout_secs: u64) -> Sniffed {
         let mut ids = Vec::new();
         let first = Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut ids).await;
-        let found_rank0 = first.media.as_ref().is_ok_and(|m| m.all_streams.iter().any(|u| !is_demoted(&m.meta, u)));
-        if !vendor::needs_vendor_pass(found_rank0, &ids) {
+        let found_story = first.media.as_ref().is_ok_and(|m| has_story_video(&m.meta, m.all_streams.iter()));
+        if !vendor::needs_vendor_pass(found_story, &ids) {
             return first;
         }
         info!("StreamSniffer: no story video with the blocker on; one more look with the Connatix player allowed on {}", log_addr(target_url));
@@ -1542,7 +1552,7 @@ impl StreamSniffer {
 
         // No story video (P18.20): does the article have a Connatix editorial
         // embed the blocker stopped? Read-only, fixed text; never fails the sniff.
-        if pass.is_none() && !sorted_candidates.iter().any(|(_, u)| !is_demoted(&meta, u)) {
+        if pass.is_none() && !has_story_video(&meta, sorted_candidates.iter().map(|(_, u)| u)) {
             if let Ok(Ok(eval)) = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(CONNATIX_EMBEDS_JS)).await {
                 if let Some(v) = eval.value() {
                     *vendor_ids = vendor::connatix_ids(v);
@@ -1885,25 +1895,30 @@ fn blocked_patterns_for(target_url: &str) -> Vec<String> {
 }
 
 /// What the extraction returns after a vendor pass (P18.20). When the second
-/// sniff found the editorial embed's own media, the result is rebuilt: that
-/// media (best first) is the primary and leads the streams, followed only by
-/// the first sniff's streams with their own meta; the first sniff's snapshot
-/// is the evidence. Nothing else the second sniff found (a pre-roll on a host
-/// no list blocks, a `<video>` the player put in the article) is kept, so it
-/// cannot reach the worker's pool, the siblings or the card. The browser
-/// context (user agent, cookies) is the second sniff's, which loaded the media.
-/// Otherwise the first, unchanged.
+/// sniff found the editorial embed's own media, the result is rebuilt: the
+/// best of that media ([`vendor::best_media`]: one address, the other
+/// renditions of the same video are not offered as more videos) is the
+/// primary and leads the streams, followed only by the first sniff's streams.
+/// Those keep their meta, except that a plain link anchor (`link`) placed in
+/// the article loses that placement (`in_article: None`): beside the
+/// article's own player, a banner
+/// link in the article column is held and offered to MCR, never queued as a
+/// sibling (`placement_hold`). The first sniff's snapshot is the evidence.
+/// Nothing else the second sniff found (a pre-roll on a host no list blocks,
+/// a `<video>` the player put in the article) is kept, so it cannot reach the
+/// worker's pool, the siblings or the card. The browser context (user agent,
+/// cookies) is the second sniff's, which loaded the media. Otherwise the
+/// first, unchanged.
 fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
     let Ok(m2) = second.media else { return first };
-    let mut allowed: Vec<String> = m2.all_streams.iter().filter(|u| pass.allows(u)).cloned().collect();
-    if allowed.is_empty() {
+    let allowed: Vec<&String> = m2.all_streams.iter().filter(|u| pass.allows(u)).collect();
+    let Some(best) = vendor::best_media(&allowed, |u| StreamSniffer::score_candidate(u, Some(pass))) else {
         return first;
-    }
-    // Stable: among equal scores the one found first stays first.
-    allowed.sort_by_key(|u| std::cmp::Reverse(StreamSniffer::score_candidate(u, Some(pass))));
-    info!("StreamSniffer: Connatix video found: {}", log_addr(&allowed[0]));
-    let mut meta: HashMap<String, StreamMeta> = allowed.iter().filter_map(|u| m2.meta.get(u).map(|m| (u.clone(), *m))).collect();
-    let mut all_streams = allowed;
+    };
+    let best = best.clone();
+    info!("StreamSniffer: Connatix video found: {}", log_addr(&best));
+    let mut meta: HashMap<String, StreamMeta> = m2.meta.get(&best).map(|m| (best.clone(), *m)).into_iter().collect();
+    let mut all_streams = vec![best];
     if let Ok(m1) = &first.media {
         for u in &m1.all_streams {
             if !all_streams.contains(u) {
@@ -1911,7 +1926,9 @@ fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
             }
         }
         for (u, m) in &m1.meta {
-            meta.entry(u.clone()).or_insert(*m);
+            // A link already outside (`Some(false)`) or unplaced is held as it is.
+            let m = if m.link && m.in_article == Some(true) { StreamMeta { in_article: None, ..*m } } else { *m };
+            meta.entry(u.clone()).or_insert(m);
         }
     }
     Sniffed {
@@ -2794,12 +2811,60 @@ mod tests {
         assert_eq!(m.all_streams, vec![lo.clone(), header.to_string()]);
         assert_eq!(m.meta.get(header), Some(&header_meta));
 
-        // (d) Two renditions: the better one is the primary, whatever the order found.
+        // (d) Two renditions: the better one is the primary, whatever the order found, and the only one kept.
         let second = sniffed_with(&[lo.as_str(), hi.as_str()], HashMap::new());
         let out = pick_pass(first(), second, &pass);
         let m = out.media.unwrap();
         assert_eq!(m.primary_stream, hi);
-        assert_eq!(m.all_streams, vec![hi.clone(), lo.clone(), header.to_string()]);
+        assert_eq!(m.all_streams, vec![hi.clone(), header.to_string()]);
+    }
+
+    /// P18.20 (live run): the embed's master playlist and its renditions are
+    /// one video, given once; a banner link in the article is held beside
+    /// it, never queued; a real first-sniff video keeps its placement.
+    #[test]
+    fn pick_pass_gives_one_address_for_the_embed_and_holds_the_banner_link() {
+        let pass = cnx_pass();
+        // Invented path shape after the live one: <id>/mmid-<uuid>/<file>.
+        let base = format!("https://vid.connatix.com/{CNX_ID}/mmid-22222222-3333-4444-8555-666666666666");
+        let master = format!("{base}/playlist.m3u8");
+        let (v0, v2, mp4) = (format!("{base}/0.m3u8"), format!("{base}/2.m3u8"), format!("{base}/0.mp4"));
+        let banner = "https://www.youtube.com/watch?v=bAnNeRlInK1";
+        let menu = "https://www.youtube.com/watch?v=mEnUlInKaa1";
+        let own = "https://cdn.news.example/article-clip.mp4";
+        let first_meta: HashMap<String, StreamMeta> = [
+            (banner.to_string(), StreamMeta { in_article: Some(true), link: true, ..Default::default() }),
+            (menu.to_string(), StreamMeta { in_article: Some(false), link: true, ..Default::default() }),
+            (own.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+        ]
+        .into();
+        let in_article = StreamMeta { in_article: Some(true), ..Default::default() };
+        for order in [
+            vec![&v0, &v2, &master, &mp4],
+            vec![&mp4, &v2, &v0, &master],
+            vec![&v2, &master, &mp4, &v0],
+        ] {
+            let urls: Vec<&str> = order.iter().map(|s| s.as_str()).collect();
+            let meta2: HashMap<String, StreamMeta> = order.iter().map(|u| ((*u).clone(), in_article)).collect();
+            let out = pick_pass(sniffed_with(&[banner, own, menu], first_meta.clone()), sniffed_with(&urls, meta2), &pass);
+            let m = out.media.unwrap();
+            assert_eq!(m.primary_stream, master, "{urls:?}");
+            assert_eq!(m.all_streams, vec![master.clone(), banner.to_string(), own.to_string(), menu.to_string()], "{urls:?}");
+            let text = serde_json::to_string(&m).unwrap();
+            for r in [&v0, &v2, &mp4] {
+                assert!(!text.contains(r.as_str()), "the rendition {r} is in the result");
+            }
+            // The banner link is held (what the worker asks: is_demoted, and no placement inside).
+            assert_eq!(m.meta[banner], StreamMeta { in_article: None, link: true, ..Default::default() });
+            assert!(is_demoted(&m.meta, banner));
+            assert_eq!(m.meta[menu], first_meta[menu]);
+            // A real video of the first sniff is left alone.
+            assert_eq!(m.meta[own], first_meta[own]);
+            assert!(!is_demoted(&m.meta, own) && !is_demoted(&m.meta, &master));
+        }
+        // Without the embed's media the first sniff is returned as it was, banner placement included.
+        let out = pick_pass(sniffed_with(&[banner, menu], first_meta.clone()), sniffed_with(&[menu], HashMap::new()), &pass);
+        assert_eq!(out.media.unwrap().meta[banner].in_article, Some(true));
     }
 
     #[test]
@@ -2840,19 +2905,19 @@ mod tests {
         let net = "https://cdn.news.example/master.m3u8";
         let first = sniffed_with(&[net], HashMap::new());
         let m = first.media.as_ref().unwrap();
-        let found_rank0 = m.all_streams.iter().any(|u| !is_demoted(&m.meta, u));
-        assert!(found_rank0);
-        assert!(!vendor::needs_vendor_pass(found_rank0, &ids));
+        let found_story = has_story_video(&m.meta, m.all_streams.iter());
+        assert!(found_story);
+        assert!(!vendor::needs_vendor_pass(found_story, &ids));
         // A lone header link is demoted: the second sniff may run.
         let header = "https://www.youtube.com/watch?v=hEaDeRsHoW1";
         let first = sniffed_with(&[header], [(header.to_string(), StreamMeta { link: true, ..Default::default() })].into());
         let m = first.media.as_ref().unwrap();
-        assert!(vendor::needs_vendor_pass(m.all_streams.iter().any(|u| !is_demoted(&m.meta, u)), &ids));
+        assert!(vendor::needs_vendor_pass(has_story_video(&m.meta, m.all_streams.iter()), &ids));
         // The extraction returns the first run before any second one when needs_vendor_pass is false.
         let production = production_source();
         let start = production.find("async fn sniff_with_vendor_pass(").unwrap();
         let body = &production[start..production.find("async fn sniff_within(").unwrap()];
-        let check = body.find("if !vendor::needs_vendor_pass(found_rank0, &ids) {\n            return first;").or_else(|| body.find("if !vendor::needs_vendor_pass(found_rank0, &ids) {\r\n            return first;"));
+        let check = body.find("if !vendor::needs_vendor_pass(found_story, &ids) {\n            return first;").or_else(|| body.find("if !vendor::needs_vendor_pass(found_story, &ids) {\r\n            return first;"));
         let check = check.expect("the early return of the first sniff");
         let second = body.find("Some(&pass)").expect("the second sniff");
         assert!(check < second, "the second sniff must come after the early return");
@@ -2860,7 +2925,33 @@ mod tests {
         let start = production.find("async fn sniff_page(").unwrap();
         let sniff = &production[start..production.find("async fn consent_all_frames").unwrap()];
         assert_eq!(sniff.matches("evaluate(CONNATIX_EMBEDS_JS)").count(), 1);
-        assert!(sniff.contains("if pass.is_none() && !sorted_candidates.iter().any(|(_, u)| !is_demoted(&meta, u))"));
+        assert!(sniff.contains("if pass.is_none() && !has_story_video(&meta, sorted_candidates.iter().map(|(_, u)| u))"));
+    }
+
+    /// P18.20 (live gazzetta run): a promotional banner anchor in the article
+    /// column is no story video; an embedded player, a `<video>` or a
+    /// network stream in the article is.
+    #[test]
+    fn only_link_anchors_are_no_story_video() {
+        let banner = "https://www.youtube.com/watch?v=bAnNeRlInK1".to_string();
+        let menu = "https://www.youtube.com/watch?v=mEnUlInKaa1".to_string();
+        let iframe = "https://www.youtube.com/watch?v=iFrAmEeMbd1".to_string();
+        let net = "https://cdn.news.example/master.m3u8".to_string();
+        let anchor = |in_article| StreamMeta { in_article, link: true, ..Default::default() };
+        let embed = StreamMeta { in_article: Some(true), ..Default::default() };
+        let links: HashMap<String, StreamMeta> = [(banner.clone(), anchor(Some(true))), (menu.clone(), anchor(Some(false)))].into();
+        // The banner is rank 0 (it is in the article), yet only a link.
+        assert!(!is_demoted(&links, &banner));
+        assert!(!has_story_video(&links, [&banner, &menu].into_iter()));
+        assert!(!has_story_video(&links, std::iter::empty()));
+        // A real embed or a network stream beside the anchors is a story video.
+        let mut with_embed = links.clone();
+        with_embed.insert(iframe.clone(), embed);
+        assert!(has_story_video(&with_embed, [&banner, &iframe, &menu].into_iter()));
+        assert!(has_story_video(&links, [&banner, &net, &menu].into_iter()));
+        // A demoted embed is not.
+        let outside: HashMap<String, StreamMeta> = [(iframe.clone(), StreamMeta { contextual: true, ..embed })].into();
+        assert!(!has_story_video(&outside, [&iframe].into_iter()));
     }
 
     #[test]
