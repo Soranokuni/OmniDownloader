@@ -620,6 +620,28 @@ const MATRIX: &[Row] = &[
         "/api/mails/reprocess",
         &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached)],
     ),
+    // «Απόρριψη» of a whole mail and its «Επαναφορά» (P18.14): the policy of the mail routes.
+    (
+        "POST",
+        "/api/mails/archive",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "POST",
+        "/api/mails/unarchive",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    // «Καθαρισμός λίστας» and its «Αναίρεση» (P18.15): the policy of the mail routes.
+    (
+        "POST",
+        "/api/mails/archive-finished",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "POST",
+        "/api/mails/unarchive-batch",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
     // «Να το θυμάμαι για αυτή τη διεύθυνση» (P11.11a): the policy of the mail routes.
     (
         "POST",

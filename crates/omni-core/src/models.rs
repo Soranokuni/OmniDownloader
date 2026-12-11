@@ -894,6 +894,8 @@ pub struct InboxMailRow {
     /// The ignore rule that matched it (P18.13), and its name then.
     pub ignored_rule_id: Option<i64>,
     pub ignored_rule_name: Option<String>,
+    /// MCR's «Απόρριψη» (P18.14): listed only under «Αρχειοθετημένα».
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 /// One job as the MCR mail view's list needs it (plan P7.7).

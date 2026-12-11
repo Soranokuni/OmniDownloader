@@ -145,7 +145,7 @@ pub const USER_JOBS_SQL: &str = "SELECT * FROM queue WHERE submitted_by_user_id 
 pub const INBOX_MAIL_SQL: &str =
     "SELECT internet_message_id, received_at, processed_at, outcome, from_address, from_name, subject,
             substr(body_text, 1, 4000) AS body_head, attachments_json, parse_json, jobs_json,
-            ignored_rule_id, ignored_rule_name
+            ignored_rule_id, ignored_rule_name, archived_at
      FROM processed_mail
      WHERE COALESCE(received_at, processed_at) >= ?";
 pub const INBOX_JOB_SQL: &str =
@@ -697,6 +697,83 @@ pub enum RemoveOutcome {
     TooLate,
     /// Delivered, already removed, or no such job.
     NotRemovable,
+}
+
+/// A job [`Repository::archive_mail`] removed (P18.14), and its status before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedJob {
+    pub id: i64,
+    pub was: JobStatus,
+}
+
+/// What the archive of one mail did to its jobs (P18.14).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailArchive {
+    /// Cancelled (when they waited or ran) and hidden; «Επαναφορά» restores them.
+    pub removed: Vec<ArchivedJob>,
+    /// Left alone: the file is on its way to the watchfolder.
+    pub delivering: usize,
+    /// Left alone: delivered (or otherwise not removable).
+    pub finished: usize,
+    /// Removed one by one before; left as they are.
+    pub already_removed: usize,
+}
+
+/// What [`Repository::archive_mail`] did (P18.14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveOutcome {
+    Archived(MailArchive),
+    /// Archived before; nothing was changed.
+    AlreadyArchived,
+    NoSuchMail,
+}
+
+/// [`Repository::request_mail_reprocess`] refused: MCR archived the mail
+/// (P18.14). «Επαναφορά» first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailArchived(pub String);
+
+impl std::fmt::Display for MailArchived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the mail {} is archived; restore it on the Email tab before it is read again", self.0)
+    }
+}
+
+impl std::error::Error for MailArchived {}
+
+/// Which mail [`Repository::archive_finished_mail`] looks at (P18.15).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FinishedScope {
+    /// Only mail received (or, with no received time, read) at or after this:
+    /// the Email tab's window.
+    pub since: Option<DateTime<Utc>>,
+    /// Only mail whose last activity (received, read, or a change to one of
+    /// its videos) was before this: the nightly run's start of today.
+    pub active_before: Option<DateTime<Utc>>,
+}
+
+/// The finished mail of a [`FinishedScope`] (P18.15).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishedMail {
+    /// Finished: archived by [`Repository::archive_finished_mail`], or would be.
+    pub keys: Vec<String>,
+    /// Not finished: a video still waits, runs, delivers or needs a person,
+    /// or a re-read is asked for. Left as they are.
+    pub kept_open: usize,
+}
+
+/// Whether a stored mail (its `parse_json`, `jobs_json`) still has links
+/// waiting past the per-mail limit (P18.15): the Email tab's rule, which lives
+/// with the parser (`omni_email::inbox::stored_links_wait_past_limit`).
+pub type LinksWait = fn(Option<&str>, &str) -> bool;
+
+/// What [`Repository::unarchive_mail`] did (P18.14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnarchiveOutcome {
+    /// Listed again; `restored` are the jobs shown again.
+    Unarchived { restored: Vec<i64> },
+    NotArchived,
+    NoSuchMail,
 }
 
 /// Which ready jobs a lease may take.
@@ -4558,6 +4635,27 @@ impl Repository {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = Self::remove_in(&tx, id, &now)?;
+        let RemoveOutcome::Removed { was } = outcome else {
+            return Ok(outcome);
+        };
+        tx.commit()?;
+        if Self::removal_cancels(was) {
+            count_finished(JobStatus::Cancelled);
+        }
+        self.log_audit("WARN", "QUEUE", &format!("Removed Job #{}", id))?;
+        Ok(outcome)
+    }
+
+    /// Whether removing a job in status `was` cancelled it (it waited or ran).
+    fn removal_cancels(was: JobStatus) -> bool {
+        matches!(was, JobStatus::Pending | JobStatus::AwaitingApproval | JobStatus::Running)
+    }
+
+    /// The removal of [`Self::remove_job`] inside the caller's transaction, so
+    /// [`Self::archive_mail`] (P18.14) removes each job of a mail by the same
+    /// rules. Nothing is written unless the outcome is `Removed`.
+    fn remove_in(tx: &rusqlite::Connection, id: i64, now: &str) -> Result<RemoveOutcome> {
         let row: Option<(String, String, bool)> = tx
             .query_row(
                 "SELECT status, stage, removed_at IS NOT NULL FROM queue WHERE id = ?",
@@ -4574,33 +4672,26 @@ impl Repository {
         let Some(was) = JobStatus::parse(&status) else {
             return Ok(RemoveOutcome::NotRemovable);
         };
-        let cancelled = match was {
+        match was {
             JobStatus::Running if matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => return Ok(RemoveOutcome::TooLate),
             JobStatus::Pending | JobStatus::AwaitingApproval | JobStatus::Running => {
-                if Self::cancel_in(&tx, id, &now)? == 0 {
+                if Self::cancel_in(tx, id, now)? == 0 {
                     // Not reachable inside the IMMEDIATE transaction; refuse rather than guess.
                     return Ok(RemoveOutcome::NotRemovable);
                 }
-                true
             }
             JobStatus::RequiresReview | JobStatus::ManualDownload | JobStatus::Failed | JobStatus::Cancelled => {
                 tx.execute(
                     "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'remove') WHERE id = ?",
                     params![id],
                 )?;
-                false
             }
             _ => return Ok(RemoveOutcome::NotRemovable),
-        };
+        }
         tx.execute(
             "UPDATE queue SET cleared_at = ?1, removed_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
-        tx.commit()?;
-        if cancelled {
-            count_finished(JobStatus::Cancelled);
-        }
-        self.log_audit("WARN", "QUEUE", &format!("Removed Job #{}", id))?;
         Ok(RemoveOutcome::Removed { was })
     }
 
@@ -4609,14 +4700,329 @@ impl Repository {
     /// CANCELLED; «Δοκιμή ξανά» runs it). `false` when it is not removed.
     pub fn restore_job(&self, id: i64) -> Result<bool> {
         let conn = self.pool.get()?;
-        let n = conn.execute(
-            "UPDATE queue SET removed_at = NULL, cleared_at = NULL, updated_at = ? WHERE id = ? AND removed_at IS NOT NULL",
-            params![timestamps::now_string(), id],
-        )?;
+        let n = Self::restore_in(&conn, id, &timestamps::now_string(), None)?;
         if n > 0 {
             self.log_audit("INFO", "QUEUE", &format!("Restored Job #{}", id))?;
         }
         Ok(n > 0)
+    }
+
+    /// The restore of [`Self::restore_job`] on `conn`; with `removed_at`, only
+    /// while the job still carries that removal (P18.14: a job restored and
+    /// removed again since is another person's decision). Rows changed.
+    fn restore_in(conn: &rusqlite::Connection, id: i64, now: &str, removed_at: Option<&str>) -> Result<usize> {
+        Ok(conn.execute(
+            "UPDATE queue SET removed_at = NULL, cleared_at = NULL, updated_at = ?1
+             WHERE id = ?2 AND removed_at IS NOT NULL AND (?3 IS NULL OR removed_at = ?3)",
+            params![now, id, removed_at],
+        )?)
+    }
+
+    // ==========================================
+    // MCR's «Απόρριψη» of a whole mail (P18.14)
+    // ==========================================
+
+    /// Stop and hide every video of the mail `key` and list the mail under
+    /// «Αρχειοθετημένα»; nothing is deleted, no file is touched. Each job the
+    /// mail made (its Message-ID, article videos included; never another
+    /// mail's job a duplicate link points at) goes through the removal of
+    /// [`Self::remove_job`]: a job already delivering and a delivered one are
+    /// left as they are. The removed jobs are recorded with the mail, so
+    /// [`Self::unarchive_mail`] restores exactly those. A pending re-read of
+    /// the mail is dropped. One IMMEDIATE transaction with its audit row.
+    pub fn archive_mail(&self, key: &str, actor: &str) -> Result<ArchiveOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = Self::archive_mail_in(&tx, key, actor, &now)?;
+        if let ArchiveOutcome::Archived(report) = &outcome {
+            tx.commit()?;
+            for _ in report.removed.iter().filter(|j| Self::removal_cancels(j.was)) {
+                count_finished(JobStatus::Cancelled);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::archive_mail`] inside the caller's transaction. Writes nothing
+    /// unless the outcome is `Archived`.
+    fn archive_mail_in(tx: &rusqlite::Connection, key: &str, actor: &str, now: &str) -> Result<ArchiveOutcome> {
+        let archived: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM processed_mail WHERE internet_message_id = ?",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match archived {
+            None => return Ok(ArchiveOutcome::NoSuchMail),
+            Some(Some(_)) => return Ok(ArchiveOutcome::AlreadyArchived),
+            Some(None) => {}
+        }
+        let jobs: Vec<(i64, bool)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, removed_at IS NOT NULL FROM queue WHERE email_message_id = ? ORDER BY id")?;
+            let rows = stmt.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut report = MailArchive::default();
+        for (id, removed) in jobs {
+            if removed {
+                report.already_removed += 1;
+                continue;
+            }
+            match Self::remove_in(tx, id, now)? {
+                RemoveOutcome::Removed { was } => {
+                    tx.execute(
+                        "INSERT INTO mail_archive_jobs (internet_message_id, job_id, was, removed_at) VALUES (?, ?, ?, ?)",
+                        params![key, id, was.as_str(), now],
+                    )?;
+                    report.removed.push(ArchivedJob { id, was });
+                }
+                RemoveOutcome::TooLate => report.delivering += 1,
+                RemoveOutcome::NotRemovable => report.finished += 1,
+            }
+        }
+        tx.execute(
+            "UPDATE processed_mail SET archived_at = ? WHERE internet_message_id = ?",
+            params![now, key],
+        )?;
+        // An archived mail is not read again by itself (P11.11b) or by a request made before.
+        tx.execute("DELETE FROM mail_reprocess WHERE internet_message_id = ?", params![key])?;
+        let ids: Vec<String> = report.removed.iter().map(|j| format!("#{}", j.id)).collect();
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'EMAIL', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![format!(
+                "Mail {key} archived by {actor}: removed {} [{}], left delivering {}, left finished {}",
+                report.removed.len(),
+                ids.join(", "),
+                report.delivering,
+                report.finished
+            )],
+        )?;
+        Ok(ArchiveOutcome::Archived(report))
+    }
+
+    /// «Επαναφορά» of an archived mail (P18.14): it is listed again and the
+    /// jobs its archive removed are restored as [`Self::restore_job`] does (a
+    /// job cancelled by the archive stays CANCELLED). A job removed one by one,
+    /// before or after, stays removed. One IMMEDIATE transaction.
+    pub fn unarchive_mail(&self, key: &str, actor: &str) -> Result<UnarchiveOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = Self::unarchive_mail_in(&tx, key, actor, &now)?;
+        if matches!(outcome, UnarchiveOutcome::Unarchived { .. }) {
+            tx.commit()?;
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::unarchive_mail`] inside the caller's transaction. Writes
+    /// nothing unless the outcome is `Unarchived`.
+    fn unarchive_mail_in(tx: &rusqlite::Connection, key: &str, actor: &str, now: &str) -> Result<UnarchiveOutcome> {
+        let archived: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM processed_mail WHERE internet_message_id = ?",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match archived {
+            None => return Ok(UnarchiveOutcome::NoSuchMail),
+            Some(None) => return Ok(UnarchiveOutcome::NotArchived),
+            Some(Some(_)) => {}
+        }
+        let recorded: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT job_id, removed_at FROM mail_archive_jobs WHERE internet_message_id = ? ORDER BY job_id",
+            )?;
+            let rows = stmt.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut restored = Vec::new();
+        for (id, removed_at) in recorded {
+            if Self::restore_in(tx, id, now, Some(&removed_at))? > 0 {
+                restored.push(id);
+            }
+        }
+        tx.execute("DELETE FROM mail_archive_jobs WHERE internet_message_id = ?", params![key])?;
+        tx.execute(
+            "UPDATE processed_mail SET archived_at = NULL WHERE internet_message_id = ?",
+            params![key],
+        )?;
+        let ids: Vec<String> = restored.iter().map(|id| format!("#{id}")).collect();
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('INFO', 'EMAIL', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![format!("Mail {key} restored from the archive by {actor}: restored {} [{}]", restored.len(), ids.join(", "))],
+        )?;
+        Ok(UnarchiveOutcome::Unarchived { restored })
+    }
+
+    /// The jobs the archive of mail `key` removed and «Επαναφορά» would
+    /// restore (P18.14); empty when it is not archived.
+    pub fn mail_archive_job_ids(&self, key: &str) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.job_id FROM mail_archive_jobs a JOIN queue q ON q.id = a.job_id
+             WHERE a.internet_message_id = ? AND q.removed_at = a.removed_at ORDER BY a.job_id",
+        )?;
+        let rows = stmt.query_map(params![key], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+    }
+
+    /// When the mail `key` was archived (P18.14); `None` when it is not, or
+    /// there is no such mail.
+    pub fn mail_archived_at(&self, key: &str) -> Result<Option<DateTime<Utc>>> {
+        let conn = self.pool.get()?;
+        let at: Option<Option<String>> = conn
+            .query_row(
+                "SELECT archived_at FROM processed_mail WHERE internet_message_id = ?",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(timestamps::parse_opt(at.flatten()))
+    }
+
+    // ==========================================
+    // «Καθαρισμός λίστας» and the nightly archive (P18.15)
+    // ==========================================
+
+    /// The mail of `scope` not archived yet, split into finished and open.
+    /// Finished: every video of the mail is COMPLETED, COMPLETED_MANUAL,
+    /// CANCELLED, removed, or FAILED and cleared by MCR (an uncleared failure
+    /// is still on the review list), or the mail made none (no links, ignored,
+    /// photos only); and the mail itself did not fail, has no re-read asked
+    /// for, and has no links waiting past the limit (`links_wait`, the Email
+    /// tab's rule on the stored `parse_json` and `jobs_json`). Reads only.
+    pub fn finished_mail(&self, scope: FinishedScope, links_wait: LinksWait) -> Result<FinishedMail> {
+        let conn = self.pool.get()?;
+        Self::finished_mail_in(&conn, scope, links_wait)
+    }
+
+    fn finished_mail_in(conn: &rusqlite::Connection, scope: FinishedScope, links_wait: LinksWait) -> Result<FinishedMail> {
+        // The window is the Email tab's own test (`INBOX_MAIL_SQL`), so the
+        // count asked about is the list the desk sees.
+        let mut stmt = conn.prepare(
+            "SELECT p.internet_message_id, p.received_at, p.processed_at,
+                    (SELECT MAX(q.updated_at) FROM queue q WHERE q.email_message_id = p.internet_message_id),
+                    p.outcome = 'FAILED'
+                    OR EXISTS (SELECT 1 FROM queue q
+                               WHERE q.email_message_id = p.internet_message_id AND q.removed_at IS NULL
+                                 AND (q.status NOT IN ('COMPLETED', 'COMPLETED_MANUAL', 'FAILED', 'CANCELLED')
+                                      OR (q.status = 'FAILED' AND q.cleared_at IS NULL)))
+                    OR EXISTS (SELECT 1 FROM mail_reprocess r WHERE r.internet_message_id = p.internet_message_id),
+                    p.parse_json, p.jobs_json
+             FROM processed_mail p
+             WHERE p.archived_at IS NULL AND (?1 IS NULL OR COALESCE(p.received_at, p.processed_at) >= ?1)
+             ORDER BY COALESCE(p.received_at, p.processed_at), p.internet_message_id",
+        )?;
+        let since = scope.since.map(timestamps::format);
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = FinishedMail::default();
+        for row in rows {
+            let (key, received, processed, jobs_changed, open, parse_json, jobs_json) = row?;
+            if let Some(before) = scope.active_before {
+                let last = [received, processed, jobs_changed].into_iter().filter_map(timestamps::parse_opt).max();
+                // A mail with no readable time is not "before today".
+                if last.is_none_or(|at| at >= before) {
+                    continue;
+                }
+            }
+            if open || links_wait(parse_json.as_deref(), jobs_json.as_deref().unwrap_or("[]")) {
+                out.kept_open += 1;
+            } else {
+                out.keys.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Archive every finished mail of `scope` (P18.15); with `only`, just
+    /// those of its keys still finished (the list MCR confirmed). Only the
+    /// mail is marked: its videos have all ended and are left exactly as they
+    /// are (no status, `cleared_at`, `removed_at` or `human_touched` changes),
+    /// so «Αναίρεση» has no video to restore. One IMMEDIATE transaction, so
+    /// the check and the archive see the same rows, with an audit row per mail
+    /// and one for the batch. Returns the keys archived.
+    pub fn archive_finished_mail(
+        &self,
+        scope: FinishedScope,
+        only: Option<&[String]>,
+        actor: &str,
+        links_wait: LinksWait,
+    ) -> Result<FinishedMail> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let finished = Self::finished_mail_in(&tx, scope, links_wait)?;
+        let only: Option<std::collections::HashSet<&str>> = only.map(|keys| keys.iter().map(String::as_str).collect());
+        let mut out = FinishedMail { kept_open: finished.kept_open, ..FinishedMail::default() };
+        for key in finished.keys {
+            if only.as_ref().is_some_and(|only| !only.contains(key.as_str())) {
+                continue;
+            }
+            let n = tx.execute(
+                "UPDATE processed_mail SET archived_at = ? WHERE internet_message_id = ? AND archived_at IS NULL",
+                params![now, key],
+            )?;
+            if n == 1 {
+                tx.execute(
+                    "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('INFO', 'EMAIL', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    params![format!("Mail {key} archived by {actor}: finished, no video changed")],
+                )?;
+                out.keys.push(key);
+            }
+        }
+        if !out.keys.is_empty() {
+            tx.execute(
+                "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('INFO', 'EMAIL', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                params![format!(
+                    "Finished mail archived by {actor}: {} archived, {} still open",
+                    out.keys.len(),
+                    out.kept_open
+                )],
+            )?;
+            tx.commit()?;
+        }
+        Ok(out)
+    }
+
+    /// The nightly run (P18.15): the finished mail whose last activity was
+    /// before the start of the local day `now` falls in.
+    pub fn archive_finished_before_today(&self, now: DateTime<Utc>, actor: &str, links_wait: LinksWait) -> Result<FinishedMail> {
+        let scope = FinishedScope { since: None, active_before: Some(timestamps::local_midnight(now)) };
+        self.archive_finished_mail(scope, None, actor, links_wait)
+    }
+
+    /// «Αναίρεση» of a batch archive (P18.15): each mail of `keys` still
+    /// archived is restored as [`Self::unarchive_mail`] does; one IMMEDIATE
+    /// transaction. Returns each restored mail with the jobs it restored.
+    pub fn unarchive_mails(&self, keys: &[String], actor: &str) -> Result<Vec<(String, Vec<i64>)>> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut done = Vec::new();
+        for key in keys {
+            if let UnarchiveOutcome::Unarchived { restored } = Self::unarchive_mail_in(&tx, key, actor, &now)? {
+                done.push((key.clone(), restored));
+            }
+        }
+        if !done.is_empty() {
+            tx.commit()?;
+        }
+        Ok(done)
     }
 
     /// A journalist cancels one of their own videos while it still waits
@@ -6486,19 +6892,36 @@ impl Repository {
     }
 
     /// Ask the watcher to read a handled mail again (plan P4.25). Returns
-    /// the mail's record, or an error when there is none or it has no
-    /// provider id to fetch it by.
+    /// the mail's record, or an error when there is none, it has no
+    /// provider id to fetch it by, or MCR archived it ([`MailArchived`],
+    /// P18.14: a re-read would forget the archive and queue its stopped
+    /// links again). The check and the insert are one IMMEDIATE transaction,
+    /// so an archive cannot slip in between.
     pub fn request_mail_reprocess(&self, internet_message_id: &str, requested_by: &str) -> Result<ProcessedMail> {
-        let m = self
-            .get_processed_mail(internet_message_id)?
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let m = tx
+            .query_row(
+                "SELECT * FROM processed_mail WHERE internet_message_id = ?",
+                params![internet_message_id],
+                Self::map_processed_mail,
+            )
+            .optional()?
             .ok_or_else(|| anyhow::anyhow!("no handled mail with Message-ID {internet_message_id}"))?;
+        let archived: Option<String> = tx.query_row(
+            "SELECT archived_at FROM processed_mail WHERE internet_message_id = ?",
+            params![internet_message_id],
+            |r| r.get(0),
+        )?;
+        if archived.is_some() {
+            return Err(anyhow::Error::new(MailArchived(m.internet_message_id)));
+        }
         let source = m
             .source_id
             .clone()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("the mail's mailbox id was not recorded; it cannot be fetched again"))?;
-        let conn = self.pool.get()?;
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO mail_reprocess (internet_message_id, source_id, requested_at, requested_by)
             VALUES (?, ?, ?, ?)
@@ -6511,10 +6934,11 @@ impl Repository {
         )?;
         // A mail a person asked to read again is theirs: the system never adds its own
         // automatic reading after that (P11.11b).
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO mail_auto_retries (internet_message_id, requested_at, cause) VALUES (?, ?, ?)",
             params![m.internet_message_id, timestamps::now_string(), MAIL_RETRY_BY_A_PERSON],
         )?;
+        tx.commit()?;
         Ok(m)
     }
 
@@ -6558,6 +6982,8 @@ impl Repository {
                   AND COALESCE(p.received_at, p.processed_at) >= ?1
                   AND p.source_id IS NOT NULL AND TRIM(p.source_id) <> ''
                   AND NOT EXISTS (SELECT 1 FROM mail_auto_retries a WHERE a.internet_message_id = p.internet_message_id)
+                  -- MCR archived it (P18.14): a re-read would undo that.
+                  AND p.archived_at IS NULL
                   AND NOT EXISTS (SELECT 1 FROM mail_reprocess r WHERE r.internet_message_id = p.internet_message_id)
                   -- A mail that made any job before it failed is left to a person: MCR may
                   -- have cancelled, reviewed or finished those jobs, and a re-read would undo it.
@@ -6614,11 +7040,16 @@ impl Repository {
     }
 
     /// Forget that a mail was handled, so it is parsed as new. Only the
-    /// reprocess path calls this; its jobs are untouched.
-    pub fn forget_processed_mail(&self, internet_message_id: &str) -> Result<()> {
+    /// reprocess path calls this; its jobs are untouched. An archived mail
+    /// (P18.14) is never forgotten: the row holds the archive and the jobs it
+    /// removed. `false` when nothing was deleted (archived, or no such mail).
+    pub fn forget_processed_mail(&self, internet_message_id: &str) -> Result<bool> {
         let conn = self.pool.get()?;
-        conn.execute("DELETE FROM processed_mail WHERE internet_message_id = ?", params![internet_message_id])?;
-        Ok(())
+        let n = conn.execute(
+            "DELETE FROM processed_mail WHERE internet_message_id = ? AND archived_at IS NULL",
+            params![internet_message_id],
+        )?;
+        Ok(n > 0)
     }
 
     /// Record what a mail produced, and (plan P7.6) what it said.
@@ -6874,6 +7305,7 @@ impl Repository {
                 jobs_json: r.get("jobs_json")?,
                 ignored_rule_id: r.get("ignored_rule_id").ok().flatten(),
                 ignored_rule_name: r.get("ignored_rule_name").ok().flatten(),
+                archived_at: timestamps::parse_opt(r.get("archived_at").ok().flatten()),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

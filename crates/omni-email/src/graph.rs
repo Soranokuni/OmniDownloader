@@ -19,6 +19,7 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -97,6 +98,10 @@ pub struct GraphMailSource {
     /// Folder path ("Omni/Processed") → Graph folder id, resolved once.
     folders: Mutex<HashMap<String, String>>,
     attachment_timing: AttachmentTiming,
+    /// Graph refused the listing with the received-time clause (HTTP 400,
+    /// P18.16): list by change time only for the life of this source. The
+    /// watcher checks each mail's received time itself.
+    received_filter_refused: AtomicBool,
 }
 
 /// How long an attachment download may take (P17.22): a base time plus its
@@ -259,6 +264,7 @@ impl GraphMailSource {
             token: Mutex::new(None),
             folders: Mutex::new(HashMap::new()),
             attachment_timing: AttachmentTiming::default(),
+            received_filter_refused: AtomicBool::new(false),
         }
     }
 
@@ -525,32 +531,25 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-#[async_trait]
-impl MailSource for GraphMailSource {
-    fn describe(&self) -> String {
-        format!("graph {}", self.cfg.mailbox)
+/// The `$filter` of a listing: changed at or after `since` and, when given,
+/// received at or after `received_since` (P18.16: never mail from before
+/// today 00:00). Not `isRead`: with Mail.Read nothing can be marked read, and
+/// a person opening the mailbox in Outlook would hide mail from us. Graph
+/// wants the `$orderby` property (lastModifiedDateTime) first in `$filter`.
+pub fn list_filter(since: DateTime<Utc>, received_since: Option<DateTime<Utc>>) -> String {
+    let at = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    match received_since {
+        Some(r) => format!("lastModifiedDateTime ge {} and receivedDateTime ge {}", at(since), at(r)),
+        None => format!("lastModifiedDateTime ge {}", at(since)),
     }
+}
 
-    fn is_configured(&self) -> bool {
-        self.cfg.is_configured()
-    }
-
-    fn checkpoint_key(&self) -> String {
-        format!("graph:{}", self.cfg.mailbox.trim().to_lowercase())
-    }
-
-    async fn list_changed(&self, since: DateTime<Utc>, max: usize) -> Result<Vec<MailHeader>> {
+impl GraphMailSource {
+    /// Inbox messages changed since `since` (and received since `received_since`), oldest change first.
+    async fn list(&self, since: DateTime<Utc>, received_since: Option<DateTime<Utc>>, max: usize) -> Result<Vec<MailHeader>> {
         let mut url = self.url(&["mailFolders", "Inbox", "messages"])?;
         url.query_pairs_mut()
-            // Not `isRead`: with Mail.Read nothing can be marked read, and a
-            // person opening the mailbox in Outlook would hide mail from us.
-            // lastModifiedDateTime also moves when a mail is moved *into*
-            // the inbox (rescued from Junk), which receivedDateTime does not.
-            // Graph wants the $orderby property in $filter, and it is.
-            .append_pair(
-                "$filter",
-                &format!("lastModifiedDateTime ge {}", since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-            )
+            .append_pair("$filter", &list_filter(since, received_since))
             .append_pair("$orderby", "lastModifiedDateTime asc")
             .append_pair("$top", &LIST_PAGE.min(max.max(1)).to_string())
             .append_pair("$select", HEADER_FIELDS);
@@ -584,6 +583,46 @@ impl MailSource for GraphMailSource {
             };
         }
         Ok(out)
+    }
+}
+
+#[async_trait]
+impl MailSource for GraphMailSource {
+    fn describe(&self) -> String {
+        format!("graph {}", self.cfg.mailbox)
+    }
+
+    fn is_configured(&self) -> bool {
+        self.cfg.is_configured()
+    }
+
+    fn checkpoint_key(&self) -> String {
+        format!("graph:{}", self.cfg.mailbox.trim().to_lowercase())
+    }
+
+    async fn list_changed(&self, since: DateTime<Utc>, max: usize) -> Result<Vec<MailHeader>> {
+        self.list(since, None, max).await
+    }
+
+    async fn list_changed_received_since(
+        &self,
+        since: DateTime<Utc>,
+        received_since: DateTime<Utc>,
+        max: usize,
+    ) -> Result<Vec<MailHeader>> {
+        // Nobody has seen Exchange Online answer this filter live: a 400
+        // (InefficientFilter or the like) turns it off for this source, once.
+        if !self.received_filter_refused.load(Ordering::SeqCst) {
+            match self.list(since, Some(received_since), max).await {
+                Err(e) if graph_status(&e) == Some(StatusCode::BAD_REQUEST) => {
+                    if !self.received_filter_refused.swap(true, Ordering::SeqCst) {
+                        warn!("Graph refused the received-time filter ({e}); listing by change time only from now on. Each mail's received time is still checked.");
+                    }
+                }
+                other => return other,
+            }
+        }
+        self.list(since, None, max).await
     }
 
     async fn fetch_mail(&self, id: &str) -> Result<InboundMail> {

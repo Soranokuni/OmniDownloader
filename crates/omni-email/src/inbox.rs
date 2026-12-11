@@ -43,6 +43,9 @@ pub enum EntryState {
     /// An ignore rule matched it (P18.13) and nothing was queued: only the
     /// «Αγνοημένα» filter lists it.
     Ignored,
+    /// MCR's «Απόρριψη» (P18.14): only the «Αρχειοθετημένα» filter lists it,
+    /// whatever its videos are doing.
+    Archived,
 }
 
 /// The filter chips of the list.
@@ -56,14 +59,17 @@ pub enum InboxFilter {
     Done,
     Empty,
     Ignored,
+    Archived,
 }
 
 impl InboxFilter {
     pub fn admits(self, state: EntryState) -> bool {
         match self {
-            // An ignored mail is kept apart (P18.13): only «Αγνοημένα» lists it.
-            Self::All => state != EntryState::Ignored,
+            // An ignored mail is kept apart (P18.13): only «Αγνοημένα» lists it;
+            // an archived one (P18.14) only «Αρχειοθετημένα».
+            Self::All => !matches!(state, EntryState::Ignored | EntryState::Archived),
             Self::Ignored => state == EntryState::Ignored,
+            Self::Archived => state == EntryState::Archived,
             Self::Active => state == EntryState::Active,
             Self::Attention => matches!(state, EntryState::Attention | EntryState::Approval | EntryState::Failed),
             Self::Done => state == EntryState::Done,
@@ -128,6 +134,8 @@ pub struct InboxCounts {
     pub empty: usize,
     /// Mails an ignore rule matched (P18.13); not part of `all`.
     pub ignored: usize,
+    /// Mails MCR archived (P18.14); not part of `all` nor of any other count.
+    pub archived: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,7 +203,10 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             .unwrap_or(0);
         // Ignored (P18.13) while it has no job; once MCR queued one from it by hand, its jobs decide.
         let ignored = m.outcome == crate::watcher::IGNORED_OUTCOME && js.is_empty() && removed == 0;
-        let state = match if m.outcome == "FAILED" {
+        let state = match if m.archived_at.is_some() {
+            // Archived (P18.14) before anything else: its videos no longer decide where it is listed.
+            EntryState::Archived
+        } else if m.outcome == "FAILED" {
             EntryState::Failed
         } else if ignored {
             EntryState::Ignored
@@ -303,7 +314,8 @@ pub fn settlements(entries: &[Entry], since: DateTime<Utc>) -> Vec<Settlement> {
     use JobStatus::*;
     entries
         .iter()
-        .filter(|e| !e.jobs.is_empty() && e.at.is_some_and(|at| at >= since))
+        // An archived mail (P18.14) was decided by a person: it never chimes.
+        .filter(|e| !e.jobs.is_empty() && e.state != EntryState::Archived && e.at.is_some_and(|at| at >= since))
         .map(|e| {
             let status = |j: &EntryJob| JobStatus::parse(&j.status);
             Settlement {
@@ -354,7 +366,7 @@ pub fn page_with_focus(
 
     let mut counts = InboxCounts::default();
     for e in &matching {
-        if e.state != EntryState::Ignored {
+        if InboxFilter::All.admits(e.state) {
             counts.all += 1;
         }
         match e.state {
@@ -363,6 +375,7 @@ pub fn page_with_focus(
             EntryState::Done => counts.done += 1,
             EntryState::Empty => counts.empty += 1,
             EntryState::Ignored => counts.ignored += 1,
+            EntryState::Archived => counts.archived += 1,
         }
     }
 
@@ -459,6 +472,19 @@ fn links_wait_past_limit(summary: Option<&MailParseSummary>, queued: &[QueuedFro
     let key = |u: &str| omni_core::urlnorm::normalize(crate::parser::without_annotation(u));
     let recorded: HashSet<String> = queued.iter().filter(|q| q.attachment_id.is_none()).map(|q| key(&q.url)).collect();
     s.over_limit.iter().any(|u| !recorded.contains(&key(u)))
+}
+
+/// [`links_wait_past_limit`] on a mail as stored (`parse_json`, `jobs_json`):
+/// the rule «Καθαρισμός λίστας» and the nightly archive keep a mail open by
+/// (P18.15), the same as the Email tab's.
+pub fn stored_links_wait_past_limit(parse_json: Option<&str>, jobs_json: &str) -> bool {
+    // Most mail has no such warning: not parsed at all.
+    let Some(parse_json) = parse_json.filter(|p| p.contains(crate::parser::warnings::TOO_MANY_LINKS)) else {
+        return false;
+    };
+    let summary: Option<MailParseSummary> = serde_json::from_str(parse_json).ok();
+    let queued: Vec<QueuedFromMail> = serde_json::from_str(jobs_json).unwrap_or_default();
+    links_wait_past_limit(summary.as_ref(), &queued)
 }
 
 /// `www.portal.gr/kosmos/…/arthro`: enough of a link to recognise it.

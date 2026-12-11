@@ -15,25 +15,25 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=19';
+import { toast } from '/static/toast.js?v=20';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, markDoneJob as deskMarkDone, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-} from '/static/desk.js?v=36';
-import { deferAction, visible } from '/static/undo.js?v=20';
-import { infoDialog } from '/static/dialog.js?v=19';
-import { STATUS, statusBadge } from '/static/status.js?v=19';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=18';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=44';
+} from '/static/desk.js?v=37';
+import { deferAction, visible } from '/static/undo.js?v=21';
+import { infoDialog } from '/static/dialog.js?v=20';
+import { STATUS, statusBadge } from '/static/status.js?v=20';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=19';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=45';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=31';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=31';
-import { t, tn, applyText } from '/static/text.js?v=17';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=17';
+} from '/static/notify.js?v=32';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=32';
+import { t, tn, applyText } from '/static/text.js?v=18';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=18';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).

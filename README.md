@@ -7,7 +7,7 @@ watchfolder that playout monitors.
 
 It is pure Rust, one `omni-ingest.exe`, and it runs as a Windows service.
 
-**Version:** 1.1.2 (2026-12-10). See the
+**Version:** 1.1.3 (2026-12-11). See the
 [release notes](docs/RELEASE_NOTES.md) ([Ελληνικά](docs/RELEASE_NOTES.el.md)).
 
 **Author:** Alex Fountas · Master Control engineer
@@ -18,7 +18,7 @@ It is pure Rust, one `omni-ingest.exe`, and it runs as a Windows service.
 
 | Guide | English | Ελληνικά |
 |---|---|---|
-| **Release notes**: what is new in 1.1.2 (mail ignore rules, removable desk jobs), 1.1.1 and 1.1.0 (tray icon, day folders, egress proxy, yt-dlp recovery and more); for 1.0.0, what the product does, the on-air format, the main features, the safety behaviours, the system requirements and the known limits | [RELEASE_NOTES.md](docs/RELEASE_NOTES.md) | [RELEASE_NOTES.el.md](docs/RELEASE_NOTES.el.md) |
+| **Release notes**: what is new in 1.1.3 (discard and archive mail, «Καθαρισμός λίστας», mail read only from today), 1.1.2 (mail ignore rules, removable desk jobs), 1.1.1 and 1.1.0 (tray icon, day folders, egress proxy, yt-dlp recovery and more); for 1.0.0, what the product does, the on-air format, the main features, the safety behaviours, the system requirements and the known limits | [RELEASE_NOTES.md](docs/RELEASE_NOTES.md) | [RELEASE_NOTES.el.md](docs/RELEASE_NOTES.el.md) |
 | **User Guide**: the MCR desk and the journalist panel, job states, approvals, the action when a job stops | [USER_GUIDE.md](docs/USER_GUIDE.md) | [USER_GUIDE.el.md](docs/USER_GUIDE.el.md) |
 | **Administrator Guide**: installation and upgrade, configuration, the toolchain, cookies, health lines, scheduled maintenance, the command line, error codes, troubleshooting | [ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) | [ADMIN_GUIDE.el.md](docs/ADMIN_GUIDE.el.md) |
 

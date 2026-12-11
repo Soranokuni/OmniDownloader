@@ -575,6 +575,15 @@ The result:
 After the upgrade to this version, all persons sign in one more time. The
 service now keeps session tokens as hashes.
 
+**Upgrade to 1.1.3 and later.**
+
+- Setup keeps the settings, the users, the rules and the full job history.
+- After the upgrade, the service does not read old mail again. It reads only
+  mail from today 00:00 (§5.2).
+- The «Εισερχόμενα» tab of the desk can show many old mails after the
+  upgrade. MCR pushes «Καθαρισμός λίστας», or the nightly task
+  `mail_archive` (§7) clears the list at 00:30.
+
 ### 2.2a Change the service account
 
 1. Open Apps & Features → **OmniIngest** → **Modify**. Setup opens on the
@@ -1231,6 +1240,27 @@ These limits apply:
 If the mail fails again, it stays failed. **Recent mail** marks it **needs a
 person**. The service does not try it again by itself.
 
+**Mail only from today 00:00.** The service reads only mail that arrived at
+or after 00:00 today (local time of the server).
+
+- After an outage, a restart, an upgrade or a new install, the service never
+  reads mail that arrived before today 00:00. Thus an old backlog never
+  floods the desk.
+- A service that ran at midnight still reads the last minutes of the day
+  before.
+- A mail of an earlier day that a person moves out of Junk is not read. MCR
+  queues its links by hand.
+- `omni-ingest mail-ingest --eml` (§9) has no such limit. A second reading
+  that a person asks for (**Reprocess** in **Recent mail**, or «Να διαβαστεί
+  ξανά» on the desk) also has no such limit.
+
+**Archived mail.** MCR can move a mail to «Αρχειοθετημένα» («Απόρριψη»,
+«Καθαρισμός λίστας»), and the nightly task `mail_archive` does this for
+finished mail (§7). The database keeps all archived mail and its jobs. While
+a mail is archived, the service does not read it again, and nobody can queue
+a link from it. This also applies to **Reprocess** in **Recent mail**. MCR
+first puts the mail back with «Επαναφορά» (User Guide §4.3).
+
 **Read a different mailbox.** The service can read a different mailbox
 directly, for example the master mailbox of the desk. Then the desk does not
 forward mail to the ingest mailbox. Do these steps:
@@ -1777,6 +1807,7 @@ The audit log records each new, changed, switched-off and deleted rule.
 
 | Task | When (local time) | What it does |
 |---|---|---|
+| `mail_archive` | each day 00:30 | Moves each finished mail with no activity since before today to «Αρχειοθετημένα» on the «Εισερχόμενα» tab. A mail is finished when each of its videos is delivered, cancelled, removed, or failed and cleared by MCR, or when it has no videos; and the mail itself has no failure and no links that wait past the limit of 100 videos. It stops nothing, deletes nothing and changes no video. The database keeps all mail and jobs (§5.2). |
 | `db_backup` | each day 02:30 | Backs up the database into `data\backups\omni-YYYY-MM-DD.db` while the service runs. The service checks the copy before it counts. It keeps the 7 newest copies, and one for each of the 4 weeks before them. |
 | `db_check` | every 7 days, 02:45 | Integrity check of the database (`PRAGMA quick_check`). |
 | `ytdl_update` | each day 03:00 | Checks, verifies and prepares a new yt-dlp. It also runs early when a platform starts to fail, with the note `early: …` (§3). |

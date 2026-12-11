@@ -233,6 +233,7 @@ The filters are at the top:
 | «Θέλουν προσοχή» | mails with an item that needs you |
 | «Ολοκληρώθηκαν» | mails with all videos delivered |
 | «Χωρίς βίντεο» | mails with nothing to download |
+| «Αρχειοθετημένα» | mails that a person or the nightly task archived (see *Discard and archive* below); they are not in «Όλα» |
 | «Αγνοημένα» | mails that an ignore rule stopped (see *Ignored mail* below); they are not in «Όλα» |
 
 These labels can show on a mail:
@@ -354,6 +355,53 @@ The system refuses a rule that is not safe, and the window tells you why. For
 example: a whole-domain rule for gmail.com or for the domain of the station,
 a whole-domain rule with no phrase when more than one person sends from that
 domain, or a phrase that is too general («βίντεο», a link).
+
+**Discard and archive («Αρχειοθετημένα»).** An archived mail leaves the main
+list. Nothing is deleted: the database keeps all mail and all jobs.
+
+- **«Απόρριψη»** (Discard) — the button is on each mail, in the list and on
+  the open mail. One click is sufficient. No window opens.
+  - It stops and hides each video of the mail that is not finished. It moves
+    the mail to «Αρχειοθετημένα».
+  - The videos that the system delivered stay in the watchfolder.
+  - A video that the system delivers to Dalet at that time does not stop.
+    The message tells you this.
+  - **«Αναίρεση»** (Undo) on the message at the bottom puts the mail back.
+    The videos that waited or ran go back into the queue.
+- **«Επαναφορά»** (Restore) — on an archived mail. It puts the mail back in
+  the list, with exactly the videos that «Απόρριψη» stopped. These videos
+  stay «Ακυρώθηκε» until you push «Δοκιμή ξανά» on their card.
+- While a mail is archived, the system does not read it again, and you cannot
+  queue a link from it. This also applies in /admin. Do «Επαναφορά» first.
+- **«Καθαρισμός λίστας»** (Clean the list) — the button is next to the
+  search, at the top of the tab. It moves each *finished* mail to
+  «Αρχειοθετημένα». It stops nothing and changes no video.
+  - A mail is finished when each of its videos is delivered, cancelled,
+    removed, or failed and cleared by MCR. A mail with no videos is also
+    finished. The mail itself must have no failure and no links that wait
+    past the limit of 100 videos.
+  - A mail stays in the list if it has a video that waits, downloads, goes to
+    Dalet, needs a check, or failed and is not cleared. A mail that failed, or
+    that has links that wait past the limit, also stays.
+- **Each night at 00:30** the system moves to «Αρχειοθετημένα» each finished
+  mail with no activity since before today. Thus the main list shows today,
+  and the mail that is not finished.
+
+**Clean the list:**
+
+1. Push **«Καθαρισμός λίστας»**.
+2. The window shows the number of finished mails, and the number of mails
+   that stay in the list because they are not finished.
+3. Push **«Καθαρισμός λίστας»** in the window to confirm.
+4. To put back the full batch, push **«Αναίρεση»** on the message at the
+   bottom.
+5. To find a mail later, open the filter «Αρχειοθετημένα». Push
+   **«Επαναφορά»** on that mail.
+
+**Mail of an earlier day.** The service reads mail only from today 00:00.
+After an outage or a restart, it does not read mail that arrived before
+00:00. If a person moves a mail of an earlier day out of Junk, the system
+does not read it. Queue the links that the newsroom needs by hand (§4.6).
 
 ### 4.4 A job card
 

@@ -231,6 +231,11 @@ pub const VACUUM_AT: (u32, u32) = (4, 30);
 /// night, so a leftover too young at start-up does not stay until a restart.
 pub const STAGING_SWEEP_TASK: &str = "watchfolder_staging";
 
+/// The nightly archive of finished mail (`scheduled_tasks`, P18.15): after
+/// local midnight, every mail whose videos have all ended and whose last
+/// activity was before today leaves the Email tab's list for «Αρχειοθετημένα».
+pub const MAIL_ARCHIVE_TASK: &str = "mail_archive";
+
 /// The maintenance tasks this build knows about.
 ///
 /// Times are spread rather than stacked: the two that download run twenty
@@ -238,6 +243,13 @@ pub const STAGING_SWEEP_TASK: &str = "watchfolder_staging";
 /// touch the database run after both, so a purge never races a swap.
 pub fn default_tasks() -> Vec<TaskSpec> {
     vec![
+        TaskSpec {
+            name: MAIL_ARCHIVE_TASK,
+            description: "Move finished mail from before today to «Αρχειοθετημένα» on the Email tab (nothing is stopped or deleted)",
+            // After midnight, so "before today" holds yesterday; before the backup (02:30).
+            cadence: Cadence::DailyAt { hour: 0, minute: 30 },
+            jitter: Duration::ZERO,
+        },
         TaskSpec {
             name: crate::maintenance::BACKUP_TASK,
             description: "Back up the database into data\\backups (7 daily and 4 weekly copies kept)",
@@ -385,6 +397,16 @@ mod tests {
         slots.sort();
         slots.dedup();
         assert_eq!(slots.len(), tasks.len(), "two tasks share a slot");
+    }
+
+    #[test]
+    fn the_mail_archive_runs_each_night_after_midnight() {
+        let tasks = default_tasks();
+        let t = tasks.iter().find(|t| t.name == MAIL_ARCHIVE_TASK).expect("mail_archive task");
+        let Cadence::DailyAt { hour, minute } = t.cadence else { panic!("daily") };
+        // After 00:00, so "before today" is yesterday; well before the 02:30 backup.
+        assert!(hour < 2 && (hour, minute) > (0, 0), "{hour}:{minute}");
+        assert!(t.jitter.is_zero());
     }
 
     #[test]
