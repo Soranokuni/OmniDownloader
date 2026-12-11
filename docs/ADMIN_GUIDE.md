@@ -1390,6 +1390,15 @@ not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
 the queue behind it. The service marks each mail in that time
 `LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail.
 
+**NOTE:** For a Claude model through the OpenAI-compatible address
+`https://api.anthropic.com/v1/`, set **Answer token limit** to 2000. The model
+thinks before it answers, and that thinking uses tokens. On that address,
+**Disable thinking** has no effect.
+
+A model answer that is not valid does not go into the log file. The **Assist
+journal (LLM)** card (§6) shows each mail where the service asked the model,
+and the result.
+
 ### 5.5 Self-healing extraction (`repair`)
 
 When a news page fails on the usual route, the repair route can collect page
@@ -1546,7 +1555,7 @@ The sections and their cards:
   URL, Self-heal, Self-check.
 - **Maintenance** (Συντήρηση): Toolchain, Download engine, Database
   maintenance, Diagnostic bundle, Scheduled maintenance, Benchmarks, Audit log,
-  Mail ignore rules, Recent mail.
+  Mail ignore rules, Recent mail, Assist journal (LLM).
 
 Each action that removes or replaces something asks you first, on the page.
 The action button tells you what it does.
@@ -1577,6 +1586,7 @@ The action button tells you what it does.
 | **User accounts** | **Create user**, set the role, link to a journalist, **Reset password**, **Deactivate**. |
 | **Mail ignore rules** | The rules that stop mail with no news video before it makes jobs: **New rule**, **Edit**, **Delete**, the **On** switch, the number of matches and the last match (§6.4). |
 | **Recent mail** | Handled mail. **Reprocess** one mail. **needs a person** shows on a failed mail that the service already read again by itself (§5.2). |
+| **Assist journal (LLM)** («Ημερολόγιο βοηθού (LLM)») | The mails where the parser rules were not sufficient, and the names that MCR changed. See *The assist journal* below. |
 | **LLM assist** | §5.4. |
 | **Newsroom taxonomy** | Groups and persons (roster), import/export, backups (§6.3). |
 | **Audit log** | Who did what. |
@@ -1646,6 +1656,65 @@ safe while the service runs:
 The report keeps one small row for each finished job for 400 days. It keeps
 only the domain of the site. It never keeps a link, a file name or a
 journalist.
+
+**The assist journal.** The card **Assist journal (LLM)** («Ημερολόγιο βοηθού
+(LLM)») is on **Maintenance**. It has one line for each mail where the parser
+rules were not sufficient: the service asked the model, or it would ask the
+model if the model was on, or the call failed. It also has a line when MCR
+changed the name of a video. Use it to find the rules to make better.
+
+- The card shows the last 30 days, the newest first. **Download CSV (90
+  days)** gives all the lines of the last 90 days.
+- It keeps only codes, roster surnames, keywords and one word. It never keeps
+  the text, the subject or an address of a mail, a prompt or a model answer.
+- The service deletes the lines that are older than 90 days.
+- The two filters, **Reason** and **Result**, select the lines.
+
+The counts at the top: the reasons, the calls, the answers about the
+journalist, the most frequent words after «ΓΙΑ» (for), the name changes by
+MCR, and the usual answer time (median).
+
+| Column | Meaning |
+|---|---|
+| **When** | The time when the service wrote the line. |
+| **Reason** | Why the service asked the model (codes below). |
+| **Rules** | How the parser rules found the journalist, and the journalist that they found (empty when they found none). |
+| **Call** | What the call to the model did (codes below). |
+| **Model** | What the service did with the answer about the journalist, and the journalist that it took from the answer. Empty when the service did not ask about the journalist. |
+| **Word after “GIA” (for)** | The word after «ΓΙΑ» that is not on the roster. |
+| **ms** | The answer time of the model, in milliseconds. |
+| **MCR** | How many times MCR changed the name, and the keyword before → after. |
+
+| Reason | Meaning |
+|---|---|
+| Says “GIA” or “STO ONOMA” (for, in the name of), but no journalist was found | The mail says «ΓΙΑ» or «ΣΤΟ ΟΝΟΜΑ», and the rules found no journalist. |
+| “GIA” (for) with a name that is not on the roster | A sender on the roster wrote «ΓΙΑ X», and the rules could not find X on the roster. |
+| No group was found | Groups exist, and the rules selected none. |
+| A section has no keyword | A part of the mail has no keyword. |
+| The keyword of a video is not certain | The keyword of a video has a low score. |
+| Keyword polish (setting) | The setting that lets the model write each keyword is on. |
+| MCR changed the name | MCR changed the name of a video. The service did not ask the model. |
+
+| Call | Meaning |
+|---|---|
+| Answered | The model answered. |
+| No answer in time | The model did not answer in the time limit. |
+| Not reachable | The service could not connect to the model. |
+| Provider error | The provider sent an error. |
+| Incorrect answer format | The answer was not in the correct format. The service did not use it. |
+| Paused after an error | A call failed less than 5 minutes before. The service did not ask (§5.4). |
+| The model is off | The LLM assist is off. The line shows what the service would ask. |
+| Not asked | The service did not ask the model. |
+
+| Model | Meaning |
+|---|---|
+| Accepted | The service used the journalist of the answer. |
+| Not on the roster | The answer gave a journalist that is not on the roster. The service did not use it. |
+| Does not agree with the “GIA” (for) name | The answer gave a journalist that the «ΓΙΑ» of the mail cannot mean. The service did not use it. |
+| The sender | The answer gave the sender. The journalist stays the same. |
+| No answer | The answer gave no journalist. |
+| Incorrect format | The journalist part of the answer was not in the correct format. |
+| A name not on the roster | The model found a name in the mail that is not on the roster. The open mail on the desk shows the name. Add the person to the roster if necessary (§6.3). |
 
 ### 6.1 Cookies for sites that need a login
 
@@ -1899,6 +1968,14 @@ times. The times are fixed. You cannot change them.
 
 The health lines are at `http://<pc>:8080/api/health` and on the panels.
 Green = ok, amber = degraded, red = down.
+
+After a start of the service, the panels open immediately. Each line that
+waits for its start-up check is amber, with "checking… (start-up self-test
+running)". The health pill of the desk shows «Έλεγχος…» (Checking). When the
+check ends, the line shows its result. During this short time, **Install /
+Repair** of the tools, the yt-dlp update and rollback, and the save of the
+watchfolder answer
+"The start-up checks are still running; try again in a minute."
 
 | Line | Amber / red means |
 |---|---|

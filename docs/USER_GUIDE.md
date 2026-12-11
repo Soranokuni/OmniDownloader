@@ -122,8 +122,16 @@ https://x.com/.../status/...
   always queues the attached videos. MCR sees the links after that point and
   can queue them one at a time. If you have more than 100 videos, send them
   in two or more mails.
-- If you send the mail for a different person, write the name of that person
-  in the subject or in the text (for example «για τον Γιώργο»).
+- If you send the mail for a colleague on the roster, write «ΓΙΑ» and the
+  surname of the colleague in the subject or in the text (for example «ΓΙΑ
+  ΠΑΠΑΔΑΚΗ», or `GIA PAPADAKI` in Latin letters). The system then files the
+  videos under that colleague. Use the surname, or the first name and the
+  surname together. A first name alone is not sufficient: the mail then
+  stays with you (§4.3).
+- A direct link to an X (Twitter) post with 2 to 10 videos gives all the
+  videos of the post: `1A`, `1B`, and so on.
+- If you forward the same mail again, the system does not queue its videos
+  again for the same journalist. It queues only the new links.
 
 ### 3.2 Send links from the web panel (`/user`)
 
@@ -278,6 +286,16 @@ you check a mail:
   applies only to a real forward: the subject starts with `Fw:` or `Πρ:`, or a
   forward header is at the top of the mail. The system finds the writer by
   the address or by the surname. A first name alone is not sufficient.
+- «ΓΙΑ …» (for …) in the text of the sender, also in Latin letters (`GIA …`),
+  files the videos under that colleague. This occurs only when exactly one
+  person on the roster has that surname. The mail stays with the sender for a
+  first name alone, a place name, «κ.» (Mr / Ms) with a name, or two possible
+  persons. The open mail shows where the name came from, for example «από το
+  κείμενο («ΓΙΑ …»)» (from the text).
+- A mail that a person forwards again does not queue the same videos again
+  for the same journalist. The new links in it go into the queue. A
+  different journalist who sends the same video always gets a separate
+  delivery (§4.4).
 - A numbered list in the text of a story («1. … 2. …») is part of the story.
   It does not start new stories. An item with its own link is the exception.
 - «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ» points to the link above it.
@@ -474,6 +492,11 @@ rules apply:
 | «Χειροκίνητη λήψη» | a person must download it manually |
 | «Απέτυχε» | the job failed after its retries |
 | «Ακυρώθηκε» | cancelled |
+
+**The same video for a different journalist.** «Ίδιο βίντεο με #N» (Same
+video as #N) on a card tells you that the system queued the same link before,
+for a different journalist (job #N). This is only information. The video gets
+its own delivery, with its own name.
 
 **Buttons.** The card shows only the buttons that apply to the state of the
 job.

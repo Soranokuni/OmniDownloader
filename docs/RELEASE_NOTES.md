@@ -1,12 +1,139 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.1.3 (2026-12-11)  
+**Latest version:** 1.1.4 (2026-12-11)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.1.4
+
+**Date:** 2026-12-11
+
+The on-air output format did not change. To upgrade, run the new Setup on the
+server ([Administrator Guide](ADMIN_GUIDE.md) §2.2).
+
+The database upgrades by itself at the first start, with three small
+changes. Before that, the service writes a backup of the database, as
+always (Administrator Guide §2.2).
+
+### 1. «Ολοκληρώθηκε» and «Αρχειοθέτηση» on a video
+
+- Each video now has «Ολοκληρώθηκε» (Done) and «Αρχειοθέτηση» (Archive)
+  beside «Αφαίρεση» (Remove).
+- «Ολοκληρώθηκε» tells the system that the video is done. A download that
+  runs stops first. The system does not send a file to Dalet.
+- On a video that waits for a manual check, «Ολοκληρώθηκε» asks you first.
+  It then closes the video as delivered by hand. There is no «Αναίρεση»
+  (Undo) for this.
+- «Αρχειοθέτηση» moves a finished video out of the list. It stops nothing
+  and deletes nothing.
+- «Αφαίρεση» did not change.
+- In all other conditions, «Αναίρεση» on the message at the bottom cancels
+  the action.
+
+### 2. A mail completes by itself; colours and short lines
+
+- A mail is complete by itself when the system delivered each video of it.
+- The colour of a line tells the state:
+  - done: one green line;
+  - failed: red;
+  - waits for approval: amber;
+  - cancelled: grey.
+- A video that the system works on, and each item that needs MCR, keeps its
+  full height.
+- A failed video in a mail keeps the mail red.
+
+### 3. «Έγινε ingest» (Ingest done)
+
+- After you drag a delivered file into Dalet, push «Έγινε ingest».
+- The file moves into the sub-folder `Ingested`, inside the folder where the
+  system delivered it. The row becomes one blue line.
+- Thus the delivery folder shows only the files that still need ingest.
+- «Αναίρεση» moves the file back. It never replaces a file. If a file with
+  the same name is in the folder again, the file stays in `Ingested`, and the
+  message tells you this.
+- The button is only on videos that the system delivered. It is not on a
+  video that a person closed by hand.
+- The system never deletes a file in `Ingested`.
+- The system does not use a name again that is in `Ingested`. A new delivery
+  of the same video gets `_2`.
+- «Έγινε ingest (n)» on a mail marks all the delivered videos of that mail.
+
+**CAUTION:** Do not set the delivery folder to a folder that Dalet scans
+together with its sub-folders. Dalet can then ingest the files in `Ingested`
+a second time.
+
+### 4. The same video two times
+
+- A mail that a person forwards again does not queue the same videos again
+  for the same journalist. The new links in that mail go into the queue.
+- When a different journalist sends the same video, that journalist always
+  gets a separate delivery. The card shows «Ίδιο βίντεο με #N» (Same video
+  as #N).
+
+### 5. «ΓΙΑ …» (for a colleague)
+
+- A journalist on the roster can write that the video is for a colleague:
+  «ΓΙΑ …» (for …), also in Latin letters. The system then files the videos
+  under the colleague.
+- This occurs only when exactly one person on the roster has that surname.
+- The mail stays with the sender in these conditions: a first name only, a
+  place name, «κ.» (Mr / Ms) with a name, or two possible persons.
+- The open mail shows where the name came from.
+
+### 6. X (Twitter) posts with more than one video
+
+- A direct link to a post with 2 to 10 videos now gives all the videos (1A,
+  1B, …).
+- Known limit: on the desk, the link of video 2 and of each video after it
+  ends in `#omni-item=N`.
+
+### 7. Fixes
+
+- Some sites show their video through an advertising player that the ad
+  blocker stops (this was found on gazzetta.gr). The system now gets the
+  video of the story, with the ad blocker on.
+- Some Instagram videos failed at the last step (re-wrap: "Read fewer
+  samples than expected"). This is fixed. The format did not change.
+- A mail that failed just before midnight, and that the system read again
+  after midnight, is no longer lost with no message.
+- When the result of a delivery is not known, the file can be in the
+  delivery folder. You cannot remove, cancel or mark such a video as done. A
+  video in «Χρειάζονται έλεγχο» (Need checking) for a delivery that is not
+  confirmed can still be closed or removed, as before.
+
+### 8. Speed
+
+- The desk opens immediately after a start of the service. Each health line
+  shows "checking" until its start-up check ends.
+- During that short time, the tool installation, the yt-dlp update and the
+  delivery-folder setting answer "try again".
+- The service reads mail every 10 seconds by default (before: 20 seconds). A
+  value that you set stays.
+- The system asks yt-dlp one time for each link, not many times.
+- The loudness measurement no longer uses an encoder slot.
+- The speed of the conversion did not change.
+
+### 9. For the administrator: «Ημερολόγιο βοηθού (LLM)»
+
+- A new card, «Ημερολόγιο βοηθού (LLM)» (Assist journal), is in /admin →
+  «Συντήρηση» (Maintenance).
+- It has one line for each mail where the assist was necessary, was off, or
+  failed. It also shows the names that MCR changed later. It gives counts
+  and a CSV file.
+- It keeps only codes and names from the roster. It never keeps the text of
+  a mail.
+- The system deletes lines older than 90 days.
+- Use it to find the rules to make better.
+- A model answer that is not valid is no longer written to the log file.
+
+Refer to the User Guide §3.1, §4.3 and §4.4, and the Administrator Guide
+§2.2, §5.4, §6 and §8.
 
 ---
 
