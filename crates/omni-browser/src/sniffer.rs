@@ -22,6 +22,7 @@ use crate::browser::HeadlessBrowserManager;
 use crate::evidence::{vast_candidate, vast_media_files, Diagnostic, NetworkEntry, NetworkLog, PageSnapshot, DIAG_JS, PAGE_FACTS_JS};
 use crate::glomex;
 use crate::recipe::LiveAction;
+use crate::vendor::{self, VendorPass};
 
 /// Click a cookie-consent button, if the page shows one. Fixed text. It runs in
 /// the top document and in every frame (a Sourcepoint or Quantcast dialog lives
@@ -140,6 +141,34 @@ macro_rules! lazy_scroll_js {
 const LAZY_SCROLL_JS: &str = lazy_scroll_js!("window.scrollTo(0, 0);");
 /// The diagnostic run: the last player stays in view for what is read next.
 const LAZY_SCROLL_KEEP_JS: &str = lazy_scroll_js!("if (els.length) { try { els[els.length - 1].scrollIntoView({ block: 'center' }); } catch (e) {} }");
+
+/// The article's Connatix "Elements" embeds (P18.20): a `script[src]` on a
+/// connatix.com host whose `data-video` is a UUID, paired with the element of
+/// that id carrying the same `data-video` and a UUID `data-player-id`. A
+/// playlist player rendered by an inline `cnx({...})` call has neither, so it
+/// never counts. Fixed text; nothing is spliced into it. The script element
+/// stays in the DOM although CDP blocked its load. The ids it returns are only
+/// compared with addresses the browser requested ([`vendor::VendorPass::allows`]).
+const CONNATIX_EMBEDS_JS: &str = r#"
+            (() => {
+                const out = [];
+                try {
+                    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+                    const ok = (h) => h === 'connatix.com' || h.endsWith('.connatix.com');
+                    for (const s of Array.from(document.querySelectorAll('script[src][data-video]')).slice(0, 16)) {
+                        let host = '';
+                        try { host = new URL(s.getAttribute('src'), location.href).hostname.toLowerCase(); } catch (e) { continue; }
+                        if (!ok(host)) continue;
+                        const id = s.getAttribute('data-video') || '';
+                        if (!UUID.test(id)) continue;
+                        const box = document.getElementById(id);
+                        if (!box || box.getAttribute('data-video') !== id || !UUID.test(box.getAttribute('data-player-id') || '')) continue;
+                        out.push(id);
+                    }
+                } catch (e) {}
+                return out;
+            })()
+        "#;
 
 
 /// A page that has shown nothing decisive this far into the sniff may be visited once at its canonical address.
@@ -339,7 +368,27 @@ impl StreamSniffer {
         if Self::is_ad_or_tracking(url) {
             return 0;
         }
+        Self::score_media_shape(url)
+    }
 
+    /// A candidate's score in a sniff: inside a vendor pass (P18.20) the
+    /// pass's own media is scored by its shape alone (the blocker would give
+    /// it 0), a larger rendition first; everything else as always.
+    fn score_candidate(url: &str, pass: Option<&VendorPass>) -> u32 {
+        if pass.is_some_and(|p| p.allows(url)) {
+            let shape = Self::score_media_shape(url);
+            if shape == 40 {
+                shape + vendor::rendition_bonus(url)
+            } else {
+                shape
+            }
+        } else {
+            Self::score_stream_url(url)
+        }
+    }
+
+    /// The score by what the address looks like, the blocker not asked.
+    fn score_media_shape(url: &str) -> u32 {
         let lower = url.to_lowercase();
         let url_path = lower.split('?').next().unwrap_or("");
 
@@ -422,7 +471,7 @@ impl StreamSniffer {
             Ok(s) => s,
             Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
         };
-        let result = Self::sniff(&session.browser, target_url, timeout_secs).await;
+        let result = Self::sniff_with_vendor_pass(&session.browser, target_url, timeout_secs).await;
         session.shutdown().await;
         result
     }
@@ -743,19 +792,50 @@ impl StreamSniffer {
     }
 
     async fn sniff(browser: &Browser, target_url: &str, timeout_secs: u64) -> Sniffed {
-        Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN).await
+        Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut Vec::new()).await
+    }
+
+    /// The normal extraction's sniff (P18.20): the usual sniff first; when it
+    /// found no story video (nothing that is not demoted) and the article has
+    /// a Connatix editorial embed, one more sniff in the same browser with
+    /// only the Connatix CDP pattern lifted, which may take only that embed's
+    /// own media. The second gives only that media ([`pick_pass`]); without
+    /// it the first is returned unchanged. Not used by the repair ladder.
+    /// Reached through `extract_with_evidence`: the worker's job sniff, the
+    /// `browser-test` command, the benchmark and the self-check.
+    async fn sniff_with_vendor_pass(browser: &Browser, target_url: &str, timeout_secs: u64) -> Sniffed {
+        let mut ids = Vec::new();
+        let first = Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut ids).await;
+        let found_rank0 = first.media.as_ref().is_ok_and(|m| m.all_streams.iter().any(|u| !is_demoted(&m.meta, u)));
+        if !vendor::needs_vendor_pass(found_rank0, &ids) {
+            return first;
+        }
+        info!("StreamSniffer: no story video with the blocker on; one more look with the Connatix player allowed on {}", log_addr(target_url));
+        let pass = VendorPass { media_ids: ids };
+        let second = Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, Some(&pass), &mut Vec::new()).await;
+        pick_pass(first, second, &pass)
     }
 
     /// `sniff` cut at `timeout_secs + overrun` whatever the page does (P17.16).
     /// A cut run returns `BrowserError::Timeout` and keeps what the browser saw
-    /// on the network; what it had found is dropped.
-    async fn sniff_within(browser: &Browser, target_url: &str, timeout_secs: u64, overrun: Duration) -> Sniffed {
+    /// on the network; what it had found is dropped. `pass` is a vendor pass
+    /// (P18.20); `vendor_ids` receives the page's editorial embed ids when the
+    /// run without a pass found no story video.
+    async fn sniff_within(
+        browser: &Browser,
+        target_url: &str,
+        timeout_secs: u64,
+        overrun: Duration,
+        pass: Option<&VendorPass>,
+        vendor_ids: &mut Vec<String>,
+    ) -> Sniffed {
         let mut snapshot = PageSnapshot::new(target_url);
         // Passive record of what the page requested and got back (P10.1); it
         // lives out here so a cut run still hands it back.
         let net_log = Arc::new(std::sync::Mutex::new(NetworkLog::default()));
         let limit = Duration::from_secs(timeout_secs) + overrun;
-        let cut = tokio::time::timeout(limit, Self::sniff_page(browser, target_url, timeout_secs, &mut snapshot, net_log.clone())).await;
+        let run = Self::sniff_page(browser, target_url, timeout_secs, &mut snapshot, net_log.clone(), pass, vendor_ids);
+        let cut = tokio::time::timeout(limit, run).await;
         let media = match cut {
             Ok(media) => media,
             Err(_) => {
@@ -776,6 +856,8 @@ impl StreamSniffer {
         timeout_secs: u64,
         snapshot: &mut PageSnapshot,
         net_log: Arc<std::sync::Mutex<NetworkLog>>,
+        pass: Option<&VendorPass>,
+        vendor_ids: &mut Vec<String>,
     ) -> Result<DiscoveredMedia> {
         // Open blank, install the blocker and every listener, and only then navigate: a
         // player that fetches its playlist the instant the page starts loading is otherwise missed.
@@ -786,7 +868,8 @@ impl StreamSniffer {
 
         // 1. Injected CDP Hardware Ad-Blocking: Instruct Chrome to drop ad sockets immediately
         // Never a pattern that matches the page itself: a path with "vast" in it is an article.
-        let blocked_patterns = blocked_patterns_for(target_url);
+        // A vendor pass (P18.20) lifts only that vendor's own pattern; every other one stays.
+        let blocked_patterns = vendor::lift_patterns(blocked_patterns_for(target_url), pass);
         if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns).build() {
             let _ = page.execute(params).await;
         }
@@ -827,6 +910,7 @@ impl StreamSniffer {
             });
         }
 
+        let pass_owned: Option<VendorPass> = pass.cloned();
         tokio::spawn(async move {
             while let Some(event) = request_events.next().await {
                 if stop_flag_clone.load(Ordering::Relaxed) {
@@ -846,7 +930,7 @@ impl StreamSniffer {
                     );
                 }
                 let req_url = event.request.url.clone();
-                let score = Self::score_stream_url(&req_url);
+                let score = Self::score_candidate(&req_url, pass_owned.as_ref());
 
                 if score > 0 {
                     info!(
@@ -1443,8 +1527,28 @@ impl StreamSniffer {
             }
         });
 
+        // A vendor pass's own media is the article's embed by id (P18.20): it
+        // ranks ahead of a header link or an embed outside the article.
+        if let Some(p) = pass {
+            let found: Vec<String> = candidates.lock().await.iter().filter(|(_, u)| p.allows(u)).map(|(_, u)| u.clone()).collect();
+            let mut m = dom_meta.lock().await;
+            for u in found {
+                m.insert(u, StreamMeta { in_article: Some(true), ..Default::default() });
+            }
+        }
+
         // 10. Compile all streams and primary stream
         let (sorted_candidates, meta) = final_candidates(candidates.lock().await.clone(), &*dom_meta.lock().await);
+
+        // No story video (P18.20): does the article have a Connatix editorial
+        // embed the blocker stopped? Read-only, fixed text; never fails the sniff.
+        if pass.is_none() && !sorted_candidates.iter().any(|(_, u)| !is_demoted(&meta, u)) {
+            if let Ok(Ok(eval)) = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(CONNATIX_EMBEDS_JS)).await {
+                if let Some(v) = eval.value() {
+                    *vendor_ids = vendor::connatix_ids(v);
+                }
+            }
+        }
 
         // What the browser saw goes in whether or not a stream was found: a
         // found stream can still fail downstream (HTTP 403).
@@ -1778,6 +1882,49 @@ fn patterns_not_matching(patterns: Vec<String>, target_url: &str) -> Vec<String>
 /// this, so they block the same requests (P17.17).
 fn blocked_patterns_for(target_url: &str) -> Vec<String> {
     patterns_not_matching(UnifiedAdBlocker::global().generate_cdp_blocked_patterns(), target_url)
+}
+
+/// What the extraction returns after a vendor pass (P18.20). When the second
+/// sniff found the editorial embed's own media, the result is rebuilt: that
+/// media (best first) is the primary and leads the streams, followed only by
+/// the first sniff's streams with their own meta; the first sniff's snapshot
+/// is the evidence. Nothing else the second sniff found (a pre-roll on a host
+/// no list blocks, a `<video>` the player put in the article) is kept, so it
+/// cannot reach the worker's pool, the siblings or the card. The browser
+/// context (user agent, cookies) is the second sniff's, which loaded the media.
+/// Otherwise the first, unchanged.
+fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
+    let Ok(m2) = second.media else { return first };
+    let mut allowed: Vec<String> = m2.all_streams.iter().filter(|u| pass.allows(u)).cloned().collect();
+    if allowed.is_empty() {
+        return first;
+    }
+    // Stable: among equal scores the one found first stays first.
+    allowed.sort_by_key(|u| std::cmp::Reverse(StreamSniffer::score_candidate(u, Some(pass))));
+    info!("StreamSniffer: Connatix video found: {}", log_addr(&allowed[0]));
+    let mut meta: HashMap<String, StreamMeta> = allowed.iter().filter_map(|u| m2.meta.get(u).map(|m| (u.clone(), *m))).collect();
+    let mut all_streams = allowed;
+    if let Ok(m1) = &first.media {
+        for u in &m1.all_streams {
+            if !all_streams.contains(u) {
+                all_streams.push(u.clone());
+            }
+        }
+        for (u, m) in &m1.meta {
+            meta.entry(u.clone()).or_insert(*m);
+        }
+    }
+    Sniffed {
+        media: Ok(DiscoveredMedia {
+            primary_stream: all_streams[0].clone(),
+            all_streams,
+            meta,
+            user_agent: m2.user_agent,
+            referer: m2.referer,
+            cookies: m2.cookies,
+        }),
+        snapshot: first.snapshot,
+    }
 }
 
 /// What a live run can say about the recipe that asked for it.
@@ -2250,7 +2397,8 @@ mod tests {
 
         let mut s = HeadlessBrowserManager::launch().await.expect("the browser starts");
         let started = std::time::Instant::now();
-        let run = StreamSniffer::sniff_within(&s.browser, &url, 8, Duration::from_secs(3));
+        let mut ids = Vec::new();
+        let run = StreamSniffer::sniff_within(&s.browser, &url, 8, Duration::from_secs(3), None, &mut ids);
         let sniffed = tokio::time::timeout(Duration::from_secs(120), run).await;
         let elapsed = started.elapsed();
         s.shutdown().await;
@@ -2543,5 +2691,200 @@ mod tests {
         assert!(is_demoted(&meta, cl) && is_demoted(&meta, link));
         let flags: Vec<bool> = out.iter().map(|(_, u)| is_demoted(&meta, u)).collect();
         assert_eq!(flags, vec![false, false, false, true, true], "{out:?}");
+    }
+
+    // P18.20. Invented ids; the media path shape (`/<id>/v3/…`) is invented
+    // too: the vendor's real media path was not observed.
+    const CNX_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const CNX_OTHER: &str = "99999999-8888-4777-8666-555555555555";
+
+    fn cnx_pass() -> VendorPass {
+        VendorPass { media_ids: vec![CNX_ID.to_string()] }
+    }
+
+    /// KEY (P18.20): a Connatix stream scores only inside the pass for its
+    /// own embed id; the built-in block still holds everywhere else.
+    #[test]
+    fn a_connatix_stream_scores_only_inside_its_pass() {
+        init_blocker();
+        let pass = cnx_pass();
+        let u = format!("https://vid.connatix.com/{CNX_ID}/v3/playlist.m3u8");
+        assert_eq!(StreamSniffer::score_stream_url(&u), 0, "the built-in block must still hold");
+        assert_eq!(StreamSniffer::score_candidate(&u, None), 0, "no pass, no score");
+        assert_eq!(StreamSniffer::score_candidate(&u, Some(&pass)), 100);
+        let other = format!("https://vid.connatix.com/{CNX_OTHER}/v3/playlist.m3u8");
+        assert_eq!(StreamSniffer::score_candidate(&other, Some(&pass)), 0, "another embed's media");
+        let ad = format!("https://gcdn.2mdn.net/x/{CNX_ID}/a.mp4");
+        assert_eq!(StreamSniffer::score_candidate(&ad, Some(&pass)), 0, "an ad host with the id in its path");
+        let hi = format!("https://vid.connatix.com/{CNX_ID}/v3/1080_h264.mp4");
+        let lo = format!("https://vid.connatix.com/{CNX_ID}/v3/360_h264.mp4");
+        assert!(StreamSniffer::score_candidate(&hi, Some(&pass)) > StreamSniffer::score_candidate(&lo, Some(&pass)));
+        assert!(StreamSniffer::score_candidate(&lo, Some(&pass)) > 0);
+        // An ordinary stream scores as always inside the pass.
+        let plain = "https://stream.star.gr/star/live/master.m3u8";
+        assert_eq!(StreamSniffer::score_candidate(plain, Some(&pass)), StreamSniffer::score_stream_url(plain));
+    }
+
+    #[test]
+    fn lifting_removes_only_the_connatix_pattern() {
+        init_blocker();
+        let page = "https://www.example.gr/news/a-story";
+        let input = blocked_patterns_for(page);
+        assert!(input.iter().any(|p| p == vendor::CONNATIX_CDP_PATTERN), "the pattern must be in the global list");
+        let lifted = vendor::lift_patterns(input.clone(), Some(&cnx_pass()));
+        assert!(!lifted.iter().any(|p| p == "*connatix.com*"));
+        assert!(lifted.iter().any(|p| p.contains("doubleclick")));
+        assert!(lifted.iter().any(|p| p == "*/vpaid*"));
+        assert_eq!(lifted.len(), input.len() - 1);
+        assert_eq!(vendor::lift_patterns(input.clone(), None), input);
+    }
+
+    fn sniffed_with(streams: &[&str], meta: HashMap<String, StreamMeta>) -> Sniffed {
+        Sniffed {
+            media: Ok(DiscoveredMedia {
+                primary_stream: streams[0].to_string(),
+                all_streams: streams.iter().map(|s| s.to_string()).collect(),
+                meta,
+                user_agent: "UA".into(),
+                referer: "https://www.example.gr/news/a-story".into(),
+                cookies: None,
+            }),
+            snapshot: PageSnapshot::new("https://www.example.gr/news/a-story"),
+        }
+    }
+
+    /// Review G1: the second sniff gives only the embed's own media; whatever
+    /// else it found (a pre-roll on a host no list blocks, a `<video>` the
+    /// player put in the article) never reaches the result.
+    #[test]
+    fn pick_pass_takes_only_the_embeds_media_from_the_second_sniff() {
+        let pass = cnx_pass();
+        let header = "https://www.youtube.com/watch?v=hEaDeRsHoW1";
+        let header_meta = StreamMeta { link: true, ..Default::default() };
+        let first = || sniffed_with(&[header], [(header.to_string(), header_meta)].into());
+        let ad = "https://cdn.adhost.example/x/ad.m3u8";
+        let lo = format!("https://vid.connatix.com/{CNX_ID}/v3/360_h264.mp4");
+        let hi = format!("https://vid.connatix.com/{CNX_ID}/v3/1080_h264.mp4");
+        let in_article = StreamMeta { in_article: Some(true), ..Default::default() };
+        let no_leak = |out: &Sniffed, bad: &str| {
+            let m = out.media.as_ref().unwrap();
+            assert!(!m.all_streams.iter().any(|u| u == bad), "{bad} in {:?}", m.all_streams);
+            assert!(!m.meta.contains_key(bad));
+            assert!(!serde_json::to_string(m).unwrap().contains(bad), "{bad} serialised");
+            assert!(!out.snapshot.network.iter().any(|n| n.url == bad), "{bad} in the evidence");
+        };
+
+        // (a) A pre-roll with no meta, found first and scoring higher.
+        let mut second = sniffed_with(&[ad, lo.as_str()], [(lo.clone(), in_article)].into());
+        second.snapshot.network.push(NetworkEntry { url: ad.into(), method: None, status: None, mime: None, resource_type: None, frame_id: None });
+        let out = pick_pass(first(), second, &pass);
+        assert_eq!(out.media.as_ref().unwrap().primary_stream, lo);
+        no_leak(&out, ad);
+
+        // (b) A `<video src>` in the article on another host: dropped too.
+        let dom = "https://media.player.example/clip.mp4";
+        let second = sniffed_with(&[dom, lo.as_str()], [(dom.to_string(), in_article), (lo.clone(), in_article)].into());
+        let out = pick_pass(first(), second, &pass);
+        no_leak(&out, dom);
+
+        // (c) The first sniff's header link stays, after the embed's media, with its own meta.
+        let second = sniffed_with(&[ad, lo.as_str()], [(lo.clone(), in_article)].into());
+        let out = pick_pass(first(), second, &pass);
+        let m = out.media.unwrap();
+        assert_eq!(m.all_streams, vec![lo.clone(), header.to_string()]);
+        assert_eq!(m.meta.get(header), Some(&header_meta));
+
+        // (d) Two renditions: the better one is the primary, whatever the order found.
+        let second = sniffed_with(&[lo.as_str(), hi.as_str()], HashMap::new());
+        let out = pick_pass(first(), second, &pass);
+        let m = out.media.unwrap();
+        assert_eq!(m.primary_stream, hi);
+        assert_eq!(m.all_streams, vec![hi.clone(), lo.clone(), header.to_string()]);
+    }
+
+    #[test]
+    fn pick_pass_keeps_the_first_unless_the_second_has_the_embed() {
+        let pass = cnx_pass();
+        let header = "https://www.youtube.com/watch?v=hEaDeRsHoW1";
+        let header_meta = || -> HashMap<String, StreamMeta> {
+            [(header.to_string(), StreamMeta { link: true, ..Default::default() })].into()
+        };
+        let cnx = format!("https://vid.connatix.com/{CNX_ID}/v3/playlist.m3u8");
+
+        let out = pick_pass(sniffed_with(&[header], header_meta()), sniffed_with(&[cnx.as_str(), header], header_meta()), &pass);
+        assert_eq!(out.media.unwrap().primary_stream, cnx, "the second found the embed");
+
+        let out = pick_pass(sniffed_with(&[header], header_meta()), sniffed_with(&[header], header_meta()), &pass);
+        assert_eq!(out.media.unwrap().all_streams, vec![header.to_string()], "only the header link: the first");
+
+        let other = format!("https://vid.connatix.com/{CNX_OTHER}/v3/playlist.m3u8");
+        let out = pick_pass(sniffed_with(&[header], header_meta()), sniffed_with(&[other.as_str()], HashMap::new()), &pass);
+        assert_eq!(out.media.unwrap().primary_stream, header, "another embed's media: the first");
+
+        let failed = Sniffed { media: Err(anyhow!("no stream")), snapshot: PageSnapshot::new("https://www.example.gr/x") };
+        let out = pick_pass(sniffed_with(&[header], header_meta()), failed, &pass);
+        assert_eq!(out.media.unwrap().primary_stream, header, "the second failed: the first");
+
+        // A first run that failed stays failed when the second found nothing either.
+        let first = Sniffed { media: Err(anyhow!("first")), snapshot: PageSnapshot::new("https://www.example.gr/x") };
+        let second = Sniffed { media: Err(anyhow!("second")), snapshot: PageSnapshot::new("https://www.example.gr/y") };
+        let out = pick_pass(first, second, &pass);
+        assert_eq!(format!("{:#}", out.media.unwrap_err()), "first");
+    }
+
+    /// With a story video found by the first sniff (anything not demoted),
+    /// no second sniff runs and the first is returned as it is.
+    #[test]
+    fn a_found_story_video_means_no_second_sniff() {
+        let ids = vec![CNX_ID.to_string()];
+        let net = "https://cdn.news.example/master.m3u8";
+        let first = sniffed_with(&[net], HashMap::new());
+        let m = first.media.as_ref().unwrap();
+        let found_rank0 = m.all_streams.iter().any(|u| !is_demoted(&m.meta, u));
+        assert!(found_rank0);
+        assert!(!vendor::needs_vendor_pass(found_rank0, &ids));
+        // A lone header link is demoted: the second sniff may run.
+        let header = "https://www.youtube.com/watch?v=hEaDeRsHoW1";
+        let first = sniffed_with(&[header], [(header.to_string(), StreamMeta { link: true, ..Default::default() })].into());
+        let m = first.media.as_ref().unwrap();
+        assert!(vendor::needs_vendor_pass(m.all_streams.iter().any(|u| !is_demoted(&m.meta, u)), &ids));
+        // The extraction returns the first run before any second one when needs_vendor_pass is false.
+        let production = production_source();
+        let start = production.find("async fn sniff_with_vendor_pass(").unwrap();
+        let body = &production[start..production.find("async fn sniff_within(").unwrap()];
+        let check = body.find("if !vendor::needs_vendor_pass(found_rank0, &ids) {\n            return first;").or_else(|| body.find("if !vendor::needs_vendor_pass(found_rank0, &ids) {\r\n            return first;"));
+        let check = check.expect("the early return of the first sniff");
+        let second = body.find("Some(&pass)").expect("the second sniff");
+        assert!(check < second, "the second sniff must come after the early return");
+        // The embed ids are read only by a run without a pass.
+        let start = production.find("async fn sniff_page(").unwrap();
+        let sniff = &production[start..production.find("async fn consent_all_frames").unwrap()];
+        assert_eq!(sniff.matches("evaluate(CONNATIX_EMBEDS_JS)").count(), 1);
+        assert!(sniff.contains("if pass.is_none() && !sorted_candidates.iter().any(|(_, u)| !is_demoted(&meta, u))"));
+    }
+
+    #[test]
+    fn the_vendor_pass_is_only_in_the_normal_extraction() {
+        let production = production_source();
+        let body = |from: &str, to: &str| {
+            let s = production.find(from).unwrap_or_else(|| panic!("{from}"));
+            let e = production[s..].find(to).unwrap_or_else(|| panic!("{to}")) + s;
+            &production[s..e]
+        };
+        assert!(body("pub async fn extract_with_evidence(", "pub async fn extract_within(").contains("sniff_with_vendor_pass("));
+        assert!(!body("pub async fn extract_within(", "pub async fn diagnose(").contains("sniff_with_vendor_pass"));
+        assert!(!body("async fn diagnose_page(", "async fn run_live_actions").contains("sniff_with_vendor_pass"));
+        assert!(!body("async fn diagnose_with(", "async fn diagnose_page(").contains("sniff_with_vendor_pass"));
+        assert!(!body("pub async fn self_test()", "pub async fn extract_media_bundle").contains("sniff_with_vendor_pass"));
+        // One caller only: extract_with_evidence (plus its own definition).
+        assert_eq!(production.matches("sniff_with_vendor_pass(").count(), 2);
+        // Fixed text: no placeholder, nothing spliced.
+        // (Its only `{}` are empty JS catch blocks.)
+        assert!(!CONNATIX_EMBEDS_JS.replace("catch (e) {}", "").contains("{}") && !CONNATIX_EMBEDS_JS.contains("${"));
+        for line in production.lines().filter(|l| l.contains("CONNATIX_EMBEDS_JS") && !l.trim_start().starts_with("///")) {
+            for bad in ["format!", ".replace(", "concat!", " + ", "push_str"] {
+                assert!(!line.contains(bad), "`{bad}` on a line with the embed script: {line}");
+            }
+        }
     }
 }
