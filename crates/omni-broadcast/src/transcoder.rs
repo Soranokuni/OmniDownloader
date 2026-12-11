@@ -748,6 +748,14 @@ pub fn build_plan_with_length(
     }
 }
 
+/// The loudness measurement for a transcode, taken before an encoder slot
+/// (P18.24). `size_bytes` is the source size both pass limits are read from.
+#[derive(Debug, Clone)]
+pub struct Measured {
+    pub size_bytes: u64,
+    pub loudness: Option<LoudnessMeasurement>,
+}
+
 impl Transcoder {
     pub fn new<P: AsRef<Path>, Q: AsRef<Path>>(ffmpeg_path: P, ffprobe_path: Q) -> Self {
         Self {
@@ -911,6 +919,44 @@ impl Transcoder {
         input_path: &Path,
         temp_dir: &Path,
         loudness: &LoudnessTarget,
+        on_progress: F,
+    ) -> Result<(PathBuf, f64)>
+    where
+        F: FnMut(TranscodeProgress) + Send + 'static,
+    {
+        tokio::fs::create_dir_all(temp_dir).await?;
+        let measured = self.measure_for_transcode(probe, input_path, loudness).await?;
+        self.transcode_measured(job_id, probe, &measured, input_path, temp_dir, loudness, on_progress)
+            .await
+    }
+
+    /// Pass one of the transcode: the source's size and its loudness,
+    /// measured before an encoder slot is taken (P18.24). A failed
+    /// measurement is an error, never "no measurement".
+    pub async fn measure_for_transcode(
+        &self,
+        probe: &SourceProbe,
+        input_path: &Path,
+        loudness: &LoudnessTarget,
+    ) -> Result<Measured> {
+        let size = tokio::fs::metadata(input_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let measurement = self.measure_loudness(probe, loudness, input_path, size).await?;
+        Ok(Measured { size_bytes: size, loudness: measurement })
+    }
+
+    /// Pass two: the encode, with the values [`Self::measure_for_transcode`]
+    /// took for this source. Same encode as [`Self::transcode_with_probe`].
+    pub async fn transcode_measured<F>(
+        &self,
+        job_id: i64,
+        probe: &SourceProbe,
+        measured: &Measured,
+        input_path: &Path,
+        temp_dir: &Path,
+        loudness: &LoudnessTarget,
         mut on_progress: F,
     ) -> Result<(PathBuf, f64)>
     where
@@ -918,12 +964,7 @@ impl Transcoder {
     {
         tokio::fs::create_dir_all(temp_dir).await?;
         let duration = probe.duration_secs;
-
-        let size = tokio::fs::metadata(input_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let measurement = self.measure_loudness(probe, loudness, input_path, size).await?;
+        let size = measured.size_bytes;
 
         let intermediate_mxf = temp_dir.join(format!("{job_id}_transcode.mxf"));
         if intermediate_mxf.exists() {
@@ -931,7 +972,7 @@ impl Transcoder {
         }
 
         let plan = self
-            .plan_for_source(probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf)
+            .plan_for_source(probe, loudness, measured.loudness.as_ref(), input_path, &intermediate_mxf)
             .await;
         info!("Job #{job_id}: {}", plan.note);
 
@@ -1169,14 +1210,27 @@ mod tests {
         assert!(body.contains("loudness_measure_timeout(probe.duration_secs, size_bytes)"), "{body}");
         assert!(body.contains("judge_loudness_pass(run)?"), "{body}");
         // And its caller passes a failure on: nothing may turn it back into
-        // "no measurement" (an uncorrected delivery).
-        let start = src.find(concat!("pub async fn ", "transcode_with_probe")).expect("fn");
-        let body = &src[start..start + src[start..].find("\n    }").expect("end")];
+        // "no measurement" (an uncorrected delivery). Since P18.24 the call
+        // sits in measure_for_transcode, ahead of the encoder slot.
+        fn body_of(src: &'static str, name: &str) -> &'static str {
+            let start = src.find(&format!("pub async fn {name}")).expect("fn");
+            &src[start..start + src[start..].find("\n    }").expect("end")]
+        }
+        let fn_body = |name: &str| body_of(src, name);
+        let body = fn_body("measure_for_transcode");
         let calls: Vec<_> = body.match_indices(concat!("self.", "measure_loudness(")).collect();
         assert_eq!(calls.len(), 1, "{body}");
         let call = &body[calls[0].0..];
         let call = &call[..call.find(';').expect("statement")];
         assert_eq!(call, concat!("self.", "measure_loudness(probe, loudness, input_path, size).await?"), "{body}");
+        // The one-call path passes the measurement's failure on as well.
+        let body = fn_body("transcode_with_probe");
+        let call = &body[body.find(concat!("self.", "measure_for_transcode(")).expect("call")..];
+        let call = &call[..call.find(';').expect("statement")];
+        assert!(call.ends_with(".await?"), "{body}");
+        // And the encode never measures again.
+        let body = fn_body("transcode_measured");
+        assert!(!body.contains(concat!("measure_", "loudness(")), "{body}");
     }
 
     #[test]

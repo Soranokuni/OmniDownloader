@@ -353,7 +353,11 @@ mod waiting_rule_tests {
             .filter(|l| l.contains(concat!("probe_for_", "transcode(")) || l.contains(concat!("probe_", "source(")))
             .collect();
         assert_eq!(probes.len(), 1, "one probe in the transcode stage: {probes:?}");
-        assert!(stage.lines().any(|l| l.contains(concat!("transcode_with_", "probe("))), "the encode does not take the stage's probe");
+        // Since P18.24 the encode is transcode_measured, after the measurement.
+        assert!(
+            stage.lines().any(|l| l.contains(concat!("transcode_", "measured(job_id, &probe, "))),
+            "the encode does not take the stage's probe"
+        );
         let reprobing: Vec<&str> = stage.lines().filter(|l| l.contains(concat!(".trans", "code("))).collect();
         assert!(reprobing.is_empty(), "an encode that probes again: {reprobing:?}");
     }
@@ -1724,52 +1728,17 @@ impl BroadcastEngine {
             return Err(e);
         }
 
-        // The source is on disk: let the next download start, then wait for
-        // an encoder (plan P1.13). Held until the encode ends; rewrap and
-        // delivery are disk-bound and do not need it.
+        // The source is on disk: let the next download start (plan P1.13).
         self.release_download_slot(job_id, owner);
-        let encoder = match self.encoder_slots.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for encoder", "--:--");
-                let _ = self.repo.record_event(
-                    job_id,
-                    "INFO",
-                    Some(JobStage::Transcode),
-                    "Downloaded; waiting for a free encoder",
-                );
-                let wait = self.encoder_slots.clone().acquire_owned();
-                match &cancel {
-                    Some(t) => tokio::select! {
-                        _ = t.cancelled() => return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await),
-                        p = wait => p.context("encoder slots closed")?,
-                    },
-                    None => wait.await.context("encoder slots closed")?,
-                }
-            }
-        };
-        // Discarded or taken while it waited for an encoder: do not burn
-        // minutes of encode on it.
-        if !self.repo.owns_lease(job_id, owner).unwrap_or(true) {
-            drop(encoder);
-            return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await);
-        }
-        let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 
         let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path);
         if let Some(t) = &cancel {
             transcoder = transcoder.with_cancel(t.clone());
         }
 
-        // Room for this file before it is made (plan P1.4): a full disk
-        // mid-encode fails late, after minutes of work, and can take the
-        // database down with it. Waiting may fix it: LOW_DISK goes back to
-        // the queue for 10 min, three times, and then to review (a clip that
-        // needs more room than the volume has fails the same way every run).
-        // The free space is read off the async threads, for at most 15 s
-        // (P17.12b); a volume that does not answer is not held against the job.
         // The source is probed once, here, and the encode uses that probe
-        // (P17.38); a failed probe is PROBE_FAILED below, with no room check.
+        // (P17.38); a failed probe is PROBE_FAILED below, with no
+        // measurement, no encoder and no room check.
         let probed = transcoder.probe_for_transcode(job_id, &downloaded_file).await;
         // A source over 3 hours is refused here, before any encode (P17.66):
         // it would only end TRANSCODE_TIMEOUT after 3 hours of work.
@@ -1778,40 +1747,88 @@ impl BroadcastEngine {
             let why = format!("{e:#}");
             warn!("Job #{job_id}: {why}");
             let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Transcode), &why);
-            drop(encoder);
             WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
             return Err(e);
         }
-        if let Ok(probe) = &probed {
-            let (d, t, w) = (probe.duration_secs, job_temp.clone(), self.watchfolder_dir());
-            let limit = omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT;
-            match omni_core::selftest::on_blocking_thread(limit, move || room_for(d, &t, &w)).await {
-                Some(Ok(())) => {}
-                Some(Err(why)) => {
-                    warn!("Job #{job_id}: {why}");
-                    let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &why);
-                    drop(encoder);
-                    WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
-                    return Err(anyhow::anyhow!("{}: {why}", ErrorCode::LowDisk.as_str()).context(ErrorCode::LowDisk.as_str()));
+        let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
+
+        // Loudness pass one runs before an encoder is taken (P18.24), so a
+        // queued job measures while it waits. The encoder is held until the
+        // encode ends; rewrap and delivery are disk-bound and do not need it.
+        let measure = async {
+            let probe = probed?;
+            let measured = transcoder
+                .measure_for_transcode(&probe, &downloaded_file, &LoudnessTarget::default())
+                .await?;
+            Ok::<_, anyhow::Error>((probe, measured))
+        };
+        let take_encoder = || async {
+            match self.encoder_slots.clone().try_acquire_owned() {
+                Ok(p) => Ok(p),
+                Err(_) => {
+                    let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for encoder", "--:--");
+                    let _ = self.repo.record_event(
+                        job_id,
+                        "INFO",
+                        Some(JobStage::Transcode),
+                        "Downloaded; waiting for a free encoder",
+                    );
+                    let wait = self.encoder_slots.clone().acquire_owned();
+                    match &cancel {
+                        Some(t) => tokio::select! {
+                            _ = t.cancelled() => Err(self.lost(job_id, JobStage::Transcode, &job_temp).await),
+                            p = wait => p.context("encoder slots closed"),
+                        },
+                        None => wait.await.context("encoder slots closed"),
+                    }
                 }
-                None => warn!(
-                    "Job #{job_id}: free space could not be read within {} s; not held against the job",
-                    limit.as_secs()
-                ),
             }
-        }
-        let mut write_progress = progress_writer(self.repo.clone(), job_id, owner.to_string());
-        let transcode_res = match probed {
-            Ok(probe) => {
-                transcoder
-                    .transcode_with_probe(job_id, &probe, &downloaded_file, &job_temp, &LoudnessTarget::default(), move |prog| {
+        };
+        let transcode_res = match measure_then_take_encoder(measure, take_encoder).await {
+            Err(BeforeEncode::Slot(e)) => return Err(e),
+            Err(BeforeEncode::Measure(e)) => Err(e),
+            Ok(((probe, measured), encoder)) => {
+                // Discarded or taken while it waited for an encoder: do not
+                // burn minutes of encode on it.
+                if !self.repo.owns_lease(job_id, owner).unwrap_or(true) {
+                    drop(encoder);
+                    return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await);
+                }
+                let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
+
+                // Room for this file before it is made (plan P1.4): a full disk
+                // mid-encode fails late, after minutes of work, and can take the
+                // database down with it. Waiting may fix it: LOW_DISK goes back to
+                // the queue for 10 min, three times, and then to review (a clip that
+                // needs more room than the volume has fails the same way every run).
+                // The free space is read off the async threads, for at most 15 s
+                // (P17.12b); a volume that does not answer is not held against the job.
+                let (d, t, w) = (probe.duration_secs, job_temp.clone(), self.watchfolder_dir());
+                let limit = omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT;
+                match omni_core::selftest::on_blocking_thread(limit, move || room_for(d, &t, &w)).await {
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => {
+                        warn!("Job #{job_id}: {why}");
+                        let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &why);
+                        drop(encoder);
+                        WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
+                        return Err(anyhow::anyhow!("{}: {why}", ErrorCode::LowDisk.as_str()).context(ErrorCode::LowDisk.as_str()));
+                    }
+                    None => warn!(
+                        "Job #{job_id}: free space could not be read within {} s; not held against the job",
+                        limit.as_secs()
+                    ),
+                }
+                let mut write_progress = progress_writer(self.repo.clone(), job_id, owner.to_string());
+                let res = transcoder
+                    .transcode_measured(job_id, &probe, &measured, &downloaded_file, &job_temp, &LoudnessTarget::default(), move |prog| {
                         write_progress(prog.percent, &prog.speed, &prog.eta)
                     })
-                    .await
+                    .await;
+                drop(encoder);
+                res
             }
-            Err(e) => Err(e),
         };
-        drop(encoder);
 
         let (intermediate_mxf, duration) = match transcode_res {
             Ok(res) => res,
@@ -2761,6 +2778,29 @@ impl BroadcastEngine {
     }
 }
 
+/// Why a job got no encoder (P18.24): its measurement failed, or the wait for
+/// a slot ended without one (a lost lease, or the slots closed).
+pub(crate) enum BeforeEncode {
+    Measure(anyhow::Error),
+    Slot(anyhow::Error),
+}
+
+/// P18.24: the source is measured before an encoder is taken; the slot covers
+/// only the encode. A failed or cancelled measurement takes no slot.
+pub(crate) async fn measure_then_take_encoder<T, MF, AF, A>(
+    measure: MF,
+    take_encoder: A,
+) -> std::result::Result<(T, OwnedSemaphorePermit), BeforeEncode>
+where
+    MF: std::future::Future<Output = anyhow::Result<T>>,
+    A: FnOnce() -> AF,
+    AF: std::future::Future<Output = anyhow::Result<OwnedSemaphorePermit>>,
+{
+    let measured = measure.await.map_err(BeforeEncode::Measure)?;
+    let permit = take_encoder().await.map_err(BeforeEncode::Slot)?;
+    Ok((measured, permit))
+}
+
 /// The error for a compliance check that could not run at all: treated as a
 /// failure, so an unverifiable file never reaches the watchfolder.
 fn verify_could_not_run(e: anyhow::Error) -> anyhow::Error {
@@ -2955,5 +2995,118 @@ mod stopping_tests {
         // The switch off again: the next delivery goes to the root, as before.
         engine.delivery.set_per_journalist_day(false);
         assert_eq!(engine.delivery.delivery_dir(&job.journalist), watchfolder);
+    }
+}
+
+#[cfg(test)]
+mod encoder_order_tests {
+    use super::*;
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    fn take(sem: &Arc<Semaphore>, log: &Log) -> impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<OwnedSemaphorePermit>> + Send>> {
+        let (sem, log) = (sem.clone(), log.clone());
+        move || {
+            Box::pin(async move {
+                log.lock().unwrap().push("acquire");
+                sem.acquire_owned().await.context("encoder slots closed")
+            })
+        }
+    }
+
+    /// P18.24: the measurement runs with every encoder still free, and the
+    /// slot is taken only after it.
+    #[tokio::test]
+    async fn the_measurement_runs_before_an_encoder_is_taken() {
+        let sem = Arc::new(Semaphore::new(1));
+        let log: Log = Arc::default();
+        let (s, l) = (sem.clone(), log.clone());
+        let measure = async move {
+            assert_eq!(s.available_permits(), 1, "an encoder was taken before the measurement");
+            l.lock().unwrap().push("measure");
+            Ok::<_, anyhow::Error>(7)
+        };
+        let (v, permit) = match measure_then_take_encoder(measure, take(&sem, &log)).await {
+            Ok(r) => r,
+            Err(_) => panic!("no encoder"),
+        };
+        assert_eq!(v, 7);
+        assert_eq!(*log.lock().unwrap(), vec!["measure", "acquire"]);
+        assert_eq!(sem.available_permits(), 0, "the permit is not the caller's");
+        drop(permit);
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    /// A failed or cancelled measurement never takes an encoder, so none can leak.
+    #[tokio::test]
+    async fn a_failed_or_cancelled_measurement_takes_no_slot() {
+        for cancelled in [false, true] {
+            let sem = Arc::new(Semaphore::new(1));
+            let log: Log = Arc::default();
+            let token = CancellationToken::new();
+            let (l, t) = (log.clone(), token.clone());
+            let measure = async move {
+                l.lock().unwrap().push("measure");
+                if cancelled {
+                    t.cancel();
+                }
+                Err::<(), _>(anyhow::anyhow!("TRANSCODE_FAILED: loudness pass failed"))
+            };
+            let r = measure_then_take_encoder(measure, take(&sem, &log)).await;
+            assert!(matches!(r, Err(BeforeEncode::Measure(_))), "cancelled={cancelled}");
+            assert_eq!(*log.lock().unwrap(), vec!["measure"], "cancelled={cancelled}");
+            assert_eq!(sem.available_permits(), 1, "cancelled={cancelled}");
+            assert_eq!(token.is_cancelled(), cancelled);
+        }
+    }
+
+    /// A busy encoder does not hold up the measurement: it ends while the
+    /// only slot is still taken, and the job then waits for the slot.
+    #[tokio::test]
+    async fn a_busy_encoder_does_not_hold_up_the_measurement() {
+        let sem = Arc::new(Semaphore::new(1));
+        let held = sem.clone().acquire_owned().await.unwrap();
+        let log: Log = Arc::default();
+        let l = log.clone();
+        let measure = async move {
+            l.lock().unwrap().push("measure");
+            Ok::<_, anyhow::Error>(())
+        };
+        let task = tokio::spawn(measure_then_take_encoder(measure, take(&sem, &log)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the measurement waited for the encoder");
+        assert_eq!(*log.lock().unwrap(), vec!["measure", "acquire"]);
+        assert_eq!(sem.available_permits(), 0, "the test's permit is still held");
+        assert!(!task.is_finished(), "the helper returned without an encoder");
+        drop(held);
+        let r = tokio::time::timeout(Duration::from_secs(5), task).await.expect("hung").unwrap();
+        assert!(r.is_ok());
+    }
+
+    /// Source pin: in the stage, the measurement and the encoder come first,
+    /// then the lease check, the room check and the encode; the encoder
+    /// slots are touched only by the helper's `take_encoder` closure.
+    #[test]
+    fn the_stage_measures_then_takes_the_encoder_then_encodes() {
+        let src = include_str!("pipeline.rs");
+        let start = src.find(concat!("async fn ", "finish_from_source(")).expect("fn");
+        let body = &src[start..start + src[start..].find("\n    }\n").expect("end")];
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle} missing"));
+        let call = at(concat!("match measure_then_take_encoder", "("));
+        let lease = call + body[call..].find(concat!("owns_lease", "(")).expect("lease check after the encoder");
+        let room = lease + body[lease..].find(concat!("room_for", "(")).expect("room check after the lease check");
+        assert!(body[room..].contains(concat!("transcode_measured", "(")), "the encode is not after the room check");
+        assert!(!body.contains(concat!("transcode_with_probe", "(")));
+        let closure = at(concat!("let take_encoder ", "= "));
+        for (i, _) in body.match_indices(concat!("encoder_", "slots")) {
+            assert!(closure < i && i < call, "encoder slots used outside take_encoder");
+        }
+        assert!(body[..call].contains(concat!("measure_for_transcode", "(")));
+        assert!(!body[call..].contains(concat!("measure_", "for_transcode(")));
     }
 }

@@ -518,6 +518,12 @@ async fn a_cancel_ends_the_wait_for_an_encoder() {
                 assert!(started.elapsed().as_secs() < 60, "job 1 never reached TRANSCODE");
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
+            // It measures its loudness first and only then takes the
+            // encoder (P18.24).
+            while r.engine.encoder_slots().available_permits() != 0 {
+                assert!(started.elapsed().as_secs() < 60, "job 1 never took the encoder");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
@@ -546,4 +552,57 @@ async fn a_cancel_ends_the_wait_for_an_encoder() {
     assert_eq!(busy.cancel(id1), 1);
     let _ = r.repo.cancel_job(id1);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), run1).await;
+}
+
+/// P18.24: a job measures before it takes an encoder, then waits for one. A
+/// cancel during that wait ends the job with no slot taken and its workspace
+/// gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_cancelled_while_waiting_for_the_encoder_leaves_no_slot_taken() {
+    let (Some(ffmpeg), Some(ffprobe), Some(bmx)) = (bin("ffmpeg"), bin("ffprobe"), bin("bmxtranswrap")) else {
+        eprintln!("WARNING: skipping measured-wait cancel test -- ffmpeg/ffprobe/bmxtranswrap not in bin/");
+        return;
+    };
+    let mut r = rig(ffmpeg.clone(), ffprobe, bmx);
+    r.engine = r.engine.clone().with_encoder_slots(1);
+    let slots = r.engine.encoder_slots();
+    let held = slots.clone().acquire_owned().await.unwrap();
+
+    let source = r.root.join("attachments").join("wait").join("source.mp4");
+    make_source(&ffmpeg, &source).await;
+    let id = queue_attachment(&r, Some(&source));
+    let owner = "test:1:A";
+    let job = r.repo.lease_job(owner, 180).unwrap().expect("leasable");
+    let busy = omni_core::busy::BusyJobs::new();
+    let guard = busy.guard(id, owner);
+    let token = guard.token();
+    let engine = r.engine.clone();
+    let run = tokio::spawn(async move { engine.process_job_cancellable(job, owner, None, None, None, Some(token)).await });
+
+    let started = std::time::Instant::now();
+    while !r.repo.get_job_events(id, 100).unwrap().iter().any(|e| e.message.contains("waiting for a free encoder")) {
+        assert!(started.elapsed().as_secs() < 60, "the job never reached the encoder wait");
+        assert!(!run.is_finished(), "the job ended before it waited for the encoder");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(slots.available_permits(), 0, "the test's permit is the only one");
+
+    assert_eq!(r.repo.cancel_job(id).unwrap(), omni_core::repository::CancelOutcome::Cancelled);
+    assert_eq!(busy.cancel(id), 1);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("the cancelled job kept waiting for an encoder")
+        .unwrap()
+        .expect_err("a cancelled job must not complete");
+    assert!(err.downcast_ref::<omni_broadcast::pipeline::LeaseLost>().is_some(), "{err:#}");
+    drop(guard);
+    drop(held);
+    assert_eq!(slots.available_permits(), 1, "the cancelled job left an encoder slot taken");
+    assert_nothing_delivered(&r);
+    assert_eq!(r.repo.get_job(id).unwrap().unwrap().status, JobStatus::Cancelled);
+    assert!(
+        !r.repo.get_job_events(id, 100).unwrap().iter().any(|e| e.message.contains("FFmpeg Transcode failed")),
+        "a cancel was written up as a failed transcode"
+    );
+    assert!(!job_dir(&r, id).exists(), "a cancelled job's workspace was left behind");
 }

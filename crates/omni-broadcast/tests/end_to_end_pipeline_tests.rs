@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use omni_broadcast::probe;
 use omni_broadcast::probe::ScanType;
-use omni_broadcast::transcoder::{build_plan, LoudnessTarget, Transcoder};
+use omni_broadcast::transcoder::{build_plan, LoudnessTarget, Measured, Transcoder};
 use omni_broadcast::verify::verify_mxf;
 
 fn bin_dir() -> PathBuf {
@@ -1003,4 +1003,45 @@ async fn transcoding_with_the_stage_probe_is_frame_identical() {
         .await
         .unwrap_or_else(|e| panic!("encode C: {e:#}"));
     assert_ne!(framemd5(&ffmpeg, &mxf_c).await, fa, "framemd5 cannot tell two different encodes apart");
+}
+
+/// P18.24: measuring first and encoding later (the stage measures before it
+/// takes an encoder) gives frame for frame the encode of the one-call path;
+/// the same encode without the measurement does not.
+#[tokio::test]
+async fn measuring_before_the_encode_gives_the_same_frames() {
+    let Some((ffmpeg, ffprobe)) = toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mp4");
+    assert!(make_source(&ffmpeg, &src, "25", 3, true).await, "could not build the 25p source");
+    let t = Transcoder::new(&ffmpeg, &ffprobe);
+    let target = LoudnessTarget::default();
+
+    // (A) the one-call path.
+    let (mxf_a, _) = t
+        .transcode_with_target(1, &src, &dir.path().join("a"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode A: {e:#}"));
+    // (D) measured first, encoded afterwards.
+    let p = t.probe_for_transcode(1, &src).await.expect("probe");
+    let measured = t.measure_for_transcode(&p, &src, &target).await.expect("measure");
+    assert!(measured.loudness.is_some(), "the sine source was not measured");
+    assert!(measured.size_bytes > 0, "the source size was not read");
+    let (mxf_d, _) = t
+        .transcode_measured(1, &p, &measured, &src, &dir.path().join("d"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode D: {e:#}"));
+    let fa = framemd5(&ffmpeg, &mxf_a).await;
+    assert_eq!(fa, framemd5(&ffmpeg, &mxf_d).await, "measuring before the encode changed the output");
+
+    // (E) built-in negative control: without the measurement the audio is
+    // not normalised, and the frames differ.
+    let unmeasured = Measured { loudness: None, ..measured };
+    let (mxf_e, _) = t
+        .transcode_measured(1, &p, &unmeasured, &src, &dir.path().join("e"), &target, |_| {})
+        .await
+        .unwrap_or_else(|e| panic!("encode E: {e:#}"));
+    assert_ne!(framemd5(&ffmpeg, &mxf_e).await, fa, "framemd5 cannot tell a normalised encode from an unnormalised one");
 }
