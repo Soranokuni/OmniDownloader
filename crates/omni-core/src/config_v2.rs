@@ -817,7 +817,7 @@ mod tests {
         // A v1 key with a bad value is named by its v2 place.
         let err = parse(r#"{ "email_poll_interval_secs": "often" }"#, file).unwrap_err().to_string();
         assert!(err.contains("`mail.poll_interval_secs` = (text, 5 characters)"), "{err}");
-        assert!(err.contains("default, 20"), "{err}");
+        assert!(err.contains("default, 10"), "{err}");
 
         let err = parse("{ \"web_port\": 8080,, }", file).unwrap_err().to_string();
         assert!(err.contains("not valid JSON") && err.contains("line 1"), "{err}");

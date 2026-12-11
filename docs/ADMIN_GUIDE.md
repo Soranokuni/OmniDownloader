@@ -1177,7 +1177,7 @@ service.
 The **Mailbox** card tests the access (**Test mailbox**) and saves the settings
 (**Save**). The service uses them from the next mail check, without a restart.
 The service reads the mailbox every `mail.poll_interval_secs` seconds (default
-20, minimum 10).
+10, minimum 10).
 
 The deterministic parser processes each mail by itself. The service also
 processes mail from an address that is not in the roster. It names the files

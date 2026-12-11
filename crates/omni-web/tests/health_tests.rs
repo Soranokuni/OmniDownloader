@@ -237,6 +237,39 @@ async fn public_health_is_200_while_merely_degraded() -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_desk_shows_amber_while_the_start_up_checks_run() -> Result<()> {
+    // P18.25: the server is up before the self-tests. Lines not checked yet are
+    // amber with "checking", never green, and never a 503 that pages a monitor.
+    let app = build()?;
+    app.health.mark_checking(&[checks::TOOLS, checks::WATCHFOLDER, checks::DISK, checks::ENCODER, checks::PINNED_TOOLS]);
+
+    let (status, body) = app.get("/api/system/status", true).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "degraded", "{body}");
+    for name in ["tools", "watchfolder", "disk", "encoder", "pinned_tools"] {
+        assert_eq!(body["checks"][name]["state"], "degraded", "{name}: {body}");
+        assert!(body["checks"][name]["detail"].as_str().is_some_and(|d| d.contains("checking")), "{name}: {body}");
+    }
+
+    let (status, body) = app.get("/api/health", false).await?;
+    assert_eq!(status, StatusCode::OK, "a restart pages a monitor: {body}");
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["checks"]["encoder"], "degraded");
+    assert_eq!(body["starting"], true, "Setup cannot tell the placeholders from a verdict: {body}");
+
+    // The self-tests' own results replace the placeholders.
+    app.health.set(checks::ENCODER, Check::down("ffmpeg rejected an option — jobs are held"));
+    for name in [checks::TOOLS, checks::WATCHFOLDER, checks::DISK, checks::PINNED_TOOLS] {
+        app.health.set(name, Check::ok("checked"));
+    }
+    let (status, body) = app.get("/api/health", false).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["checks"]["encoder"], "down");
+    assert!(body.get("starting").is_none(), "{body}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_fresh_daemon_is_healthy_rather_than_unknown() -> Result<()> {
     // Before the first poll of anything. Reporting "down" here would page
     // someone on every restart.

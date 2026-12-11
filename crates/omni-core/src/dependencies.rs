@@ -1287,6 +1287,22 @@ struct InstallerInner {
     running: Option<InstallRunning>,
     last: HashMap<String, InstallResult>,
     facts: HashMap<PathBuf, FileFacts>,
+    /// The start-up self-tests are running the tools (P18.25).
+    startup_checks: bool,
+}
+
+/// Held by the daemon while its start-up self-tests run the tools (P18.25):
+/// the admin panel is up by then, and an install must not swap a file under
+/// them. Dropping it lets installs through.
+#[derive(Debug)]
+pub struct StartupHold {
+    installer: ToolInstaller,
+}
+
+impl Drop for StartupHold {
+    fn drop(&mut self) {
+        self.installer.lock().startup_checks = false;
+    }
 }
 
 /// Shared by the admin routes: which install runs now, how each ended, and a
@@ -1318,6 +1334,17 @@ impl ToolInstaller {
 
     pub fn running(&self) -> Option<InstallRunning> {
         self.lock().running.clone()
+    }
+
+    /// Mark the start-up self-tests as running until the hold is dropped (P18.25).
+    pub fn hold_for_startup(&self) -> StartupHold {
+        self.lock().startup_checks = true;
+        StartupHold { installer: self.clone() }
+    }
+
+    /// Whether the start-up self-tests still run: the admin installs wait.
+    pub fn startup_checks_running(&self) -> bool {
+        self.lock().startup_checks
     }
 
     pub fn last_result(&self, tool: &str) -> Option<InstallResult> {
@@ -2183,6 +2210,18 @@ fn extract_pinned_members(zip_path: &Path, pin: &ToolPin, dest: &Path) -> Result
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn the_startup_hold_lasts_until_it_is_dropped() {
+        // P18.25: the admin panel refuses installs while the start-up self-tests run.
+        let installer = ToolInstaller::new();
+        assert!(!installer.startup_checks_running());
+        let hold = installer.hold_for_startup();
+        assert!(installer.startup_checks_running());
+        assert!(installer.clone().startup_checks_running(), "a clone (the web state's) does not see the hold");
+        drop(hold);
+        assert!(!installer.startup_checks_running());
+    }
 
     #[test]
     fn a_rename_held_for_a_moment_succeeds_on_a_later_try() {

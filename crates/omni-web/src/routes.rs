@@ -2220,6 +2220,7 @@ pub async fn api_admin_update_ytdl(
     RequireAdmin(admin): RequireAdmin,
     State(state): State<AppState>,
 ) -> JsonResult {
+    crate::admin_tools::refuse_during_startup_checks(&state)?;
     let channel = state.config.read().await.ytdl_channel.clone();
     let dep_mgr = DependencyManager::new(crate::admin_tools::tool_bin_dir(&state).await);
     // The same swap lock as the nightly task and the toolchain card: stage under it, pause
@@ -2264,6 +2265,7 @@ pub async fn api_admin_rollback_ytdl(
     RequireAdmin(admin): RequireAdmin,
     State(state): State<AppState>,
 ) -> JsonResult {
+    crate::admin_tools::refuse_during_startup_checks(&state)?;
     let dep_mgr = DependencyManager::new(crate::admin_tools::tool_bin_dir(&state).await);
     let mut locks = crate::admin_tools::lock_swaps(&state).await;
     if !locks.swap.drain(crate::admin_tools::LEGACY_DRAIN).await {

@@ -3017,24 +3017,44 @@ fn health_address(config: &AppConfig) -> SocketAddr {
 /// that runs and reports a fault). With TLS on, an accepted connection is
 /// the answer. `None` on timeout.
 fn wait_for_health(addr: SocketAddr, tls: bool, timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-            if tls {
-                return Some(String::new());
-            }
-            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-            let req = format!("GET /api/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-            if s.write_all(req.as_bytes()).is_ok() {
-                let mut buf = String::new();
-                if s.read_to_string(&mut buf).is_ok() && buf.starts_with("HTTP/") {
-                    return Some(buf.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default());
-                }
-            }
+    wait_for_health_with(timeout, Duration::from_secs(2), || {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+        if tls {
+            return Some(String::new());
         }
-        std::thread::sleep(Duration::from_secs(2));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let req = format!("GET /api/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).ok()?;
+        let mut buf = String::new();
+        if s.read_to_string(&mut buf).is_ok() && buf.starts_with("HTTP/") {
+            return Some(buf.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default());
+        }
+        None
+    })
+}
+
+/// Ask `ask` every `pause` until it answers with a final body. The service
+/// answers before its start-up self-tests end (P18.25): a body with
+/// `"starting": true` is kept and asked again, and is the answer only when
+/// `timeout` runs out first. `None` when nothing answered at all.
+fn wait_for_health_with(timeout: Duration, pause: Duration, mut ask: impl FnMut() -> Option<String>) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(body) = ask() {
+            if !still_starting(&body) {
+                return Some(body);
+            }
+            last = Some(body);
+        }
+        std::thread::sleep(pause);
     }
-    None
+    last
+}
+
+/// Whether a `/api/health` body says the start-up self-tests still run.
+fn still_starting(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v["starting"] == true)
 }
 
 /// The summary of a `/api/health` answer; nothing when it is not JSON.
@@ -3043,6 +3063,12 @@ fn health_lines(body: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut lines = vec![format!("  Health: {}", v["status"].as_str().unwrap_or("?"))];
+    if v["starting"] == true {
+        lines.push(format!(
+            "  ! The start-up checks did not finish within {} s. Look at the health lines in the admin panel.",
+            HEALTH_WAIT.as_secs()
+        ));
+    }
     if let Some(checks) = v["checks"].as_object() {
         for (name, state) in checks {
             let s = state.as_str().unwrap_or("?");
@@ -4998,6 +5024,33 @@ mod tests {
     fn the_health_summary_is_what_the_console_printed() {
         assert_eq!(health_lines(HEALTHY), ["  Health: ok", "    ✓ database: ok", "    ! watchfolder: warn"]);
         assert!(health_lines("").is_empty(), "TLS: an accepted connection, no body");
+    }
+
+    const STARTING: &str = r#"{"status":"degraded","checks":{"encoder":"degraded","tools":"degraded"},"starting":true}"#;
+    const ENCODER_DOWN: &str = r#"{"status":"down","checks":{"encoder":"down","tools":"ok"}}"#;
+
+    /// P18.25: the service answers before its self-tests end; Setup waits for
+    /// their verdict, so a broken encoder after an upgrade reads as down.
+    #[test]
+    fn setup_waits_past_the_start_up_checks_for_the_real_verdict() {
+        let mut answers = vec![None, Some(STARTING.to_string()), Some(STARTING.to_string()), Some(ENCODER_DOWN.to_string())].into_iter();
+        let body = wait_for_health_with(Duration::from_secs(10), Duration::from_millis(1), || answers.next().flatten()).expect("an answer");
+        let lines = health_lines(&body);
+        assert!(lines.iter().any(|l| l.contains("encoder: down")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("did not finish")), "{lines:?}");
+        // TLS: an accepted connection (no body) is still the answer at once.
+        assert_eq!(wait_for_health_with(Duration::from_secs(10), Duration::from_millis(1), || Some(String::new())), Some(String::new()));
+    }
+
+    #[test]
+    fn checks_that_never_finish_end_the_wait_at_the_limit_and_say_so() {
+        let started = Instant::now();
+        let body = wait_for_health_with(Duration::from_millis(200), Duration::from_millis(5), || Some(STARTING.to_string()))
+            .expect("the last answer is kept");
+        assert!(started.elapsed() >= Duration::from_millis(200), "the wait ended before its limit");
+        let lines = health_lines(&body);
+        assert!(lines.iter().any(|l| l.contains("start-up checks did not finish")), "{lines:?}");
+        assert_eq!(wait_for_health_with(Duration::from_millis(50), Duration::from_millis(5), || None), None, "no answer at all stays None");
     }
 
     // ---- P13.1b2 ---------------------------------------------------------------------
