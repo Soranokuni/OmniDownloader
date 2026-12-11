@@ -605,6 +605,11 @@ body.desk-wide main { max-width: 1480px; }
 .mail.row-failed, .jcard.row-failed, .card.row-failed { background: rgba(251, 113, 133, 0.08); border-color: rgba(251, 113, 133, 0.28); }
 .mail.row-mcr, .jcard.row-mcr, .card.row-mcr { background: rgba(251, 191, 36, 0.07); border-color: rgba(251, 191, 36, 0.28); }
 .mail.row-off, .jcard.row-off, .card.row-off { background: rgba(147, 160, 181, 0.05); }
+/* «Έγινε ingest» (P18.28): delivered and taken into Dalet; blue, one line like done. */
+.mail.row-ingested, .jcard.row-ingested, .card.row-ingested { background: rgba(96, 165, 250, 0.08); border-color: rgba(96, 165, 250, 0.26); }
+.mail.row-ingested::before { background: var(--info); }
+.jcard.row-ingested, .card.row-ingested { border-left: 4px solid var(--info); }
+.mail.compact.row-ingested .mail-sum { color: var(--info); }
 .mail.row-done::before { background: var(--ok); }
 .mail.row-failed::before { background: var(--bad); }
 .mail.row-mcr::before { background: var(--warn); }

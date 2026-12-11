@@ -92,6 +92,8 @@ pub struct EntryJob {
     pub error_code: Option<String>,
     /// MCR's «Ολοκληρώθηκε» (P18.17): CANCELLED, and done.
     pub done_at: Option<DateTime<Utc>>,
+    /// MCR's «Έγινε ingest» (P18.28): COMPLETED, and taken into Dalet.
+    pub ingested_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +132,10 @@ pub struct Entry {
     pub mail_archived: bool,
     /// The name of the ignore rule that matched the mail (P18.13), as stored then.
     pub ignored_rule: Option<String>,
+    /// Shown videos the system delivered that MCR has not marked «Έγινε ingest» yet (P18.28).
+    pub to_ingest: usize,
+    /// Shown videos marked «Έγινε ingest».
+    pub ingested: usize,
     /// Lowercase text the search looks in, in both scripts.
     #[serde(skip)]
     haystack: String,
@@ -263,6 +269,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             preview,
             attachments,
             added_by: None,
+            to_ingest: ingest_counts(&js).0,
+            ingested: ingest_counts(&js).1,
             jobs: js.iter().map(|j| entry_job(j)).collect(),
             removed,
             archived_jobs,
@@ -297,6 +305,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             preview: j.url.clone(),
             attachments: 0,
             added_by: j.submitted_by_user_id,
+            to_ingest: ingest_counts(&js).0,
+            ingested: ingest_counts(&js).1,
             haystack: haystack(
                 [j.journalist.as_str()].into_iter().chain(js.iter().flat_map(|x| [x.slug.as_str(), x.url.as_str()])),
             ),
@@ -476,7 +486,15 @@ fn entry_job(j: &InboxJobRow) -> EntryJob {
         parent_job_id: j.parent_job_id,
         error_code: j.error_code.clone(),
         done_at: j.done_at,
+        ingested_at: j.ingested_at,
     }
+}
+
+/// «Έγινε ingest» (P18.28) of an entry's shown videos: (still to mark, marked).
+/// Only a video the system delivered counts: COMPLETED with a file.
+fn ingest_counts(js: &[&InboxJobRow]) -> (usize, usize) {
+    let delivered = js.iter().filter(|j| j.status == JobStatus::Completed.as_str() && j.has_file);
+    delivered.fold((0, 0), |(to, done), j| if j.ingested_at.is_some() { (to, done + 1) } else { (to + 1, done) })
 }
 
 fn state_of(jobs: &[&InboxJobRow]) -> EntryState {

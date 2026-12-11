@@ -250,8 +250,11 @@ videos are delivered or marked «Ολοκληρώθηκε», and grey when the v
 stopped. Click the line to see all of it. Only mails and videos that wait, run
 or need a check show at full height. The colour of a line tells the state:
 red — failed; amber — waits for you; no colour — the system works on it;
-green — complete; grey — stopped. Each line also keeps its status word and
-mark. A finished mail has the button «Αρχειοθέτηση» beside it.
+green — complete; blue — «Έγινε ingest»; grey — stopped. Each line also keeps
+its status word and mark. A finished mail has the button «Αρχειοθέτηση»
+beside it. A mail with delivered videos that are not yet marked has the button
+«Έγινε ingest (n)» beside it: it marks all of them (see the table of card
+buttons).
 
 These labels can show on a mail:
 
@@ -504,6 +507,7 @@ job.
 | Button | Result |
 |---|---|
 | «Δοκιμή ξανά» | try again: the job goes back into the queue |
+| «Έγινε ingest» | on a delivered video: you put the file into Dalet. The system moves the file into the subfolder `Ingested` in its own folder (for example `PAPADAKI_2026-12-11\Ingested\`). It never replaces a file there: a name that is taken gets `_2`. The card stays as a blue line. «Αναίρεση» moves the file back if its old name is free. If the name is taken, or the watchfolder setting changed, the file and the mark stay, and a message tells you where the file is. If the file is open in another program, nothing changes: close it and push again. If the file is not in its folder, the system only sets the mark. Not for a video that you put into Dalet manually |
 | «Νέα λήψη» | download again; if the file is already in Dalet, the new file is `…_2.mxf` (the system overwrites nothing) |
 | «Μετονομασία…» | opens a field on the card: type the keyword (Greek or Latin) and the card shows the new file name; Enter saves, Escape closes |
 | «Ακύρωση» | cancel immediately: the system does not send the video to Dalet. «Αναίρεση» for 8 seconds puts it back in the queue |

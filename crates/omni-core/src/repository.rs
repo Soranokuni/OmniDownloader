@@ -152,7 +152,8 @@ pub const INBOX_JOB_SQL: &str =
     "SELECT id, url, slug, journalist, index_str, status, stage, progress, email_message_id,
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
             removed_at IS NOT NULL AS removed, done_at,
-            (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived
+            (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived,
+            ingested_at, (file_path IS NOT NULL AND file_path <> '') AS has_file
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
 /// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
@@ -715,6 +716,21 @@ pub enum DoneOutcome {
     TooLate,
     /// Delivered, removed, already marked, or no such job: nothing was changed.
     NotMarkable,
+}
+
+/// One job as MCR's «Έγινε ingest» (P18.28, `omni_broadcast::ingest`) reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestRow {
+    pub status: String,
+    /// The delivered file as recorded; `None` (or empty) when the system delivered none.
+    pub file_path: Option<String>,
+    pub delivered: bool,
+    pub delivery_wait: bool,
+    pub ingested: bool,
+    /// The delivered path before the move; `None` when nothing was moved.
+    pub ingest_from: Option<String>,
+    /// A move under way, or one a crash cut short after the rename.
+    pub ingest_to: Option<String>,
 }
 
 /// What MCR's «Αρχειοθέτηση» of one job ([`Repository::archive_job`], P18.17) did.
@@ -4316,6 +4332,8 @@ impl Repository {
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
                 file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
+                -- The ingested file stays in `Ingested\`; the new run's file is not ingested (P18.28).
+                ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL,
                 -- The new run is not reset to untouched: the re-download is itself a person's
                 -- act, so its own outcome row counts as touched (P11.0).
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'redownload'),
@@ -4926,6 +4944,144 @@ impl Repository {
             self.log_audit("INFO", "QUEUE", &format!("Unmarked done Job #{id} by {actor}"))?;
         }
         Ok(n > 0)
+    }
+
+    // ==========================================
+    // «Έγινε ingest» (P18.28): the moves are `omni_broadcast::ingest`'s
+    // ==========================================
+
+    /// Job `id` as «Έγινε ingest» reads it; `None` when there is no such job.
+    pub fn ingest_candidate(&self, id: i64) -> Result<Option<IngestRow>> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row(
+                "SELECT status, file_path, delivered_at IS NOT NULL, COALESCE(delivery_wait, 0) <> 0,
+                        ingested_at IS NOT NULL, ingest_from, ingest_to
+                 FROM queue WHERE id = ?",
+                params![id],
+                |r| {
+                    Ok(IngestRow {
+                        status: r.get(0)?,
+                        file_path: r.get(1)?,
+                        delivered: r.get(2)?,
+                        delivery_wait: r.get(3)?,
+                        ingested: r.get(4)?,
+                        ingest_from: r.get(5)?,
+                        ingest_to: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Record the move about to be made, right before the rename: a crash
+    /// after the rename leaves the job pointing at `from` with the file at
+    /// `to`, and the next press finishes it. Only on a delivered job not yet
+    /// ingested whose file is still `from`; `false` when nothing was written.
+    pub fn set_ingest_intent(&self, id: i64, from: &str, to: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_to = ?1
+             WHERE id = ?2 AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?3",
+            params![to, id, from],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The move recorded by [`Self::set_ingest_intent`] did not happen: it goes,
+    /// only while it is still `to`.
+    pub fn clear_ingest_intent(&self, id: i64, to: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_to = NULL WHERE id = ?1 AND ingest_to = ?2",
+            params![id, to],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Mark job `id` ingested by `actor`, in one IMMEDIATE transaction with its
+    /// job event: with `moved_to`, its file was moved from `current` (kept as
+    /// `ingest_from`) to `moved_to`; without, nothing was moved. Only a
+    /// delivered job not yet ingested whose recorded file is still `current`
+    /// (a job delivered again meanwhile is another file). `false` when nothing
+    /// was written. The audit row names both paths.
+    pub fn finish_ingest(
+        &self,
+        id: i64,
+        actor: &str,
+        current: &str,
+        moved_to: Option<&str>,
+        event: &str,
+    ) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET file_path = COALESCE(?1, file_path),
+                    ingest_from = CASE WHEN ?1 IS NULL THEN NULL ELSE file_path END,
+                    ingested_at = ?2, ingested_by = ?3, ingest_to = NULL, updated_at = ?2
+             WHERE id = ?4 AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?5",
+            params![moved_to, now, actor, id, current],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
+            params![id, now, format!("Ingest done by {actor}: {event}")],
+        )?;
+        tx.commit()?;
+        let audit = match moved_to {
+            Some(to) => format!("Ingest done Job #{id} by {actor}: {current} -> {to}"),
+            None => format!("Ingest done Job #{id} by {actor}: {current} (not in its folder; nothing moved)"),
+        };
+        self.log_audit("INFO", "QUEUE", &audit)?;
+        Ok(true)
+    }
+
+    /// «Αναίρεση» of «Έγινε ingest»: the mark goes, in one IMMEDIATE
+    /// transaction with its job event. With `back`, the file was moved back
+    /// from `current` to `back`; without, it stays where it is. Only while
+    /// the job is ingested and its recorded file is still `current`. `false`
+    /// when nothing was written.
+    pub fn clear_ingest(&self, id: i64, actor: &str, current: &str, back: Option<&str>, event: &str) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET file_path = COALESCE(?1, file_path),
+                    ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL, updated_at = ?2
+             WHERE id = ?3 AND ingested_at IS NOT NULL AND file_path = ?4",
+            params![back, now, id, current],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
+            params![id, now, format!("Ingest undone by {actor}: {event}")],
+        )?;
+        tx.commit()?;
+        let audit = match back {
+            Some(to) => format!("Ingest undone Job #{id} by {actor}: {current} -> {to}"),
+            None => format!("Ingest undone Job #{id} by {actor}: the file stays at {current}"),
+        };
+        self.log_audit("INFO", "QUEUE", &audit)?;
+        Ok(true)
+    }
+
+    /// The videos of the mail `key` that «Έγινε ingest (n)» marks: shown
+    /// (not removed or archived), delivered by the system, not yet ingested.
+    pub fn mail_ingest_jobs(&self, key: &str) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM queue
+             WHERE email_message_id = ? AND removed_at IS NULL AND status = 'COMPLETED'
+               AND ingested_at IS NULL AND file_path IS NOT NULL AND file_path <> ''
+             ORDER BY id",
+        )?;
+        let ids = stmt.query_map(params![key], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<Vec<i64>>>()?)
     }
 
     /// MCR's «Αρχειοθέτηση» of one job (P18.17): hidden from the lists like
@@ -5553,6 +5709,10 @@ impl Repository {
             done_at: timestamps::parse_opt(row.get("done_at").ok().flatten()),
             done_by: row.get("done_by").ok().flatten(),
             removed_kind: row.get("removed_kind").ok().flatten(),
+            ingested_at: timestamps::parse_opt(row.get("ingested_at").ok().flatten()),
+            ingested_by: row.get("ingested_by").ok().flatten(),
+            ingest_from: row.get("ingest_from").ok().flatten(),
+            ingest_to: row.get("ingest_to").ok().flatten(),
             delivery_wait: row.get::<_, Option<i64>>("delivery_wait").ok().flatten().unwrap_or(0) != 0,
             ready_path: row.get("ready_path").ok().flatten(),
             ready_bytes: row.get("ready_bytes").ok().flatten(),
@@ -7595,6 +7755,8 @@ impl Repository {
                 removed: r.get::<_, Option<bool>>("removed")?.unwrap_or(false),
                 done_at: timestamps::parse_opt(r.get("done_at").ok().flatten()),
                 archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
+                ingested_at: timestamps::parse_opt(r.get("ingested_at").ok().flatten()),
+                has_file: r.get::<_, Option<bool>>("has_file")?.unwrap_or(false),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

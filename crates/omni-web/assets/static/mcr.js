@@ -15,26 +15,26 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=21';
+import { toast } from '/static/toast.js?v=23';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   canFinish, canArchive, sameVideoNode,
-} from '/static/desk.js?v=38';
-import { deferAction, visible } from '/static/undo.js?v=22';
-import { infoDialog } from '/static/dialog.js?v=21';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=21';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=20';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=46';
+} from '/static/desk.js?v=40';
+import { deferAction, visible } from '/static/undo.js?v=24';
+import { infoDialog } from '/static/dialog.js?v=23';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=23';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=22';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=48';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=33';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=33';
-import { t, tn, applyText } from '/static/text.js?v=19';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=19';
+} from '/static/notify.js?v=35';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=35';
+import { t, tn, applyText } from '/static/text.js?v=21';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=21';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).

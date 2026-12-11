@@ -2930,3 +2930,171 @@ async fn an_archived_mail_cannot_be_asked_to_be_read_again() -> Result<()> {
     assert!(app.repo.mail_archived_at(key)?.is_some());
     Ok(())
 }
+
+// ---- «Έγινε ingest» (P18.28) ----
+
+/// A watchfolder of its own (a temp dir, never a real share) and the App configured with it.
+fn ingest_app() -> Result<(App, TempDir, std::path::PathBuf)> {
+    let wf_dir = TempDir::new()?;
+    let wf = wf_dir.path().join("watch");
+    std::fs::create_dir_all(&wf)?;
+    let path = wf.to_string_lossy().into_owned();
+    let app = App::with_config(|c| c.watchfolder_path = path.clone())?;
+    Ok((app, wf_dir, wf))
+}
+
+/// A job delivered into `wf\ANNA_2026-12-11\{n}_ANNA_INGEST.mxf`, as a worker records it.
+fn delivered_job(app: &App, wf: &std::path::Path, n: usize, mail: Option<&str>, by: Option<i64>) -> Result<(i64, std::path::PathBuf)> {
+    let file = wf.join("ANNA_2026-12-11").join(format!("{n}_ANNA_INGEST.mxf"));
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    std::fs::write(&file, format!("MXF {n}"))?;
+    let mut new = omni_core::models::NewJob::new(format!("https://example.gr/in{n}"), format!("{n}_ANNA_INGEST"), "ANNA");
+    new.email_message_id = mail.map(str::to_string);
+    new.submitted_by_user_id = by;
+    let id = app.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    assert!(app.repo.lease_job_by_id(id, "test-worker", 180)?);
+    assert!(app.repo.finish(id, "test-worker", JobStatus::Completed, None, None, Some(&file.to_string_lossy()))?);
+    Ok((id, file))
+}
+
+/// A1. The route moves the job's own file, audits who did it, refuses a second
+/// press and a job not delivered, and «Αναίρεση» moves it back. A journalist cannot.
+#[tokio::test]
+async fn ingest_moves_and_reports_and_undo_moves_back() -> Result<()> {
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    let moved = file.parent().unwrap().join("Ingested").join("1_ANNA_INGEST.mxf");
+
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.user_token, None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(file.exists(), "a journalist moved the file");
+
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!((json["kind"].as_str(), json["name"].as_str()), (Some("moved"), Some("1_ANNA_INGEST.mxf")), "{json}");
+    assert!(!file.exists() && moved.exists());
+    let row = app.repo.get_job(id)?.unwrap();
+    assert_eq!(row.status, JobStatus::Completed, "the press changed the status");
+    assert!(row.ingested_at.is_some() && row.ingested_by.is_some());
+    assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains(&format!("Job #{id}: ingest done"))));
+    // The desk's mail view and job list carry the mark.
+    let (_, one) = app.send("GET", &format!("/api/jobs/{id}"), &app.mcr_token, None).await?;
+    assert!(one.to_string().contains("ingested_at"), "{one}");
+
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("ALREADY")), "{json}");
+
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!((json["kind"].as_str(), json["at"].as_str()), (Some("moved_back"), Some("1_ANNA_INGEST.mxf")), "{json}");
+    assert!(file.exists() && !moved.exists());
+    assert!(app.repo.get_job(id)?.unwrap().ingested_at.is_none());
+    assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains(&format!("Job #{id}: ingest undone"))));
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NOT_INGESTED")), "{json}");
+
+    // Not delivered: refused in words, nothing moved.
+    let running = app.repo.enqueue(&omni_core::models::NewJob::new("https://example.gr/in9", "9_ANNA_INGEST", "ANNA"), 24)?.job_id();
+    assert!(app.repo.lease_job_by_id(running, "test-worker", 180)?);
+    let (status, json) = app.send("POST", &format!("/api/jobs/{running}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NO_FILE")), "{json}");
+    assert_eq!(app.repo.get_job(running)?.unwrap().status, JobStatus::Running);
+    let (status, _) = app.send("POST", "/api/jobs/not-a-number/ingested", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a path id that is not a number");
+    Ok(())
+}
+
+/// F1 and F4. «Αναίρεση» whose old name is taken is refused in words that
+/// name where the file is, and the mark stays; an `Ingested` that is a file
+/// has its own refusal, not "check the network".
+#[tokio::test]
+async fn a_refused_undo_keeps_the_mark_and_an_unusable_folder_says_so() -> Result<()> {
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    std::fs::write(&file, b"A PERSON'S FILE")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("KEPT")), "{json}");
+    let message = json["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("Ingested") && message.contains("1_ANNA_INGEST.mxf") && message.contains("ίδιο όνομα"), "{message}");
+    assert!(app.repo.get_job(id)?.unwrap().ingested_at.is_some(), "the mark went with the file left in Ingested");
+    assert_eq!(std::fs::read(&file)?, b"A PERSON'S FILE");
+
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let (other, other_file) = delivered_job(&app, &wf, 2, None, None)?;
+    std::fs::write(other_file.parent().unwrap().join("Ingested"), b"NOT A FOLDER")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{other}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("INGESTED_UNUSABLE")), "{json}");
+    let message = json["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("ANNA_2026-12-11") && message.contains("διαχειριστή") && !message.contains("δίκτυο"), "{message}");
+    assert!(other_file.exists());
+    Ok(())
+}
+
+/// A2. «Έγινε ingest (n)» of a mail marks each shown delivered video not yet
+/// marked, one by one, and leaves a running one alone.
+#[tokio::test]
+async fn mail_ingest_reports_each_job() -> Result<()> {
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let key = "<ingest@example.gr>";
+    let (first, first_file) = delivered_job(&app, &wf, 1, Some(key), None)?;
+    let (second, _) = delivered_job(&app, &wf, 2, Some(key), None)?;
+    let mut new = omni_core::models::NewJob::new("https://example.gr/in3", "3_ANNA_INGEST", "ANNA");
+    new.email_message_id = Some(key.into());
+    let running = app.repo.enqueue(&new, 24)?.job_id();
+    assert!(app.repo.lease_job_by_id(running, "test-worker", 180)?);
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        source_id: Some("graph-ingest".into()),
+        outcome: "JOBS".into(),
+        from_address: Some("a.annou@example.gr".into()),
+        subject: Some("ΘΕΜΑΤΑ".into()),
+        received_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    })?;
+    // The second one is already marked by its own button.
+    let (status, _) = app.send("POST", &format!("/api/jobs/{second}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = app.send("GET", "/api/mails?filter=all", &app.mcr_token, None).await?;
+    let entry = list["entries"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap().clone();
+    assert_eq!((entry["to_ingest"].as_u64(), entry["ingested"].as_u64()), (Some(1), Some(1)), "{entry}");
+
+    let (status, _) = app.send("POST", "/api/mails/ingested", &app.user_token, Some(json!({ "key": key }))).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, json) = app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": key }))).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["jobs"], json!([{ "id": first, "kind": "moved", "name": "1_ANNA_INGEST.mxf" }]), "{json}");
+    assert!(!first_file.exists());
+    assert!(app.repo.get_job(first)?.unwrap().ingested_at.is_some());
+    assert_eq!(app.repo.get_job(running)?.unwrap().status, JobStatus::Running, "the running video was touched");
+    assert!(app.repo.get_job(running)?.unwrap().ingested_at.is_none());
+    // Nothing left to mark: an empty list; an unknown mail: 404.
+    let (status, json) = app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": key }))).await?;
+    assert_eq!((status, json["jobs"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{json}");
+    let (status, _) = app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": "<none@example.gr>" }))).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// A3. The journalist who sent the video sees none of the ingest fields (who
+/// in MCR, when, the paths); `delivered_name` stays the file name after the move.
+/// Negative control: drop `"ingested_by"` from `SERVER_ONLY_KEYS` → fails.
+#[tokio::test]
+async fn the_journalist_sees_no_ingest_fields() -> Result<()> {
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let reporter = app.repo.get_user_by_email("reporter@example.gr")?.unwrap();
+    let (id, _) = delivered_job(&app, &wf, 1, None, Some(reporter.id))?;
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(app.repo.get_job(id)?.unwrap().ingest_from.is_some());
+
+    let (status, json) = app.send("GET", "/api/jobs/mine", &app.user_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let job = json["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).unwrap().clone();
+    for key in ["ingested_at", "ingested_by", "ingest_from", "ingest_to", "file_path"] {
+        assert!(job.get(key).is_none(), "the journalist sees {key}: {job}");
+    }
+    assert_eq!(job["delivered_name"], "1_ANNA_INGEST.mxf");
+    Ok(())
+}

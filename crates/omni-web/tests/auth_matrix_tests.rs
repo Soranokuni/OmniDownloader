@@ -451,6 +451,17 @@ const MATRIX: &[Row] = &[
         "/api/jobs/1/archive",
         &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
     ),
+    // «Έγινε ingest» and its «Αναίρεση» (P18.28).
+    (
+        "POST",
+        "/api/jobs/1/ingested",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
+    ),
+    (
+        "POST",
+        "/api/jobs/1/uningested",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
+    ),
     (
         "POST",
         "/api/jobs/clear-finished",
@@ -655,6 +666,12 @@ const MATRIX: &[Row] = &[
     (
         "POST",
         "/api/mails/unarchive-batch",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    // «Έγινε ingest (n)» of a whole mail (P18.28): the policy of the mail routes.
+    (
+        "POST",
+        "/api/mails/ingested",
         &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
     ),
     // «Να το θυμάμαι για αυτή τη διεύθυνση» (P11.11a): the policy of the mail routes.

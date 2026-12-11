@@ -263,6 +263,22 @@ folders only for a plain folder that persons open manually.
   reads the file as missing. The job goes to review with
   `DELIVERY_UNCONFIRMED` (§11.1).
 
+**The `Ingested` subfolder.** On the MCR desk, **Έγινε ingest** moves the file
+of a delivered video into a subfolder `Ingested` in its own folder:
+`<day folder>\Ingested\`, or `<watchfolder>\Ingested\` for a file at the top
+level.
+
+- The service makes the folder when it needs it. Nothing watches it.
+- The move never replaces a file. A name that is taken gets `_2`, `_3`.
+- A name in `Ingested` is also taken for a new delivery into the folder above
+  it. Thus a new file never has the name of a file that MCR has moved.
+- **Αναίρεση** moves the file back if its old name is free.
+- The nightly task `watchfolder_staging` (§7) never looks into `Ingested`.
+- The service never deletes a file in `Ingested`. Remove old files manually.
+
+CAUTION: Do not set the watchfolder to a folder that Dalet scans together with
+its subfolders. Dalet then sees each file again in `Ingested`.
+
 ### 2.1b The first-setup wizard
 
 You configure a new installation in the browser.

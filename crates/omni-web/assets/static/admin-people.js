@@ -4,9 +4,9 @@
  */
 
 import { api, el, render, toast } from '/static/app.js?v=8';
-import { saveJson } from '/static/admin-common.js?v=19';
-import { confirmDialog, promptDialog } from '/static/dialog.js?v=21';
-import { t } from '/static/admin-text.js?v=18';
+import { saveJson } from '/static/admin-common.js?v=21';
+import { confirmDialog, promptDialog } from '/static/dialog.js?v=23';
+import { t } from '/static/admin-text.js?v=20';
 
 /* ------------------------------------------------------------------ *
  * Users

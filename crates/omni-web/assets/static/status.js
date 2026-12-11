@@ -13,7 +13,7 @@
  */
 
 import { el } from '/static/app.js?v=8';
-import { t } from '/static/text.js?v=19';
+import { t } from '/static/text.js?v=21';
 
 /** The colour families and their marks (a text glyph: no sprite needed, so a
  *  tag keeps it at any size). The badge classes are the tone names. */
@@ -26,6 +26,7 @@ export const TONES = {
   bad: { mark: '✕' },
   off: { mark: '⊘' },
   photo: { mark: '▣' },
+  ingested: { mark: '⇲' },
 };
 
 /** The tone of every status the server sends (`JobStatus::as_str`). */
@@ -74,6 +75,10 @@ const PHOTO = row('PHOTO', 'photo');
  *  `done_at` set, and the system sends no file. Its own words, the done colour. */
 const DONE = row('DONE', 'ok');
 
+/** MCR's «Έγινε ingest» (P18.28): COMPLETED on the server with `ingested_at`
+ *  set; its file was moved into `Ingested`. Its own words and the blue tone. */
+const INGESTED = row('INGESTED', 'ingested');
+
 /** Whether a job is a photo link the worker closed. */
 export function isPhoto(job) {
   return !!job && job.status === 'CANCELLED' && job.error_code === 'IS_PHOTO';
@@ -93,6 +98,7 @@ export function statusInfo(status) {
  *  Every badge, tag and colour of a job goes through here, so the overrides
  *  are in one place. */
 export function jobInfo(job) {
+  if (job && job.ingested_at) return INGESTED;
   if (isDone(job)) return DONE;
   return isPhoto(job) ? PHOTO : statusInfo(job && job.status);
 }
@@ -100,20 +106,23 @@ export function jobInfo(job) {
 /* The state of a whole row (P18.17), for its tint and whether it folds to
  * one line: one function for every list. Colour is never the only signal:
  * the row keeps its status badge, with its mark and its word. */
-export const ROW_STATES = ['done', 'failed', 'mcr', 'work', 'off'];
+export const ROW_STATES = ['done', 'ingested', 'failed', 'mcr', 'work', 'off'];
 
-/** Most urgent first: a mail takes the first state any of its videos has. */
-const ROW_ORDER = ['failed', 'mcr', 'work', 'done', 'off'];
+/** Most urgent first: a mail takes the first state any of its videos has. A
+ *  delivered video still to be taken into Dalet comes before an ingested one. */
+const ROW_ORDER = ['failed', 'mcr', 'work', 'done', 'ingested', 'off'];
 
 /**
  * A job row's state: 'done' (delivered, put into Dalet by hand, or closed by
- * MCR), 'failed', 'mcr' (waits for a person: review, manual download,
- * approval, late), 'work' (queued, running, waiting to retry or for the
- * watchfolder) or 'off' (cancelled, a photo, removed or archived).
+ * MCR), 'ingested' (delivered and marked «Έγινε ingest», P18.28), 'failed',
+ * 'mcr' (waits for a person: review, manual download, approval, late), 'work'
+ * (queued, running, waiting to retry or for the watchfolder) or 'off'
+ * (cancelled, a photo, removed or archived).
  */
 export function rowState(job) {
   if (!job) return 'mcr';
   if (job.removed_at) return 'off';
+  if (job.ingested_at) return 'ingested';
   if (isDone(job) || job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL') return 'done';
   if (job.status === 'CANCELLED') return 'off';
   if (job.status === 'FAILED') return 'failed';
@@ -134,7 +143,7 @@ export function rowClass(state) {
 
 /** Whether a row in `state` folds to one line until it is opened. */
 export function isCompactState(state) {
-  return state === 'done' || state === 'off';
+  return state === 'done' || state === 'ingested' || state === 'off';
 }
 
 /** The colour family of a job's state. */

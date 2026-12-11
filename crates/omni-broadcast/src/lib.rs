@@ -4,6 +4,7 @@ pub mod card;
 pub mod delivery;
 pub mod errors;
 pub mod imagehash;
+pub mod ingest;
 pub mod downloader;
 pub mod pacing;
 pub mod pipeline;
