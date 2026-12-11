@@ -4,7 +4,7 @@ use std::time::Duration as StdDuration;
 use omni_core::process::RunOpts;
 
 use crate::errors::{disk_full_text, ErrorCode};
-use crate::probe::SourceProbe;
+use crate::probe::{LengthProof, SourceProbe};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -156,6 +156,24 @@ pub const SILENCE_SOURCE: &str = "anullsrc=r=48000:cl=mono";
 /// would skip that conversion and change the picture (framemd5 checked:
 /// with only these two keys the decoded video is identical to before).
 pub const COLOUR_LABELS: &str = "setparams=color_primaries=bt709:color_trc=bt709";
+
+/// Holds the last picture for at most two frames (P18.21): enough to cover
+/// rounding up to the output's `-t`, never a frozen tail. A picture that
+/// really ends earlier still ends the output early, through `-shortest`.
+pub const VIDEO_HOLD: &str = "tpad=stop_mode=clone:stop_duration=0.08";
+
+/// How many 25 fps frames the output of a source with a proven picture
+/// length of `secs` has (P18.21): the nearest frame, at least one. Audio
+/// that runs past the picture is cut at the picture's end, as before.
+pub fn output_frames(secs: f64) -> u64 {
+    ((secs * 25.0).round() as u64).max(1)
+}
+
+/// The `-t` value that ends the output after exactly `frames` frames. N/25 s
+/// is a multiple of 0.04 s, so two decimals state it exactly.
+pub fn output_length_arg(frames: u64) -> String {
+    format!("{:.2}", frames as f64 / 25.0)
+}
 
 /// Scale and pad to the full 1920x1080 raster.
 ///
@@ -437,10 +455,40 @@ pub fn judge_loudness_pass(run: Result<omni_core::process::RunOutcome>) -> Resul
 /// (P17.61, [`judge_loudness_pass`]). Then normalisation is **skipped**
 /// and the plan note says so: dynamic `loudnorm` is not a safe fallback in
 /// this graph (see [`LoudnessMeasurement`]).
+///
+/// The output's end is `-shortest`, as before P18.21: this is the plan for a
+/// source whose length was not checked. [`build_plan_with_length`] is the
+/// one the transcode uses.
 pub fn build_plan(
     probe: &crate::probe::SourceProbe,
     target: &LoudnessTarget,
     measurement: Option<&LoudnessMeasurement>,
+    source: &Path,
+    output: &Path,
+) -> TranscodePlan {
+    let unchecked = LengthProof::NotProven("not checked".into());
+    build_plan_with_length(probe, target, measurement, &unchecked, source, output)
+}
+
+/// [`build_plan`] for a source whose picture length was checked (P18.21).
+///
+/// Proven: every output stream runs past the end (the picture holds its last
+/// frame for up to two frames, the programme audio pads with silence after
+/// the loudness filter, the pad channels are endless) and `-t` ends all of
+/// them on the same frame, so the encoder gets exactly N whole frames.
+/// `-shortest` alone ended the output where the first stream ran out, which
+/// could cut the MPEG-2 stream after encoding and leave a B frame without its
+/// reference: bmxtranswrap then refused the file ("Read fewer samples (N-1)
+/// than expected (N)", job #186). `-shortest` stays as the backstop: a picture
+/// that really ends before N still ends the output there.
+///
+/// Not proven: exactly the plan before P18.21, so the truncation check, the
+/// gate and the second route see what they always saw.
+pub fn build_plan_with_length(
+    probe: &crate::probe::SourceProbe,
+    target: &LoudnessTarget,
+    measurement: Option<&LoudnessMeasurement>,
+    length: &LengthProof,
     source: &Path,
     output: &Path,
 ) -> TranscodePlan {
@@ -467,9 +515,23 @@ pub fn build_plan(
         SILENCE_SOURCE.into(),
     ];
 
+    // ---- output length (P18.21, see build_plan_with_length) ----------------
+    let frames = match length {
+        LengthProof::Proven(secs) => Some(output_frames(*secs)),
+        LengthProof::NotProven(_) => None,
+    };
+    let (video_hold, audio_pad) = match frames {
+        Some(_) => (format!(",{VIDEO_HOLD}"), ",apad"),
+        None => (String::new(), ""),
+    };
+    let length_note = match length {
+        LengthProof::Proven(secs) => format!("; length {} frames ({secs:.3} s, proven)", output_frames(*secs)),
+        LengthProof::NotProven(why) => format!("; length not proven ({why}), end set by -shortest"),
+    };
+
     // ---- filter graph -----------------------------------------------------
     // Every branch ends labelled Rec.709 (COLOUR_LABELS), after all pixel work.
-    let mut graph = format!("[0:v:0]{video_chain},{COLOUR_LABELS}[v]");
+    let mut graph = format!("[0:v:0]{video_chain},{COLOUR_LABELS}{video_hold}[v]");
     let mut audio_branch = "no_audio";
     let note;
     let has_audio = probe.audio.is_some();
@@ -561,27 +623,30 @@ pub fn build_plan(
 
         // Downmix, resample, normalise, then split into two discrete mono
         // streams -- the MXF carries eight mono tracks, never a stereo pair.
+        // `apad` comes after the loudness filter, so the linear pass sees
+        // exactly the source audio it measured (P18.21).
         graph.push_str(&format!(
-            ";[0:{}]{down},aresample=48000:async=1:first_pts=0{loudness},asplit=2[a1][a2];\
+            ";[0:{}]{down},aresample=48000:async=1:first_pts=0{loudness}{audio_pad},asplit=2[a1][a2];\
              [a1]pan=mono|c0=c0[al];[a2]pan=mono|c0=c1[ar]",
             audio.index
         ));
 
         note = format!(
-            "video: {video_branch} ({}x{} {:.3} fps {:?}); audio: {down_branch} ({} ch, stream {}){}",
+            "video: {video_branch} ({}x{} {:.3} fps {:?}); audio: {down_branch} ({} ch, stream {}){}{}",
             probe.video.width,
             probe.video.height,
             probe.video.fps,
             probe.video.scan,
             audio.channels,
             audio.index,
-            loudness_note
+            loudness_note,
+            length_note
         );
     } else {
         note = format!(
             "video: {video_branch} ({}x{} {:.3} fps {:?}); audio: source has no audio stream, \
-             delivering eight silent channels",
-            probe.video.width, probe.video.height, probe.video.fps, probe.video.scan
+             delivering eight silent channels{}",
+            probe.video.width, probe.video.height, probe.video.fps, probe.video.scan, length_note
         );
     }
 
@@ -659,12 +724,18 @@ pub fn build_plan(
         "pcm_s24le",
         "-ar",
         "48000",
-        "-shortest",
-        // Machine-readable progress on stdout instead of scraping stderr.
-        "-progress",
-        "pipe:1",
-        "-nostats",
     ] {
+        args.push(a.into());
+    }
+    // Where the output ends (P18.21): at frame N when the length is proven,
+    // and in every case no later than the first stream to run out.
+    if let Some(n) = frames {
+        args.push("-t".into());
+        args.push(output_length_arg(n));
+    }
+    args.push("-shortest".into());
+    // Machine-readable progress on stdout instead of scraping stderr.
+    for a in ["-progress", "pipe:1", "-nostats"] {
         args.push(a.into());
     }
     args.push(output.to_string_lossy().into_owned());
@@ -749,6 +820,43 @@ impl Transcoder {
         Ok(measured)
     }
 
+    /// Check the picture's length against the file's real contents (P18.21):
+    /// one ffprobe packet scan, demux only. Never fails the job: a scan that
+    /// cannot run, fails, times out or is cancelled leaves the length not
+    /// proven, and the plan is the one before P18.21.
+    pub async fn prove_length(&self, probe: &SourceProbe, source: &Path) -> LengthProof {
+        if let Err(why) = crate::probe::length_claim(probe) {
+            return LengthProof::NotProven(why);
+        }
+        let args = crate::probe::packet_scan_args(source, probe.video.index);
+        let opts = self.cancellable(RunOpts::new(crate::probe::PROBE_TIMEOUT).capture_stdout());
+        match omni_core::process::run(&self.ffprobe_path, &args, opts).await {
+            Ok(out) if out.success => crate::probe::prove_length(probe, &out.stdout),
+            Ok(out) => LengthProof::NotProven(if out.timed_out {
+                "the packet scan timed out".into()
+            } else if out.cancelled {
+                "the packet scan was cancelled".into()
+            } else {
+                format!("the packet scan failed with {:?}", out.exit_code)
+            }),
+            Err(e) => LengthProof::NotProven(format!("the packet scan did not run: {e}")),
+        }
+    }
+
+    /// The ffmpeg plan the transcode runs for this source: its length checked
+    /// by [`Self::prove_length`], then [`build_plan_with_length`].
+    pub async fn plan_for_source(
+        &self,
+        probe: &SourceProbe,
+        loudness: &LoudnessTarget,
+        measurement: Option<&LoudnessMeasurement>,
+        source: &Path,
+        output: &Path,
+    ) -> TranscodePlan {
+        let length = self.prove_length(probe, source).await;
+        build_plan_with_length(probe, loudness, measurement, &length, source, output)
+    }
+
     /// Transcode to the intermediate Sony XDCAM HD422 MXF.
     ///
     /// Returns the intermediate file and the source duration.
@@ -822,7 +930,9 @@ impl Transcoder {
             let _ = tokio::fs::remove_file(&intermediate_mxf).await;
         }
 
-        let plan = build_plan(probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf);
+        let plan = self
+            .plan_for_source(probe, loudness, measurement.as_ref(), input_path, &intermediate_mxf)
+            .await;
         info!("Job #{job_id}: {}", plan.note);
 
         // `-progress pipe:1` emits key=value lines; out_time_us against the

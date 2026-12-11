@@ -27,6 +27,7 @@ fn source_probe() -> SourceProbe {
             fps: 25.0,
             scan: ScanType::Progressive,
             pix_fmt: Some("yuv420p".into()),
+            duration_secs: None,
         },
         audio: Some(AudioStream {
             index: 1,
@@ -39,6 +40,8 @@ fn source_probe() -> SourceProbe {
         }),
         audio_stream_count: 1,
         container: "mov,mp4".into(),
+        start_secs: Some(0.0),
+        first_video_index: Some(0),
     }
 }
 

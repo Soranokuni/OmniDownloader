@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 /// ffprobe should answer in seconds; a minute means something is very wrong
 /// (an unreadable network path, a source that is actually a live stream).
-const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How the source is scanned. Drives the whole video filter chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,11 @@ pub struct VideoStream {
     pub fps: f64,
     pub scan: ScanType,
     pub pix_fmt: Option<String>,
+    /// The stream's own length (ffprobe's stream `duration`), when it reports
+    /// a finite one above zero. Sets the output length (P18.21); `None` for
+    /// containers that only give a format duration (Matroska, WebM).
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
 }
 
 /// The selected audio stream, if the source has one.
@@ -92,6 +97,14 @@ pub struct SourceProbe {
     /// for values stored before this field existed.
     #[serde(default)]
     pub container: String,
+    /// ffprobe's `format.start_time`: where the file's timeline starts, the
+    /// earliest start of any stream (P18.21).
+    #[serde(default)]
+    pub start_secs: Option<f64>,
+    /// The index of the file's first video stream, cover art included: the
+    /// one the transcode's `[0:v:0]` takes (P18.21).
+    #[serde(default)]
+    pub first_video_index: Option<usize>,
 }
 
 impl SourceProbe {
@@ -259,6 +272,12 @@ pub fn parse(json: &str) -> Result<SourceProbe> {
         .and_then(|s| s.as_array())
         .ok_or_else(|| anyhow!("ffprobe output has no streams array"))?;
 
+    let first_video_index = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(|t| t.as_str()) == Some("video"))
+        .and_then(|s| s.get("index").and_then(|x| x.as_u64()))
+        .map(|i| i as usize);
+
     // Video: the largest raster that is not cover art. Some news-site MP4s carry
     // a poster image as a video stream; picking it would transcode a still.
     let video = streams
@@ -305,6 +324,11 @@ pub fn parse(json: &str) -> Result<SourceProbe> {
             .get("pix_fmt")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        duration_secs: video
+            .get("duration")
+            .and_then(|d| d.as_str())
+            .and_then(|d| d.trim().parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0),
     };
 
     let audio_streams: Vec<&serde_json::Value> = streams
@@ -391,7 +415,127 @@ pub fn parse(json: &str) -> Result<SourceProbe> {
         audio: chosen,
         audio_stream_count: audio_streams.len(),
         container,
+        start_secs: v
+            .pointer("/format/start_time")
+            .and_then(|d| d.as_str())
+            .and_then(|d| d.trim().parse::<f64>().ok())
+            .filter(|d| d.is_finite()),
+        first_video_index,
     })
+}
+
+/// The longest length the transcode plan takes from a source (P18.21).
+/// Anything longer is a broken header, not a programme.
+pub const MAX_PLANNED_SECS: f64 = 86_400.0;
+
+/// A gap between two pictures longer than this means the stream's clock
+/// jumps or pictures are missing: its length is not proven (P18.21).
+pub const MAX_PACKET_GAP_SECS: f64 = 1.0;
+
+/// Whether the file's real contents prove the length its header claims
+/// (P18.21). Only a proven length lets the transcode end the output at an
+/// exact frame; otherwise the plan is the one before P18.21 and every safety
+/// net (the truncation check, the gate, the second route) sees what it saw.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LengthProof {
+    /// The picture's real length in seconds, from its first packet to the end
+    /// of its last.
+    Proven(f64),
+    /// Why not, for the plan note.
+    NotProven(String),
+}
+
+/// The length the header claims for the picture: the video stream's own when
+/// it has one, else the format's. `Err` when it is missing, zero, negative,
+/// not finite or over [`MAX_PLANNED_SECS`].
+pub fn length_claim(probe: &SourceProbe) -> Result<f64, String> {
+    let claim = probe.video.duration_secs.unwrap_or(probe.duration_secs);
+    if claim.is_finite() && claim > 0.0 && claim <= MAX_PLANNED_SECS {
+        Ok(claim)
+    } else {
+        Err(format!("the header gives no usable length ({claim})"))
+    }
+}
+
+/// ffprobe arguments that list every packet of the chosen video stream, time
+/// and duration only. Demux only, nothing is decoded; same local-file limits
+/// as [`probe_args`].
+pub fn packet_scan_args(media: &Path, video_index: usize) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-v",
+        "error",
+        "-select_streams",
+        &video_index.to_string(),
+        "-show_entries",
+        "packet=pts_time,duration_time",
+        "-of",
+        "csv=p=0",
+        "-format_whitelist",
+        SOURCE_DEMUXERS,
+        "-protocol_whitelist",
+        "file",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(media.to_string_lossy().into_owned());
+    args
+}
+
+/// Judge a packet scan (`packet_scan_args` output, one `pts,duration` line per
+/// packet) against the header's claim (P18.21). Proven only when every packet
+/// has a time, no two pictures are more than [`MAX_PACKET_GAP_SECS`] apart,
+/// and the picture's real length is within one source frame of the claim. A
+/// cut file falls short of the claim, a header that understates the length
+/// falls short of the picture, and a clock jump leaves a gap: none is proven.
+pub fn prove_length(probe: &SourceProbe, scan: &str) -> LengthProof {
+    let claim = match length_claim(probe) {
+        Ok(c) => c,
+        Err(why) => return LengthProof::NotProven(why),
+    };
+    if !(probe.video.fps.is_finite() && probe.video.fps > 0.0) {
+        return LengthProof::NotProven("no usable frame rate".into());
+    }
+    // The scan reads the chosen stream; the graph takes `[0:v:0]`. Only when
+    // they are the same stream does one's length end the other's picture.
+    if probe.first_video_index != Some(probe.video.index) {
+        return LengthProof::NotProven("the chosen picture is not the file's first video stream".into());
+    }
+    let frame = 1.0 / probe.video.fps;
+    let mut pts: Vec<f64> = Vec::new();
+    let mut end = f64::NEG_INFINITY;
+    for line in scan.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut fields = line.split(',');
+        let Some(t) = fields.next().and_then(|t| t.trim().parse::<f64>().ok()).filter(|t| t.is_finite()) else {
+            return LengthProof::NotProven(format!("a picture has no time ({line:?})"));
+        };
+        let d = fields
+            .next()
+            .and_then(|d| d.trim().parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(frame);
+        pts.push(t);
+        end = end.max(t + d);
+    }
+    if pts.is_empty() {
+        return LengthProof::NotProven("the file holds no picture".into());
+    }
+    pts.sort_by(f64::total_cmp);
+    // `-t` counts from the start of the file, not of the picture: a picture
+    // that starts later (a delayed video, an empty edit) would lose its last
+    // seconds to it.
+    let late = pts[0] - probe.start_secs.unwrap_or(0.0);
+    if late.abs() > frame / 2.0 {
+        return LengthProof::NotProven(format!("the picture starts {late:.3} s after the file"));
+    }
+    if let Some(gap) = pts.windows(2).map(|w| w[1] - w[0]).find(|g| *g > MAX_PACKET_GAP_SECS) {
+        return LengthProof::NotProven(format!("a {gap:.3} s gap in the picture"));
+    }
+    let real = end - pts[0];
+    if (real - claim).abs() > frame + 1e-3 {
+        return LengthProof::NotProven(format!("the picture lasts {real:.3} s, the header says {claim:.3} s"));
+    }
+    LengthProof::Proven(real)
 }
 
 /// ffprobe reports rates as `"25/1"` or `"30000/1001"`.
@@ -516,6 +660,27 @@ mod tests {
         assert_eq!(p.duration_secs, 12.5);
         assert!(p.audio.is_none());
         assert_eq!(p.expected_output_frames(), 313); // 12.5 * 25 = 312.5 -> 313
+    }
+
+    /// P18.21: the video stream's own length is read, and only a finite
+    /// length above zero counts; the format duration is not copied into it.
+    #[test]
+    fn reads_the_video_streams_own_duration_when_it_is_usable() {
+        let rate = r#", "r_frame_rate": "30000/1001""#;
+        let p = parse(&json_with(&format!(r#"{rate}, "duration": "9.966667""#), "")).unwrap();
+        assert_eq!(p.video.duration_secs, Some(9.966667));
+        assert_eq!(p.duration_secs, 12.5, "the format duration is unchanged");
+        for bad in ["0.000000", "-1.0", "N/A", "nan", "inf", ""] {
+            let p = parse(&json_with(&format!(r#"{rate}, "duration": "{bad}""#), "")).unwrap();
+            assert_eq!(p.video.duration_secs, None, "{bad:?}");
+        }
+        let p = parse(&json_with(rate, "")).unwrap();
+        assert_eq!(p.video.duration_secs, None, "no stream duration (Matroska)");
+        // A probe stored before the field existed still reads.
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["video"].as_object_mut().unwrap().remove("duration_secs");
+        let old: SourceProbe = serde_json::from_value(v).unwrap();
+        assert_eq!(old.video.duration_secs, None);
     }
 
     #[test]

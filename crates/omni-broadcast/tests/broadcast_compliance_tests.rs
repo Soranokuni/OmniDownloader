@@ -11,10 +11,10 @@
 
 use std::path::Path;
 
-use omni_broadcast::probe::{AudioStream, ScanType, SourceProbe, VideoStream};
+use omni_broadcast::probe::{length_claim, prove_length, AudioStream, LengthProof, ScanType, SourceProbe, VideoStream};
 use omni_broadcast::transcoder::{
-    build_plan, build_video_chain, parse_loudness_measurement, LoudnessMeasurement, LoudnessTarget,
-    TranscodePlan,
+    build_plan, build_plan_with_length, build_video_chain, output_frames, parse_loudness_measurement,
+    LoudnessMeasurement, LoudnessTarget, TranscodePlan,
 };
 
 // ------------------------------------------------------------- test helpers --
@@ -28,6 +28,7 @@ fn video(width: u32, height: u32, fps: f64, scan: ScanType) -> VideoStream {
         fps,
         scan,
         pix_fmt: Some("yuv420p".into()),
+        duration_secs: None,
     }
 }
 
@@ -51,6 +52,8 @@ fn probe_of(v: VideoStream, a: Option<AudioStream>) -> SourceProbe {
         audio_stream_count: a.is_some() as usize,
         audio: a,
         container: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+        start_secs: Some(0.0),
+        first_video_index: Some(0),
     }
 }
 
@@ -709,6 +712,340 @@ fn digital_silence_does_not_produce_an_infinite_measurement() {
         parse_loudness_measurement(stderr).is_none(),
         "an -inf measurement must be rejected, not passed to the second pass"
     );
+}
+
+// ------------------------------------------------- output length (P18.21) --
+
+/// The whole argument list of the plan before P18.21, for a 1080 25p stereo
+/// source with loudness off. A source whose length is not proven must still
+/// get it, byte for byte, so every safety net sees what it always saw.
+fn pre_p18_21_plan() -> Vec<String> {
+    [
+        "-y", "-nostdin", "-hide_banner", "-threads", "0",
+        "-format_whitelist", omni_broadcast::probe::SOURCE_DEMUXERS, "-protocol_whitelist", "file",
+        "-i", "C:/temp/jobs/7/source.mp4",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+        "-filter_complex",
+        "[0:v:0]scale=1920:1080:force_original_aspect_ratio=decrease:interl=0:flags=bicubic,\
+         pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,format=yuv422p,fps=50,tinterlace=mode=interleave_top:flags=vlpf,\
+         setparams=color_primaries=bt709:color_trc=bt709[v];\
+         [0:1]pan=stereo|c0=c0|c1=c1,aresample=48000:async=1:first_pts=0,asplit=2[a1][a2];\
+         [a1]pan=mono|c0=c0[al];[a2]pan=mono|c0=c1[ar]",
+        "-map", "[v]", "-map", "[al]", "-map", "[ar]",
+        "-map", "1:a", "-map", "1:a", "-map", "1:a", "-map", "1:a", "-map", "1:a", "-map", "1:a",
+        "-c:v", "mpeg2video", "-b:v", "50M", "-minrate", "50M", "-maxrate", "50M", "-bufsize", "17825792",
+        "-profile:v", "0", "-level:v", "2", "-pix_fmt", "yuv422p", "-g", "12", "-bf", "2",
+        "-flags", "+ildct+ilme", "-trellis", "0", "-intra_dc_precision", "2", "-field_order", "tt",
+        "-r", "25", "-aspect", "16:9", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-colorspace", "bt709", "-color_range", "tv", "-c:a", "pcm_s24le", "-ar", "48000",
+        "-shortest", "-progress", "pipe:1", "-nostats", "C:/temp/jobs/7/7_transcode.mxf",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// The plan with a checked length (P18.21), loudness as given.
+fn plan_with(p: &SourceProbe, length: &LengthProof, loudness: Option<&LoudnessMeasurement>) -> TranscodePlan {
+    let target = match loudness {
+        Some(_) => LoudnessTarget::default(),
+        None => LoudnessTarget { enabled: false, ..LoudnessTarget::default() },
+    };
+    build_plan_with_length(
+        p,
+        &target,
+        loudness,
+        length,
+        Path::new("C:/temp/jobs/7/source.mp4"),
+        Path::new("C:/temp/jobs/7/7_transcode.mxf"),
+    )
+}
+
+fn not_proven(why: &str) -> LengthProof {
+    LengthProof::NotProven(why.into())
+}
+
+/// P18.21 I5: a length not checked, or not proven for any reason, builds
+/// exactly the old plan: `-shortest`, no `tpad`, no `apad`, no `-t`.
+#[test]
+fn an_unproven_length_keeps_the_old_plan_byte_for_byte() {
+    let expected = pre_p18_21_plan();
+    let p = probe_of(video(1920, 1080, 25.0, ScanType::Progressive), Some(audio(2)));
+    assert_eq!(plan_for(&p).args, expected, "build_plan: length not checked");
+    for why in ["the header gives no usable length (NaN)", "a 196.019 s gap in the picture", "the picture lasts 5.000 s, the header says 10.000 s", "the packet scan timed out", ""] {
+        assert_eq!(plan_with(&p, &not_proven(why), None).args, expected, "{why}");
+    }
+    let note = plan_with(&p, &not_proven("the packet scan timed out"), None).note;
+    assert!(note.ends_with("; length not proven (the packet scan timed out), end set by -shortest"), "{note}");
+}
+
+/// A two-pass R128 measurement, so the linear loudnorm string is in the graph.
+fn two_pass() -> LoudnessMeasurement {
+    LoudnessMeasurement { input_i: -18.42, input_lra: 4.0, input_tp: -6.0, input_thresh: -28.9, target_offset: -0.3 }
+}
+
+const HOLD: &str = ",setparams=color_primaries=bt709:color_trc=bt709,tpad=stop_mode=clone:stop_duration=0.08[v]";
+
+/// The end of a proven-length output: `-t` once, then `-shortest` as the
+/// backstop, both output options before the output path.
+#[track_caller]
+fn assert_ends_at(args: &[String], t: &str) {
+    assert_flag(args, "-t", t);
+    assert_flag(args, t, "-shortest");
+    assert_eq!(args.iter().filter(|a| *a == "-t").count(), 1, "{args:?}");
+    assert_eq!(args.iter().filter(|a| *a == "-shortest").count(), 1, "{args:?}");
+    let t_at = args.iter().position(|a| a == "-t").unwrap();
+    assert!(t_at > args.iter().rposition(|a| a == "-i").unwrap(), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("C:/temp/jobs/7/7_transcode.mxf"));
+}
+
+/// P18.21 I3, I4: with a proven length the plan is the old one byte for byte
+/// except for three changes: the picture is held for at most two frames
+/// after the colour labels, the programme audio is padded after the audio
+/// chain, and `-t N/25` comes before the `-shortest` that stays. Job #186's
+/// shape: 30 fps picture of 65.633 s (1969 frames), audio 56 ms longer.
+#[test]
+fn a_proven_length_changes_exactly_three_arguments() {
+    let p = probe_of(video(1920, 1080, 25.0, ScanType::Progressive), Some(audio(2)));
+    let mut expected = pre_p18_21_plan();
+    let g = expected.iter().position(|a| a == "-filter_complex").unwrap() + 1;
+    expected[g] = expected[g]
+        .replace("color_trc=bt709[v]", "color_trc=bt709,tpad=stop_mode=clone:stop_duration=0.08[v]")
+        .replace("first_pts=0,asplit=2", "first_pts=0,apad,asplit=2");
+    let s = expected.iter().position(|a| a == "-shortest").unwrap();
+    expected.splice(s..s, ["-t".to_string(), "65.64".to_string()]);
+    let plan = plan_with(&p, &LengthProof::Proven(1969.0 / 30.0), None);
+    assert_eq!(plan.args, expected);
+    assert!(plan.note.ends_with("; length 1641 frames (65.633 s, proven)"), "{}", plan.note);
+}
+
+/// P18.21: the programme audio is padded AFTER the linear loudnorm, so the
+/// measured pass is unchanged (I1), and every output stream ends on one frame.
+#[test]
+fn every_stream_ends_on_the_same_frame_with_audio() {
+    let p = probe_of(video(720, 1280, 29.97, ScanType::Progressive), Some(audio(2)));
+    let plan = plan_with(&p, &LengthProof::Proven(223.0 * 1001.0 / 30000.0), Some(&two_pass()));
+    let graph = filter_graph(&plan.args);
+    assert!(graph.contains(":linear=true,apad,asplit=2[a1][a2]"), "apad must follow loudnorm: {graph}");
+    assert_eq!(graph.matches("apad").count(), 1, "{graph}");
+    assert!(graph.find("loudnorm") < graph.find("apad"), "{graph}");
+    let video_part = graph.split(';').next().unwrap();
+    assert!(video_part.ends_with(HOLD), "{video_part}");
+    assert_eq!(graph.matches("tpad").count(), 1, "{graph}");
+    assert_eq!(map_targets(&plan.args).iter().filter(|m| **m == "1:a").count(), 6);
+    assert_ends_at(&plan.args, "7.44");
+    // The same with the loudness the old plan had: nothing else moves.
+    let old = build_plan(&p, &LoudnessTarget::default(), Some(&two_pass()), Path::new("C:/temp/jobs/7/source.mp4"), Path::new("C:/temp/jobs/7/7_transcode.mxf"));
+    assert_eq!(filter_graph(&old.args).replace(",asplit", ",apad,asplit").replace("bt709[v]", "bt709,tpad=stop_mode=clone:stop_duration=0.08[v]"), graph);
+}
+
+/// Mono and 5.1 share the chain after the downmix, so both are padded too,
+/// with and without loudness.
+#[test]
+fn mono_and_five_point_one_are_padded_after_their_downmix() {
+    for (channels, down) in [(1, "pan=stereo|c0=c0|c1=c0"), (6, "pan=stereo|FL=FC+0.30FL+0.30BL|FR=FC+0.30FR+0.30BR")] {
+        let p = probe_of(video(1920, 1080, 25.0, ScanType::Progressive), Some(audio(channels)));
+        let six = LengthProof::Proven(6.0);
+        for plan in [plan_with(&p, &six, Some(&two_pass())), plan_with(&p, &six, None)] {
+            let graph = filter_graph(&plan.args);
+            let d = graph.find(down).unwrap_or_else(|| panic!("{channels} ch: {graph}"));
+            let pad = graph.find(",apad,asplit=2").unwrap_or_else(|| panic!("{channels} ch: {graph}"));
+            assert!(d < pad, "{channels} ch: {graph}");
+            if let Some(l) = graph.find("loudnorm") {
+                assert!(l < pad, "{channels} ch: {graph}");
+            }
+            assert!(graph.split(';').next().unwrap().ends_with(HOLD), "{graph}");
+            assert_ends_at(&plan.args, "6.00");
+        }
+    }
+}
+
+/// No audio: the picture is held and `-t` ends the eight silent tracks.
+#[test]
+fn no_audio_is_held_and_ended_by_t() {
+    let p = probe_of(video(1920, 1080, 25.0, ScanType::Progressive), None);
+    let plan = plan_with(&p, &LengthProof::Proven(9.96), None);
+    let graph = filter_graph(&plan.args);
+    assert!(graph.ends_with(HOLD), "{graph}");
+    assert!(!graph.contains("apad"), "{graph}");
+    let maps = map_targets(&plan.args);
+    assert_eq!(maps, ["[v]", "1:a", "1:a", "1:a", "1:a", "1:a", "1:a", "1:a", "1:a"]);
+    assert_ends_at(&plan.args, "9.96");
+    assert!(plan.note.contains("eight silent channels; length 249 frames"), "{}", plan.note);
+}
+
+/// (c) N is the nearest 25 fps frame to the proven length, at least one.
+#[test]
+fn output_frames_round_to_the_nearest_frame() {
+    use omni_broadcast::transcoder::{output_frames, output_length_arg};
+    assert_eq!(output_frames(1969.0 / 30.0), 1641); // job #186: 1640.83
+    assert_eq!(output_length_arg(1641), "65.64");
+    assert_eq!(output_frames(9.9667), 249);
+    assert_eq!(output_frames(7.433), 186); // 185.825
+    assert_eq!(output_frames(223.0 * 1001.0 / 30000.0), 186); // 186.019
+    assert_eq!(output_frames(7.4), 185);
+    assert_eq!(output_frames((186.5 + 1e-6) / 25.0), 187);
+    assert_eq!(output_frames((186.5 - 1e-6) / 25.0), 186);
+    assert_eq!(output_frames(0.04), 1);
+    assert_eq!(output_frames(0.01), 1, "under one frame is one frame");
+    assert_eq!(output_length_arg(1), "0.04");
+}
+
+/// (c) `-t` states N/25 exactly with two decimals: N/25 s is a multiple of
+/// 0.04 s, checked here against integer arithmetic for N = 1..=2000 and a
+/// three-hour programme.
+#[test]
+fn the_t_value_is_exactly_n_frames() {
+    use omni_broadcast::transcoder::output_length_arg;
+    for n in (1u64..=2000).chain([269_999, 270_000, 270_001]) {
+        let centis = n * 4;
+        assert_eq!(output_length_arg(n), format!("{}.{:02}", centis / 100, centis % 100), "N = {n}");
+    }
+}
+
+// ------------------------------------------- proving the length (P18.21) --
+
+/// A packet scan as ffprobe prints it: `pts,duration` per line, `n` frames
+/// at `fps` from `start`.
+fn scan(start: f64, n: usize, fps: f64) -> String {
+    (0..n).map(|i| format!("{:.6},{:.6}\n", start + i as f64 / fps, 1.0 / fps)).collect()
+}
+
+fn claimed(fps: f64, stream: Option<f64>, format: f64) -> SourceProbe {
+    let mut p = probe_of(video(720, 1280, fps, ScanType::Progressive), Some(audio(2)));
+    p.video.duration_secs = stream;
+    p.duration_secs = format;
+    p
+}
+
+#[track_caller]
+fn assert_not_proven(proof: LengthProof, needle: &str) {
+    match proof {
+        LengthProof::NotProven(why) => assert!(why.contains(needle), "{why:?} does not say {needle:?}"),
+        LengthProof::Proven(s) => panic!("proven at {s} s; expected not proven ({needle})"),
+    }
+}
+
+/// A file whose pictures run, without a gap, to within one frame of what
+/// its header says is proven, at its real length. Decode order (B frames)
+/// and a stream that does not start at zero change nothing.
+#[test]
+fn a_whole_file_proves_its_length() {
+    // Job #186's shape: 1969 frames at 30 fps, header 65.633333, format longer (audio).
+    let p = claimed(30.0, Some(65.633333), 65.689);
+    match prove_length(&p, &scan(0.0, 1969, 30.0)) {
+        LengthProof::Proven(s) => assert_eq!(output_frames(s), 1641, "{s}"),
+        other => panic!("{other:?}"),
+    }
+    // 29.97 fps, in decode order (I P B B ...), starting at 1.4 s as a TS does.
+    let fps = 30000.0 / 1001.0;
+    let mut lines: Vec<String> = scan(1.4, 223, fps).lines().map(str::to_string).collect();
+    for i in (1..lines.len() - 1).step_by(3) {
+        lines.swap(i, i + 1);
+    }
+    let mut p = claimed(fps, Some(7.440767), 7.5);
+    p.start_secs = Some(1.4); // the whole file starts there, as a TS does
+    match prove_length(&p, &lines.join("\n")) {
+        LengthProof::Proven(s) => assert_eq!(output_frames(s), 186, "{s}"),
+        other => panic!("{other:?}"),
+    }
+    // No stream length (Matroska): the format's claim is used.
+    assert!(matches!(prove_length(&claimed(25.0, None, 8.0), &scan(0.0, 200, 25.0)), LengthProof::Proven(_)));
+    // A packet with no duration counts as one frame; one frame is proven.
+    let p = claimed(25.0, Some(0.04), 0.04);
+    assert_eq!(prove_length(&p, "0.000000,N/A\n"), LengthProof::Proven(0.04));
+}
+
+/// I2, I4: the three second-route sources are not proven, so they get the
+/// old plan and end as before.
+#[test]
+fn a_cut_a_misstated_or_a_jumping_file_is_not_proven() {
+    // An MP4 whose index lists 10 s, cut to its first 5 s of pictures.
+    assert_not_proven(prove_length(&claimed(25.0, Some(10.0), 10.0), &scan(0.0, 125, 25.0)), "lasts 5.000 s, the header says 10.000 s");
+    // A Matroska header saying 4 s on 8 s of pictures.
+    assert_not_proven(prove_length(&claimed(25.0, None, 4.0), &scan(0.0, 200, 25.0)), "lasts 8.000 s, the header says 4.000 s");
+    // Two 4 s TS parts, the second's clock 200 s on: end and claim agree, the gap does not.
+    let jump = scan(1.421333, 100, 25.0) + &scan(201.421333, 100, 25.0);
+    let mut ts = claimed(25.0, Some(203.941333), 203.962666);
+    ts.start_secs = Some(1.421333);
+    assert_not_proven(prove_length(&ts, &jump), "196.0");
+    // A real end beyond the claim by more than one frame.
+    assert_not_proven(prove_length(&claimed(25.0, Some(9.9), 9.9), &scan(0.0, 250, 25.0)), "the header says 9.900 s");
+}
+
+/// Review F1: `-t` counts from the file's start. A picture that starts later
+/// than the file (a delayed video, an empty edit) is not proven: `-t S` would
+/// cut its last seconds. A whole file that starts late (a TS) is.
+#[test]
+fn a_picture_that_starts_after_the_file_is_not_proven() {
+    let mut p = claimed(25.0, Some(6.0), 6.6);
+    assert_not_proven(prove_length(&p, &scan(0.6, 150, 25.0)), "starts 0.600 s after the file");
+    // Unknown file start: the picture must start at 0.
+    p.start_secs = None;
+    assert_not_proven(prove_length(&p, &scan(0.6, 150, 25.0)), "starts 0.600 s after the file");
+    assert!(matches!(prove_length(&p, &scan(0.0, 150, 25.0)), LengthProof::Proven(_)));
+    // Within half a frame of the file's start: proven.
+    p.start_secs = Some(0.0);
+    assert!(matches!(prove_length(&p, &scan(0.019, 150, 25.0)), LengthProof::Proven(_)));
+    assert_not_proven(prove_length(&p, &scan(0.021, 150, 25.0)), "after the file");
+    // The whole file starts at 1.4 s: proven.
+    p.start_secs = Some(1.4);
+    assert!(matches!(prove_length(&p, &scan(1.4, 150, 25.0)), LengthProof::Proven(_)));
+    // Job #186's shape again (start 0, format start 0, audio longer): 1641 frames.
+    let p = claimed(30.0, Some(65.633333), 65.689);
+    match prove_length(&p, &scan(0.0, 1969, 30.0)) {
+        LengthProof::Proven(s) => assert_eq!(output_frames(s), 1641, "{s}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review F2: the scan reads the chosen video stream, the graph takes
+/// `[0:v:0]`. When those differ (a smaller video stream first, or cover art
+/// first) the length is not proven.
+#[test]
+fn a_picture_that_is_not_the_first_video_stream_is_not_proven() {
+    let whole = scan(0.0, 150, 25.0);
+    for first in [
+        r#"{"index":0,"codec_type":"video","codec_name":"h264","width":320,"height":180,"r_frame_rate":"25/1","duration":"6.0"}"#,
+        r#"{"index":0,"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,"r_frame_rate":"90000/1","disposition":{"attached_pic":1}}"#,
+    ] {
+        let json = format!(
+            r#"{{"streams":[{first},
+                {{"index":1,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"r_frame_rate":"25/1","duration":"6.0"}},
+                {{"index":2,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"}}],
+              "format":{{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","start_time":"0.000000","duration":"6.0","size":"1000"}}}}"#
+        );
+        let p = omni_broadcast::probe::parse(&json).unwrap();
+        assert_eq!((p.video.index, p.first_video_index), (1, Some(0)), "{json}");
+        assert_not_proven(prove_length(&p, &whole), "not the file's first video stream");
+    }
+    // The control: the chosen stream first.
+    let json = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"r_frame_rate":"25/1","duration":"6.0"}],
+        "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","start_time":"0.000000","duration":"6.0","size":"1000"}}"#;
+    let p = omni_broadcast::probe::parse(json).unwrap();
+    assert_eq!((p.first_video_index, p.start_secs), (Some(0), Some(0.0)));
+    assert!(matches!(prove_length(&p, &whole), LengthProof::Proven(_)));
+    // A probe stored before these fields existed is never proven.
+    let mut old = p.clone();
+    old.first_video_index = None;
+    assert_not_proven(prove_length(&old, &whole), "first video stream");
+}
+
+/// I5, I6: no usable claim, no pictures, a picture with no time, or no frame
+/// rate: not proven.
+#[test]
+fn nothing_odd_is_proven() {
+    let whole = scan(0.0, 150, 25.0);
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 86_400.5] {
+        assert_not_proven(prove_length(&claimed(25.0, None, bad), &whole), "no usable length");
+        assert_not_proven(prove_length(&claimed(25.0, Some(bad), bad), &whole), "no usable length");
+    }
+    assert_eq!(length_claim(&claimed(25.0, None, 86_400.0)), Ok(86_400.0));
+    assert_eq!(length_claim(&claimed(25.0, Some(6.0), 7.0)), Ok(6.0), "the stream's own claim first");
+    // A failed scan gives no output.
+    assert_not_proven(prove_length(&claimed(25.0, Some(6.0), 6.0), ""), "no picture");
+    assert_not_proven(prove_length(&claimed(25.0, Some(6.0), 6.0), "N/A,0.040000\n"), "no time");
+    assert_not_proven(prove_length(&claimed(0.0, Some(6.0), 6.0), &whole), "frame rate");
 }
 
 // ------------------------------------------------------------------ rewrap --
