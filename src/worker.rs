@@ -804,7 +804,11 @@ async fn run_job_steps(
             Err(why) => return egress::end_job_internal_address(repo, job_id, owner, &why),
         }
     };
-    let orig_url = if orig_url.starts_with("http://") || orig_url.starts_with("https://") {
+    // Video K of an X post with several (P18.29): yt-dlp's download of that one
+    // video only. No link correction, no browser, no repair ladder: each would
+    // read the post, whose first video is another job's.
+    let post_item = omni_core::urlnorm::post_item(&orig_url).is_some();
+    let orig_url = if (orig_url.starts_with("http://") || orig_url.starts_with("https://")) && !post_item {
         let known = omni_email::parser::without_annotation(&orig_url);
         let (fixed, why) = if known != orig_url {
             (Some(known.to_string()), "the word the sender glued to it removed")
@@ -1074,6 +1078,11 @@ async fn run_job_steps(
             }
         }
     };
+    // The post's other videos are this job's children, queued now or by an earlier
+    // attempt (P18.29): the browser, or the repair ladder, could take one of them
+    // as this job's video (the sniffed streams are not their addresses). The job
+    // ends with its own download's failure, as an item job does.
+    let has_post_items = scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
 
     // A direct share's error text says the link that was sent, never the direct address (P11.15a2).
     if locker_direct {
@@ -1106,7 +1115,7 @@ async fn run_job_steps(
     let mut sniff_referer: Option<String> = None;
     let sniff = sniff_first
         || match &process_result {
-            Err(e) => !locker_direct && classify_pipeline_error(e).should_sniff(&orig_url),
+            Err(e) => !locker_direct && !post_item && !has_post_items && classify_pipeline_error(e).should_sniff(&orig_url),
             Ok(_) => false,
         };
     // The sniffer, taken first, found no usable video: yt-dlp's own pick is tried (P3.15).
@@ -1583,7 +1592,7 @@ async fn run_job_steps(
                 // only with repair on; a held video waits for MCR.
                 let tried = repair::Tried::of(&job, &orig_url, page_referer.as_deref(), &sniffed_streams, sniff_referer.as_deref());
                 // Never for a file-locker share: its link is not a page (P11.15a2).
-                let ladder = if siblings_hold_the_rest || locker_direct {
+                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {
                     None
                 } else {
                     repair::after_failure_with(repair, &job, owner, &orig_url, code, &snapshot, tried, furniture_urls.clone(), &cancel).await
@@ -2079,6 +2088,30 @@ async fn ytdlp_attempt(
         // cookie jar joins the job's, and its name is in the login hint. The
         // download itself is unchanged.
         login_site = Some(videos[0].clone());
+    }
+    // An X post the journalist sent holds several videos (P18.29): this job takes
+    // the first, as before, and videos 2..N are queued now as its children, so
+    // they survive a crash and do not wait on this job. One probe, through this
+    // attempt's cache. A post inside an article, or one video of a post, is not asked.
+    if job.parent_job_id.is_none() && page_referer.is_none() {
+        if let Some(post) = omni_core::urlnorm::x_post(&job.url) {
+            let counted = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                n = engine.post_video_count(&probes, job_id, &job.url) => n,
+            };
+            match counted {
+                Ok(n) if n >= 2 => scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &post, n, queued)),
+                Ok(_) => {}
+                Err(code) => note_event(
+                    repo,
+                    job_id,
+                    "INFO",
+                    Some(JobStage::Extract),
+                    &format!("Could not count the videos of the post ({}); this job takes its first video", code.as_str()),
+                ),
+            }
+        }
     }
     if !still_ours(repo, job_id, owner) {
         warn!("Job #{job_id}: no longer ours; not downloading");
