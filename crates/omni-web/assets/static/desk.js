@@ -9,11 +9,11 @@
  */
 
 import { api, el, render } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=21';
-import { STATUS } from '/static/status.js?v=21';
-import { undoToast } from '/static/undo.js?v=22';
-import { confirmDialog } from '/static/dialog.js?v=21';
-import { t, tn } from '/static/text.js?v=19';
+import { toast } from '/static/toast.js?v=23';
+import { STATUS } from '/static/status.js?v=23';
+import { undoToast } from '/static/undo.js?v=24';
+import { confirmDialog } from '/static/dialog.js?v=23';
+import { t, tn } from '/static/text.js?v=21';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -420,6 +420,51 @@ export async function archiveJob(job, after) {
 /** The «Αρχειοθέτηση» button of a card. */
 export function archiveButton(job, after, cls = 'btn') {
   return el('button', { class: cls, type: 'button', title: t('desk.archive.title'), onClick: () => archiveJob(job, after) }, t('action.archive'));
+}
+
+/* «Έγινε ingest» (P18.28): MCR dragged a delivered video into Dalet by hand;
+ * the server moves its file into the sub-folder `Ingested` beside it, so the
+ * folder shows only what still waits. Acts at once, with «Αναίρεση» (the file
+ * goes back to its old name when that is free). */
+
+/** Only a video the system delivered, not yet marked. */
+export const canIngest = (job) => job.status === 'COMPLETED' && !!job.file_path && !job.ingested_at;
+
+/** The words for what the server did. */
+function ingestWords(r, job) {
+  const name = (r && r.name) || deliveredName(job);
+  return t(r && r.kind === 'missing' ? 'desk.ingest.missing' : 'desk.ingest.moved', { name });
+}
+
+/** «Έγινε ingest». */
+export async function ingestJob(job, after) {
+  let r;
+  try {
+    r = await api(`/api/jobs/${job.id}/ingested`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); after(); return; }
+  after();
+  if (r && r.status === 'pending') {
+    toast(r.message || t('desk.ingest.pending'), 'warn');
+    return;
+  }
+  undoToast(ingestWords(r, job), () => uningestJob(job, after));
+}
+
+/** «Αναίρεση» of «Έγινε ingest»: the server says where the file is now. */
+export async function uningestJob(job, after) {
+  let r;
+  try {
+    r = await api(`/api/jobs/${job.id}/uningested`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); after(); return; }
+  if (r && r.status === 'pending') toast(r.message || t('desk.ingest.pending'), 'warn');
+  else if (r && r.kind === 'moved_back') toast(t('desk.ingest.undone', { name: r.at || deliveredName(job) }), 'ok');
+  else toast(t('desk.ingest.left', { at: (r && r.at) || '' }), 'warn');
+  after();
+}
+
+/** The «Έγινε ingest» button of a delivered video's card. */
+export function ingestButton(job, after, cls = 'btn btn-primary') {
+  return el('button', { class: cls, type: 'button', title: t('desk.ingest.title'), onClick: () => ingestJob(job, after) }, t('action.ingest'));
 }
 
 /** «Ίδιο βίντεο με #N» (P18.18): the same video queued before for another

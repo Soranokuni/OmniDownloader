@@ -251,6 +251,19 @@ pub struct Job {
     /// Why `removed_at` is set: `None` = «Αφαίρεση», `archive` = «Αρχειοθέτηση» (P18.17).
     #[serde(default)]
     pub removed_kind: Option<String>,
+    /// MCR's «Έγινε ingest» (P18.28): MCR took the delivered file into Dalet,
+    /// and it was moved into `Ingested\` beside it. `None`: not marked.
+    #[serde(default)]
+    pub ingested_at: Option<DateTime<Utc>>,
+    /// Who marked it (`Principal::audit_label`).
+    #[serde(default)]
+    pub ingested_by: Option<String>,
+    /// The delivered path before the move; `None` when nothing was moved.
+    #[serde(default)]
+    pub ingest_from: Option<String>,
+    /// The move under way (written right before the rename, cleared after it).
+    #[serde(default)]
+    pub ingest_to: Option<String>,
     /// The finished, verified video waits for an unreachable watchfolder
     /// (P11.2a): the next lease delivers `ready_path` and nothing else.
     #[serde(default)]
@@ -950,6 +963,10 @@ pub struct InboxJobRow {
     pub done_at: Option<DateTime<Utc>>,
     /// Hidden by «Αρχειοθέτηση» (P18.17); `removed` is true too.
     pub archived: bool,
+    /// MCR's «Έγινε ingest» (P18.28).
+    pub ingested_at: Option<DateTime<Utc>>,
+    /// The job records a delivered file (`file_path` set and not empty).
+    pub has_file: bool,
 }
 
 /// A job to be queued (plan P1.1).

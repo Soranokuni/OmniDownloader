@@ -17,21 +17,22 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=21';
+import { toast } from '/static/toast.js?v=23';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
-} from '/static/desk.js?v=38';
-import { visible, undoToast } from '/static/undo.js?v=22';
+  ingestButton, uningestJob, canIngest,
+} from '/static/desk.js?v=40';
+import { visible, undoToast } from '/static/undo.js?v=24';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=21';
-import { whyText } from '/static/worklist.js?v=20';
-import { t, tn } from '/static/text.js?v=19';
-import { navCard } from '/static/keys.js?v=19';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=21';
+} from '/static/status.js?v=23';
+import { whyText } from '/static/worklist.js?v=22';
+import { t, tn } from '/static/text.js?v=21';
+import { navCard } from '/static/keys.js?v=21';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=23';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -116,11 +117,14 @@ function summary(e) {
   if (!js.length) {
     return [t(e.outcome === 'PHOTOS_ONLY' ? 'mail.photos_only' : 'mail.no_video')];
   }
-  const c = { ok: 0, run: 0, wait: 0, warn: 0, bad: 0, approval: 0, off: 0, photo: 0 };
+  const c = { ok: 0, run: 0, wait: 0, warn: 0, bad: 0, approval: 0, off: 0, photo: 0, ingested: 0 };
   for (const j of js) c[tone(j)] += 1;
   const head = el('b', {}, tn('mail.videos', js.length));
+  // «Έγινε ingest» (P18.28) is a delivered video: counted as done, and how many said apart.
+  const ingest = c.ingested ? ` · ${t('mail.ingest.count', { ingested: c.ingested, total: js.length })}` : '';
+  c.ok += c.ingested;
   // Closed by MCR (P18.17) counts as done, in its own words.
-  if (c.ok === js.length) return [head, tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length)];
+  if (c.ok === js.length) return [head, tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length), ingest];
   const parts = [];
   if (c.bad) parts.push(tn('mail.sum.failed', c.bad));
   if (c.approval) parts.push(`${c.approval} ${STATUS.AWAITING_APPROVAL.phrase}`);
@@ -133,7 +137,7 @@ function summary(e) {
   if (c.off) parts.push(tn('mail.sum.cancelled', c.off));
   if (c.photo) parts.push(tn('mail.sum.photo', c.photo));
   if (c.ok) parts.push(tn('mail.sum.done', c.ok));
-  return [head, ' · ', parts.join(' · ')];
+  return [head, ' · ', parts.join(' · '), ingest];
 }
 
 function dayLabel(at) {
@@ -458,7 +462,7 @@ function paintHead(c) {
   c.head.setAttribute('aria-expanded', String(isOpen));
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
     e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule,
-    compact, e.mail_archived, e.archived_jobs]);
+    compact, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested]);
   if (sig === c.sig) return;
   c.sig = sig;
   c.quick.replaceChildren(...quickButtons(e));
@@ -501,16 +505,20 @@ function paintHead(c) {
 function compactStatus(e, row) {
   const js = e.jobs || [];
   if (!js.length) return el('span', { class: 'mail-status' }, el('span', { class: 'mail-sum' }, summary(e)));
-  const done = js.filter((j) => rowState(j) === 'done').length;
+  // A video marked «Έγινε ingest» (P18.28) is done too.
+  const ingested = js.filter((j) => rowState(j) === 'ingested').length;
+  const done = js.filter((j) => rowState(j) === 'done').length + ingested;
   const photos = js.filter((j) => tone(j) === 'photo').length;
   const off = js.length - done - photos;
   // Colour is never the only signal: the mark, the count and the words.
   const words = [];
   if (done === js.length) words.push(tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length));
+  if (ingested > 0) words.push(` · ${t('mail.ingest.count', { ingested, total: js.length })}`);
   if (off > 0) words.push(` · ${tn('mail.sum.cancelled', off)}`);
   if (photos > 0) words.push(` · ${tn('mail.sum.photo', photos)}`);
+  const mark = row === 'done' ? 'ok' : row === 'ingested' ? 'ingested' : 'off';
   return el('span', { class: 'mail-status' },
-    el('span', { class: 'mail-sum' }, markNode(row === 'done' ? 'ok' : 'off'), t('mail.done_count', { done, total: js.length }), ...words));
+    el('span', { class: 'mail-sum' }, markNode(mark), t('mail.done_count', { done, total: js.length }), ...words));
 }
 
 /** One segment per video: the mail's progress at a glance. */
@@ -748,15 +756,78 @@ async function reprocess(button, done = 'mail.reprocess.done') {
  *  videos were archived: each has its own «Επαναφορά»); «Αρχειοθέτηση» for a
  *  finished mail, which stops nothing; otherwise «Απόρριψη». */
 function quickButtons(e) {
-  if (e.kind === 'manual') return [];
-  if (e.state === 'archived') return e.mail_archived ? mailButtons(e.kind, e.key, true) : [];
+  // «Έγινε ingest (n)» (P18.28) first, while a delivered video waits for it.
+  const ingest = e.to_ingest > 0 ? [ingestMailButton(e)] : [];
+  if (e.kind === 'manual') return ingest;
+  if (e.state === 'archived') return [...ingest, ...(e.mail_archived ? mailButtons(e.kind, e.key, true) : [])];
   if (e.state === 'done') {
-    return [el('button', {
+    return [...ingest, el('button', {
       class: 'btn', type: 'button', title: t('mail.archive_done.title'),
       onClick: (ev) => archiveDoneMail(ev.currentTarget, e.key),
     }, t('mail.archive_done.button'))];
   }
-  return mailButtons(e.kind, e.key, false);
+  return [...ingest, ...mailButtons(e.kind, e.key, false)];
+}
+
+/** «Έγινε ingest (n)» of a list line (P18.28). */
+function ingestMailButton(e) {
+  return el('button', {
+    class: 'btn btn-primary', type: 'button', title: t('desk.ingest.title'),
+    onClick: (ev) => ingestMail(ev.currentTarget, e),
+  }, t('mail.ingest.button', { n: e.to_ingest }));
+}
+
+/** Every delivered video of the entry not yet marked: a mail through its own
+ *  route (the server picks the videos), a link added by hand through its
+ *  video's. One toast for what was done, one for what was refused, and
+ *  «Αναίρεση» for each video that was marked. */
+async function ingestMail(button, e) {
+  button.disabled = true;
+  let jobs = [];
+  try {
+    if (e.kind === 'manual') {
+      for (const j of (e.jobs || []).filter((x) => x.status === 'COMPLETED' && !x.ingested_at)) {
+        try {
+          const r = await api(`/api/jobs/${j.id}/ingested`, { method: 'POST' });
+          jobs.push(r.status === 'pending' ? { id: j.id, kind: 'pending', message: r.message } : { id: j.id, kind: r.kind });
+        } catch (err) { jobs.push({ id: j.id, code: err.code, message: err.message }); }
+      }
+    } else {
+      const r = await api('/api/mails/ingested', { method: 'POST', body: { key: e.key } });
+      jobs = (r && r.jobs) || [];
+    }
+  } catch (err) {
+    toast(err.message, 'bad');
+    button.disabled = false;
+    return;
+  }
+  afterAction();
+  const moved = jobs.filter((j) => j.kind === 'moved').length;
+  const missing = jobs.filter((j) => j.kind === 'missing').length;
+  const refused = jobs.filter((j) => j.code || j.kind === 'pending');
+  if (refused.length) toast(refused.map((j) => `#${j.id}: ${j.message}`).join(' · '), refused.some((j) => j.code) ? 'bad' : 'warn');
+  const marked = jobs.filter((j) => j.kind === 'moved' || j.kind === 'missing').map((j) => j.id);
+  if (!marked.length) return;
+  const words = [moved ? tn('mail.ingest.done', moved) : '', missing ? tn('mail.ingest.missing', missing) : ''].filter(Boolean).join(' ');
+  // «Αναίρεση»: as the press, how many went back, how many lost only the
+  // mark, and each one that stayed (its file kept in Ingested, in words).
+  undoToast(words, async () => {
+    let back = 0;
+    let cleared = 0;
+    const stayed = [];
+    for (const id of marked) {
+      try {
+        const r = await api(`/api/jobs/${id}/uningested`, { method: 'POST' });
+        if (r && r.kind === 'moved_back') back += 1;
+        else if (r && r.kind === 'left') cleared += 1;
+        else stayed.push(`#${id}: ${(r && r.message) || t('desk.ingest.pending')}`);
+      } catch (err) { stayed.push(`#${id}: ${err.message}`); }
+    }
+    const done = [back ? tn('mail.ingest.undone.back', back) : '', cleared ? tn('mail.ingest.undone.cleared', cleared) : ''].filter(Boolean).join(' ');
+    if (done) toast(done, 'ok');
+    if (stayed.length) toast(stayed.join(' · '), 'warn');
+    afterAction();
+  });
 }
 
 /** «Αρχειοθέτηση» of a finished mail: the «Καθαρισμός λίστας» of one mail,
@@ -1166,7 +1237,7 @@ function jobCard(j) {
 
 const jobSig = (j) => JSON.stringify([j.status, j.stage, pct(j), j.speed, j.eta, j.error_code, j.hint, j.file_path,
   j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair,
-  j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late]);
+  j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late, j.ingested_at, j.ingested_by]);
 
 function paintJob(card, j, force) {
   const sel = !!selected && selected.job === j.id;
@@ -1216,6 +1287,7 @@ function paintJob(card, j, force) {
   }
   const parts = [top, subLine(j)];
   if (j.done_at) parts.push(el('div', { class: 'jc-found' }, t('mail.job.done_by', { who: j.done_by || 'MCR', at: clock(j.done_at) })));
+  if (j.ingested_at) parts.push(el('div', { class: 'jc-found' }, t('mail.job.ingested_by', { who: j.ingested_by || 'MCR', at: clock(j.ingested_at) })));
   if (j.status === 'RUNNING') {
     parts.push(el('div', { class: 'progress jc-progress' }, el('span', { style: `width:${Math.max(2, pct(j))}%` })));
   }
@@ -1369,7 +1441,10 @@ function moreNode(j, sel, compact) {
       canRename(j) ? renameButton(j) : null,
       j.status === 'CANCELLED' ? el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')) : null,
       done
-        ? [el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button')), archive()]
+        // «Έγινε ingest» first on a delivered video (P18.28); «Αναίρεση» once it is marked.
+        ? [canIngest(j) ? ingestButton(j, afterAction, compact ? 'btn' : 'btn btn-primary') : null,
+          j.ingested_at ? el('button', { class: 'btn', type: 'button', onClick: () => uningestJob(j, afterAction) }, t('action.undo_ingest')) : null,
+          el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button')), archive()]
         : live
           // A running video can be removed too (P18.12): it stops at once, as on «Ακύρωση».
           ? [el('button', { class: 'btn btn-danger', type: 'button', onClick: () => cancelJob(j, afterAction) }, t('action.cancel')),

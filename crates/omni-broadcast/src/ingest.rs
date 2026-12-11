@@ -1,0 +1,561 @@
+//! MCR's «Έγινε ingest» (P18.28): MCR dragged a delivered video into Dalet by
+//! hand, and the file is moved into the sub-folder `Ingested` of the folder
+//! it was delivered to (a journalist's day folder, or the watchfolder's top
+//! level). An operator who opens the folder sees only what still waits.
+//!
+//! "Never delete or overwrite a file in the watchfolder": the move is only
+//! [`rename_no_replace`] (same volume, never replaces; a clash takes the next
+//! `_N`), never a copy, a delete or a plain rename. Only the job's own
+//! recorded file moves, and only when it lies in the current watchfolder or
+//! one day folder of it. The order is: the intent (`ingest_to`) is written,
+//! the file is renamed, then the job is marked in one transaction. A crash
+//! between the rename and the mark leaves the intent, and the next press
+//! finishes it from what the folder shows; nothing is moved twice.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use omni_core::fsutil::{is_link, rename_no_replace};
+use omni_core::repository::Repository;
+use tracing::{info, warn};
+
+use crate::pipeline::{in_watchfolder, same_folder};
+
+/// The sub-folder a taken file moves into, beside it.
+pub const INGESTED_DIR: &str = "Ingested";
+
+/// How long a press waits for the share before it answers `Pending`; the
+/// move then finishes by itself.
+pub const INGEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What «Έγινε ingest» did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// The file is now under `Ingested\`; `suffixed` when its name was taken there.
+    Moved { from: PathBuf, to: PathBuf, suffixed: bool },
+    /// The file was not in its folder any more: marked, nothing touched.
+    MarkedMissing { path: PathBuf },
+    AlreadyIngested,
+    /// Not delivered by the system: not COMPLETED, or no file recorded.
+    NoFile,
+    /// The recorded path is not in the current watchfolder or a day folder of
+    /// it, has `..`, is a staging name, or has a link on the way.
+    OutsideRoot,
+    /// Another press or undo for this job is running.
+    Busy,
+    /// The rename was refused: the file is open (sharing violation) or access denied.
+    InUse(String),
+    /// The share does not answer or a folder cannot be read.
+    Unreachable(String),
+    /// The `Ingested` sub-folder of `folder` cannot be used: it is a file or a
+    /// link, or 999 names like this one are in it. A person must look at it.
+    FolderUnusable { folder: PathBuf },
+    /// No answer within the limit; the move finishes by itself.
+    Pending,
+    /// The work stopped with a panic; nothing is known to be done.
+    Failed(String),
+}
+
+/// Why «Αναίρεση» took the mark back with the file left where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftWhy {
+    /// Nothing was moved by the press (the file was not in its folder).
+    NothingMoved,
+    /// The file is in neither place.
+    Gone,
+}
+
+/// Why «Αναίρεση» refused: the file stays in `Ingested\` and so does the mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptWhy {
+    /// A file has the old name in the old folder again.
+    NameTaken,
+    /// The paths are no longer in the current watchfolder (its setting changed).
+    Outside,
+}
+
+/// What «Αναίρεση» of «Έγινε ingest» did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UningestOutcome {
+    MovedBack { to: PathBuf },
+    /// The mark went; the file stays at `at` (it was never moved, or is gone).
+    ClearedLeftInPlace { at: PathBuf, why: LeftWhy },
+    /// Refused: the file stays at `at` in `Ingested\`, and the job stays
+    /// marked, so the row and the folder agree.
+    Kept { at: PathBuf, why: KeptWhy },
+    /// The file went back to `to`, but the job changed meanwhile («Νέα λήψη»
+    /// took the mark); the audit says so.
+    MovedBackJobChanged { to: PathBuf },
+    NotIngested,
+    Busy,
+    InUse(String),
+    Unreachable(String),
+    Pending,
+    /// The work stopped with a panic; nothing is known to be done.
+    Failed(String),
+}
+
+/// Where a test may pause or fail a press (`mark_ingested_with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The intent is written; the rename comes next.
+    BeforeRename,
+    /// The file is renamed; the job is marked next.
+    AfterRename,
+}
+
+/// A job of one database: the daemon has one, a test process has many.
+type ClaimKey = (Option<PathBuf>, i64);
+
+/// Jobs a press or an undo of this process is working on.
+fn in_work() -> &'static Mutex<HashSet<ClaimKey>> {
+    static JOBS: OnceLock<Mutex<HashSet<ClaimKey>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// One job held in [`in_work`]; released on drop, so it lasts exactly as long
+/// as the blocking work that holds it, even after the caller stopped waiting.
+struct IngestClaim(ClaimKey);
+
+impl IngestClaim {
+    fn try_new(repo: &Repository, job_id: i64) -> Option<Self> {
+        let key = (repo.data_dir(), job_id);
+        let mut set = in_work().lock().unwrap_or_else(|e| e.into_inner());
+        // Lazily: a claim made and dropped here would re-lock the set and release another's.
+        set.insert(key.clone()).then(|| Self(key))
+    }
+}
+
+impl Drop for IngestClaim {
+    fn drop(&mut self) {
+        in_work().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// How `run_blocking` ended within its limit.
+enum Ran<T> {
+    Done(T),
+    /// Still working; it finishes by itself and then calls its `late`.
+    Pending,
+    /// It panicked.
+    Panicked(String),
+}
+
+/// `work` on a blocking thread, waited for at most `limit`. Past the limit
+/// the work goes on and `late` gets its outcome when it ends, so the caller
+/// can refresh what it shows. A panic is its own answer, never "pending"
+/// (unlike `selftest::on_blocking_thread`, which folds both into `None`).
+async fn run_blocking<T, W, L>(job_id: i64, limit: Duration, work: W, late: L) -> Result<Ran<T>>
+where
+    T: Send + 'static,
+    W: FnOnce() -> Result<T> + Send + 'static,
+    L: FnOnce(&T) + Send + 'static,
+{
+    let mut handle = tokio::task::spawn_blocking(work);
+    match tokio::time::timeout(limit, &mut handle).await {
+        Ok(Ok(outcome)) => outcome.map(Ran::Done),
+        Ok(Err(join)) => {
+            warn!("Job #{job_id}: «Έγινε ingest» stopped with a panic: {join}");
+            Ok(Ran::Panicked(join.to_string()))
+        }
+        Err(_) => {
+            tokio::spawn(async move {
+                match handle.await {
+                    Ok(Ok(outcome)) => late(&outcome),
+                    Ok(Err(e)) => warn!("Job #{job_id}: «Έγινε ingest» failed after its answer: {e:#}"),
+                    Err(join) => warn!("Job #{job_id}: «Έγινε ingest» stopped with a panic after its answer: {join}"),
+                }
+            });
+            Ok(Ran::Pending)
+        }
+    }
+}
+
+/// Mark job `job_id` ingested by `actor` and move its delivered file into
+/// `Ingested\` beside it. `watchfolder`: the one configured now. `late` gets
+/// the outcome of a move that answered [`IngestOutcome::Pending`].
+pub async fn mark_ingested<L>(repo: &Repository, job_id: i64, actor: &str, watchfolder: &Path, late: L) -> Result<IngestOutcome>
+where
+    L: FnOnce(&IngestOutcome) + Send + 'static,
+{
+    mark_ingested_with(repo, job_id, actor, watchfolder, INGEST_TIMEOUT, |_, _| Ok(()), late).await
+}
+
+/// [`mark_ingested`] with the time limit and a hook at each [`Step`] (tests).
+/// An `Err` at `BeforeRename` abandons the move (the intent goes); one at
+/// `AfterRename` stops as a crash would, leaving the intent.
+pub(crate) async fn mark_ingested_with<F, L>(
+    repo: &Repository,
+    job_id: i64,
+    actor: &str,
+    watchfolder: &Path,
+    limit: Duration,
+    hook: F,
+    late: L,
+) -> Result<IngestOutcome>
+where
+    F: FnMut(Step, &Path) -> Result<()> + Send + 'static,
+    L: FnOnce(&IngestOutcome) + Send + 'static,
+{
+    let Some(claim) = IngestClaim::try_new(repo, job_id) else {
+        return Ok(IngestOutcome::Busy);
+    };
+    let (repo, actor, watchfolder) = (repo.clone(), actor.to_string(), watchfolder.to_path_buf());
+    let work = move || {
+        let _claim = claim;
+        mark_blocking(&repo, job_id, &actor, &watchfolder, hook)
+    };
+    Ok(match run_blocking(job_id, limit, work, late).await? {
+        Ran::Done(outcome) => outcome,
+        Ran::Pending => IngestOutcome::Pending,
+        Ran::Panicked(why) => IngestOutcome::Failed(why),
+    })
+}
+
+/// «Αναίρεση»: the file goes back to the name it had, if it is still under
+/// `Ingested\` and that name is free. When it cannot go back (the name is
+/// taken, the watchfolder changed) the answer is a refusal and the mark
+/// stays. Never overwrites, never removes a folder. `late` as for
+/// [`mark_ingested`].
+pub async fn unmark_ingested<L>(repo: &Repository, job_id: i64, actor: &str, watchfolder: &Path, late: L) -> Result<UningestOutcome>
+where
+    L: FnOnce(&UningestOutcome) + Send + 'static,
+{
+    unmark_ingested_with(repo, job_id, actor, watchfolder, INGEST_TIMEOUT, |_, _| Ok(()), late).await
+}
+
+/// [`unmark_ingested`] with the time limit and a hook before the rename back (tests).
+pub(crate) async fn unmark_ingested_with<F, L>(
+    repo: &Repository,
+    job_id: i64,
+    actor: &str,
+    watchfolder: &Path,
+    limit: Duration,
+    hook: F,
+    late: L,
+) -> Result<UningestOutcome>
+where
+    F: FnMut(Step, &Path) -> Result<()> + Send + 'static,
+    L: FnOnce(&UningestOutcome) + Send + 'static,
+{
+    let Some(claim) = IngestClaim::try_new(repo, job_id) else {
+        return Ok(UningestOutcome::Busy);
+    };
+    let (repo, actor, watchfolder) = (repo.clone(), actor.to_string(), watchfolder.to_path_buf());
+    let work = move || {
+        let _claim = claim;
+        unmark_blocking(&repo, job_id, &actor, &watchfolder, hook)
+    };
+    Ok(match run_blocking(job_id, limit, work, late).await? {
+        Ran::Done(outcome) => outcome,
+        Ran::Pending => UningestOutcome::Pending,
+        Ran::Panicked(why) => UningestOutcome::Failed(why),
+    })
+}
+
+/// What the folder shows at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    File,
+    Missing,
+    /// Something that is not a file (a folder) has the name.
+    Other,
+}
+
+/// [`Seen`] for `path`; `Err` when the folder could not be asked (share down).
+fn look(path: &Path) -> std::result::Result<Seen, String> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(Seen::File),
+        Ok(_) => Ok(Seen::Other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Seen::Missing),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Whether `path` is a readable real folder.
+fn is_folder(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Nothing exists at `path` (not even a broken link); `Err` when the folder could not be asked.
+fn free(path: &Path) -> std::result::Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `name`, then `stem_2.ext` … : the numbering of a delivery's `_N`.
+fn numbered(name: &str, n: u32) -> String {
+    if n == 1 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}_{n}.{ext}"),
+        _ => format!("{name}_{n}"),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// A delivered file the press may move: a plain, absolute-or-not path with
+/// no `..` or `.`, not a staging or probe name, in the watchfolder itself or
+/// one day folder of it, with no link on the way. Asks the share (links).
+fn movable(path: &Path, watchfolder: &Path) -> bool {
+    if path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return false;
+    }
+    let name = file_name(path);
+    if name.is_empty() || name.starts_with('.') || name.to_ascii_lowercase().ends_with(".tmp") {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    in_watchfolder(parent, watchfolder) && !is_link(parent) && !is_link(path)
+}
+
+/// An error kind a rename gives when the file is open or the account may not move it.
+fn in_use(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32) | Some(5)) || e.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn mark_blocking<F>(repo: &Repository, id: i64, actor: &str, watchfolder: &Path, mut hook: F) -> Result<IngestOutcome>
+where
+    F: FnMut(Step, &Path) -> Result<()>,
+{
+    let Some(row) = repo.ingest_candidate(id)? else {
+        return Ok(IngestOutcome::NoFile);
+    };
+    if row.ingested {
+        return Ok(IngestOutcome::AlreadyIngested);
+    }
+    let file = row.file_path.clone().filter(|p| !p.trim().is_empty());
+    let Some(file) = file.filter(|_| row.status == "COMPLETED" && row.delivered && !row.delivery_wait) else {
+        return Ok(IngestOutcome::NoFile);
+    };
+    let old = PathBuf::from(&file);
+    if !movable(&old, watchfolder) {
+        return Ok(IngestOutcome::OutsideRoot);
+    }
+    let Some(parent) = old.parent().map(Path::to_path_buf) else {
+        return Ok(IngestOutcome::OutsideRoot);
+    };
+    let dest_dir = parent.join(INGESTED_DIR);
+    let name = file_name(&old);
+
+    // A move a crash cut short after its rename: finished from what the folder shows.
+    if let Some(intent) = row.ingest_to.as_deref() {
+        let to = PathBuf::from(intent);
+        let ours = to.parent().is_some_and(|p| same_folder(p, &dest_dir))
+            && !to.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+        let old_seen = look(&old).ok();
+        let to_seen = if ours { look(&to).ok() } else { Some(Seen::Missing) };
+        match (old_seen, to_seen) {
+            (Some(Seen::Missing), Some(Seen::File)) => {
+                let suffixed = file_name(&to) != name;
+                return finish_moved(repo, id, actor, &old, &to, suffixed);
+            }
+            (None, _) | (_, None) => {
+                return Ok(IngestOutcome::Unreachable("the delivery folder does not answer".into()));
+            }
+            _ => {
+                // Not moved after all (or not ours): the intent goes; the press goes on.
+                repo.clear_ingest_intent(id, intent)?;
+            }
+        }
+    }
+
+    match look(&old) {
+        Ok(Seen::File) => {}
+        Ok(Seen::Missing) if is_folder(&parent) => {
+            // Moved or deleted by hand: marked, nothing touched.
+            let event = format!("{name} was not in its folder any more; marked as ingested, nothing moved");
+            if repo.finish_ingest(id, actor, &file, None, &event)? {
+                info!("Job #{id}: ingest done by {actor}; {name} was not in its folder, nothing moved");
+                return Ok(IngestOutcome::MarkedMissing { path: old });
+            }
+            return reread(repo, id);
+        }
+        Ok(Seen::Other) => return Ok(IngestOutcome::Unreachable(format!("{name} is not a file"))),
+        Ok(Seen::Missing) => return Ok(IngestOutcome::Unreachable("the delivery folder cannot be read".into())),
+        Err(e) => return Ok(IngestOutcome::Unreachable(e)),
+    }
+
+    match std::fs::create_dir(&dest_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Ok(IngestOutcome::Unreachable(format!("{INGESTED_DIR} could not be created: {e}"))),
+    }
+    let real_dir = std::fs::symlink_metadata(&dest_dir).is_ok_and(|m| m.is_dir()) && !is_link(&dest_dir);
+    if !real_dir {
+        warn!("Job #{id}: {INGESTED_DIR} in its folder is a file or a link; nothing moved");
+        return Ok(IngestOutcome::FolderUnusable { folder: parent });
+    }
+
+    let mut n = 1u32;
+    let to = loop {
+        if n > 999 {
+            warn!("Job #{id}: 999 files named like {name} are in {INGESTED_DIR} already; nothing moved");
+            return Ok(IngestOutcome::FolderUnusable { folder: parent });
+        }
+        let to = dest_dir.join(numbered(&name, n));
+        match free(&to) {
+            Ok(true) => {}
+            Ok(false) => {
+                n += 1;
+                continue;
+            }
+            Err(e) => return Ok(IngestOutcome::Unreachable(e)),
+        }
+        let to_str = to.to_string_lossy().into_owned();
+        if !repo.set_ingest_intent(id, &file, &to_str)? {
+            return reread(repo, id);
+        }
+        if let Err(e) = hook(Step::BeforeRename, &to) {
+            repo.clear_ingest_intent(id, &to_str)?;
+            return Err(e);
+        }
+        match rename_no_replace(&old, &to) {
+            Ok(()) => break to,
+            // Taken since the look: the next name; the intent follows it.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) if in_use(&e) => {
+                repo.clear_ingest_intent(id, &to_str)?;
+                return Ok(IngestOutcome::InUse(e.to_string()));
+            }
+            Err(e) => {
+                repo.clear_ingest_intent(id, &to_str)?;
+                return Ok(IngestOutcome::Unreachable(e.to_string()));
+            }
+        }
+    };
+    hook(Step::AfterRename, &to)?;
+    finish_moved(repo, id, actor, &old, &to, n > 1)
+}
+
+/// The row write after the rename (or after a crash found it done).
+fn finish_moved(repo: &Repository, id: i64, actor: &str, old: &Path, to: &Path, suffixed: bool) -> Result<IngestOutcome> {
+    let (name, to_name) = (file_name(old), file_name(to));
+    let event = format!("{name} moved to {INGESTED_DIR}\\{to_name}");
+    let (old_s, to_s) = (old.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
+    if repo.finish_ingest(id, actor, &old_s, Some(&to_s), &event)? {
+        info!("Job #{id}: ingest done by {actor}; {name} moved to {INGESTED_DIR}\\{to_name}");
+        return Ok(IngestOutcome::Moved { from: old.to_path_buf(), to: to.to_path_buf(), suffixed });
+    }
+    // The job changed while the file moved (downloaded again): the file stays
+    // in `Ingested\`, which is what MCR asked for, and the audit says so.
+    warn!("Job #{id}: {name} was moved to {INGESTED_DIR} but the job changed meanwhile; it was not marked");
+    let _ = repo.log_audit(
+        "WARN",
+        "QUEUE",
+        &format!("Ingest of Job #{id} by {actor}: {old_s} moved to {to_s}, but the job changed meanwhile and was not marked"),
+    );    reread(repo, id)
+}
+
+/// What a press that found the job changed under it answers.
+fn reread(repo: &Repository, id: i64) -> Result<IngestOutcome> {
+    Ok(match repo.ingest_candidate(id)? {
+        Some(row) if row.ingested => IngestOutcome::AlreadyIngested,
+        _ => IngestOutcome::NoFile,
+    })
+}
+
+fn unmark_blocking<F>(repo: &Repository, id: i64, actor: &str, watchfolder: &Path, mut hook: F) -> Result<UningestOutcome>
+where
+    F: FnMut(Step, &Path) -> Result<()>,
+{
+    let Some(row) = repo.ingest_candidate(id)? else {
+        return Ok(UningestOutcome::NotIngested);
+    };
+    if !row.ingested {
+        return Ok(UningestOutcome::NotIngested);
+    }
+    let Some(cur) = row.file_path.clone().filter(|p| !p.trim().is_empty()) else {
+        return Ok(UningestOutcome::NotIngested);
+    };
+    let at = PathBuf::from(&cur);
+    // The mark goes; the file stays at `at`.
+    let leave = |why: LeftWhy, event: String| -> Result<UningestOutcome> {
+        if !repo.clear_ingest(id, actor, &cur, None, &event)? {
+            return Ok(UningestOutcome::NotIngested);
+        }
+        info!("Job #{id}: ingest undone by {actor}; the file stays where it is");
+        Ok(UningestOutcome::ClearedLeftInPlace { at: at.clone(), why })
+    };
+    // Refused: the file stays in `Ingested\` and the job stays marked.
+    let keep = |why: KeptWhy| -> Result<UningestOutcome> {
+        info!("Job #{id}: ingest not undone by {actor} ({why:?}); the file stays in {INGESTED_DIR}");
+        Ok(UningestOutcome::Kept { at: at.clone(), why })
+    };
+    // The mark goes; the file is at `back` again. `renamed`: this undo moved it.
+    let moved_back = |back: &str, renamed: bool, event: String| -> Result<UningestOutcome> {
+        if repo.clear_ingest(id, actor, &cur, Some(back), &event)? {
+            info!("Job #{id}: ingest undone by {actor}; the file is back in its folder");
+            return Ok(UningestOutcome::MovedBack { to: PathBuf::from(back) });
+        }
+        if !renamed {
+            return Ok(UningestOutcome::NotIngested);
+        }
+        // The job changed while the file moved back («Νέα λήψη» took the mark):
+        // the file is back where it was delivered, and the audit says so.
+        warn!("Job #{id}: the file was moved back out of {INGESTED_DIR} but the job changed meanwhile");
+        let _ = repo.log_audit(
+            "WARN",
+            "QUEUE",
+            &format!("Ingest undo of Job #{id} by {actor}: {cur} moved back to {back}, but the job changed meanwhile"),
+        );        Ok(UningestOutcome::MovedBackJobChanged { to: PathBuf::from(back) })
+    };
+    let name = file_name(&at);
+    let Some(from) = row.ingest_from.clone() else {
+        return leave(LeftWhy::NothingMoved, format!("mark taken back; {name} was not moved"));
+    };
+    let back = PathBuf::from(&from);
+    // Both ends checked as the press checked them: `back` a delivered file of
+    // the current watchfolder, `at` in `Ingested\` beside it.
+    let paired = movable(&back, watchfolder)
+        && at.parent().is_some_and(|p| back.parent().is_some_and(|bp| same_folder(p, &bp.join(INGESTED_DIR))))
+        && !at.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && at.parent().is_some_and(|p| !is_link(p));
+    if !paired {
+        return keep(KeptWhy::Outside);
+    }
+    let back_name = file_name(&back);
+    let (cur_seen, back_seen) = match (look(&at), look(&back)) {
+        (Ok(c), Ok(b)) => (c, b),
+        (Err(e), _) | (_, Err(e)) => return Ok(UningestOutcome::Unreachable(e)),
+    };
+    match (cur_seen, back_seen) {
+        (Seen::File, Seen::Missing) => {
+            hook(Step::BeforeRename, &back)?;
+            match rename_no_replace(&at, &back) {
+                Ok(()) => moved_back(&from, true, format!("{name} moved back as {back_name}")),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => keep(KeptWhy::NameTaken),
+                Err(e) if in_use(&e) => Ok(UningestOutcome::InUse(e.to_string())),
+                Err(e) => Ok(UningestOutcome::Unreachable(e.to_string())),
+            }
+        }
+        // Moved back before a crash cut the write short.
+        (Seen::Missing, Seen::File) => moved_back(&from, false, format!("{back_name} is back in its folder")),
+        (_, Seen::File) | (_, Seen::Other) => keep(KeptWhy::NameTaken),
+        (Seen::Missing, Seen::Missing) => {
+            let folder = at.parent().map(Path::to_path_buf).unwrap_or_default();
+            if !is_folder(&folder) {
+                return Ok(UningestOutcome::Unreachable(format!("{INGESTED_DIR} cannot be read")));
+            }
+            leave(LeftWhy::Gone, format!("mark taken back; {name} is in neither folder"))
+        }
+        (Seen::Other, Seen::Missing) => Ok(UningestOutcome::Unreachable(format!("{name} is not a file"))),
+    }
+}
+
+#[cfg(test)]
+#[path = "ingest_tests.rs"]
+mod tests;

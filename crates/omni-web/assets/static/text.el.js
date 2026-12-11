@@ -61,6 +61,11 @@ export default {
   'status.DONE.short': 'Ολοκληρώθηκε',
   'status.DONE.phrase': 'ολοκληρώθηκε από το MCR',
   'status.DONE.user': 'Ολοκληρώθηκε',
+  // MCR's «Έγινε ingest» (P18.28): delivered, and MCR took it into Dalet.
+  'status.INGESTED.label': 'Έγινε ingest',
+  'status.INGESTED.short': 'Ingest ✓',
+  'status.INGESTED.phrase': 'πέρασε στο Dalet',
+  'status.INGESTED.user': 'Ολοκληρώθηκε',
   // The legend under a mail's text, one word per colour.
   'tone.ok': 'παραδόθηκε',
   'tone.run': 'σε εξέλιξη',
@@ -70,6 +75,7 @@ export default {
   'tone.bad': 'απέτυχε',
   'tone.off': 'ακυρώθηκε',
   'tone.photo': 'φωτογραφία',
+  'tone.ingested': 'έγινε ingest',
   'tone.skip': 'δεν κατέβηκε',
 
   // ---- The «needs you» list (worklist.js) ----
@@ -334,6 +340,13 @@ export default {
   'desk.done.title_closed': 'Κλείσιμο: το σύστημα δεν θα δώσει αρχείο για αυτό το βίντεο.',
   'desk.archive.done': 'Το {name} αρχειοθετήθηκε. Το βρίσκετε στο email του, στο «Εμφάνιση αρχειοθετημένων».',
   'desk.archive.title': 'Μεταφέρει το βίντεο στα αρχειοθετημένα. Δεν σταματά και δεν διαγράφει τίποτα.',
+  // «Έγινε ingest» (P18.28): the file moves into the sub-folder Ingested beside it.
+  'desk.ingest.title': 'Το MCR πέρασε το βίντεο στο Dalet. Το αρχείο μετακινείται στον υποφάκελο Ingested.',
+  'desk.ingest.moved': 'Το {name} μετακινήθηκε στο Ingested.',
+  'desk.ingest.missing': 'Το {name} δεν ήταν πια στον φάκελο. Σημειώθηκε ως ingest· δεν μετακινήθηκε τίποτα.',
+  'desk.ingest.pending': 'Η μεταφορά συνεχίζεται. Ανανεώστε σε λίγο.',
+  'desk.ingest.undone': 'Το {name} επέστρεψε στον φάκελό του και περιμένει ξανά ingest.',
+  'desk.ingest.left': 'Η σήμανση ingest αφαιρέθηκε. Το αρχείο δεν μετακινήθηκε· είναι στο {at}.',
   // The same video queued before for another journalist (P18.18): information only.
   'desk.same_video': 'Ίδιο βίντεο με #{n}',
   'desk.same_video.title': 'Ο ίδιος σύνδεσμος μπήκε στην ουρά πριν για άλλον δημοσιογράφο (εργασία #{n}). Αυτό το βίντεο παραδίδεται με το δικό του όνομα.',
@@ -466,6 +479,8 @@ export default {
   'action.done': 'Ολοκληρώθηκε',
   'action.archive': 'Αρχειοθέτηση',
   'action.undo_done': 'Αναίρεση',
+  'action.ingest': 'Έγινε ingest',
+  'action.undo_ingest': 'Αναίρεση',
   'action.rename': 'Μετονομασία…',
   'action.open_link': 'Άνοιγμα συνδέσμου',
   'action.history': 'Ιστορικό',
@@ -582,6 +597,18 @@ export default {
   'mail.archive_done.title': 'Μεταφέρει το email στα Αρχειοθετημένα. Δεν σταματά τίποτα.',
   'mail.done_count': '{done}/{total}',
   'mail.job.done_by': 'Ολοκληρώθηκε από {who} στις {at}',
+  'mail.job.ingested_by': 'Έγινε ingest από {who} στις {at}',
+  // «Έγινε ingest (n)» of a whole mail (P18.28).
+  'mail.ingest.button': 'Έγινε ingest ({n})',
+  'mail.ingest.count': '{ingested}/{total} ingest',
+  'mail.ingest.done.one': '1 βίντεο σημειώθηκε ως ingest και μετακινήθηκε στο Ingested.',
+  'mail.ingest.done.other': '{n} βίντεο σημειώθηκαν ως ingest και μετακινήθηκαν στο Ingested.',
+  'mail.ingest.missing.one': '1 βίντεο δεν ήταν πια στον φάκελο· σημειώθηκε ως ingest χωρίς μετακίνηση.',
+  'mail.ingest.missing.other': '{n} βίντεο δεν ήταν πια στον φάκελο· σημειώθηκαν ως ingest χωρίς μετακίνηση.',
+  'mail.ingest.undone.back.one': '1 βίντεο επέστρεψε στον φάκελό του.',
+  'mail.ingest.undone.back.other': '{n} βίντεο επέστρεψαν στους φακέλους τους.',
+  'mail.ingest.undone.cleared.one': 'Σε 1 βίντεο αφαιρέθηκε μόνο η σήμανση ingest (το αρχείο δεν είχε μετακινηθεί).',
+  'mail.ingest.undone.cleared.other': 'Σε {n} βίντεο αφαιρέθηκε μόνο η σήμανση ingest (τα αρχεία δεν είχαν μετακινηθεί).',
   'mail.sum.all_settled.one': ' · ολοκληρώθηκε',
   'mail.sum.all_settled.other': ' · όλα ολοκληρώθηκαν',
   // «Απόρριψη» of a whole mail (P18.14).

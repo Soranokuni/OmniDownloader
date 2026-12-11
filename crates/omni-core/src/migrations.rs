@@ -1035,6 +1035,20 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN removed_kind TEXT;
         "#,
     ),
+    (
+        48,
+        // MCR's «Έγινε ingest» (P18.28): `ingested_at` / `ingested_by` set = MCR took the
+        // delivered file into Dalet. `ingest_from`: the delivered path before the file was moved
+        // into `Ingested\` (NULL when nothing was moved). `ingest_to`: the intent, written right
+        // before the rename and cleared with the final write (a crash between the two is
+        // completed by the next press). All NULL: not marked.
+        r#"
+        ALTER TABLE queue ADD COLUMN ingested_at TEXT;
+        ALTER TABLE queue ADD COLUMN ingested_by TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_from TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_to TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

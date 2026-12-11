@@ -20,14 +20,19 @@
 .badge.approval { color: var(--busy); background: rgba(167, 139, 250, 0.1); border-color: rgba(167, 139, 250, 0.3); }
 .badge.off      { color: var(--text-dim); background: transparent; border-style: dashed; border-color: #3a4762; }
 .badge.photo    { color: var(--photo); background: rgba(127, 167, 191, 0.1); border-color: rgba(127, 167, 191, 0.4); }
+/* «Έγινε ingest» (P18.28): the existing info blue, a solid border to tell it from running. */
+.badge.ingested { color: var(--info); background: rgba(96, 165, 250, 0.14); border-color: rgba(96, 165, 250, 0.5); font-size: 12px; }
 
 .tag .mark { margin-right: 3px; }
 .tag.off  { background: transparent; color: var(--text-dim); border: 1px dashed #3a4762; }
 .tag.photo { background: var(--photo); color: #0a1a24; }
+.tag.ingested { background: var(--info); color: #061631; }
 
 .seg.off { background: repeating-linear-gradient(135deg, #2a3346 0 2px, transparent 2px 5px); }
 .seg.photo { background: var(--photo); }
 .dot.photo { background: var(--photo); }
+.seg.ingested { background: var(--info); }
+.dot.ingested { background: var(--info); }
 
 .legend i {
   width: auto; height: auto; min-width: 14px;
@@ -43,6 +48,7 @@
 .legend i.approval { background: var(--busy); color: #1a0f3a; }
 .legend i.off  { border: 1px dashed #3a4762; color: var(--text-dim); }
 .legend i.photo { background: var(--photo); color: #0a1a24; }
+.legend i.ingested { background: var(--info); color: #061631; }
 .legend i.skip { min-width: 14px; }
 
 /* The review tab as a work list (plan P12.2, worklist.js): a heading per

@@ -604,3 +604,46 @@ fn a_marked_done_video_never_chimes() {
     let ok = s.iter().find(|x| x.id == "mail:<ok@x>").expect("a delivered mail still chimes");
     assert!(ok.settled && ok.ok);
 }
+
+/// «Έγινε ingest (n)» (P18.28): an entry counts its shown videos the system
+/// delivered, still to mark and marked. Not one that runs, one put into Dalet
+/// by hand, a delivered row with no file, or a removed one. The mark does not
+/// change the entry's state, and each video carries its `ingested_at`.
+/// Negative control: counting every COMPLETED row (dropping `j.has_file`)
+/// gives `to_ingest` 3.
+#[test]
+fn to_ingest_and_ingested_counts() {
+    let (_d, repo) = repo();
+    let ids = mail(
+        &repo,
+        "<ing@x>",
+        "ΚΑΙΡΟΣ",
+        10,
+        &[
+            ("https://youtu.be/i1", JobStatus::Pending),
+            ("https://youtu.be/i2", JobStatus::Pending),
+            ("https://youtu.be/i3", JobStatus::Pending),
+            ("https://youtu.be/i4", JobStatus::Pending),
+            ("https://youtu.be/i5", JobStatus::Completed),
+            ("https://youtu.be/i6", JobStatus::CompletedManual),
+        ],
+    );
+    let file = |n: usize| format!("W:/watch/GEORGIOU_2026-12-11/{n}_GEORGIOU_ING.mxf");
+    for (n, &id) in ids.iter().enumerate().take(4) {
+        assert!(repo.lease_job_by_id(id, "host:1:0", 120).unwrap());
+        assert!(repo.finish(id, "host:1:0", JobStatus::Completed, None, None, Some(&file(n))).unwrap());
+    }
+    let moved = "W:/watch/GEORGIOU_2026-12-11/Ingested/1_GEORGIOU_ING.mxf";
+    assert!(repo.finish_ingest(ids[1], "desk@example.gr", &file(1), Some(moved), "moved").unwrap());
+    // A delivered video is hidden by «Αρχειοθέτηση» (it cannot be removed).
+    assert!(matches!(repo.archive_job(ids[3]).unwrap(), omni_core::repository::JobArchiveOutcome::Archived { .. }));
+
+    let entries = list(&repo);
+    let e = entries.iter().find(|e| e.key == "<ing@x>").unwrap();
+    // 1 and 3 to mark, 2 marked; 4 archived, 5 has no file, 6 was put in by hand.
+    assert_eq!((e.to_ingest, e.ingested), (2, 1), "only the shown, system-delivered videos count: {:?}", e.jobs);
+    assert_eq!(e.state, EntryState::Done, "the mark changed the entry's state");
+    let marked = e.jobs.iter().find(|j| j.id == ids[1]).unwrap();
+    assert!(marked.ingested_at.is_some());
+    assert!(e.jobs.iter().filter(|j| j.id != ids[1]).all(|j| j.ingested_at.is_none()));
+}

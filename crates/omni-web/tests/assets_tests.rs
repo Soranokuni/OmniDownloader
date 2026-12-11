@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 38),
-        ("inbox.js", 46),
-        ("approval.js", 33),
-        ("notify.js", 33),
-        ("mcr.js", 76),
-        ("status.js", 21),
-        ("status.css", 12),
-        ("worklist.js", 20),
-        ("undo.js", 22),
-        ("dialog.js", 21),
-        ("keys.js", 19),
-        ("sound.js", 18),
-        ("board.js", 16),
-        ("user.js", 32),
-        ("toast.js", 21),
-        ("text.js", 19),
-        ("text.el.js", 19),
+        ("desk.js", 40),
+        ("inbox.js", 48),
+        ("approval.js", 35),
+        ("notify.js", 35),
+        ("mcr.js", 78),
+        ("status.js", 23),
+        ("status.css", 13),
+        ("worklist.js", 22),
+        ("undo.js", 24),
+        ("dialog.js", 23),
+        ("keys.js", 21),
+        ("sound.js", 20),
+        ("board.js", 18),
+        ("user.js", 34),
+        ("toast.js", 23),
+        ("text.js", 21),
+        ("text.el.js", 21),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -686,7 +686,7 @@ fn a_photo_job_has_its_own_calm_tone_and_never_needs_a_person() {
     assert!(!code.contains("statusInfo("), "inbox.js reads a bare status and misses the photo");
     assert!(code.contains("return jobInfo(j).phrase;"));
     assert!(code.contains("left = [jobInfo(j).label];"));
-    assert!(code.contains("off: 0, photo: 0 };") && code.contains("tn('mail.sum.photo', c.photo)"));
+    assert!(code.contains("off: 0, photo: 0, ingested: 0 };") && code.contains("tn('mail.sum.photo', c.photo)"));
 }
 
 /// P12.2: the review tab is a work list grouped by what the operator has to do. «Για έγκριση»
@@ -1745,8 +1745,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=32"), "user.html does not import user.js?v=32");
-    assert!(!page.contains("/static/user.js?v=31"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=34"), "user.html does not import user.js?v=34");
+    assert!(!page.contains("/static/user.js?v=33"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1792,8 +1792,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=59"), "admin.html does not import admin.js?v=59");
-    assert!(!admin.contains("/static/admin.js?v=58"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=61"), "admin.html does not import admin.js?v=61");
+    assert!(!admin.contains("/static/admin.js?v=60"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
     assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
@@ -1918,7 +1918,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["28".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["30".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2401,7 +2401,8 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(function_body(inbox, "paintHead").contains("quickButtons(e)"), "the row has no quick button");
     // P18.17: «Απόρριψη» on a mail not finished, «Επαναφορά» on one MCR archived.
     let quick = function_body(inbox, "quickButtons");
-    assert!(quick.contains("return mailButtons(e.kind, e.key, false);") && quick.contains("mailButtons(e.kind, e.key, true)"), "the row has no «Απόρριψη»");
+    // P18.28: «Έγινε ingest (n)» goes first, before them.
+    assert!(quick.contains("return [...ingest, ...mailButtons(e.kind, e.key, false)];") && quick.contains("mailButtons(e.kind, e.key, true)"), "the row has no «Απόρριψη»");
     assert!(function_body(inbox, "detailNode").contains("archiveNode(d)"), "the open mail has no «Απόρριψη»");
     let buttons = function_body(inbox, "mailButtons");
     assert!(buttons.contains("t('mail.archive.button')") && buttons.contains("t('action.restore')"), "«Απόρριψη» / «Επαναφορά» missing");
@@ -2517,8 +2518,9 @@ fn job_cards_offer_done_and_archive_beside_remove() {
 }
 
 /// P18.17 UI: the state of a row comes from one function in status.js that
-/// names all five states, every list uses it, and app.css colours each one
-/// (with a dark-only palette, the tints are in the one scheme).
+/// names all six states (P18.28 added `ingested`), every list uses it, and
+/// app.css colours each one (with a dark-only palette, the tints are in the
+/// one scheme).
 #[test]
 fn every_row_takes_its_colour_from_one_state_function() {
     let assets = all_assets();
@@ -2526,7 +2528,7 @@ fn every_row_takes_its_colour_from_one_state_function() {
     let states = status.split("export const ROW_STATES = [").nth(1).and_then(|s| s.split("];").next()).expect("ROW_STATES");
     let body = function_body(status, "rowState");
     let css = &assets["static/app.css"];
-    for state in ["done", "failed", "mcr", "work", "off"] {
+    for state in ["done", "ingested", "failed", "mcr", "work", "off"] {
         assert!(states.contains(&format!("'{state}'")), "ROW_STATES lacks {state}");
         assert!(body.contains(&format!("return '{state}'")) || body.contains(&format!("? '{state}'")) || body.contains(&format!(": '{state}'")), "rowState never says {state}");
         assert!(css.contains(&format!(".row-{state}")), "app.css has no .row-{state}");
@@ -2543,4 +2545,71 @@ fn every_row_takes_its_colour_from_one_state_function() {
     let head = function_body(inbox, "paintHead");
     assert!(head.find("classList.toggle('compact', compact)").unwrap() < head.find("if (sig === c.sig) return;").unwrap());
     assert!(function_body(inbox, "close").contains("paintHead(c)"), "a closed mail does not fold back");
+}
+
+/// P18.28 «Έγινε ingest»: the button on a delivered card and on a mail's
+/// line, its undo, the blue state (one line like done), the polled
+/// signatures, and the words. Negative control: drop `ingestButton(` from
+/// `moreNode` → the first assertion fails.
+#[test]
+fn ingest_done_is_wired_coloured_and_worded() {
+    let assets = all_assets();
+    let inbox = &assets["static/inbox.js"];
+    let desk = &assets["static/desk.js"];
+    let status = &assets["static/status.js"];
+    let more = function_body(inbox, "moreNode");
+    assert!(more.contains("ingestButton(") && more.contains("canIngest(j)"), "the delivered card has no «Έγινε ingest»");
+    assert!(more.contains("uningestJob(j, afterAction)") && more.contains("t('action.undo_ingest')"), "an ingested card has no «Αναίρεση»");
+    assert!(function_body(desk, "ingestButton").contains("ingestJob(job, after)"));
+    assert!(function_body(desk, "ingestJob").contains("`/api/jobs/${job.id}/ingested`"));
+    assert!(function_body(desk, "ingestJob").contains("undoToast(") && function_body(desk, "ingestJob").contains("uningestJob(job, after)"));
+    assert!(function_body(desk, "uningestJob").contains("`/api/jobs/${job.id}/uningested`"));
+    let can = desk.split("export const canIngest = (job) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("canIngest");
+    assert!(can.contains("job.status === 'COMPLETED'") && can.contains("job.file_path") && can.contains("!job.ingested_at"), "{can}");
+    // The mail's line: one button for every delivered video not yet marked.
+    assert!(function_body(inbox, "quickButtons").contains("e.to_ingest > 0"));
+    assert!(function_body(inbox, "ingestMail").contains("api('/api/mails/ingested', { method: 'POST', body: { key: e.key } })"));
+    assert!(function_body(inbox, "ingestMail").contains("`/api/jobs/${id}/uningested`"), "the mail's undo does not take each mark back");
+    // P18.28 F1: the mail's undo counts only a file moved back as back; a refusal
+    // (the file kept in Ingested) is reported in its own words, never as done.
+    // Negative control: count every answer as `back` → fails.
+    let undo = function_body(inbox, "ingestMail");
+    assert!(undo.contains("if (r && r.kind === 'moved_back') back += 1;"), "the mail's undo counts a kept file as moved back");
+    assert!(undo.contains("else if (r && r.kind === 'left') cleared += 1;"));
+    assert!(undo.contains("catch (err) { stayed.push(`#${id}: ${err.message}`); }"), "a refused undo is not reported");
+    assert!(undo.contains("if (stayed.length) toast(stayed.join(' · '), 'warn');"));
+    assert!(undo.contains("tn('mail.ingest.undone.back', back)") && !undo.contains("t('mail.ingest.undone')"));
+    // A poll redraws what changed.
+    let sig = inbox.split("const jobSig = (j) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("jobSig");
+    assert!(sig.contains("j.ingested_at") && sig.contains("j.ingested_by"), "jobSig misses the ingest fields");
+    let head = function_body(inbox, "paintHead");
+    assert!(head.contains("e.to_ingest") && head.contains("e.ingested"), "the mail's signature misses the ingest counts");
+    // Its own state, row and tone: blue, one line like done, never green.
+    assert!(status.contains("const INGESTED = row('INGESTED', 'ingested');"));
+    assert!(function_body(status, "jobInfo").contains("if (job && job.ingested_at) return INGESTED;"));
+    assert!(function_body(status, "rowState").contains("if (job.ingested_at) return 'ingested';"));
+    assert!(function_body(status, "isCompactState").contains("state === 'ingested'"));
+    let tones = status.split("export const TONES = {").nth(1).and_then(|s| s.split("};").next()).unwrap();
+    assert!(tones.lines().any(|l| l.trim() == "ingested: { mark: '⇲' },"), "no ingested mark");
+    let css = format!("{}\n{}", assets["static/app.css"], assets["static/status.css"]);
+    for selector in [".row-ingested", ".badge.ingested ", ".tag.ingested ", ".seg.ingested ", ".legend i.ingested "] {
+        assert!(css.contains(selector), "no `{selector}` rule");
+    }
+    assert!(css.contains(".jcard.row-ingested, .card.row-ingested { border-left: 4px solid var(--info); }"));
+    let info = css_var(&css, "info");
+    assert!(contrast(&info, &css_var(&css, "bg")) >= 4.5, "the ingested badge's word is not readable");
+    assert!(contrast(&info, "#061631") >= 4.5, "the ingested tag's mark is not readable");
+    let words = desk_dictionary(&assets);
+    assert_eq!(words["action.ingest"], "Έγινε ingest");
+    assert_eq!(words["status.INGESTED.label"], "Έγινε ingest");
+    assert_eq!(words["action.undo_ingest"], "Αναίρεση");
+    for key in [
+        "status.INGESTED.short", "status.INGESTED.phrase", "status.INGESTED.user", "tone.ingested", "desk.ingest.title",
+        "desk.ingest.moved", "desk.ingest.missing", "desk.ingest.pending", "desk.ingest.undone", "desk.ingest.left",
+        "mail.ingest.button", "mail.ingest.count", "mail.ingest.done.one", "mail.ingest.done.other",
+        "mail.ingest.missing.one", "mail.ingest.missing.other", "mail.ingest.undone.back.one", "mail.ingest.undone.back.other",
+        "mail.ingest.undone.cleared.one", "mail.ingest.undone.cleared.other", "mail.job.ingested_by",
+    ] {
+        assert!(words.get(key).is_some_and(|w| !w.is_empty()), "text.el.js has no `{key}`");
+    }
 }

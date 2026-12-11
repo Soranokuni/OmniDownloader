@@ -22,6 +22,8 @@ use anyhow::{anyhow, Context, Result};
 use omni_core::selftest::{on_blocking_thread, WATCHFOLDER_PROBE_TIMEOUT};
 use tracing::{info, warn};
 
+use crate::ingest::INGESTED_DIR;
+
 /// A staging file (`.{name}.mxf.tmp`) or start-up probe untouched for this long
 /// is a leftover from an interrupted copy, not a copy in progress (P1.22).
 pub const STALE_STAGING_AGE: Duration = Duration::from_secs(10 * 60);
@@ -540,6 +542,8 @@ impl WatchfolderDelivery {
     /// registry as part of the pick, so the choice itself is race-free. A staging
     /// file that is old, unopened and not in flight is a leftover of an
     /// interrupted copy and is reclaimed (P1.22) instead of costing a `_N`.
+    /// A name MCR already moved into `Ingested\` («Έγινε ingest», P18.28) is
+    /// taken too, so a second, different file never carries it.
     /// Blocking file I/O on the share: called only through `on_blocking_thread`.
     fn pick_free_name(dir: &Path, slug: &str) -> Result<(PathBuf, String, u32, StagingClaim)> {
         for n in 1..=999u32 {
@@ -552,7 +556,7 @@ impl WatchfolderDelivery {
             let Some(claim) = StagingClaim::try_new(dir.join(format!(".{filename}.tmp"))) else {
                 continue;
             };
-            if dest.exists() {
+            if dest.exists() || dir.join(INGESTED_DIR).join(&filename).exists() {
                 continue;
             }
             if claim.path().exists() && !remove_if_stale(claim.path()) {
@@ -565,11 +569,12 @@ impl WatchfolderDelivery {
         ))
     }
 
-    /// The first name after number `after` whose final file does not exist.
+    /// The first name after number `after` whose final file does not exist,
+    /// in the folder or in its `Ingested\`.
     fn next_free_after(dir: &Path, slug: &str, after: u32) -> Option<(u32, String)> {
         (after + 1..=999u32)
             .map(|n| (n, format!("{slug}_{n}.mxf")))
-            .find(|(_, name)| !dir.join(name).exists())
+            .find(|(_, name)| !dir.join(name).exists() && !dir.join(INGESTED_DIR).join(name).exists())
     }
 
     /// Remove one job's scratch directory (plan P1.4, defect D-04).
@@ -1408,5 +1413,90 @@ mod tests {
         assert_eq!(sweep_stale_staging(&watchfolder), 1);
         assert!(!todays.exists());
         assert!(fifteen.exists() && twenty.exists());
+    }
+
+    // ---- P18.28: «Έγινε ingest» moves files into `Ingested\` ----
+
+    /// The sweep never enters `Ingested\`, in a day folder or at the top
+    /// level: old staging-named files and finished files there are left.
+    /// Negative control: walk into a top-level `Ingested` as into a day folder.
+    #[tokio::test]
+    async fn the_sweep_never_enters_ingested() {
+        let (_d, watchfolder, _work) = scratch().await;
+        let today = chrono::Local::now().date_naive();
+        let day_ingested = watchfolder.join(day_folder_name("ANNA", today)).join(INGESTED_DIR);
+        let top_ingested = watchfolder.join(INGESTED_DIR);
+        let mut kept = Vec::new();
+        for dir in [&day_ingested, &top_ingested] {
+            std::fs::create_dir_all(dir).unwrap();
+            kept.push(old_file(dir, ".1_ANNA_CLIP.mxf.tmp", b"looks like a leftover"));
+            kept.push(old_file(dir, ".omni-probe-12.tmp", b"looks like a probe"));
+            kept.push(old_file(dir, "1_ANNA_CLIP.mxf", b"taken into Dalet"));
+        }
+        // Control: the same leftover beside them is swept, so the sweep did run.
+        let beside = old_file(&watchfolder.join(day_folder_name("ANNA", today)), ".2_ANNA_CLIP.mxf.tmp", b"x");
+
+        assert_eq!(sweep_stale_staging(&watchfolder), 1);
+
+        assert!(!beside.exists(), "the sweep did not run in the day folder");
+        for p in &kept {
+            assert!(p.exists(), "the sweep removed {p:?} inside Ingested");
+        }
+        assert!(day_ingested.is_dir() && top_ingested.is_dir());
+    }
+
+    /// Decision 2: a name already in `Ingested\` is taken for a new delivery
+    /// into that folder, at the pick and after a clash at the rename.
+    /// Negative control: drop the `Ingested` check in `pick_free_name`.
+    #[tokio::test]
+    async fn a_name_in_ingested_is_taken_for_a_new_delivery() {
+        let (_d, watchfolder, work) = scratch().await;
+        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        std::fs::create_dir_all(day.join(INGESTED_DIR)).unwrap();
+        std::fs::write(day.join(INGESTED_DIR).join("1_ANNA_CLIP.mxf"), b"ALREADY_IN_DALET").unwrap();
+        let src = source(&work, "out.mxf", b"A_SECOND_VIDEO").await;
+
+        let delivered = WatchfolderDelivery::deliver(&src, &day, "1_ANNA_CLIP").await.unwrap();
+
+        assert_eq!(delivered.filename, "1_ANNA_CLIP_2.mxf", "a name in Ingested was used again");
+        assert!(delivered.suffixed);
+        assert_eq!(std::fs::read(day.join(INGESTED_DIR).join("1_ANNA_CLIP.mxf")).unwrap(), b"ALREADY_IN_DALET");
+        assert_eq!(names(&day), vec!["1_ANNA_CLIP_2.mxf".to_string(), INGESTED_DIR.to_string()]);
+
+        // The clash at the rename (top level): `2_ANNA_CLIP.mxf` appears during
+        // the copy, and `_2` is in Ingested, so the next name is `_3`.
+        std::fs::create_dir_all(watchfolder.join(INGESTED_DIR)).unwrap();
+        std::fs::write(watchfolder.join(INGESTED_DIR).join("2_ANNA_CLIP_2.mxf"), b"IN_DALET").unwrap();
+        let wf = watchfolder.clone();
+        let mut first = true;
+        let next = WatchfolderDelivery::deliver_with(&src, &watchfolder, "2_ANNA_CLIP", move |to, _| {
+            if first {
+                first = false;
+                assert!(to.ends_with("2_ANNA_CLIP.mxf"), "{to:?}");
+                std::fs::write(wf.join("2_ANNA_CLIP.mxf"), b"SOMEONE_ELSE").unwrap();
+            }
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(next.filename, "2_ANNA_CLIP_3.mxf", "the name after a clash ignored Ingested");
+        assert_eq!(std::fs::read(watchfolder.join(INGESTED_DIR).join("2_ANNA_CLIP_2.mxf")).unwrap(), b"IN_DALET");
+    }
+
+    /// Pin: a delivery into a folder with no `Ingested\` is what it was before
+    /// P18.28: the same name, the same bytes, and no `Ingested` folder made.
+    #[tokio::test]
+    async fn a_delivery_with_nothing_in_ingested_is_as_before() {
+        let (_d, watchfolder, work) = scratch().await;
+        let src = source(&work, "out.mxf", b"PINNED_BYTES").await;
+        for (dir, slug) in [(watchfolder.clone(), "1_ANNA_CLIP"), (delivery_dir(&watchfolder, true, "ANNA", dec9()), "2_ANNA_CLIP")] {
+            let first = WatchfolderDelivery::deliver(&src, &dir, slug).await.unwrap();
+            let second = WatchfolderDelivery::deliver(&src, &dir, slug).await.unwrap();
+            assert_eq!((first.filename.clone(), first.suffixed), (format!("{slug}.mxf"), false));
+            assert_eq!((second.filename.clone(), second.suffixed), (format!("{slug}_2.mxf"), true));
+            assert_eq!(std::fs::read(&first.path).unwrap(), b"PINNED_BYTES");
+            assert_eq!(std::fs::read(&second.path).unwrap(), b"PINNED_BYTES");
+            assert!(!dir.join(INGESTED_DIR).exists(), "a delivery made an Ingested folder");
+        }
     }
 }
