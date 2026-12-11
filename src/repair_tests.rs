@@ -2755,14 +2755,46 @@ fn notes(r: &Rig, job_id: i64) -> (usize, usize) {
     (events, audits)
 }
 
-/// (a) and (d): MCR's «Ακύρωση» on a waiting trusted-recipe delivery tells MCR
-/// it was never approved and ends the attempt; on a waiting job without such
-/// an attempt it writes no note.
+/// Job `n` parked before its rename was tried and put back to wait: PENDING
+/// and waiting with no marker (`delivering_to` NULL), the one waiting state
+/// a cancel may still end (P18.17 R2). With `trusted`, its latest repair
+/// attempt is the trusted recipe's `auto_delivering`.
+fn unmarked_waiting_job(r: &Rig, recipe: i64, n: u32, trusted: bool, submitted_by: Option<i64>) -> i64 {
+    use omni_core::models::JobStage;
+    let mut new = NewJob::new(format!("https://news.example.gr/story/{n}"), format!("{n}_ANNA_TEST"), "ANNA");
+    new.submitted_by_user_id = submitted_by;
+    let job_id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    // By id: an earlier job of this helper waits with no backoff and would be leased first.
+    assert!(r.repo.lease_job_by_id(job_id, HOST_OWNER, 600).unwrap());
+    if trusted {
+        let at = r.repo.start_attempt(job_id, "hold", Utc::now()).unwrap();
+        r.repo.mark_attempt_auto_delivering(at, recipe, &shipped_hash("next_data_media"), DOMAIN, A).unwrap();
+    }
+    assert!(r.repo.set_stage(job_id, HOST_OWNER, JobStage::Deliver).unwrap());
+    let ready = r._dir.0.join("temp").join("jobs").join(job_id.to_string()).join(format!("{n}_output.mxf"));
+    assert!(r.repo.park_for_delivery(job_id, HOST_OWNER, &ready.to_string_lossy(), 26, "00", 2.0).unwrap());
+    assert!(r.repo.requeue_waiting_delivery(job_id, HOST_OWNER, chrono::Duration::zero(), "waits").unwrap());
+    let row = r.repo.get_job(job_id).unwrap().unwrap();
+    assert!(row.status == JobStatus::Pending && row.delivery_wait, "{:?} {:?}", row.status, row.error_message);
+    let marker: Option<String> = rusqlite::Connection::open(r._dir.0.join("omni.db"))
+        .unwrap()
+        .query_row("SELECT delivering_to FROM queue WHERE id = ?", [job_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marker, None, "the wait carries a marker");
+    if trusted {
+        assert_eq!(attempt_outcome(&r._dir.0.join("omni.db"), job_id).as_deref(), Some("auto_delivering"));
+    }
+    job_id
+}
+
+/// (a) and (d): MCR's «Ακύρωση» on a waiting trusted-recipe delivery (no
+/// rename tried yet) tells MCR it was never approved and ends the attempt; on
+/// a waiting job without such an attempt it writes no note.
 #[test]
 fn cancelling_a_waiting_trusted_delivery_says_nobody_approved_it() {
     let (r, id) = trusted_rig(5, 5);
-    let trusted = recovered_waiting_job(&r, id, 2, true, None);
-    let plain = recovered_waiting_job(&r, id, 3, false, None);
+    let trusted = unmarked_waiting_job(&r, id, 2, true, None);
+    let plain = unmarked_waiting_job(&r, id, 3, false, None);
 
     assert_eq!(r.repo.cancel_job(trusted).unwrap(), omni_core::repository::CancelOutcome::Cancelled);
     assert_eq!(r.repo.get_job(trusted).unwrap().unwrap().status, JobStatus::Cancelled);
@@ -2779,8 +2811,8 @@ fn cancelling_a_waiting_trusted_delivery_says_nobody_approved_it() {
 fn a_journalists_cancel_of_a_waiting_trusted_delivery_says_nobody_approved_it() {
     let (r, id) = trusted_rig(5, 5);
     let user = r.repo.create_user("anna.test@example.test", "a-long-test-password-1", omni_core::models::UserRole::User, "Anna Test", Some("TEST")).unwrap();
-    let trusted = recovered_waiting_job(&r, id, 2, true, Some(user));
-    let plain = recovered_waiting_job(&r, id, 3, false, Some(user));
+    let trusted = unmarked_waiting_job(&r, id, 2, true, Some(user));
+    let plain = unmarked_waiting_job(&r, id, 3, false, Some(user));
 
     assert_eq!(r.repo.cancel_own_pending(trusted, user).unwrap(), omni_core::repository::OwnCancelOutcome::Cancelled);
     assert_eq!(r.repo.get_job(trusted).unwrap().unwrap().status, JobStatus::Cancelled);
@@ -2789,6 +2821,24 @@ fn a_journalists_cancel_of_a_waiting_trusted_delivery_says_nobody_approved_it() 
 
     assert_eq!(r.repo.cancel_own_pending(plain, user).unwrap(), omni_core::repository::OwnCancelOutcome::Cancelled);
     assert_eq!(notes(&r, plain), (0, 0));
+}
+
+/// P18.17 R2 on a trusted delivery: once its rename was tried (marker kept),
+/// the file may already be in Dalet, so neither MCR nor the journalist can
+/// cancel it. The wait and the attempt stay, and no note or audit row is
+/// written: the path that settles the delivery reports it.
+#[test]
+fn a_waiting_trusted_delivery_whose_rename_was_tried_cannot_be_cancelled() {
+    let (r, id) = trusted_rig(5, 5);
+    let user = r.repo.create_user("anna.test@example.test", "a-long-test-password-1", omni_core::models::UserRole::User, "Anna Test", Some("TEST")).unwrap();
+    let trusted = recovered_waiting_job(&r, id, 2, true, Some(user));
+
+    assert_eq!(r.repo.cancel_job(trusted).unwrap(), omni_core::repository::CancelOutcome::TooLate);
+    assert_eq!(r.repo.cancel_own_pending(trusted, user).unwrap(), omni_core::repository::OwnCancelOutcome::NotCancellable);
+    let row = r.repo.get_job(trusted).unwrap().unwrap();
+    assert!(row.status == JobStatus::Pending && row.delivery_wait, "{:?}", row.status);
+    assert_eq!(attempt_outcome(&r._dir.0.join("omni.db"), trusted).as_deref(), Some("auto_delivering"));
+    assert_eq!(notes(&r, trusted), (0, 0), "a refused cancel reported the delivery");
 }
 
 /// (c) and (d): «Δοκιμή ξανά» on a waiting trusted-recipe delivery reports it,
