@@ -13,7 +13,7 @@ use omni_core::repository::{HeldOutput, Repository};
 use crate::delivery::{DeliveryError, LeaseLostBeforeRename, WatchfolderDelivery};
 use omni_core::repository::MarkerCheck;
 use omni_core::selftest::WatchfolderState;
-use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute};
+use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute, ProbeCache, ProbeSession};
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
 use crate::rewrapper::Rewrapper;
@@ -1179,53 +1179,61 @@ impl BroadcastEngine {
     /// sees it without downloading (P3.13). `Some(false)` only when it says
     /// so ("No video could be found in this tweet"); a failure that proves
     /// nothing (network, login, timeout) is `None`.
-    pub async fn post_has_video(&self, job_id: i64, url: &str) -> Option<bool> {
-        let jar = crate::cookie_file::for_url(&self.repo, url, &self.temp_dir, true);
-        let probed = self
-            .downloader_for(job_id, JobStage::Extract)
-            .with_cookie_jar(jar.as_ref())
-            .probe(url, std::time::Duration::from_secs(60))
-            .await;
-        drop(jar);
-        match probed {
-            Ok(_) => Some(true),
-            Err(line) if crate::errors::classify_download_error(&line) == ErrorCode::NoStreamFound => Some(false),
-            Err(_) => None,
-        }
+    /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
+    pub async fn post_has_video(&self, cache: &ProbeCache, job_id: i64, url: &str) -> Option<bool> {
+        let key = ProbeCache::key(url, false);
+        let answer = cache.answer(key, || self.probe_facts(job_id, url, None, 30, std::time::Duration::from_secs(60))).await;
+        crate::downloader::has_video(&answer)
     }
 
     /// Length and live flag of the video at `url`, as yt-dlp's own extractor
     /// sees them without downloading (P3.14). `None` when it could not say
     /// (network, login, timeout): the caller treats the length as unknown.
-    pub async fn video_length(&self, job_id: i64, url: &str) -> Option<crate::downloader::PlatformInfo> {
-        let jar = crate::cookie_file::for_url(&self.repo, url, &self.temp_dir, true);
-        let probed = self
-            .downloader_for(job_id, JobStage::Extract)
-            .with_cookie_jar(jar.as_ref())
-            .probe_media(url, std::time::Duration::from_secs(15))
-            .await;
-        drop(jar);
-        probed.ok()
+    /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
+    pub async fn video_length(&self, cache: &ProbeCache, job_id: i64, url: &str) -> Option<crate::downloader::PlatformInfo> {
+        let key = ProbeCache::key(url, false);
+        let answer = cache.answer(key, || self.probe_facts(job_id, url, None, 15, std::time::Duration::from_secs(15))).await;
+        crate::downloader::length(&answer)
     }
 
     /// What yt-dlp says about one of the sniffer's candidates without downloading it (P3.15):
     /// live, gone, readable or unknown, asked with the sniffer's referer, user agent and cookies.
+    /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
     pub async fn probe_candidate(
         &self,
+        cache: &ProbeCache,
         job_id: i64,
         url: &str,
         referer: Option<&str>,
         user_agent: Option<&str>,
         cookies: Option<&str>,
     ) -> crate::downloader::Probe {
+        let session = (referer.is_some() || user_agent.is_some() || cookies.is_some())
+            .then_some(ProbeSession { referer, user_agent, cookie_header: cookies });
+        let key = ProbeCache::key(url, session.is_some());
+        let answer = cache.answer(key, || self.probe_facts(job_id, url, session, 15, std::time::Duration::from_secs(15))).await;
+        crate::downloader::candidate(&answer)
+    }
+
+    /// One merged yt-dlp probe of `url` for job `job_id` (P18.23), with the
+    /// site's cookie jar for the length of the run (P3.5). Only a miss in the
+    /// attempt's `ProbeCache` runs it, so a hit makes no jar file.
+    async fn probe_facts(
+        &self,
+        job_id: i64,
+        url: &str,
+        session: Option<ProbeSession<'_>>,
+        socket_timeout_secs: u32,
+        timeout: std::time::Duration,
+    ) -> crate::downloader::ProbeAnswer {
         let jar = crate::cookie_file::for_url(&self.repo, url, &self.temp_dir, true);
-        let probed = self
+        let answer = self
             .downloader_for(job_id, JobStage::Extract)
             .with_cookie_jar(jar.as_ref())
-            .probe_candidate(url, referer, user_agent, cookies, std::time::Duration::from_secs(15))
+            .probe_facts(url, session, socket_timeout_secs, timeout)
             .await;
         drop(jar);
-        probed
+        answer
     }
 
     pub async fn process_job(&self, job: Job, owner: &str) -> Result<()> {

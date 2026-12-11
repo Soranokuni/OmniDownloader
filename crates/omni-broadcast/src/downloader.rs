@@ -1124,14 +1124,20 @@ pub fn parse_platform_line(stdout: &str) -> Option<PlatformInfo> {
     if f.len() != 4 {
         return None;
     }
+    Some(platform_fields([f[0], f[1], f[2], f[3]]))
+}
+
+/// The four trimmed fields `duration|height|is_live|live_status`, read the one
+/// way both [`parse_platform_line`] and [`parse_facts_line`] read them.
+fn platform_fields(f: [&str; 4]) -> PlatformInfo {
     fn known(s: &str) -> Option<&str> {
         (s != "NA" && !s.is_empty()).then_some(s)
     }
-    Some(PlatformInfo {
+    PlatformInfo {
         duration_secs: known(f[0]).and_then(|s| s.parse::<f64>().ok()).filter(|d| d.is_finite()),
         height: known(f[1]).and_then(|s| s.parse::<f64>().ok()).filter(|h| *h >= 0.0).map(|h| h as u32),
         live: f[2] == "True" || matches!(f[3], "is_live" | "is_upcoming"),
-    })
+    }
 }
 
 impl Downloader {
@@ -1236,6 +1242,225 @@ impl Downloader {
                 args.push(ua.to_string());
             }
             if let Some(c) = cookie_header {
+                args.push("--add-header".into());
+                args.push(format!("Cookie: {c}"));
+            }
+        }
+        args.extend(cookie_args(self.cookie_jar.as_deref()));
+        args.push(url.to_string());
+        args
+    }
+}
+
+/// The merged probe's `--print` (P18.23): the length probe's four fields, then
+/// the post probe's extractor and id. The id is last, so a `|` in it stays in it.
+const FACTS_TEMPLATE: &str = "%(duration)s|%(height)s|%(is_live)s|%(live_status)s|%(extractor)s|%(id)s";
+
+/// [`FACTS_TEMPLATE`] output: the first non-empty line, read as
+/// [`parse_platform_line`] reads its four fields and [`parse_probe_line`] its
+/// extractor and id. Fewer than six fields is nothing.
+pub fn parse_facts_line(stdout: &str) -> (Option<PlatformInfo>, Option<Probed>) {
+    let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return (None, None);
+    };
+    let f: Vec<&str> = line.splitn(6, '|').collect();
+    if f.len() < 6 {
+        return (None, None);
+    }
+    let platform = platform_fields([f[0].trim(), f[1].trim(), f[2].trim(), f[3].trim()]);
+    let (extractor, id) = (f[4].trim(), f[5].trim());
+    let post = (!extractor.is_empty() && extractor != "NA" && !id.is_empty() && id != "NA")
+        .then(|| Probed { extractor: extractor.to_string(), id: id.to_string() });
+    (Some(platform), post)
+}
+
+/// The sniffer's session for a probe of a stream that is not a platform's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProbeSession<'a> {
+    pub referer: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub cookie_header: Option<&'a str>,
+}
+
+/// What one merged probe said (P18.23): only what [`has_video`], [`candidate`]
+/// and [`length`] read. No stderr text is kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeAnswer {
+    /// `false`: yt-dlp could not be run at all.
+    pub ran: bool,
+    pub success: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub platform: Option<PlatformInfo>,
+    pub post: Option<Probed>,
+    /// The whole stderr tail, classified.
+    pub code_tail: ErrorCode,
+    /// The first error line (scrubbed of the jar's values), classified.
+    pub code_first_line: ErrorCode,
+}
+
+impl ProbeAnswer {
+    /// The answer when yt-dlp could not be run.
+    pub fn not_run() -> Self {
+        ProbeAnswer {
+            ran: false,
+            success: false,
+            timed_out: false,
+            cancelled: false,
+            platform: None,
+            post: None,
+            code_tail: ErrorCode::PipelineFailed,
+            code_first_line: ErrorCode::PipelineFailed,
+        }
+    }
+}
+
+/// Whether the post has a video, as [`Downloader::probe`] read for the engine's
+/// `post_has_video`: `Some(false)` only on "no video in this post".
+pub fn has_video(a: &ProbeAnswer) -> Option<bool> {
+    if a.success {
+        a.post.is_some().then_some(true)
+    } else if a.ran && !a.timed_out && a.code_first_line == ErrorCode::NoStreamFound {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The candidate's state, as [`Downloader::probe_candidate`] reads it.
+pub fn candidate(a: &ProbeAnswer) -> Probe {
+    if a.success {
+        Probe::from_length(a.platform.clone())
+    } else if !a.ran || a.timed_out {
+        Probe::Unknown
+    } else if is_dead_candidate(a.code_tail) {
+        Probe::Dead(a.code_tail)
+    } else {
+        Probe::Unknown
+    }
+}
+
+/// Length and live flag, as [`Downloader::probe_media`] gives them.
+pub fn length(a: &ProbeAnswer) -> Option<PlatformInfo> {
+    if a.success {
+        a.platform.clone()
+    } else {
+        None
+    }
+}
+
+/// Whether the same probe a few seconds later would say the same: a success, or
+/// a failure that is the link's own. A rate limit (and a cool-down), a network
+/// failure, a 403, a timeout, a cancelled run and a run that never started are
+/// asked again.
+pub fn cacheable(a: &ProbeAnswer) -> bool {
+    a.success
+        || (a.ran
+            && !a.timed_out
+            && !a.cancelled
+            && matches!(
+                a.code_tail,
+                ErrorCode::LoginRequired
+                    | ErrorCode::PrivateOrRemoved
+                    | ErrorCode::PageNotFound
+                    | ErrorCode::UnsupportedUrl
+                    | ErrorCode::NoStreamFound
+                    | ErrorCode::GeoBlocked
+            ))
+}
+
+/// The merged probes of one extraction attempt (P18.23), so a link is asked of
+/// yt-dlp once however many of the attempt's steps want to know about it. One
+/// per attempt, made with [`ProbeCache::new`] and dropped with it: never shared
+/// across attempts or jobs, never persisted.
+pub struct ProbeCache {
+    answers: std::sync::Mutex<std::collections::HashMap<(String, bool), ProbeAnswer>>,
+}
+
+impl ProbeCache {
+    pub fn new() -> Self {
+        ProbeCache { answers: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    /// The key of `url` asked with or without the sniffer's session: the session
+    /// counts only where [`Downloader::probe_facts`] sends it (not a platform's link).
+    pub fn key(url: &str, session: bool) -> (String, bool) {
+        (omni_core::urlnorm::normalize(url), session && !is_video_platform(url))
+    }
+
+    /// The answer kept for `key`, else `run`'s, kept when [`cacheable`]. Kept
+    /// only after `run` ends, so an ask dropped half way keeps nothing.
+    pub async fn answer<F, Fut>(&self, key: (String, bool), run: F) -> ProbeAnswer
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ProbeAnswer>,
+    {
+        if let Some(hit) = self.answers.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return hit.clone();
+        }
+        let answer = run().await;
+        if cacheable(&answer) {
+            self.answers.lock().unwrap_or_else(|p| p.into_inner()).insert(key, answer.clone());
+        }
+        answer
+    }
+}
+
+impl Downloader {
+    /// The merged probe (P18.23): what [`Self::probe`], [`Self::probe_media`] and
+    /// [`Self::probe_candidate`] each ask, in one run. `session` goes along for a
+    /// link that is not a platform's, as in [`Self::probe_candidate`].
+    pub async fn probe_facts(
+        &self,
+        url: &str,
+        session: Option<ProbeSession<'_>>,
+        socket_timeout_secs: u32,
+        timeout: Duration,
+    ) -> ProbeAnswer {
+        let args = self.probe_facts_args(url, session, socket_timeout_secs);
+        match self.capture(url, args, timeout, None).await {
+            Ok(o) => self.facts_answer(&o),
+            Err(_) => ProbeAnswer::not_run(),
+        }
+    }
+
+    /// What a merged probe's run said, read once for every caller.
+    fn facts_answer(&self, o: &RunOutcome) -> ProbeAnswer {
+        let (platform, post) = if o.success { parse_facts_line(&o.stdout) } else { (None, None) };
+        ProbeAnswer {
+            ran: true,
+            success: o.success,
+            timed_out: o.timed_out,
+            cancelled: o.cancelled,
+            platform,
+            post,
+            code_tail: classify_download_error(&o.stderr_tail),
+            code_first_line: classify_download_error(&self.scrubbed(first_error_line(&o.stderr_tail))),
+        }
+    }
+
+    /// [`Self::probe_facts`]'s arguments.
+    fn probe_facts_args(&self, url: &str, session: Option<ProbeSession<'_>>, socket_timeout_secs: u32) -> Vec<String> {
+        let mut args = hardening_args(self.ffmpeg.as_deref());
+        args.extend(
+            ["--simulate", "--no-playlist", "--playlist-items", "1", "--no-warnings", "--socket-timeout"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        args.push(socket_timeout_secs.to_string());
+        args.push("--print".into());
+        args.push(FACTS_TEMPLATE.into());
+        args.extend(js_runtime_args(self.deno.as_deref()));
+        if let Some(s) = session.filter(|_| !is_video_platform(url)) {
+            if let Some(r) = s.referer {
+                args.push("--referer".into());
+                args.push(r.to_string());
+            }
+            if let Some(ua) = s.user_agent {
+                args.push("--user-agent".into());
+                args.push(ua.to_string());
+            }
+            if let Some(c) = s.cookie_header {
                 args.push("--add-header".into());
                 args.push(format!("Cookie: {c}"));
             }
@@ -2187,6 +2412,11 @@ mod tests {
                 ("page_videos", dl.page_videos_args(url), "--flat-playlist"),
                 ("probe_media", dl.probe_media_args(url), "--simulate"),
                 ("probe_candidate", dl.probe_candidate_args(url, Some("https://r.example"), Some("UA"), Some("a=1")), "--simulate"),
+                (
+                    "probe_facts",
+                    dl.probe_facts_args(url, Some(ProbeSession { referer: Some("https://r.example"), user_agent: Some("UA"), cookie_header: Some("a=1") }), 15),
+                    "--simulate",
+                ),
                 ("probe_info", dl.probe_info_args(url), "--simulate"),
                 ("cookie test", crate::cookie_file::test_args(ffmpeg, jar, url), "--cookies"),
             ];
@@ -3417,5 +3647,221 @@ mod platform_probe_tests {
         assert!(!usual.iter().any(|a| a == "--max-filesize"), "{usual:?}");
         let said = too_big_el(20 << 30);
         assert!(said.contains("20 GB") && said.contains("locker.max_file_gb") && said.contains("«Μεταφόρτωση αρχείου»"), "{said}");
+    }
+
+    fn test_session() -> ProbeSession<'static> {
+        ProbeSession { referer: Some("https://r.example"), user_agent: Some("UA"), cookie_header: Some("a=1") }
+    }
+
+    /// A merged probe's run as `capture` returns it.
+    fn facts_run(success: bool, timed_out: bool, stdout: &str, stderr: &str) -> RunOutcome {
+        RunOutcome {
+            success,
+            exit_code: if timed_out { None } else { Some(if success { 0 } else { 1 }) },
+            stdout: stdout.to_string(),
+            stderr_tail: stderr.to_string(),
+            timed_out,
+            cancelled: false,
+            ..cancelled_before_start()
+        }
+    }
+
+    fn answer_of(o: RunOutcome) -> ProbeAnswer {
+        Downloader::new("yt-dlp", None, &HostPacer::default()).facts_answer(&o)
+    }
+
+    const FULL_LINE: &str = "154.5|720|False|not_live|twitter|1234\n";
+
+    /// P18.23: the merged line's six fields, its first four read as the length probe reads them.
+    #[test]
+    fn parse_facts_line_reads_six_fields() {
+        let (p, post) = parse_facts_line(FULL_LINE);
+        assert_eq!(p, Some(PlatformInfo { duration_secs: Some(154.5), height: Some(720), live: false }));
+        assert_eq!(post, Some(Probed { extractor: "twitter".into(), id: "1234".into() }));
+        let (p, post) = parse_facts_line("\nNA|NA|NA|NA|youtube|NA\n");
+        assert_eq!(p, Some(PlatformInfo { duration_secs: None, height: None, live: false }));
+        assert_eq!(post, None, "an id yt-dlp does not know is no post");
+        let (_, post) = parse_facts_line("10|360|False|not_live|generic|a|b|c");
+        assert_eq!(post, Some(Probed { extractor: "generic".into(), id: "a|b|c".into() }), "an id holding `|` stays whole");
+        assert_eq!(parse_facts_line("10|360|False|not_live|NA|1234").1, None, "extractor NA is no post");
+        assert_eq!(parse_facts_line("154.5|720|False|not_live"), (None, None), "the old four-field line is nothing");
+        assert_eq!(parse_facts_line(""), (None, None));
+        assert_eq!(parse_facts_line("garbage"), (None, None));
+        // Fields 1-4 read exactly as `parse_platform_line` reads them.
+        for four in ["154.5|720|False|not_live", "NA|NA|True|is_live", "90|480|NA|is_upcoming", "90|480|NA|was_live", " 12 | -3 |False| not_live "] {
+            assert_eq!(parse_facts_line(&format!("{four}|youtube|abc")).0, parse_platform_line(four), "{four}");
+        }
+    }
+
+    /// P18.23: each of the three old probes' answers comes out of the one merged run
+    /// as it did out of its own: a drift in classification, or a login wall or rate
+    /// limit read as something else, fails here.
+    #[test]
+    fn the_merged_answer_derives_what_each_old_probe_said() {
+        let info = |d: Option<f64>, h: Option<u32>, live: bool| Some(PlatformInfo { duration_secs: d, height: h, live });
+        let fail = |stderr: &str| answer_of(facts_run(false, false, "", stderr));
+        let rows: Vec<(&str, ProbeAnswer, Option<bool>, Probe, Option<PlatformInfo>)> = vec![
+            ("success", answer_of(facts_run(true, false, FULL_LINE, "")), Some(true), Probe::Ok, info(Some(154.5), Some(720), false)),
+            ("success, no extractor", answer_of(facts_run(true, false, "154.5|720|False|not_live|NA|NA", "")), None, Probe::Ok, info(Some(154.5), Some(720), false)),
+            ("success, no length", answer_of(facts_run(true, false, "NA|720|False|not_live|youtube|abc", "")), Some(true), Probe::Ok, info(None, Some(720), false)),
+            ("success, live", answer_of(facts_run(true, false, "NA|NA|True|is_live|youtube|abc", "")), Some(true), Probe::Live, info(None, None, true)),
+            (
+                "timed out",
+                answer_of(facts_run(false, true, "", "ERROR: [twitter] 1: No video could be found in this tweet")),
+                None,
+                Probe::Unknown,
+                None,
+            ),
+            ("cancelled before start", answer_of(cancelled_before_start()), None, Probe::Unknown, None),
+            ("cool-down", answer_of(cooling_down("x.com", Duration::from_secs(30))), None, Probe::Unknown, None),
+            ("no video in the tweet", fail("ERROR: [twitter] 1: No video could be found in this tweet"), Some(false), Probe::Dead(ErrorCode::NoStreamFound), None),
+            ("login wall", fail("ERROR: [twitter] 1: This post is unavailable"), None, Probe::Unknown, None),
+            ("removed", fail("ERROR: [youtube] abc: Private video. Sign in if you've been granted access"), None, Probe::Dead(ErrorCode::PrivateOrRemoved), None),
+            ("403", fail("ERROR: unable to download video data: HTTP Error 403: Forbidden"), None, Probe::Unknown, None),
+            ("404 page", fail("ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found"), None, Probe::Dead(ErrorCode::PageNotFound), None),
+            ("could not run", ProbeAnswer::not_run(), None, Probe::Unknown, None),
+        ];
+        for (name, a, video, cand, len) in rows {
+            assert_eq!(has_video(&a), video, "{name}: post_has_video");
+            assert_eq!(candidate(&a), cand, "{name}: probe_candidate");
+            assert_eq!(length(&a), len, "{name}: video_length");
+        }
+        assert_eq!(fail("ERROR: [twitter] 1: This post is unavailable").code_tail, ErrorCode::LoginRequired);
+        assert_eq!(answer_of(cooling_down("x.com", Duration::from_secs(30))).code_tail, ErrorCode::RateLimited);
+    }
+
+    /// Counts the runs of a fake probe that answers `answer`.
+    fn counted(runs: &std::sync::atomic::AtomicUsize, answer: ProbeAnswer) -> impl std::future::Future<Output = ProbeAnswer> + '_ {
+        runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { answer }
+    }
+
+    fn runs_of(r: &std::sync::atomic::AtomicUsize) -> usize {
+        r.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// P18.23 KEY: has-video, candidate and length of one post in one attempt are
+    /// one yt-dlp run, so the post waits for one turn on the platform, not three.
+    #[tokio::test]
+    async fn one_run_serves_every_probe_of_a_url_in_an_attempt() {
+        let url = "https://x.com/someone/status/1";
+        let cache = ProbeCache::new();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let ok = answer_of(facts_run(true, false, FULL_LINE, ""));
+        let a = cache.answer(ProbeCache::key(url, false), || counted(&runs, ok.clone())).await;
+        let video = has_video(&a);
+        // The candidate probe carries the sniffer's session, which a platform link never gets.
+        let a = cache.answer(ProbeCache::key(url, true), || counted(&runs, ok.clone())).await;
+        let cand = candidate(&a);
+        let a = cache.answer(ProbeCache::key(url, false), || counted(&runs, ok.clone())).await;
+        let len = length(&a);
+        assert_eq!(runs_of(&runs), 1, "one run for the three asks");
+        assert_eq!((video, cand, len), (Some(true), Probe::Ok, Some(PlatformInfo { duration_secs: Some(154.5), height: Some(720), live: false })));
+    }
+
+    /// P18.23: only an answer that a probe a few seconds later would repeat is kept.
+    #[tokio::test]
+    async fn only_deterministic_failures_are_kept() {
+        let url = "https://x.com/someone/status/2";
+        let fail = |stderr: &str| answer_of(facts_run(false, false, "", stderr));
+        let kept = [
+            ("login wall", fail("ERROR: [twitter] 2: This post is unavailable")),
+            ("404 page", fail("ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found")),
+        ];
+        let asked_again = [
+            ("rate limited", fail("ERROR: [twitter] 2: HTTP Error 429: Too Many Requests")),
+            ("cool-down", answer_of(cooling_down("x.com", Duration::from_secs(30)))),
+            ("network", fail("ERROR: [twitter] 2: Unable to download JSON metadata: <urlopen error [Errno 11001] getaddrinfo failed>")),
+            ("403", fail("ERROR: unable to download video data: HTTP Error 403: Forbidden")),
+            ("timed out", answer_of(facts_run(false, true, "", "ERROR: [twitter] 2: This post is unavailable"))),
+            ("cancelled", answer_of(cancelled_before_start())),
+            ("could not run", ProbeAnswer::not_run()),
+        ];
+        assert_eq!(kept[0].1.code_tail, ErrorCode::LoginRequired);
+        assert_eq!(kept[1].1.code_tail, ErrorCode::PageNotFound);
+        assert_eq!(asked_again[0].1.code_tail, ErrorCode::RateLimited);
+        assert_eq!(asked_again[1].1.code_tail, ErrorCode::RateLimited);
+        assert_eq!(asked_again[2].1.code_tail, ErrorCode::Network);
+        assert_eq!(asked_again[3].1.code_tail, ErrorCode::Http403);
+        for (name, answer, expected) in kept.iter().map(|(n, a)| (n, a, 1)).chain(asked_again.iter().map(|(n, a)| (n, a, 2))) {
+            let cache = ProbeCache::new();
+            let runs = std::sync::atomic::AtomicUsize::new(0);
+            for _ in 0..2 {
+                cache.answer(ProbeCache::key(url, false), || counted(&runs, answer.clone())).await;
+            }
+            assert_eq!(runs_of(&runs), expected, "{name}");
+        }
+    }
+
+    /// P18.23: a raw stream asked with the sniffer's session and without it are two
+    /// different yt-dlp commands, so two runs; a platform link gets no session, so one.
+    #[tokio::test]
+    async fn a_session_probe_and_a_plain_probe_of_a_raw_stream_are_separate() {
+        let ok = answer_of(facts_run(true, false, FULL_LINE, ""));
+        for (url, expected) in [("https://cdn.example.gr/v.mp4", 2), ("https://x.com/someone/status/3", 1)] {
+            let cache = ProbeCache::new();
+            let runs = std::sync::atomic::AtomicUsize::new(0);
+            cache.answer(ProbeCache::key(url, true), || counted(&runs, ok.clone())).await;
+            cache.answer(ProbeCache::key(url, false), || counted(&runs, ok.clone())).await;
+            assert_eq!(runs_of(&runs), expected, "{url}");
+        }
+    }
+
+    /// P18.23: two addresses of one post (a pair `urlnorm`'s own tests prove equal) are one run.
+    #[tokio::test]
+    async fn two_addresses_of_one_post_share_an_answer() {
+        let (a, b) = ("https://twitter.com/user/status/123", "https://x.com/NewsDeskOne/status/123?s=20&t=AbCdEf");
+        assert_eq!(omni_core::urlnorm::normalize(a), omni_core::urlnorm::normalize(b));
+        let ok = answer_of(facts_run(true, false, FULL_LINE, ""));
+        let cache = ProbeCache::new();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        cache.answer(ProbeCache::key(a, false), || counted(&runs, ok.clone())).await;
+        cache.answer(ProbeCache::key(b, false), || counted(&runs, ok.clone())).await;
+        assert_eq!(runs_of(&runs), 1);
+    }
+
+    /// P18.23: an ask dropped half way (MCR's cancel, a lost lease) keeps nothing; the next ask runs.
+    #[tokio::test]
+    async fn a_dropped_ask_keeps_nothing() {
+        let url = "https://x.com/someone/status/4";
+        let cache = ProbeCache::new();
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        tokio::select! {
+            biased;
+            _ = cache.answer(ProbeCache::key(url, false), || {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<ProbeAnswer>()
+            }) => panic!("a pending run never ends"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(runs_of(&started), 1, "the first ask did start its run");
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let ok = answer_of(facts_run(true, false, FULL_LINE, ""));
+        cache.answer(ProbeCache::key(url, false), || counted(&runs, ok.clone())).await;
+        assert_eq!(runs_of(&runs), 1, "the dropped ask kept nothing");
+    }
+
+    /// P18.23: the merged probe sends the sniffer's session only for a link that is not a
+    /// platform's, in the order the candidate probe sends it, with the caller's socket timeout.
+    #[test]
+    fn the_merged_probe_sends_the_session_as_the_candidate_probe_did() {
+        let dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        let stream = "https://cdn.example.gr/v.mp4";
+        let session_part = |args: &[String]| -> Vec<String> {
+            let from = args.iter().position(|a| a == "--referer").map(|i| i..i + 6);
+            from.map(|r| args[r].to_vec()).unwrap_or_default()
+        };
+        let merged = dl.probe_facts_args(stream, Some(test_session()), 15);
+        let old = dl.probe_candidate_args(stream, Some("https://r.example"), Some("UA"), Some("a=1"));
+        assert_eq!(session_part(&merged), session_part(&old));
+        assert_eq!(session_part(&merged), ["--referer", "https://r.example", "--user-agent", "UA", "--add-header", "Cookie: a=1"]);
+        let platform = dl.probe_facts_args("https://x.com/someone/status/1", Some(test_session()), 15);
+        assert!(!platform.iter().any(|a| a == "--referer" || a == "--user-agent" || a == "--add-header"), "{platform:?}");
+        let plain = dl.probe_facts_args(stream, None, 30);
+        assert!(!plain.iter().any(|a| a == "--referer" || a == "--add-header"), "{plain:?}");
+        let at = plain.iter().position(|a| a == "--socket-timeout").unwrap();
+        assert_eq!(plain[at + 1], "30");
+        let at = plain.iter().position(|a| a == "--print").unwrap();
+        assert_eq!(plain[at + 1], "%(duration)s|%(height)s|%(is_live)s|%(live_status)s|%(extractor)s|%(id)s");
     }
 }
