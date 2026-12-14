@@ -2856,9 +2856,10 @@ mod tests {
 
     /// P17.14 review: a stream yt-dlp hands to its ffmpeg downloader (our
     /// download arguments plus `--downloader ffmpeg`), against a loopback HLS
-    /// of eight segments served one every 2 s. The pinned 2026.08.19 printed
-    /// nothing on stdout or stderr until the end (17 s); under the download's
-    /// own options, scaled to an 8 s idle limit, the growing file keeps it alive.
+    /// of sixteen segments served one every 2 s. The pinned 2026.08.19 printed
+    /// nothing on stdout or stderr until the end (about 34 s); under the
+    /// download's own options, scaled to a 16 s idle limit, the growing file
+    /// keeps it alive.
     #[tokio::test]
     async fn the_pinned_yt_dlp_on_the_ffmpeg_route_shows_activity() {
         use std::sync::{Arc, Mutex};
@@ -2878,8 +2879,8 @@ mod tests {
             &ffmpeg,
             [
                 "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "testsrc=duration=16:size=320x240:rate=25",
-                "-f", "lavfi", "-i", "sine=frequency=1000:duration=16",
+                "-f", "lavfi", "-i", "testsrc=duration=32:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=32",
                 "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
                 "-hls_segment_filename", seg.as_str(),
@@ -2899,10 +2900,15 @@ mod tests {
         let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
         let last = args.pop().unwrap();
         args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
-        // Seen with the pinned tool: `source.mp4.part` appears at about 5.6 s
-        // (ffmpeg reads the first segments first), then grows by 256 KiB at
-        // most 3.6 s apart; 8 s leaves room for the idle/4 sampling.
-        let idle = Duration::from_secs(8);
+        // Seen with the pinned tool: `source.mp4.part` appears at 5.2-6.1 s
+        // alone and up to 7.2 s while the rest of the lib runs (yt-dlp's own
+        // start, then ffmpeg reads the first segments), then grows by 256 KiB
+        // at most 4.1 s apart. The limit counts from the start and the folder
+        // is sampled every idle/4, so an 8 s limit raced the sample at 8 s
+        // that first saw the file (1.1.4 gate). 16 s leaves the first write
+        // until 12 s and twice the largest gap; the 32 s stream still stays
+        // silent for about twice the limit.
+        let idle = Duration::from_secs(16);
         let started = std::time::Instant::now();
         let first_line = Arc::new(Mutex::new(None::<Duration>));
         let sink = first_line.clone();
