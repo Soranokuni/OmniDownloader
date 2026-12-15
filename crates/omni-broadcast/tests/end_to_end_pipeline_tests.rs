@@ -523,7 +523,9 @@ async fn every_source_shape_ends_on_one_frame_through_the_rdd9_rewrap() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let cases: [(&str, &str, Option<(&str, u32)>, u64); 7] = [
+    // (file name, video filter, audio filter and channels, expected frames)
+    type Case<'a> = (&'a str, &'a str, Option<(&'a str, u32)>, u64);
+    let cases: [Case<'_>; 7] = [
         // 25i TFF: the interlaced pass-through branch, audio ending 0.3 s early.
         ("interlaced_tff.mp4", "testsrc2=size=1920x1080:rate=50:duration=4,tinterlace=mode=interleave_top,setfield=tff", Some(("sine=f=300:r=48000:d=3.7", 2)), 100),
         // (a) audio 0.46 s longer than the picture: the picture's length.

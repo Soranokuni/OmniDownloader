@@ -1415,6 +1415,12 @@ pub struct ProbeCache {
     answers: std::sync::Mutex<std::collections::HashMap<(String, bool), ProbeAnswer>>,
 }
 
+impl Default for ProbeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProbeCache {
     pub fn new() -> Self {
         ProbeCache { answers: std::sync::Mutex::new(std::collections::HashMap::new()) }
@@ -3885,7 +3891,9 @@ mod platform_probe_tests {
     fn the_merged_answer_derives_what_each_old_probe_said() {
         let info = |d: Option<f64>, h: Option<u32>, live: bool| Some(PlatformInfo { duration_secs: d, height: h, live });
         let fail = |stderr: &str| answer_of(facts_run(false, false, "", stderr));
-        let rows: Vec<(&str, ProbeAnswer, Option<bool>, Probe, Option<PlatformInfo>)> = vec![
+        // (case, merged answer, post_has_video, probe_candidate, video_length)
+        type Row<'a> = (&'a str, ProbeAnswer, Option<bool>, Probe, Option<PlatformInfo>);
+        let rows: Vec<Row<'_>> = vec![
             ("success", answer_of(facts_run(true, false, FULL_LINE, "")), Some(true), Probe::Ok, info(Some(154.5), Some(720), false)),
             ("success, no extractor", answer_of(facts_run(true, false, "154.5|720|False|not_live|NA|NA|NA", "")), None, Probe::Ok, info(Some(154.5), Some(720), false)),
             ("success, no length", answer_of(facts_run(true, false, "NA|720|False|not_live|NA|youtube|abc", "")), Some(true), Probe::Ok, info(None, Some(720), false)),
