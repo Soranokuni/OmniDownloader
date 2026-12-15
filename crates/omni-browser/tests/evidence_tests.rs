@@ -178,7 +178,13 @@ window.addEventListener('message', (e) => {{
 
 /// Serves the dialog on `localhost` and the article on `127.0.0.1`; returns the article's address.
 async fn serve_gated(dialog_markup: impl Fn(u16) -> String) -> String {
-    let cmp = serve_app(Router::new().route("/dialog", get(|| async { Html(CONSENT_DIALOG) }))).await;
+    let dialog = Router::new().route("/dialog", get(|| async { Html(CONSENT_DIALOG) }));
+    let cmp = serve_app(dialog.clone()).await;
+    // `localhost` tries ::1 first, and on Windows a refused ::1 costs about 2 s
+    // before the fallback to 127.0.0.1; the dialog answers on both.
+    if let Ok(v6) = tokio::net::TcpListener::bind(("::1", cmp)).await {
+        tokio::spawn(async move { axum::serve(v6, dialog).await.unwrap() });
+    }
     let page = gated_article(&dialog_markup(cmp));
     let port = serve_app(Router::new().route("/article", get(move || async move { Html(page.clone()) }))).await;
     format!("http://127.0.0.1:{port}/article")
@@ -242,8 +248,10 @@ async fn a_consent_dialog_in_another_sites_frame_is_accepted_by_the_diagnostic_r
     assert!(diag.complete);
 }
 
-/// P17.17: a dialog whose frame appears 3 s after the load is accepted by the
-/// second consent round (load + 6 s).
+/// P17.17: a dialog whose frame appears only after the first consent round is
+/// accepted by the second round (load + 6 s). The first round's click on a
+/// first-layer banner is what opens the dialog, so it is late on any machine;
+/// a timer after the load raced the second round on a slow runner.
 #[tokio::test]
 async fn a_consent_dialog_that_appears_late_is_accepted_by_the_second_round() {
     if !browser_installed() {
@@ -254,11 +262,13 @@ async fn a_consent_dialog_that_appears_late_is_accepted_by_the_second_round() {
     UnifiedAdBlocker::init(adblock.path().to_path_buf());
     let url = serve_gated(|cmp| {
         format!(
-            r#"<script>window.addEventListener('load', () => setTimeout(() => {{
+            r#"<button id="first-layer" title="Accept all">Accept all</button>
+<script>document.getElementById('first-layer').addEventListener('click', (e) => {{
+  e.target.remove();
   const f = document.createElement('iframe'); f.id = 'sp_message_iframe_900002';
   f.src = 'http://localhost:{cmp}/dialog'; f.width = '400'; f.height = '200';
   document.body.appendChild(f);
-}}, 3000));</script>"#
+}});</script>"#
         )
     })
     .await;

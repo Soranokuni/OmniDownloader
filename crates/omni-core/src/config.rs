@@ -1348,7 +1348,7 @@ fn default_concurrent_transcodes() -> usize {
     2
 }
 fn default_poll_interval() -> u64 {
-    20
+    10
 }
 
 fn default_channel() -> String {
@@ -1626,6 +1626,20 @@ mod tests {
     use super::*;
     use crate::secrets::{keys, SecretStore};
     use tempfile::TempDir;
+
+    /// P18.25: the mailbox is read every 10 s unless config.json sets another value.
+    #[test]
+    fn default_mail_poll_is_ten_seconds() {
+        assert_eq!(AppConfig::default().mail.poll_interval_secs, 10);
+        assert_eq!(MailConfig::default().poll_interval_secs, 10);
+        let dir = TempDir::new().unwrap();
+        let without = dir.path().join("without.json");
+        std::fs::write(&without, r#"{ "web_port": 8091 }"#).unwrap();
+        assert_eq!(AppConfig::load_from_file(&without).unwrap().mail.poll_interval_secs, 10);
+        let with = dir.path().join("with.json");
+        std::fs::write(&with, r#"{ "web_port": 8091, "mail": { "poll_interval_secs": 30 } }"#).unwrap();
+        assert_eq!(AppConfig::load_from_file(&with).unwrap().mail.poll_interval_secs, 30, "a value in the file is not kept");
+    }
 
     /// An installed layout (P17.9a): config.json with `data\` beside it.
     fn installed(port: u16) -> (TempDir, PathBuf) {

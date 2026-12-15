@@ -3,13 +3,13 @@
 import {
   api, el, render, fmtTime, logout,
 } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=20';
+import { toast } from '/static/toast.js?v=23';
 // A job's state, for the journalist who sent it: the `user` words of the
 // one table the desk uses too (P12.1), in the same colours.
-import { statusBadge } from '/static/status.js?v=20';
-import { deferAction, hiddenNow } from '/static/undo.js?v=21';
-import { confirmDialog } from '/static/dialog.js?v=20';
-import { t, tn, applyText } from '/static/text.js?v=18';
+import { statusBadge } from '/static/status.js?v=23';
+import { deferAction, hiddenNow } from '/static/undo.js?v=24';
+import { confirmDialog } from '/static/dialog.js?v=23';
+import { t, tn, applyText } from '/static/text.js?v=21';
 
 // The page's fixed words, from the dictionary (P12.10).
 applyText();

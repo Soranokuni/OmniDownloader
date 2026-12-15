@@ -491,6 +491,149 @@ pub fn queue_article_siblings(
     }
 }
 
+/// The other videos of an X post that holds several (P18.29).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostItemsPlan {
+    /// Index for the job itself (`1` becomes `1A` when the post has more videos to queue).
+    pub primary_index: String,
+    /// `(K, url, index_str)` to queue: video K of the post, as an item URL.
+    pub items: Vec<(u32, String, String)>,
+    /// Videos of the post beyond the cap, not queued.
+    pub over_cap: u32,
+}
+
+/// Plan the items of a post with `count` videos whose job (video 1) has `index`:
+/// videos 2..=min(count, cap) as `1B`, `1C`, … where the cap is
+/// [`omni_core::urlnorm::MAX_POST_ITEMS`], lower when the journalist asked for
+/// the first `max_videos`. Items among `queued` (the job's children from an
+/// earlier attempt) are not planned again. A retry of a job already renamed
+/// `1A` keeps the names it had. Pure.
+pub fn plan_post_items(post: &str, index: &str, count: u32, max_videos: Option<usize>, queued: &[String]) -> PostItemsPlan {
+    use omni_core::urlnorm::{with_post_item, MAX_POST_ITEMS};
+    let cap = match max_videos.filter(|n| *n > 0) {
+        Some(n) => MAX_POST_ITEMS.min(u32::try_from(n).unwrap_or(u32::MAX)),
+        None => MAX_POST_ITEMS,
+    };
+    let last = count.min(cap);
+    let over_cap = count.saturating_sub(cap).min(count.saturating_sub(1));
+    if last < 2 {
+        return PostItemsPlan { primary_index: index.to_string(), items: Vec::new(), over_cap };
+    }
+    // `1A` is this job renamed by an earlier attempt: its items stay `1B`, `1C`.
+    let renamed = index.len() > 1 && index.ends_with('A') && index[..index.len() - 1].bytes().all(|b| b.is_ascii_digit());
+    let base = if renamed { &index[..index.len() - 1] } else { index };
+    let (numeric, name) = suffixer(base);
+    let primary_index = if numeric { name(0) } else { index.to_string() };
+    let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
+    let items = (2..=last)
+        .map(|k| (k, with_post_item(post, k), name(k as usize - 1)))
+        .filter(|(_, url, _)| !keys.contains(&facts_key(url)))
+        .collect();
+    PostItemsPlan { primary_index, items, over_cap }
+}
+
+/// The timeline line for one item of a post.
+fn post_item_event(k: u32, url: &str, index: &str, r: &omni_core::models::Enqueued) -> String {
+    use omni_core::models::Enqueued;
+    match r {
+        Enqueued::Created { id } => format!("Video {k} of this post queued as {index} (job #{id}): {url}"),
+        Enqueued::DuplicateActive { existing_id } | Enqueued::DuplicateRecent { existing_id } => {
+            format!("Video {k} of this post is already job #{existing_id}: {url}")
+        }
+    }
+}
+
+/// The X post `post` behind `job` holds `count` videos (P18.29): queue videos
+/// 2..N as their own jobs (children of this one, through
+/// [`omni_core::repository::Repository::enqueue`] and its dedup), and rename this
+/// job `1` → `1A`. Items among `queued` (this job's children) are never queued
+/// again. Returns the item URLs of the post, queued now or before, so this
+/// job's own extraction never takes one of them.
+///
+/// Best effort: a failure here is logged and never stops this job's own video.
+pub fn queue_post_items(
+    repo: &omni_core::repository::Repository,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    post: &str,
+    count: u32,
+    queued: &[String],
+) -> Vec<String> {
+    let job_id = job.id;
+    match repo.owns_lease(job_id, owner) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!("Job #{job_id}: no longer ours; not queuing the post's other videos");
+            return Vec::new();
+        }
+        Err(e) => {
+            tracing::warn!("Job #{job_id}: lease check failed, not queuing the post's other videos: {e:#}");
+            return Vec::new();
+        }
+    }
+    let max = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
+    let plan = plan_post_items(post, &job.index_str, count, max, &[]);
+    let planned: Vec<String> = plan.items.iter().map(|(_, u, _)| u.clone()).collect();
+    if planned.is_empty() {
+        return Vec::new();
+    }
+    let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
+
+    if plan.primary_index != job.index_str {
+        if let Some(slug) = house_slug(&job.slug, &job.index_str, &job.journalist, &job.keyword, &plan.primary_index) {
+            match repo.rename_leased_job(job_id, owner, &plan.primary_index, &slug) {
+                Ok(true) => {
+                    job.index_str = plan.primary_index.clone();
+                    job.slug = slug;
+                }
+                Ok(false) => tracing::warn!("Job #{job_id}: lease lost before the rename to {}", plan.primary_index),
+                Err(e) => tracing::warn!("Job #{job_id}: rename failed: {e:#}"),
+            }
+        }
+    }
+
+    let names: Vec<&str> = plan.items.iter().map(|(_, _, i)| i.as_str()).collect();
+    let line = format!(
+        "The post holds {count} videos; this job downloads the first, the others are queued as {}",
+        names.join(", ")
+    );
+    tracing::info!("Job #{job_id}: {line}");
+    let _ = repo.record_event(job_id, "INFO", Some(omni_core::models::JobStage::Extract), &line);
+    if plan.over_cap > 0 {
+        let line = format!("The post holds {count} videos; only the first {} are queued", count - plan.over_cap);
+        tracing::info!("Job #{job_id}: {line}");
+        let _ = repo.record_event(job_id, "INFO", Some(omni_core::models::JobStage::Extract), &line);
+    }
+
+    for (k, url, index) in &plan.items {
+        // An earlier attempt's item, whatever state it ended in, is not queued again.
+        if keys.contains(&facts_key(url)) {
+            continue;
+        }
+        let mut item = omni_core::models::NewJob::new(url.clone(), omni_core::slug::compose(index, &job.journalist, &job.keyword), job.journalist.clone());
+        item.keyword = job.keyword.clone();
+        item.index_str = index.clone();
+        item.priority = job.priority;
+        item.email_source = job.email_source.clone();
+        item.email_message_id = job.email_message_id.clone();
+        item.submitted_by_user_id = job.submitted_by_user_id;
+        item.extraction_method = None;
+        item.group_code = job.group_code.clone();
+        item.max_videos = None;
+        item.parent_job_id = Some(job_id);
+        item.notes = Some(format!("Video {k} of the post of job #{job_id}"));
+        match repo.enqueue(&item, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS) {
+            Ok(r) => {
+                // The log gets host and path only (no fragment); the job's timeline keeps the address.
+                tracing::info!("Job #{job_id}: {}", post_item_event(*k, &omni_core::cookies::host_and_path(url), index, &r));
+                let _ = repo.record_event(job_id, "INFO", Some(omni_core::models::JobStage::Extract), &post_item_event(*k, url, index, &r));
+            }
+            Err(e) => tracing::warn!("Job #{job_id}: could not queue video {k} of the post {}: {e:#}", omni_core::cookies::host_and_path(url)),
+        }
+    }
+    planned
+}
+
 /// The offered list stored on a job (`queue.candidates_json`).
 fn stored_offers(repo: &omni_core::repository::Repository, job_id: i64) -> Vec<Offered> {
     match repo.get_job(job_id) {
@@ -627,6 +770,43 @@ pub fn offer_site_wide(repo: &omni_core::repository::Repository, job: &omni_core
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P18.29: the other videos of a post, their names, the cap and the retry.
+    #[test]
+    fn a_post_with_several_videos_plans_one_item_per_other_video() {
+        let post = "https://x.com/i/status/1900000000000000001";
+        let item = |k: u32| format!("{post}#omni-item={k}");
+        let p = plan_post_items(post, "1", 3, None, &[]);
+        assert_eq!(p.primary_index, "1A");
+        assert_eq!(p.items, vec![(2, item(2), "1B".to_string()), (3, item(3), "1C".to_string())]);
+        assert_eq!(p.over_cap, 0);
+
+        let one = plan_post_items(post, "1", 1, None, &[]);
+        assert_eq!((one.primary_index.as_str(), one.items.len(), one.over_cap), ("1", 0, 0), "one video: as before");
+        // Two videos and two photos: yt-dlp counts the videos only.
+        assert_eq!(plan_post_items(post, "1", 2, None, &[]).items, vec![(2, item(2), "1B".to_string())]);
+
+        let many = plan_post_items(post, "1", 15, None, &[]);
+        assert_eq!(many.items.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(), (2..=10).collect::<Vec<_>>());
+        assert_eq!(many.items.last().unwrap().2, "1J");
+        assert_eq!(many.over_cap, 5);
+
+        let asked = plan_post_items(post, "1", 3, Some(2), &[]);
+        assert_eq!(asked.items, vec![(2, item(2), "1B".to_string())], "the journalist's count caps it");
+        assert_eq!(asked.over_cap, 1);
+        assert!(plan_post_items(post, "1", 3, Some(1), &[]).items.is_empty());
+
+        let retry = plan_post_items(post, "1A", 3, None, &[]);
+        assert_eq!(retry.primary_index, "1A", "a retry keeps its name");
+        assert_eq!(retry.items, p.items, "and its items theirs");
+
+        let left = plan_post_items(post, "1A", 3, None, &[item(2)]);
+        assert_eq!(left.items, vec![(3, item(3), "1C".to_string())], "an item queued before is not planned again");
+
+        let named = plan_post_items(post, "3B", 3, None, &[]);
+        assert_eq!(named.primary_index, "3B", "a lettered index keeps its name");
+        assert_eq!(named.items.iter().map(|(_, _, i)| i.as_str()).collect::<Vec<_>>(), ["3B2", "3B3"]);
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -1034,6 +1214,24 @@ mod tests {
         let p = plan_with(&f, &[X1, X2, X3]);
         assert_eq!(p.siblings, vec![(X3.to_string(), "1B".to_string())], "{p:?}");
         assert_eq!(p.offered[0].url, X2);
+    }
+
+    /// P18.20 (live gazzetta run): the vendor pass's stream is the primary;
+    /// the banner link it found in the article column comes with no placement
+    /// and the menu link outside: both offered, nothing queued.
+    #[test]
+    fn beside_a_vendor_pass_stream_the_banner_and_menu_links_are_offered() {
+        let primary = "https://vid.connatix.com/11111111-2222-4333-8444-555555555555/mmid-22222222-3333-4444-8555-666666666666/playlist.m3u8";
+        let banner = "https://www.youtube.com/watch?v=bAnNeRlInK1";
+        let menu = "https://www.youtube.com/watch?v=mEnUlInKaa1";
+        let mut f = Facts::new();
+        f.insert(facts_key(primary), VideoFacts { in_article: Some(true), ..Default::default() });
+        f.insert(facts_key(banner), VideoFacts { link: true, in_article: None, ..Default::default() });
+        f.insert(facts_key(menu), VideoFacts { link: true, in_article: Some(false), ..Default::default() });
+        let p = plan_article_videos_facts(ARTICLE, primary, &s(&[primary, banner, menu]), "1", None, &f);
+        assert!(p.siblings.is_empty(), "{p:?}");
+        let offered: Vec<&str> = p.offered.iter().map(|o| o.url.as_str()).collect();
+        assert_eq!(offered, vec![banner, menu]);
     }
 
 

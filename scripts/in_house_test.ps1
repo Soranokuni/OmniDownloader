@@ -140,7 +140,9 @@ try {
         @{ Key = "FIFTYP";       Name = "50p";      Vf = "testsrc2=size=1920x1080:rate=50";  Audio = "stereo"; Extra = @() },
         @{ Key = "MONO";         Name = "mono";     Vf = "testsrc2=size=1920x1080:rate=25";  Audio = "mono";   Extra = @() },
         @{ Key = "SURROUND";     Name = "5.1";      Vf = "testsrc2=size=1920x1080:rate=25";  Audio = "5.1";    Extra = @() },
-        @{ Key = "NOAUDIO";      Name = "no audio"; Vf = "testsrc2=size=1920x1080:rate=25";  Audio = "none";   Extra = @() }
+        @{ Key = "NOAUDIO";      Name = "no audio"; Vf = "testsrc2=size=1920x1080:rate=25";  Audio = "none";   Extra = @() },
+        # P18.21: audio 5.4 s against 6 s of picture; the whole picture must arrive.
+        @{ Key = "VERTICAL";     Name = "9:16 29.97p short audio"; Vf = "testsrc2=size=720x1280:rate=30000/1001"; Audio = "stereo"; Extra = @("-af", "atrim=end=5.4") }
     )
     $seconds = 6
     $emls = @()

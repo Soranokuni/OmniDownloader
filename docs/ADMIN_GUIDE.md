@@ -263,6 +263,22 @@ folders only for a plain folder that persons open manually.
   reads the file as missing. The job goes to review with
   `DELIVERY_UNCONFIRMED` (§11.1).
 
+**The `Ingested` subfolder.** On the MCR desk, **Έγινε ingest** moves the file
+of a delivered video into a subfolder `Ingested` in its own folder:
+`<day folder>\Ingested\`, or `<watchfolder>\Ingested\` for a file at the top
+level.
+
+- The service makes the folder when it needs it. Nothing watches it.
+- The move never replaces a file. A name that is taken gets `_2`, `_3`.
+- A name in `Ingested` is also taken for a new delivery into the folder above
+  it. Thus a new file never has the name of a file that MCR has moved.
+- **Αναίρεση** moves the file back if its old name is free.
+- The nightly task `watchfolder_staging` (§7) never looks into `Ingested`.
+- The service never deletes a file in `Ingested`. Remove old files manually.
+
+CAUTION: Do not set the watchfolder to a folder that Dalet scans together with
+its subfolders. Dalet then sees each file again in `Ingested`.
+
 ### 2.1b The first-setup wizard
 
 You configure a new installation in the browser.
@@ -1177,7 +1193,7 @@ service.
 The **Mailbox** card tests the access (**Test mailbox**) and saves the settings
 (**Save**). The service uses them from the next mail check, without a restart.
 The service reads the mailbox every `mail.poll_interval_secs` seconds (default
-20, minimum 10).
+10, minimum 10).
 
 The deterministic parser processes each mail by itself. The service also
 processes mail from an address that is not in the roster. It names the files
@@ -1318,8 +1334,8 @@ These limits apply:
 
 - One time for each cause, a maximum of one time for a site, and three times
   in total.
-- Never for a job that a person acted on («Δοκιμή ξανά», cancel, «Το έβαλα στο
-  Dalet», reject, wrong video, a queued offered video…).
+- Never for a job that a person acted on («Δοκιμή ξανά», cancel,
+  «Ολοκληρώθηκε», «Αρχειοθέτηση», reject, wrong video, a queued offered video…).
 - Never for a job whose link is already in the queue, or was delivered again
   in the meantime.
 - Only while the job is younger than this window. The age is counted as for
@@ -1389,6 +1405,15 @@ After a call fails (no answer in the time limit, or an error), the service does
 not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
 the queue behind it. The service marks each mail in that time
 `LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail.
+
+**NOTE:** For a Claude model through the OpenAI-compatible address
+`https://api.anthropic.com/v1/`, set **Answer token limit** to 2000. The model
+thinks before it answers, and that thinking uses tokens. On that address,
+**Disable thinking** has no effect.
+
+A model answer that is not valid does not go into the log file. The **Assist
+journal (LLM)** card (§6) shows each mail where the service asked the model,
+and the result.
 
 ### 5.5 Self-healing extraction (`repair`)
 
@@ -1546,7 +1571,7 @@ The sections and their cards:
   URL, Self-heal, Self-check.
 - **Maintenance** (Συντήρηση): Toolchain, Download engine, Database
   maintenance, Diagnostic bundle, Scheduled maintenance, Benchmarks, Audit log,
-  Mail ignore rules, Recent mail.
+  Mail ignore rules, Recent mail, Assist journal (LLM).
 
 Each action that removes or replaces something asks you first, on the page.
 The action button tells you what it does.
@@ -1577,6 +1602,7 @@ The action button tells you what it does.
 | **User accounts** | **Create user**, set the role, link to a journalist, **Reset password**, **Deactivate**. |
 | **Mail ignore rules** | The rules that stop mail with no news video before it makes jobs: **New rule**, **Edit**, **Delete**, the **On** switch, the number of matches and the last match (§6.4). |
 | **Recent mail** | Handled mail. **Reprocess** one mail. **needs a person** shows on a failed mail that the service already read again by itself (§5.2). |
+| **Assist journal (LLM)** («Ημερολόγιο βοηθού (LLM)») | The mails where the parser rules were not sufficient, and the names that MCR changed. See *The assist journal* below. |
 | **LLM assist** | §5.4. |
 | **Newsroom taxonomy** | Groups and persons (roster), import/export, backups (§6.3). |
 | **Audit log** | Who did what. |
@@ -1646,6 +1672,65 @@ safe while the service runs:
 The report keeps one small row for each finished job for 400 days. It keeps
 only the domain of the site. It never keeps a link, a file name or a
 journalist.
+
+**The assist journal.** The card **Assist journal (LLM)** («Ημερολόγιο βοηθού
+(LLM)») is on **Maintenance**. It has one line for each mail where the parser
+rules were not sufficient: the service asked the model, or it would ask the
+model if the model was on, or the call failed. It also has a line when MCR
+changed the name of a video. Use it to find the rules to make better.
+
+- The card shows the last 30 days, the newest first. **Download CSV (90
+  days)** gives all the lines of the last 90 days.
+- It keeps only codes, roster surnames, keywords and one word. It never keeps
+  the text, the subject or an address of a mail, a prompt or a model answer.
+- The service deletes the lines that are older than 90 days.
+- The two filters, **Reason** and **Result**, select the lines.
+
+The counts at the top: the reasons, the calls, the answers about the
+journalist, the most frequent words after «ΓΙΑ» (for), the name changes by
+MCR, and the usual answer time (median).
+
+| Column | Meaning |
+|---|---|
+| **When** | The time when the service wrote the line. |
+| **Reason** | Why the service asked the model (codes below). |
+| **Rules** | How the parser rules found the journalist, and the journalist that they found (empty when they found none). |
+| **Call** | What the call to the model did (codes below). |
+| **Model** | What the service did with the answer about the journalist, and the journalist that it took from the answer. Empty when the service did not ask about the journalist. |
+| **Word after “GIA” (for)** | The word after «ΓΙΑ» that is not on the roster. |
+| **ms** | The answer time of the model, in milliseconds. |
+| **MCR** | How many times MCR changed the name, and the keyword before → after. |
+
+| Reason | Meaning |
+|---|---|
+| Says “GIA” or “STO ONOMA” (for, in the name of), but no journalist was found | The mail says «ΓΙΑ» or «ΣΤΟ ΟΝΟΜΑ», and the rules found no journalist. |
+| “GIA” (for) with a name that is not on the roster | A sender on the roster wrote «ΓΙΑ X», and the rules could not find X on the roster. |
+| No group was found | Groups exist, and the rules selected none. |
+| A section has no keyword | A part of the mail has no keyword. |
+| The keyword of a video is not certain | The keyword of a video has a low score. |
+| Keyword polish (setting) | The setting that lets the model write each keyword is on. |
+| MCR changed the name | MCR changed the name of a video. The service did not ask the model. |
+
+| Call | Meaning |
+|---|---|
+| Answered | The model answered. |
+| No answer in time | The model did not answer in the time limit. |
+| Not reachable | The service could not connect to the model. |
+| Provider error | The provider sent an error. |
+| Incorrect answer format | The answer was not in the correct format. The service did not use it. |
+| Paused after an error | A call failed less than 5 minutes before. The service did not ask (§5.4). |
+| The model is off | The LLM assist is off. The line shows what the service would ask. |
+| Not asked | The service did not ask the model. |
+
+| Model | Meaning |
+|---|---|
+| Accepted | The service used the journalist of the answer. |
+| Not on the roster | The answer gave a journalist that is not on the roster. The service did not use it. |
+| Does not agree with the “GIA” (for) name | The answer gave a journalist that the «ΓΙΑ» of the mail cannot mean. The service did not use it. |
+| The sender | The answer gave the sender. The journalist stays the same. |
+| No answer | The answer gave no journalist. |
+| Incorrect format | The journalist part of the answer was not in the correct format. |
+| A name not on the roster | The model found a name in the mail that is not on the roster. The open mail on the desk shows the name. Add the person to the roster if necessary (§6.3). |
 
 ### 6.1 Cookies for sites that need a login
 
@@ -1900,6 +1985,14 @@ times. The times are fixed. You cannot change them.
 The health lines are at `http://<pc>:8080/api/health` and on the panels.
 Green = ok, amber = degraded, red = down.
 
+After a start of the service, the panels open immediately. Each line that
+waits for its start-up check is amber, with "checking… (start-up self-test
+running)". The health pill of the desk shows «Έλεγχος…» (Checking). When the
+check ends, the line shows its result. During this short time, **Install /
+Repair** of the tools, the yt-dlp update and rollback, and the save of the
+watchfolder answer
+"The start-up checks are still running; try again in a minute."
+
 | Line | Amber / red means |
 |---|---|
 | `mail` | The service cannot read the mailbox. Or mails wait for 15 minutes or more for a temporary mailbox error (amber, with the number of mails and the minutes, §5.2). Or the client secret expires in 30 days (amber), in 7 days or has expired (red). For the secret: make a new secret in Entra. Type it with its date in **Admin → Settings → Mailbox**. |
@@ -2082,7 +2175,7 @@ not change. Look at job #N first.
 | `HELD_FILE_CHANGED` | no | The held file changed. The service did not deliver it. |
 | `REPAIR_EXHAUSTED` | no | Repair used all its time or tries. |
 | `NON_PUBLIC_ADDRESS` | no | The link, or a stream behind it, is an internal address. The service did not download it (see `egress_allow_networks`). |
-| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end, and the service cannot confirm that the file arrived. The service never runs the job again by itself. Look in Dalet for the file name of the job (on the card or in the job history). If the file is there, click «Το έβαλα στο Dalet». If it is not there, click «Δοκιμή ξανά» (§11.1). |
+| `DELIVERY_UNCONFIRMED` | no | A delivery stopped before the end, and the service cannot confirm that the file arrived. The service never runs the job again by itself. Look in Dalet for the file name of the job (on the card or in the job history). If the file is there, click «Ολοκληρώθηκε». If it is not there, click «Δοκιμή ξανά» (§11.1). |
 | `PIPELINE_FAILED` | no | An unexpected error. See the job history. |
 
 ---
@@ -2220,7 +2313,7 @@ air.
 1. Get the file name of the job, from the card or the job history (for example
    `3_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
-3. If the file is there, click «Το έβαλα στο Dalet».
+3. If the file is there, click «Ολοκληρώθηκε».
 4. If the file is not there, click «Δοκιμή ξανά».
 
 You cannot rename a waiting video.

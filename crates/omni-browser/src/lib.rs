@@ -11,6 +11,7 @@ pub mod recipe;
 pub mod repair_llm;
 pub mod signin;
 pub mod sniffer;
+pub mod vendor;
 
 pub use adblock::{AdBlockStats, UnifiedAdBlocker};
 pub use error::BrowserError;

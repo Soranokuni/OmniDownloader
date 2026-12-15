@@ -696,3 +696,367 @@ fn a_removed_attachment_job_keeps_its_file_for_a_later_retry() {
     let leased = repo.lease_job("host:1:0", 120).unwrap().expect("the retry runs");
     assert_eq!((leased.id, leased.source_path.as_deref()), (id, Some("W:/attachments/1/source.mp4")));
 }
+
+// ---- P18.17: «Ολοκληρώθηκε» and «Αρχειοθέτηση» ----
+
+/// The `job_outcomes` rows of a job.
+fn outcome_rows(dir: &tempfile::TempDir, id: i64) -> Vec<(String, Option<String>)> {
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    let mut stmt = conn.prepare("SELECT outcome, touch_reason FROM job_outcomes WHERE job_id = ? ORDER BY id").unwrap();
+    let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// A job leased by `host:1:0` and moved to `stage`.
+fn running_at(repo: &Repository, n: usize, stage: omni_core::models::JobStage) -> i64 {
+    let id = job(repo, n, JobStatus::Pending);
+    assert!(repo.lease_job_by_id(id, "host:1:0", 120).unwrap());
+    assert!(repo.set_stage(id, "host:1:0", stage).unwrap());
+    id
+}
+
+/// Concurrency risk 1 and 11: the worker holding the lease loses it in the
+/// same transaction as the mark, and every guarded write it tries after is
+/// refused; a second press changes nothing.
+/// Negative control: skipping the `cancel_in` call in `mark_job_done` lets
+/// `finish` succeed and this test fails.
+#[test]
+fn marking_done_stops_a_running_job_and_the_worker_can_write_nothing() {
+    use omni_core::models::JobStage;
+    use omni_core::repository::DoneOutcome;
+    let (_d, repo) = repo();
+    let id = running_at(&repo, 1, JobStage::Download);
+    assert_eq!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::Closed { was: JobStatus::Running });
+    assert!(!repo.owns_lease(id, "host:1:0").unwrap(), "the worker keeps its lease");
+    assert!(!repo.set_stage(id, "host:1:0", JobStage::Probe).unwrap());
+    assert!(!repo.set_delivered_file(id, "host:1:0", "W:/x.mxf", 1.0).unwrap());
+    assert!(!repo.finish(id, "host:1:0", JobStatus::Completed, None, None, Some("W:/x.mxf")).unwrap());
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.done_at.is_some());
+    assert_eq!(row.done_by.as_deref(), Some("mcr-test"));
+    assert!(row.removed_at.is_none() && row.cleared_at.is_none(), "it leaves the desk");
+    assert!(row.file_path.is_none());
+    assert_eq!(row.touch_reason.as_deref(), Some("marked_done"));
+    assert_eq!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::NotMarkable, "twice");
+}
+
+/// Concurrency risk 2: the file goes to the watchfolder, or is there.
+#[test]
+fn marking_done_while_delivering_or_after_delivery_is_refused() {
+    use omni_core::models::JobStage;
+    use omni_core::repository::{DoneOutcome, RemoveOutcome};
+    let (_d, repo) = repo();
+    let delivering = running_at(&repo, 1, JobStage::Deliver);
+    assert_eq!(repo.mark_job_done(delivering, "mcr-test").unwrap(), DoneOutcome::TooLate);
+    let row = repo.get_job(delivering).unwrap().unwrap();
+    assert_eq!((row.status, row.stage), (JobStatus::Running, JobStage::Deliver));
+    assert!(row.done_at.is_none() && row.removed_at.is_none());
+    assert!(repo.owns_lease(delivering, "host:1:0").unwrap(), "the worker keeps its lease");
+
+    for (n, status) in [(10, JobStatus::Completed), (11, JobStatus::CompletedManual)] {
+        let id = job(&repo, n, status);
+        assert_eq!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::NotMarkable, "{status:?}");
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, status);
+        assert!(row.done_at.is_none());
+    }
+    let removed = review_job(&repo, 20, "LOGIN_REQUIRED");
+    assert!(matches!(repo.remove_job(removed).unwrap(), RemoveOutcome::Removed { .. }));
+    assert_eq!(repo.mark_job_done(removed, "mcr-test").unwrap(), DoneOutcome::NotMarkable);
+    assert_eq!(repo.get_job(removed).unwrap().unwrap().status, JobStatus::RequiresReview);
+    assert_eq!(repo.mark_job_done(99_999, "mcr-test").unwrap(), DoneOutcome::NotMarkable);
+}
+
+/// One button, two meanings (lead decision 2): a job that waits for a person
+/// is put into Dalet by hand (COMPLETED_MANUAL); one that waits in the queue
+/// or was cancelled is closed (CANCELLED + done_at). Either way it leaves the
+/// review, approval, live and late lists and the "waiting now" count.
+#[test]
+fn marking_done_ends_a_job_that_waits_for_a_person() {
+    use omni_core::repository::DoneOutcome;
+    let (_d, repo) = repo();
+    let hidden = JobsFilter { include_hidden: true, ..Default::default() };
+
+    let backoff = job(&repo, 1, JobStatus::Pending);
+    repo.lease_job("host:1:0", 120).unwrap().expect("lease");
+    assert!(repo.requeue_after(backoff, "host:1:0", chrono::Duration::minutes(5), "E_TEST", "later").unwrap());
+    let cancelled = job(&repo, 2, JobStatus::Pending);
+    assert_eq!(repo.cancel_job(cancelled).unwrap(), omni_core::repository::CancelOutcome::Cancelled);
+    for (id, was) in [(backoff, JobStatus::Pending), (cancelled, JobStatus::Cancelled)] {
+        assert_eq!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::Closed { was });
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Cancelled, "{was:?}");
+        assert!(row.done_at.is_some() && row.not_before.is_none());
+    }
+
+    let mut by_hand = Vec::new();
+    for (n, status) in [
+        (3, JobStatus::AwaitingApproval),
+        (4, JobStatus::RequiresReview),
+        (5, JobStatus::ManualDownload),
+        (6, JobStatus::Failed),
+    ] {
+        let id = job(&repo, n, status);
+        assert_eq!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::ManualDelivery { was: status });
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::CompletedManual, "{status:?}");
+        assert!(row.done_at.is_none(), "put into Dalet by hand has no undo");
+        assert_eq!(row.touch_reason.as_deref(), Some("manual_done"));
+        by_hand.push(id);
+    }
+
+    for view in [JobsView::Approval, JobsView::Late] {
+        assert!(ids(&repo, view, 1, 50).0.is_empty(), "{view:?} still lists a marked job");
+    }
+    assert!(review_ids(&repo, &JobsFilter::default()).is_empty());
+    assert!(review_ids(&repo, &hidden).is_empty());
+    let live = ids(&repo, JobsView::Live, 1, 50).0;
+    for id in [backoff, cancelled] {
+        assert!(!live.contains(&id), "a closed job is still live");
+    }
+    let counts = repo.job_counts(LateAfter::default()).unwrap();
+    assert_eq!((counts.review, counts.review_hidden, counts.approval, counts.active), (0, 0, 0, 0));
+    assert_eq!(repo.autonomy_report(chrono::Utc::now() - chrono::Duration::hours(1)).unwrap().waiting_now, 0);
+}
+
+/// Concurrency risks 3-7 and 13: a daemon restart with a marked job in
+/// every prior status. Nothing automatic runs it again: start-up recovery,
+/// the reaper, a lease, a second chance, a late attachment, a retry; only
+/// «Αναίρεση» and then «Δοκιμή ξανά» do.
+/// Negative control: dropping `AND done_at IS NULL` from `retry_job_outcome`
+/// fails at the retry step.
+#[test]
+fn a_marked_done_job_is_never_run_again_after_a_restart() {
+    use omni_core::models::JobStage;
+    use omni_core::repository::DoneOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omni.db");
+    let (closed, by_hand, code) = {
+        let repo = Repository::new(&path).unwrap();
+        // The helpers that run a job lease the next one: those first, the waiting ones last.
+        let review = review_job(&repo, 4, "LOGIN_REQUIRED");
+        let parked = job(&repo, 5, JobStatus::ManualDownload);
+        let failed = job(&repo, 6, JobStatus::Failed);
+        let approval = job(&repo, 7, JobStatus::AwaitingApproval);
+        let backoff = job(&repo, 2, JobStatus::Pending);
+        assert!(repo.lease_job_by_id(backoff, "host:1:0", 120).unwrap());
+        assert!(repo.requeue_after(backoff, "host:1:0", chrono::Duration::minutes(5), "E_TEST", "later").unwrap());
+        let running = running_at(&repo, 3, JobStage::Transcode);
+        let pending = job(&repo, 1, JobStatus::Pending);
+        for id in [pending, backoff, running] {
+            assert!(matches!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::Closed { .. }), "#{id}");
+        }
+        for id in [review, parked, failed, approval] {
+            assert!(matches!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::ManualDelivery { .. }), "#{id}");
+        }
+        (vec![pending, backoff, running], vec![review, parked, failed, approval], "LOGIN_REQUIRED")
+    };
+
+    let repo = Repository::new(&path).unwrap();
+    repo.recover_on_startup_report("host").unwrap();
+    repo.reap_expired_leases().unwrap();
+    assert!(repo.lease_job("host:2:0", 120).unwrap().is_none(), "a marked job was leased");
+    for &id in closed.iter().chain(&by_hand) {
+        assert!(!repo.lease_job_by_id(id, "host:2:0", 120).unwrap(), "#{id} leased by id");
+    }
+    let moved = repo.second_chance(&[code], None, chrono::Duration::hours(2), "test-cause", "x").unwrap();
+    assert!(moved.is_empty(), "second chance revived {moved:?}");
+    let parked = by_hand[1];
+    assert!(!repo.attach_source(parked, "C:/a/source.mp4").unwrap(), "the attachment revived it");
+    for &id in closed.iter().chain(&by_hand) {
+        assert!(!repo.retry_job(id, None).unwrap(), "#{id} retried while marked");
+    }
+    repo.hide_old_review(0).unwrap();
+    for &id in &closed {
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Cancelled, "#{id}");
+        assert!(row.done_at.is_some() && row.lease_owner.is_none(), "#{id}");
+    }
+    for &id in &by_hand {
+        assert_eq!(repo.get_job(id).unwrap().unwrap().status, JobStatus::CompletedManual, "#{id}");
+    }
+
+    let id = closed[0];
+    assert!(repo.unmark_job_done(id, "mcr-test").unwrap());
+    assert!(repo.retry_job(id, None).unwrap(), "«Αναίρεση» then «Δοκιμή ξανά» runs it");
+    assert_eq!(repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
+}
+
+/// The autonomy report: a closed job counts as cancelled and touched
+/// (`marked_done`), never as delivered untouched, with exactly one outcome row.
+/// Negative control: writing the touch after `cancel_in` gives the reason
+/// `cancel` and this test fails.
+#[test]
+fn autonomy_counts_a_marked_done_job_as_touched_never_as_delivered_untouched() {
+    use omni_core::models::JobStage;
+    let (dir, repo) = repo();
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    let review = review_job(&repo, 3, "LOGIN_REQUIRED");
+    let running = running_at(&repo, 1, JobStage::Download);
+    let pending = job(&repo, 2, JobStatus::Pending);
+    for id in [running, pending, review] {
+        repo.mark_job_done(id, "mcr-test").unwrap();
+    }
+    let cancelled_first = job(&repo, 4, JobStatus::Pending);
+    repo.cancel_job(cancelled_first).unwrap();
+    repo.mark_job_done(cancelled_first, "mcr-test").unwrap();
+
+    let rep = repo.autonomy_report(since).unwrap();
+    assert_eq!(rep.totals.delivered_untouched, 0);
+    assert_eq!(rep.totals.cancelled, 3);
+    assert_eq!(rep.totals.delivered_manual, 1);
+    let reason = |k: &str| rep.by_touch_reason.iter().find(|c| c.key == k).map(|c| c.count).unwrap_or(0);
+    assert_eq!(reason("marked_done"), 2, "{:?}", rep.by_touch_reason);
+    for id in [running, pending] {
+        assert_eq!(outcome_rows(&dir, id), vec![("cancelled".to_string(), Some("marked_done".to_string()))], "#{id}");
+    }
+    assert_eq!(outcome_rows(&dir, review), vec![("delivered_manual".to_string(), Some("manual_done".to_string()))]);
+    assert_eq!(outcome_rows(&dir, cancelled_first), vec![("cancelled".to_string(), Some("cancel".to_string()))]);
+}
+
+#[test]
+fn unmarking_done_keeps_the_job_stopped() {
+    use omni_core::repository::RemoveOutcome;
+    let (_d, repo) = repo();
+    let id = job(&repo, 1, JobStatus::Pending);
+    repo.mark_job_done(id, "mcr-test").unwrap();
+    assert!(repo.unmark_job_done(id, "mcr-test").unwrap());
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert!(row.done_at.is_none() && row.done_by.is_none());
+    assert!(!repo.unmark_job_done(id, "mcr-test").unwrap(), "twice");
+
+    let hidden = job(&repo, 2, JobStatus::Pending);
+    repo.mark_job_done(hidden, "mcr-test").unwrap();
+    assert_eq!(repo.remove_job(hidden).unwrap(), RemoveOutcome::Removed { was: JobStatus::Cancelled });
+    assert!(!repo.unmark_job_done(hidden, "mcr-test").unwrap(), "a hidden job is restored first");
+    assert!(repo.restore_job(hidden).unwrap());
+    assert!(repo.get_job(hidden).unwrap().unwrap().done_at.is_some(), "restore keeps the mark");
+    assert!(repo.unmark_job_done(hidden, "mcr-test").unwrap());
+}
+
+/// Concurrency risks 10 and 11: archive reads and writes in one transaction;
+/// a job in work is refused and left exactly as it was.
+/// Negative control: deleting the InWork arm of `archive_job` archives the
+/// PENDING job and this test fails.
+#[test]
+fn archive_refuses_a_job_in_work_and_hides_a_finished_one() {
+    use omni_core::models::JobStage;
+    use omni_core::repository::JobArchiveOutcome;
+    let (_d, repo) = repo();
+    let marked = job(&repo, 5, JobStatus::Pending);
+    repo.mark_job_done(marked, "mcr-test").unwrap();
+    let cases = [
+        (job(&repo, 6, JobStatus::Completed), JobStatus::Completed),
+        (job(&repo, 7, JobStatus::CompletedManual), JobStatus::CompletedManual),
+        (job(&repo, 8, JobStatus::Cancelled), JobStatus::Cancelled),
+        (marked, JobStatus::Cancelled),
+        (job(&repo, 9, JobStatus::Failed), JobStatus::Failed),
+        (job(&repo, 10, JobStatus::RequiresReview), JobStatus::RequiresReview),
+        (job(&repo, 11, JobStatus::ManualDownload), JobStatus::ManualDownload),
+    ];
+
+    // In work: refused and left exactly as it was (created after the finished ones,
+    // whose helper leases the next waiting job).
+    let approval = job(&repo, 4, JobStatus::AwaitingApproval);
+    let downloading = running_at(&repo, 2, JobStage::Download);
+    let delivering = running_at(&repo, 3, JobStage::Deliver);
+    let pending = job(&repo, 1, JobStatus::Pending);
+    for id in [pending, downloading, delivering, approval] {
+        let before = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(repo.archive_job(id).unwrap(), JobArchiveOutcome::InWork, "#{id}");
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!((row.status, row.stage, row.lease_owner.clone()), (before.status, before.stage, before.lease_owner.clone()));
+        assert!(row.removed_at.is_none() && row.cleared_at.is_none() && row.removed_kind.is_none());
+    }
+
+    for (id, status) in cases {
+        let touched_before = repo.get_job(id).unwrap().unwrap().human_touched;
+        assert_eq!(repo.archive_job(id).unwrap(), JobArchiveOutcome::Archived { was: status }, "#{id}");
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(row.status, status, "the status is kept");
+        assert!(row.removed_at.is_some() && row.removed_at == row.cleared_at);
+        assert_eq!(row.removed_kind.as_deref(), Some("archive"));
+        if matches!(status, JobStatus::Failed | JobStatus::RequiresReview | JobStatus::ManualDownload) {
+            assert!(row.human_touched);
+            assert_eq!(row.touch_reason.as_deref(), Some("archive"));
+        } else {
+            assert_eq!(row.human_touched, touched_before, "archive touched a finished job");
+        }
+        assert_eq!(repo.archive_job(id).unwrap(), JobArchiveOutcome::NotArchivable, "twice");
+        assert!(repo.restore_job(id).unwrap());
+        let row = repo.get_job(id).unwrap().unwrap();
+        assert!(row.removed_at.is_none() && row.removed_kind.is_none());
+        assert_eq!(row.status, status);
+        assert_eq!(row.done_at.is_some(), id == marked, "restore keeps the mark");
+    }
+    assert_eq!(repo.archive_job(99_999).unwrap(), JobArchiveOutcome::NotArchivable);
+}
+
+/// Concurrency risks 6 and 7: an archived job waiting for a person is not
+/// revived by a second chance nor by its attachment.
+#[test]
+fn an_archived_review_job_is_not_revived() {
+    use omni_core::repository::JobArchiveOutcome;
+    let (_d, repo) = repo();
+    let review = review_job(&repo, 1, "LOGIN_REQUIRED");
+    assert!(matches!(repo.archive_job(review).unwrap(), JobArchiveOutcome::Archived { .. }));
+    let moved = repo
+        .second_chance(&["LOGIN_REQUIRED"], None, chrono::Duration::hours(2), "cookies:example.gr:20261211", "νέα cookies")
+        .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!(repo.get_job(review).unwrap().unwrap().status, JobStatus::RequiresReview);
+
+    let parked = job(&repo, 2, JobStatus::ManualDownload);
+    assert!(matches!(repo.archive_job(parked).unwrap(), JobArchiveOutcome::Archived { .. }));
+    assert!(!repo.attach_source(parked, "W:/attachments/2/source.mp4").unwrap());
+    let row = repo.get_job(parked).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::ManualDownload);
+    assert_eq!(row.source_path.as_deref(), Some("W:/attachments/2/source.mp4"));
+    assert!(repo.lease_job("host:1:0", 120).unwrap().is_none());
+}
+
+// ---- R2: a delivery whose result is unknown is left alone ----
+
+/// A job whose rename into the watchfolder was tried and whose result the
+/// share could not tell: waiting (PENDING, delivery_wait = 1) with its marker.
+fn delivery_unknown(dir: &tempfile::TempDir, repo: &Repository, n: usize) -> i64 {
+    use omni_core::models::JobStage;
+    let id = running_at(repo, n, JobStage::Deliver);
+    let watch = dir.path().join("watch").join(format!("{n}_PAPADAKI_STORY.mxf"));
+    assert!(repo.mark_delivering(id, "host:1:0", &watch.to_string_lossy(), 4096).unwrap());
+    let ready = dir.path().join("temp").join("jobs").join(id.to_string()).join("out.mxf");
+    assert!(repo.park_for_delivery(id, "host:1:0", &ready.to_string_lossy(), 4096, "00", 1.0).unwrap());
+    assert!(repo.requeue_waiting_delivery(id, "host:1:0", chrono::Duration::zero(), "waits").unwrap());
+    id
+}
+
+/// R2: «Αφαίρεση», «Ακύρωση» and «Ολοκληρώθηκε» refuse a job whose file may
+/// already be in Dalet; one that waits with nothing renamed yet is removable.
+/// Negative control: dropping the R2 predicate from `remove_in` fails the
+/// remove step.
+#[test]
+fn a_job_whose_delivery_result_is_unknown_is_not_removed_cancelled_or_closed() {
+    use omni_core::repository::{CancelOutcome, DoneOutcome, RemoveOutcome};
+    let (dir, repo) = repo();
+    let id = delivery_unknown(&dir, &repo, 1);
+    let before = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((before.status, before.delivery_wait), (JobStatus::Pending, true));
+    assert_eq!(repo.remove_job(id).unwrap(), RemoveOutcome::TooLate);
+    assert_eq!(repo.cancel_job(id).unwrap(), CancelOutcome::TooLate);
+    assert_eq!(repo.mark_job_done(id, "mcr-test").unwrap(), DoneOutcome::TooLate);
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((row.status, row.delivery_wait), (JobStatus::Pending, true));
+    assert!(row.removed_at.is_none() && row.cleared_at.is_none() && row.done_at.is_none());
+    assert_eq!(row.ready_path, before.ready_path, "the waiting file is kept");
+
+    // Waiting for the share with nothing renamed yet (no marker): removable as before.
+    let plain = running_at(&repo, 2, omni_core::models::JobStage::Deliver);
+    let ready = dir.path().join("temp").join("jobs").join(plain.to_string()).join("out.mxf");
+    assert!(repo.park_for_delivery(plain, "host:1:0", &ready.to_string_lossy(), 4096, "00", 1.0).unwrap());
+    assert!(repo.requeue_waiting_delivery(plain, "host:1:0", chrono::Duration::zero(), "waits").unwrap());
+    assert!(repo.get_job(plain).unwrap().unwrap().delivery_wait);
+    assert_eq!(repo.remove_job(plain).unwrap(), RemoveOutcome::Removed { was: JobStatus::Pending });
+    assert_eq!(repo.get_job(plain).unwrap().unwrap().status, JobStatus::Cancelled);
+}

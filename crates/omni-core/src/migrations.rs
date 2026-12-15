@@ -1013,6 +1013,73 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         CREATE INDEX IF NOT EXISTS idx_mail_archive_jobs_job ON mail_archive_jobs(job_id);
         "#,
     ),
+    (
+        46,
+        // P18.18 (owner 2026-12-11): a job queued while another journalist's job for the same
+        // link exists inside the dedup window is the same video, delivered again under its own
+        // name: the earliest such job's id, set when it is queued. Only a mark; NULL otherwise.
+        r#"
+        ALTER TABLE queue ADD COLUMN same_video_as INTEGER;
+        "#,
+    ),
+    (
+        47,
+        // MCR's «Ολοκληρώθηκε» (P18.17): `done_at` / `done_by` set = a person closed the job and
+        // the system sends no file; the job was ended as CANCELLED by the cancel of «Αφαίρεση»
+        // (P18.12). NULL: not marked. `removed_kind`: why `removed_at` is set. NULL = «Αφαίρεση»
+        // (P18.12 and every older row); 'archive' = «Αρχειοθέτηση» (P18.17: hidden, nothing
+        // cancelled). Cleared with `removed_at`.
+        r#"
+        ALTER TABLE queue ADD COLUMN done_at TEXT;
+        ALTER TABLE queue ADD COLUMN done_by TEXT;
+        ALTER TABLE queue ADD COLUMN removed_kind TEXT;
+        "#,
+    ),
+    (
+        48,
+        // MCR's «Έγινε ingest» (P18.28): `ingested_at` / `ingested_by` set = MCR took the
+        // delivered file into Dalet. `ingest_from`: the delivered path before the file was moved
+        // into `Ingested\` (NULL when nothing was moved). `ingest_to`: the intent, written right
+        // before the rename and cleared with the final write (a crash between the two is
+        // completed by the next press). All NULL: not marked.
+        r#"
+        ALTER TABLE queue ADD COLUMN ingested_at TEXT;
+        ALTER TABLE queue ADD COLUMN ingested_by TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_from TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_to TEXT;
+        "#,
+    ),
+    (
+        49,
+        // P18.30: the assist journal. One row per mail where the rules were not enough (the
+        // LLM assist was asked, or would have been with the model off) or whose keyword MCR
+        // later renamed. Stable codes, roster surnames, house-form keywords and one bounded
+        // «ΓΙΑ X» word only: never a prompt, a model answer as written, a subject, a body or
+        // an address. `mail_key` is the mail's key so a re-read updates the same row; it has
+        // no foreign key because the row is written before the handled-mail record.
+        r#"
+        CREATE TABLE IF NOT EXISTS assist_journal (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            mail_key           TEXT NOT NULL UNIQUE,
+            recorded_at        TEXT NOT NULL,
+            triggers           TEXT NOT NULL,
+            rules_how          TEXT,
+            rules_journalist   TEXT,
+            call_outcome       TEXT NOT NULL,
+            journalist_outcome TEXT,
+            llm_journalist     TEXT,
+            keywords_set       INTEGER NOT NULL DEFAULT 0,
+            rejected           INTEGER NOT NULL DEFAULT 0,
+            latency_ms         INTEGER,
+            for_word           TEXT,
+            mcr_renames        INTEGER NOT NULL DEFAULT 0,
+            mcr_keyword_from   TEXT,
+            mcr_keyword_to     TEXT,
+            mcr_at             TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_assist_journal_at ON assist_journal(recorded_at);
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

@@ -1609,6 +1609,368 @@ pub async fn api_restore_job(
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
+/// MCR's «Ολοκληρώθηκε» (P18.17): one button, two meanings, decided by the
+/// repository in one transaction. A job that waits for a person is recorded
+/// as put into Dalet by hand (`kind: manual_delivery`, as `/mark-done` does);
+/// a job that waits, runs or was cancelled is closed (`kind: closed`): it
+/// stops as on «Αφαίρεση» (the tool now, the workspace of a job no worker
+/// holds), stays on the desk, and `/undone` takes the mark back. The mail
+/// attachment, a held video and the watchfolder are never touched.
+pub async fn api_done_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::repository::DoneOutcome;
+    let outcome = state
+        .repo
+        .mark_job_done(job_id, &principal.audit_label())
+        .map_err(internal_error("Could not mark the job as done."))?;
+    match outcome {
+        DoneOutcome::ManualDelivery { was } => {
+            // What `/mark-done` writes, word for word.
+            let _ = state.repo.record_event(
+                job_id,
+                "INFO",
+                None,
+                &format!("Finished as COMPLETED_MANUAL: put into Dalet by hand by {}", principal.audit_label()),
+            );
+            audit_action(&state, &principal, &format!("Job #{job_id}: marked as put into Dalet by hand"));
+            state.broadcast_job_event("job_updated", job_id);
+            Ok(Json(serde_json::json!({ "status": "ok", "kind": "manual_delivery", "was": was.as_str() })))
+        }
+        DoneOutcome::Closed { was } => {
+            audit_action(&state, &principal, &format!("Job #{job_id}: marked done"));
+            after_removal(&state, &principal, job_id, was, "Marked done").await;
+            // `was`: the status before, so the desk's «Αναίρεση» runs again only a video that was live.
+            Ok(Json(serde_json::json!({ "status": "ok", "kind": "closed", "was": was.as_str() })))
+        }
+        DoneOutcome::TooLate => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "TOO_LATE",
+            "Το αρχείο παραδίδεται αυτή τη στιγμή στο Dalet· δεν σημειώνεται πια ως ολοκληρωμένο.",
+        )),
+        DoneOutcome::NotMarkable => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "NOT_MARKABLE",
+            "Ένα βίντεο που παραδόθηκε, αφαιρέθηκε ή είναι ήδη ολοκληρωμένο δεν σημειώνεται.",
+        )),
+    }
+}
+
+/// «Αναίρεση» of «Ολοκληρώθηκε» (P18.17): the mark goes, the job stays
+/// stopped («Δοκιμή ξανά» runs it). Refused while its worker still stops.
+pub async fn api_undone_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    refuse_while_stopping(&state, job_id)?;
+    let unmarked = state
+        .repo
+        .unmark_job_done(job_id, &principal.audit_label())
+        .map_err(internal_error("Could not take back the mark."))?;
+    if !unmarked {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "NOT_DONE",
+            "Αυτό το βίντεο δεν είναι σημειωμένο ως ολοκληρωμένο.",
+        ));
+    }
+    let _ = state
+        .repo
+        .record_event(job_id, "INFO", None, &format!("Unmarked done by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: unmarked done"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// MCR's «Αρχειοθέτηση» of one job (P18.17): hidden from the lists, nothing
+/// stopped or deleted (no workspace cleanup, no tool stopped); only for a
+/// job that neither waits nor runs. «Επαναφορά» is `/restore`.
+pub async fn api_archive_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    use omni_core::repository::JobArchiveOutcome;
+    let outcome = state
+        .repo
+        .archive_job(job_id)
+        .map_err(internal_error("Could not archive the job."))?;
+    let was = match outcome {
+        JobArchiveOutcome::Archived { was } => was,
+        JobArchiveOutcome::InWork => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "IN_WORK",
+                "Ένα βίντεο που περιμένει, εκτελείται ή περιμένει έγκριση δεν αρχειοθετείται. Πατήστε «Αφαίρεση» για να σταματήσει, ή περιμένετε να τελειώσει.",
+            ));
+        }
+        JobArchiveOutcome::NotArchivable => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "NOT_ARCHIVABLE",
+                "Αυτό το βίντεο είναι ήδη εκτός λίστας (αφαιρέθηκε ή αρχειοθετήθηκε).",
+            ));
+        }
+    };
+    let _ = state
+        .repo
+        .record_event(job_id, "INFO", None, &format!("Archived by {}", principal.audit_label()));
+    audit_action(&state, &principal, &format!("Job #{job_id}: archived"));
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+    Ok(Json(serde_json::json!({ "status": "ok", "was": was.as_str() })))
+}
+
+// ==========================================
+// «Έγινε ingest» (P18.28)
+// ==========================================
+
+/// The watchfolder configured now: the live delivery paths, else the config.
+async fn current_watchfolder(state: &AppState) -> std::path::PathBuf {
+    match &state.delivery {
+        Some(live) => live.paths.watchfolder(),
+        None => {
+            let cfg = state.config.read().await;
+            cfg.resolve_path(&cfg.watchfolder_path)
+        }
+    }
+}
+
+fn file_name_of(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+const INGEST_PENDING: &str = "Η μεταφορά συνεχίζεται. Ανανεώστε σε λίγο.";
+
+/// What one «Έγινε ingest» answers: `Ok((kind, name))` when the job was
+/// marked, `Err` with the refusal, `Ok(("pending", ""))` when the share did
+/// not answer in time (the move finishes by itself).
+fn ingest_answer(outcome: omni_broadcast::ingest::IngestOutcome, job_id: i64) -> Result<(&'static str, String), ApiError> {
+    use omni_broadcast::ingest::IngestOutcome as O;
+    match outcome {
+        O::Moved { to, .. } => Ok(("moved", file_name_of(&to))),
+        O::MarkedMissing { path } => Ok(("missing", file_name_of(&path))),
+        O::Pending => Ok(("pending", String::new())),
+        O::AlreadyIngested => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ALREADY",
+            "Αυτό το βίντεο έχει ήδη σημειωθεί ως ingest.",
+        )),
+        O::NoFile => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "NO_FILE",
+            "Μόνο ένα βίντεο που παραδόθηκε από το σύστημα σημειώνεται ως ingest.",
+        )),
+        O::OutsideRoot => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "OUTSIDE",
+            "Το αρχείο δεν είναι στον φάκελο παράδοσης που ισχύει τώρα. Μετακινήστε το με το χέρι.",
+        )),
+        O::Busy => Err(ingest_busy()),
+        O::InUse(why) => Err(ingest_in_use(job_id, &why)),
+        O::Unreachable(why) => Err(ingest_unreachable(job_id, &why)),
+        O::FolderUnusable { folder } => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "INGESTED_UNUSABLE",
+            format!(
+                "Ο φάκελος Ingested στο {} δεν μπορεί να χρησιμοποιηθεί. Ενημερώστε τον διαχειριστή.",
+                file_name_of(&folder)
+            ),
+        )),
+        O::Failed(_) => Err(ingest_failed()),
+    }
+}
+
+/// The blocking work panicked (logged where it ran): a failure, never "pending".
+fn ingest_failed() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "FAILED",
+        "Η μεταφορά σταμάτησε από σφάλμα. Πατήστε ξανά· αν γίνει πάλι, ενημερώστε τον διαχειριστή.",
+    )
+}
+
+fn ingest_busy() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "BUSY", "Η μεταφορά αυτού του βίντεο γίνεται ήδη. Περιμένετε λίγο.")
+}
+
+fn ingest_in_use(job_id: i64, why: &str) -> ApiError {
+    tracing::warn!("Job #{job_id}: the file could not be moved (open in another program?): {why}");
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "IN_USE",
+        "Το αρχείο είναι ανοιχτό σε άλλο πρόγραμμα (π.χ. αντιγράφεται στο Dalet). Περιμένετε να κλείσει και πατήστε ξανά.",
+    )
+}
+
+fn ingest_unreachable(job_id: i64, why: &str) -> ApiError {
+    tracing::warn!("Job #{job_id}: the delivery folder did not answer for «Έγινε ingest»: {why}");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "UNREACHABLE",
+        "Ο φάκελος παράδοσης δεν απαντά. Ελέγξτε το δίκτυο και πατήστε ξανά.",
+    )
+}
+
+/// After a job was marked or unmarked: audit, the Email tab, the desk.
+fn after_ingest_change(state: &AppState, principal: &Principal, job_id: i64, what: &str) {
+    audit_action(state, principal, &format!("Job #{job_id}: {what}"));
+    refresh_after_ingest(state, job_id);
+}
+
+/// The Email tab's cache and the desk's live event for job `job_id`.
+fn refresh_after_ingest(state: &AppState, job_id: i64) {
+    state.inbox.invalidate();
+    state.broadcast_job_event("job_updated", job_id);
+}
+
+/// What a press that answered «συνεχίζεται» does when its move ends later:
+/// the same audit and refresh as an answer in time.
+fn late_ingest(state: &AppState, principal: &Principal, job_id: i64) -> impl FnOnce(&omni_broadcast::ingest::IngestOutcome) + Send + 'static {
+    use omni_broadcast::ingest::IngestOutcome as O;
+    let (state, principal) = (state.clone(), principal.clone());
+    move |outcome| match outcome {
+        O::Moved { .. } | O::MarkedMissing { .. } => after_ingest_change(&state, &principal, job_id, "ingest done"),
+        _ => refresh_after_ingest(&state, job_id),
+    }
+}
+
+/// [`late_ingest`] for «Αναίρεση».
+fn late_uningest(state: &AppState, principal: &Principal, job_id: i64) -> impl FnOnce(&omni_broadcast::ingest::UningestOutcome) + Send + 'static {
+    use omni_broadcast::ingest::UningestOutcome as U;
+    let (state, principal) = (state.clone(), principal.clone());
+    move |outcome| match outcome {
+        U::MovedBack { .. } | U::ClearedLeftInPlace { .. } => after_ingest_change(&state, &principal, job_id, "ingest undone"),
+        _ => refresh_after_ingest(&state, job_id),
+    }
+}
+
+/// MCR's «Έγινε ingest» (P18.28): MCR took the delivered video into Dalet,
+/// and its file moves into `Ingested\` beside it. Only the job's own recorded
+/// file, only inside the current watchfolder, never over another file. The
+/// job's status does not change.
+pub async fn api_ingested_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let watchfolder = current_watchfolder(&state).await;
+    let late = late_ingest(&state, &principal, job_id);
+    let outcome = omni_broadcast::ingest::mark_ingested(&state.repo, job_id, &principal.audit_label(), &watchfolder, late)
+        .await
+        .map_err(internal_error("Could not mark the video as ingested."))?;
+    let (kind, name) = ingest_answer(outcome, job_id)?;
+    if kind == "pending" {
+        return Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "pending", "message": INGEST_PENDING }))));
+    }
+    after_ingest_change(&state, &principal, job_id, "ingest done");
+    Ok((StatusCode::OK, Json(serde_json::json!({ "status": "ok", "kind": kind, "name": name }))))
+}
+
+/// «Αναίρεση» of «Έγινε ingest»: the file goes back to its old name when it
+/// is still in `Ingested\` and that name is free. When it cannot go back the
+/// answer is a refusal naming where the file is, and the mark stays. A mark
+/// with no file moved (or a file gone from both places) just goes: `left`,
+/// with `at`. Never overwrites.
+pub async fn api_uningested_job(
+    RequireMcr(principal): RequireMcr,
+    AxumPath(job_id): AxumPath<i64>,
+    State(state): State<AppState>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    use omni_broadcast::ingest::{KeptWhy, UningestOutcome as U};
+    let watchfolder = current_watchfolder(&state).await;
+    let late = late_uningest(&state, &principal, job_id);
+    let outcome = omni_broadcast::ingest::unmark_ingested(&state.repo, job_id, &principal.audit_label(), &watchfolder, late)
+        .await
+        .map_err(internal_error("Could not take back the mark."))?;
+    let (kind, at) = match outcome {
+        U::MovedBack { to } => ("moved_back", file_name_of(&to)),
+        U::ClearedLeftInPlace { at, .. } => ("left", at.to_string_lossy().into_owned()),
+        U::Kept { at, why } => {
+            let at = at.to_string_lossy();
+            let message = match why {
+                KeptWhy::NameTaken => format!(
+                    "Το αρχείο μένει στο {at}: στον φάκελο υπάρχει ήδη αρχείο με το ίδιο όνομα. Η σήμανση ingest μένει."
+                ),
+                KeptWhy::Outside => format!(
+                    "Το αρχείο μένει στο {at}: η ρύθμιση του φακέλου παράδοσης άλλαξε. Η σήμανση ingest μένει."
+                ),
+            };
+            return Err(ApiError::new(StatusCode::CONFLICT, "KEPT", message));
+        }
+        U::MovedBackJobChanged { to } => {
+            refresh_after_ingest(&state, job_id);
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "JOB_CHANGED",
+                format!(
+                    "Το αρχείο γύρισε στο {}, αλλά στο μεταξύ η εργασία ξεκίνησε ξανά («Νέα λήψη»).",
+                    to.to_string_lossy()
+                ),
+            ));
+        }
+        U::Failed(_) => return Err(ingest_failed()),
+        U::Pending => {
+            return Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "pending", "message": INGEST_PENDING }))));
+        }
+        U::NotIngested => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "NOT_INGESTED",
+                "Αυτό το βίντεο δεν είναι σημειωμένο ως ingest.",
+            ))
+        }
+        U::Busy => return Err(ingest_busy()),
+        U::InUse(why) => return Err(ingest_in_use(job_id, &why)),
+        U::Unreachable(why) => return Err(ingest_unreachable(job_id, &why)),
+    };
+    after_ingest_change(&state, &principal, job_id, "ingest undone");
+    Ok((StatusCode::OK, Json(serde_json::json!({ "status": "ok", "kind": kind, "at": at }))))
+}
+
+/// «Έγινε ingest (n)» on a mail: every shown video of it the system
+/// delivered and MCR has not marked yet, one after the other. Each job
+/// answers for itself: its `kind`, or the `code` and `message` of its refusal.
+pub async fn api_mail_ingested(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(payload): Json<MailKeyPayload>,
+) -> JsonResult {
+    let key = payload.key.trim();
+    state
+        .repo
+        .get_processed_mail(key)
+        .map_err(internal_error("Could not read the mail."))?
+        .ok_or_else(ApiError::not_found)?;
+    let ids = state.repo.mail_ingest_jobs(key).map_err(internal_error("Could not read the mail's videos."))?;
+    let watchfolder = current_watchfolder(&state).await;
+    let mut jobs = Vec::with_capacity(ids.len());
+    for id in ids {
+        let late = late_ingest(&state, &principal, id);
+        let outcome = omni_broadcast::ingest::mark_ingested(&state.repo, id, &principal.audit_label(), &watchfolder, late).await;
+        let answer = match outcome {
+            Ok(o) => ingest_answer(o, id),
+            Err(e) => {
+                tracing::warn!("Job #{id}: «Έγινε ingest» of its mail failed: {e:#}");
+                Err(ApiError::internal("Could not mark the video as ingested."))
+            }
+        };
+        jobs.push(match answer {
+            Ok(("pending", _)) => serde_json::json!({ "id": id, "kind": "pending", "message": INGEST_PENDING }),
+            Ok((kind, name)) => {
+                after_ingest_change(&state, &principal, id, "ingest done");
+                serde_json::json!({ "id": id, "kind": kind, "name": name })
+            }
+            Err(e) => serde_json::json!({ "id": id, "code": e.code, "message": e.message }),
+        });
+    }
+    Ok(Json(serde_json::json!({ "status": "ok", "jobs": jobs })))
+}
+
 /// Record who did a destructive thing.
 ///
 /// An allowlisted client logs as `open-mcr <ip>` — less than a name, but it is
@@ -2220,6 +2582,7 @@ pub async fn api_admin_update_ytdl(
     RequireAdmin(admin): RequireAdmin,
     State(state): State<AppState>,
 ) -> JsonResult {
+    crate::admin_tools::refuse_during_startup_checks(&state)?;
     let channel = state.config.read().await.ytdl_channel.clone();
     let dep_mgr = DependencyManager::new(crate::admin_tools::tool_bin_dir(&state).await);
     // The same swap lock as the nightly task and the toolchain card: stage under it, pause
@@ -2264,6 +2627,7 @@ pub async fn api_admin_rollback_ytdl(
     RequireAdmin(admin): RequireAdmin,
     State(state): State<AppState>,
 ) -> JsonResult {
+    crate::admin_tools::refuse_during_startup_checks(&state)?;
     let dep_mgr = DependencyManager::new(crate::admin_tools::tool_bin_dir(&state).await);
     let mut locks = crate::admin_tools::lock_swaps(&state).await;
     if !locks.swap.drain(crate::admin_tools::LEGACY_DRAIN).await {

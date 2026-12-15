@@ -6,9 +6,9 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=8';
-import { sectionShown } from '/static/admin-common.js?v=17';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=20';
-import { t } from '/static/admin-text.js?v=16';
+import { sectionShown } from '/static/admin-common.js?v=21';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=23';
+import { t } from '/static/admin-text.js?v=20';
 
 /* ------------------------------------------------------------------ *
  * Dependencies
@@ -388,6 +388,81 @@ async function deleteRule(r) {
 document.getElementById('mailrules-add').addEventListener('click', () => editRule(null));
 
 /* ------------------------------------------------------------------ *
+ * Assist journal (P18.30): the mails where the rules were not enough.
+ * Codes only, shown through the dictionary; the server keeps no text.
+ * ------------------------------------------------------------------ */
+
+const ASSIST_TRIGGERS = ['routed_unresolved', 'open_for', 'group', 'keyword_missing', 'keyword_uncertain', 'keyword_polish', 'desk'];
+const ASSIST_CALLS = ['ok', 'timeout', 'unreachable', 'http_error', 'malformed', 'paused', 'disabled', 'not_called'];
+const ASSIST_JOURNALIST = ['accepted', 'not_on_roster', 'not_a_candidate', 'sender', 'empty', 'malformed', 'named_unrostered'];
+
+/** The filter options, once; the first option («Όλα») is in the page. */
+function fillAssistFilters() {
+  const trigger = document.getElementById('assist-trigger');
+  if (trigger.options.length > 1) return;
+  trigger.append(...ASSIST_TRIGGERS.map((c) => el('option', { value: c }, t(`admin.assist.trigger.${c}`))));
+  const outcome = document.getElementById('assist-outcome');
+  outcome.append(
+    ...ASSIST_CALLS.map((c) => el('option', { value: c }, t(`admin.assist.call.${c}`))),
+    ...ASSIST_JOURNALIST.filter((c) => c !== 'malformed').map((c) => el('option', { value: c }, t(`admin.assist.j.${c}`))),
+  );
+}
+
+/** One "label: n, label: n" line of a count object. */
+function assistCountLine(title, counts, key) {
+  const parts = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]).map(([code, n]) => `${t(`${key}.${code}`)}: ${n}`);
+  return el('div', {}, el('strong', {}, `${title}: `), parts.length ? parts.join(' · ') : t('admin.assist.counts.none'));
+}
+
+async function loadAssistJournal() {
+  fillAssistFilters();
+  const params = new URLSearchParams();
+  const trigger = document.getElementById('assist-trigger').value;
+  const outcome = document.getElementById('assist-outcome').value;
+  if (trigger) params.set('trigger', trigger);
+  if (outcome) params.set('outcome', outcome);
+  let data;
+  try {
+    data = await api('/api/admin/assist-journal?' + params.toString());
+  } catch (e) {
+    if (e.code !== 'UNAUTHENTICATED') toast(e.message, 'bad');
+    return;
+  }
+  const c = data.counts || {};
+  const words = (c.by_word || []).map((w) => `${w.word}: ${w.n}`);
+  render('assist-counts', [
+    el('div', { class: 'note' }, t('admin.assist.counts.days', { n: data.days })),
+    assistCountLine(t('admin.assist.counts.triggers'), c.by_trigger, 'admin.assist.trigger'),
+    assistCountLine(t('admin.assist.counts.calls'), c.by_call, 'admin.assist.call'),
+    assistCountLine(t('admin.assist.counts.journalist'), c.by_journalist_outcome, 'admin.assist.j'),
+    el('div', {}, el('strong', {}, `${t('admin.assist.counts.words')}: `), words.length ? words.join(' · ') : t('admin.assist.counts.none')),
+    el('div', {}, el('strong', {}, `${t('admin.assist.counts.renames')}: `), String(c.renames || 0)),
+    el('div', {}, el('strong', {}, `${t('admin.assist.counts.median')}: `),
+      c.latency_ms_median == null ? t('admin.assist.counts.none') : `${c.latency_ms_median} ms`),
+  ]);
+  const rows = data.rows || [];
+  render('assist-body', rows.length === 0
+    ? el('tr', {}, el('td', { colspan: '8', class: 'empty' }, t('admin.assist.empty')))
+    : rows.map((r) => el('tr', {},
+      el('td', { class: 'num' }, r.recorded_at ? fmtTime(r.recorded_at) : ''),
+      el('td', {}, (r.triggers || []).map((c) => t(`admin.assist.trigger.${c}`)).join(', ')),
+      el('td', {}, [r.rules_how || '', r.rules_journalist ? ` ${r.rules_journalist}` : ''].join('')),
+      el('td', {}, t(`admin.assist.call.${r.call_outcome}`)),
+      el('td', {}, r.journalist_outcome ? t(`admin.assist.j.${r.journalist_outcome}`) : '',
+        r.llm_journalist ? ` ${r.llm_journalist}` : ''),
+      el('td', { class: 'mono' }, r.for_word || ''),
+      el('td', { class: 'num' }, r.latency_ms == null ? '' : String(r.latency_ms)),
+      el('td', {}, r.mcr_renames
+        ? `${r.mcr_renames}× ${r.mcr_keyword_from || ''} → ${r.mcr_keyword_to || ''}`
+        : ''),
+    )));
+}
+
+document.getElementById('assist-refresh').addEventListener('click', loadAssistJournal);
+document.getElementById('assist-trigger').addEventListener('change', loadAssistJournal);
+document.getElementById('assist-outcome').addEventListener('change', loadAssistJournal);
+
+/* ------------------------------------------------------------------ *
  * Benchmarks (plan P6.4): the stored 65-link corpus, run on demand
  * ------------------------------------------------------------------ */
 
@@ -598,6 +673,7 @@ export function init() {
   loadMaintenance();
   loadMail();
   loadMailRules();
+  loadAssistJournal();
   loadBenchmarks();
   pollLogs();
 }

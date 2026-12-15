@@ -151,7 +151,9 @@ pub const INBOX_MAIL_SQL: &str =
 pub const INBOX_JOB_SQL: &str =
     "SELECT id, url, slug, journalist, index_str, status, stage, progress, email_message_id,
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
-            removed_at IS NOT NULL AS removed
+            removed_at IS NOT NULL AS removed, done_at,
+            (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived,
+            ingested_at, (file_path IS NOT NULL AND file_path <> '') AS has_file
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
 /// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
@@ -697,6 +699,49 @@ pub enum RemoveOutcome {
     TooLate,
     /// Delivered, already removed, or no such job.
     NotRemovable,
+}
+
+/// What MCR's «Ολοκληρώθηκε» ([`Repository::mark_job_done`], P18.17) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneOutcome {
+    /// The job waited for a person (review, a manual download, a failure, an
+    /// approval): recorded as put into Dalet by hand, COMPLETED_MANUAL, exactly
+    /// as [`Repository::mark_completed_manually`] does. No undo.
+    ManualDelivery { was: JobStatus },
+    /// The job waited, ran or was cancelled: it is CANCELLED with `done_at`, and
+    /// the system sends no file. [`Repository::unmark_job_done`] takes the mark back.
+    Closed { was: JobStatus },
+    /// The file is on its way to the watchfolder, or may already be there (a
+    /// delivery whose result is unknown): nothing was changed.
+    TooLate,
+    /// Delivered, removed, already marked, or no such job: nothing was changed.
+    NotMarkable,
+}
+
+/// One job as MCR's «Έγινε ingest» (P18.28, `omni_broadcast::ingest`) reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestRow {
+    pub status: String,
+    /// The delivered file as recorded; `None` (or empty) when the system delivered none.
+    pub file_path: Option<String>,
+    pub delivered: bool,
+    pub delivery_wait: bool,
+    pub ingested: bool,
+    /// The delivered path before the move; `None` when nothing was moved.
+    pub ingest_from: Option<String>,
+    /// A move under way, or one a crash cut short after the rename.
+    pub ingest_to: Option<String>,
+}
+
+/// What MCR's «Αρχειοθέτηση» of one job ([`Repository::archive_job`], P18.17) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobArchiveOutcome {
+    /// Hidden; status, lease and files untouched. `was` is its status.
+    Archived { was: JobStatus },
+    /// It waits, runs or waits for approval: nothing was changed.
+    InWork,
+    /// Already removed or archived, or no such job.
+    NotArchivable,
 }
 
 /// A job [`Repository::archive_mail`] removed (P18.14), and its status before.
@@ -1530,12 +1575,17 @@ impl Repository {
     /// The duplicate rules of [`Self::enqueue`] (plan P1.1), shared with
     /// [`Self::second_chance`] (P11.5) so the two cannot drift: another job with
     /// the link `normalized` that is queued or running, or waits for MCR's
-    /// approval for this same journalist (`Active`); or one delivered for this
+    /// approval, for this same journalist (`Active`); or one delivered for this
     /// journalist inside `dedup_window_hours` (`Recent`; a zero window has none).
     /// `except` is left out of both (the job being re-queued). With
     /// `any_journalist_for_completed`, a delivery for any journalist counts as
-    /// `Recent` (a second chance must not deliver a video MCR already delivered
-    /// under another name); `enqueue` passes `false`.
+    /// `Recent` and a job queued or running for any journalist as `Active` (a
+    /// second chance must not deliver a video MCR already delivered under
+    /// another name); `enqueue` passes `false`. With `false`, another
+    /// journalist's job never blocks (P18.18, owner 2026-12-11: each journalist
+    /// gets the video in their own folder under their own name), except that a
+    /// queued or running job blocks as before when either side is the `MCR`
+    /// placeholder of an unresolved mail, whose journalist is not known.
     fn duplicate_of(
         conn: &rusqlite::Connection,
         normalized: &str,
@@ -1553,11 +1603,12 @@ impl Repository {
         let active: Option<i64> = conn
             .query_row(
                 "SELECT id FROM queue
-                 WHERE url_normalized = ? AND id <> ?
-                   AND (status IN ('PENDING','RUNNING')
-                        OR (status = 'AWAITING_APPROVAL' AND journalist = ?))
+                 WHERE url_normalized = ?1 AND id <> ?2
+                   AND ((status IN ('PENDING','RUNNING')
+                         AND (?4 OR journalist = ?3 OR journalist = 'MCR' OR ?3 = 'MCR'))
+                        OR (status = 'AWAITING_APPROVAL' AND journalist = ?3))
                  ORDER BY id ASC LIMIT 1",
-                params![normalized, except, journalist],
+                params![normalized, except, journalist, any_journalist_for_completed],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1626,15 +1677,20 @@ impl Repository {
     /// normal thing for a newsroom to do -- two journalists forward the same
     /// story, or an email is re-sent after a correction:
     ///
-    /// * an active job with the same normalized URL -> `DuplicateActive`;
-    ///   queuing it again would put two identical files in the watchfolder.
+    /// * an active job with the same normalized URL for the same journalist ->
+    ///   `DuplicateActive`; queuing it again would put two identical files in
+    ///   their folder.
     /// * the same URL completed for the same journalist inside
     ///   `dedup_window_hours` -> `DuplicateRecent`; the reply tells them it is
     ///   already delivered.
     /// * otherwise a new job.
     ///
-    /// A *different* journalist re-queuing a completed URL is deliberately not a
-    /// duplicate: they need their own slug in their own folder.
+    /// A *different* journalist queuing the same URL is deliberately not a
+    /// duplicate, whatever the first job's state (P18.18, owner 2026-12-11):
+    /// they need their own slug in their own folder. Their job is marked
+    /// `same_video_as` the earliest other journalist's job for that URL inside
+    /// the window, and runs as any other. See [`Self::duplicate_of`] for the
+    /// `MCR` placeholder.
     ///
     /// Priority is raised to the journalist's default if that is higher
     /// (defect D-20 -- `journalists.default_priority` was never applied).
@@ -1689,6 +1745,21 @@ impl Repository {
             .unwrap_or(0);
         let priority = job.priority.max(default_priority);
 
+        // The same video queued for another journalist inside the window (P18.18): the
+        // earliest such job, never a removed one; the `MCR` placeholder is nobody known.
+        let same_video_as: Option<i64> = if dedup_window_hours > 0 && journalist != "MCR" {
+            let cutoff = timestamps::format(Utc::now() - Duration::hours(dedup_window_hours));
+            tx.query_row(
+                "SELECT MIN(id) FROM queue
+                 WHERE url_normalized = ?1 AND journalist <> ?2 AND journalist <> 'MCR'
+                   AND removed_at IS NULL AND created_at >= ?3",
+                params![normalized, journalist, cutoff],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
+
         let now = timestamps::now_string();
         tx.execute(
             r#"
@@ -1696,8 +1767,8 @@ impl Repository {
                 url, url_normalized, slug, journalist, keyword, index_str, priority,
                 status, stage, submitted_by_user_id, notes, email_source,
                 email_message_id, extraction_method, group_code, max_videos, parent_job_id,
-                created_at, updated_at, human_touched, touch_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, human_touched, touch_reason, same_video_as
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 job.url,
@@ -1720,7 +1791,8 @@ impl Repository {
                 now,
                 // MCR queued an offered video or a skipped mail link by hand (P11.0).
                 job.queued_by_operator,
-                job.queued_by_operator.then_some("queued")
+                job.queued_by_operator.then_some("queued"),
+                same_video_as
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -2594,6 +2666,15 @@ impl Repository {
                AND delivery_wait = 0",
             params![keyword, slug, timestamps::now_string(), job_id],
         )?;
+        drop(conn);
+        // The assist journal counts a mail's renames (P18.30). Best effort: the rename stands.
+        if changed == 1 && job.keyword != keyword {
+            if let Some(mail_key) = job.email_message_id.as_deref() {
+                if let Err(e) = self.note_assist_rename(mail_key, &job.journalist, &job.keyword, keyword) {
+                    warn!("assist journal: rename not noted: {e:#}");
+                }
+            }
+        }
         Ok((changed == 1).then_some((job.slug, slug)))
     }
 
@@ -4250,7 +4331,9 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL,
+                file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
+                -- The ingested file stays in `Ingested\`; the new run's file is not ingested (P18.28).
+                ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL,
                 -- The new run is not reset to untouched: the re-download is itself a person's
                 -- act, so its own outcome row counts as touched (P11.0).
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'redownload'),
@@ -4304,13 +4387,15 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                completed_at = NULL, cleared_at = NULL, removed_at = NULL, url = COALESCE(?, url),
+                completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL, url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, ?),
                 retry_from = ?, updated_at = ?
             WHERE id = ? AND status IN ('PENDING','REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','CANCELLED','AWAITING_APPROVAL')
+              -- MCR closed it with «Ολοκληρώθηκε» (P18.17): «Αναίρεση» first.
+              AND done_at IS NULL
             "#,
             params![
                 new_url,
@@ -4544,31 +4629,47 @@ impl Repository {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let waiting = Self::waits_for_watchfolder(&tx, id)?;
+        let n = Self::mark_completed_manually_in(&tx, id, &now)?;
+        tx.commit()?;
+        if n > 0 {
+            count_finished(JobStatus::CompletedManual);
+        }
+        Ok(n > 0)
+    }
+
+    /// The statuses [`Self::mark_completed_manually`] accepts: the job waits for a person.
+    fn manual_delivery_accepts(status: JobStatus) -> bool {
+        matches!(
+            status,
+            JobStatus::RequiresReview | JobStatus::ManualDownload | JobStatus::Failed | JobStatus::AwaitingApproval
+        )
+    }
+
+    /// [`Self::mark_completed_manually`] inside the caller's transaction, so
+    /// «Ολοκληρώθηκε» ([`Self::mark_job_done`], P18.17) records it the same
+    /// way. Rows changed (0 or 1).
+    fn mark_completed_manually_in(tx: &rusqlite::Connection, id: i64, now: &str) -> Result<usize> {
+        let waiting = Self::waits_for_watchfolder(tx, id)?;
         let n = tx.execute(
             r#"
             UPDATE queue
             SET status = 'COMPLETED_MANUAL', stage = 'DONE', progress = 100.0, speed = '0 Mbps', eta = '--:--',
                 lease_owner = NULL, lease_expires_at = NULL, not_before = NULL,
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
-                completed_at = ?, delivered_at = ?, updated_at = ?, cleared_at = NULL, removed_at = NULL,
+                completed_at = ?, delivered_at = ?, updated_at = ?, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'manual_done')
             WHERE id = ? AND status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','AWAITING_APPROVAL')
             "#,
             params![now, now, now, id],
         )?;
         if n > 0 && waiting {
-            Self::close_waiting_auto_delivery(&tx, id, &now)?;
+            Self::close_waiting_auto_delivery(tx, id, now)?;
         }
         // The status guard above makes this once per ending.
         if n > 0 {
-            record_outcome_best_effort(&tx, id, "delivered_manual", &now, false);
+            record_outcome_best_effort(tx, id, "delivered_manual", now, false);
         }
-        tx.commit()?;
-        if n > 0 {
-            count_finished(JobStatus::CompletedManual);
-        }
-        Ok(n > 0)
+        Ok(n)
     }
 
     /// MCR cancels a video that waits or downloads (plan P7.20). The row and
@@ -4590,17 +4691,39 @@ impl Repository {
         let row: Option<(String, String)> = tx
             .query_row("SELECT status, stage FROM queue WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        let unknown = Self::delivery_unknown(&tx, id)?;
         drop(tx);
         Ok(match row {
             Some((status, stage)) if status == "RUNNING" && matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => CancelOutcome::TooLate,
+            Some((status, _)) if unknown && matches!(status.as_str(), "PENDING" | "RUNNING" | "AWAITING_APPROVAL") => {
+                CancelOutcome::TooLate
+            }
             _ => CancelOutcome::NotCancellable,
         })
+    }
+
+    /// The job waits for the watchfolder after a rename whose result is not
+    /// known (`delivery_wait = 1` with its `delivering_to` marker kept): its
+    /// file may already be in Dalet. A desk action leaves it alone (R2): the
+    /// worker's marker check settles it when the share answers. The same
+    /// predicate is in [`Self::cancel_in`]'s guard.
+    fn delivery_unknown(conn: &rusqlite::Connection, id: i64) -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT delivery_wait = 1 AND delivering_to IS NOT NULL FROM queue WHERE id = ?",
+                params![id],
+                |r| r.get::<_, Option<bool>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(false))
     }
 
     /// The cancel of [`Self::cancel_job`] and [`Self::remove_job`] inside the
     /// caller's transaction: a waiting or running job (not yet delivering)
     /// becomes CANCELLED with its lease taken away, and gets its one
-    /// `cancelled` outcome row. The number of rows changed (0 or 1).
+    /// `cancelled` outcome row. A job whose delivery result is unknown is
+    /// left alone (R2). The number of rows changed (0 or 1).
     fn cancel_in(tx: &rusqlite::Connection, id: i64, now: &str) -> Result<usize> {
         let waiting = Self::waits_for_watchfolder(tx, id)?;
         let n = tx.execute(
@@ -4611,6 +4734,7 @@ impl Repository {
                 completed_at = ?, updated_at = ?,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'cancel')
             WHERE id = ? AND (status IN ('PENDING','AWAITING_APPROVAL') OR (status = 'RUNNING' AND stage NOT IN ('DELIVER','ARCHIVE','DONE')))
+              AND NOT (delivery_wait = 1 AND delivering_to IS NOT NULL)
             "#,
             params![now, now, id],
         )?;
@@ -4672,6 +4796,11 @@ impl Repository {
         let Some(was) = JobStatus::parse(&status) else {
             return Ok(RemoveOutcome::NotRemovable);
         };
+        // R2: its file may already be in Dalet; a job that waits or runs stays visible until the
+        // marker check settles it. A job in review (DELIVERY_UNCONFIRMED) is removable, as before.
+        if Self::removal_cancels(was) && Self::delivery_unknown(tx, id)? {
+            return Ok(RemoveOutcome::TooLate);
+        }
         match was {
             JobStatus::Running if matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE") => return Ok(RemoveOutcome::TooLate),
             JobStatus::Pending | JobStatus::AwaitingApproval | JobStatus::Running => {
@@ -4689,7 +4818,7 @@ impl Repository {
             _ => return Ok(RemoveOutcome::NotRemovable),
         }
         tx.execute(
-            "UPDATE queue SET cleared_at = ?1, removed_at = ?1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE queue SET cleared_at = ?1, removed_at = ?1, removed_kind = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
         Ok(RemoveOutcome::Removed { was })
@@ -4712,10 +4841,290 @@ impl Repository {
     /// removed again since is another person's decision). Rows changed.
     fn restore_in(conn: &rusqlite::Connection, id: i64, now: &str, removed_at: Option<&str>) -> Result<usize> {
         Ok(conn.execute(
-            "UPDATE queue SET removed_at = NULL, cleared_at = NULL, updated_at = ?1
+            "UPDATE queue SET removed_at = NULL, removed_kind = NULL, cleared_at = NULL, updated_at = ?1
              WHERE id = ?2 AND removed_at IS NOT NULL AND (?3 IS NULL OR removed_at = ?3)",
             params![now, id, removed_at],
         )?)
+    }
+
+    /// MCR's «Ολοκληρώθηκε» (P18.17), one button for two things, decided
+    /// here in one IMMEDIATE transaction by the job's status:
+    /// - waiting for a person (review, manual download, failed, approval):
+    ///   put into Dalet by hand, exactly [`Self::mark_completed_manually`];
+    /// - waiting, running (not yet delivering) or cancelled: closed. The job
+    ///   is cancelled as «Αφαίρεση» cancels it (a worker still running it loses
+    ///   its lease and can record no delivery), marked `done_at` / `done_by`,
+    ///   and stays on the desk. Its outcome row (`cancelled`) carries the touch
+    ///   `marked_done`.
+    ///
+    /// Refused (`TooLate`) while the file goes to the watchfolder or when its
+    /// delivery result is unknown (R2); a delivered, removed or already marked
+    /// job is `NotMarkable`. Nothing is written unless the job was marked.
+    pub fn mark_job_done(&self, id: i64, actor: &str) -> Result<DoneOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, bool, bool)> = tx
+            .query_row(
+                "SELECT status, stage, removed_at IS NOT NULL, done_at IS NOT NULL FROM queue WHERE id = ?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((status, stage, removed, done)) = row else {
+            return Ok(DoneOutcome::NotMarkable);
+        };
+        let Some(was) = JobStatus::parse(&status) else {
+            return Ok(DoneOutcome::NotMarkable);
+        };
+        if removed || done {
+            return Ok(DoneOutcome::NotMarkable);
+        }
+        // R2 is for a job that waits or runs; one in review with the marker kept
+        // (DELIVERY_UNCONFIRMED) is put into Dalet by hand, as before (its hint says so).
+        if !Self::manual_delivery_accepts(was)
+            && (Self::delivery_unknown(&tx, id)?
+                || (was == JobStatus::Running && matches!(stage.as_str(), "DELIVER" | "ARCHIVE" | "DONE")))
+        {
+            return Ok(DoneOutcome::TooLate);
+        }
+        if Self::manual_delivery_accepts(was) {
+            if Self::mark_completed_manually_in(&tx, id, &now)? == 0 {
+                return Ok(DoneOutcome::NotMarkable);
+            }
+            tx.commit()?;
+            count_finished(JobStatus::CompletedManual);
+            self.log_audit("INFO", "QUEUE", &format!("Marked done Job #{id} by {actor}: put into Dalet by hand"))?;
+            return Ok(DoneOutcome::ManualDelivery { was });
+        }
+        match was {
+            JobStatus::Pending | JobStatus::Running => {
+                // The touch first, so the outcome row the cancel writes carries it.
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'marked_done') WHERE id = ?",
+                    params![id],
+                )?;
+                if Self::cancel_in(&tx, id, &now)? == 0 {
+                    // Not reachable inside the IMMEDIATE transaction; dropping `tx` rolls the touch back.
+                    return Ok(DoneOutcome::NotMarkable);
+                }
+            }
+            JobStatus::Cancelled => {
+                // Ended before: it has its outcome row already.
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'marked_done') WHERE id = ?",
+                    params![id],
+                )?;
+            }
+            _ => return Ok(DoneOutcome::NotMarkable),
+        }
+        tx.execute(
+            "UPDATE queue SET done_at = ?1, done_by = ?2, updated_at = ?1 WHERE id = ?3 AND done_at IS NULL",
+            params![now, actor, id],
+        )?;
+        tx.commit()?;
+        if was != JobStatus::Cancelled {
+            count_finished(JobStatus::Cancelled);
+        }
+        self.log_audit("INFO", "QUEUE", &format!("Marked done Job #{id} by {actor}"))?;
+        Ok(DoneOutcome::Closed { was })
+    }
+
+    /// «Αναίρεση» of «Ολοκληρώθηκε» (P18.17): the mark goes; the job stays
+    /// CANCELLED («Δοκιμή ξανά» runs it). `false` when it is not marked, or
+    /// is hidden (restore it first).
+    pub fn unmark_job_done(&self, id: i64, actor: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET done_at = NULL, done_by = NULL, updated_at = ?
+             WHERE id = ? AND done_at IS NOT NULL AND removed_at IS NULL",
+            params![timestamps::now_string(), id],
+        )?;
+        if n > 0 {
+            self.log_audit("INFO", "QUEUE", &format!("Unmarked done Job #{id} by {actor}"))?;
+        }
+        Ok(n > 0)
+    }
+
+    // ==========================================
+    // «Έγινε ingest» (P18.28): the moves are `omni_broadcast::ingest`'s
+    // ==========================================
+
+    /// Job `id` as «Έγινε ingest» reads it; `None` when there is no such job.
+    pub fn ingest_candidate(&self, id: i64) -> Result<Option<IngestRow>> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row(
+                "SELECT status, file_path, delivered_at IS NOT NULL, COALESCE(delivery_wait, 0) <> 0,
+                        ingested_at IS NOT NULL, ingest_from, ingest_to
+                 FROM queue WHERE id = ?",
+                params![id],
+                |r| {
+                    Ok(IngestRow {
+                        status: r.get(0)?,
+                        file_path: r.get(1)?,
+                        delivered: r.get(2)?,
+                        delivery_wait: r.get(3)?,
+                        ingested: r.get(4)?,
+                        ingest_from: r.get(5)?,
+                        ingest_to: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Record the move about to be made, right before the rename: a crash
+    /// after the rename leaves the job pointing at `from` with the file at
+    /// `to`, and the next press finishes it. Only on a delivered job not yet
+    /// ingested whose file is still `from`; `false` when nothing was written.
+    pub fn set_ingest_intent(&self, id: i64, from: &str, to: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_to = ?1
+             WHERE id = ?2 AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?3",
+            params![to, id, from],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The move recorded by [`Self::set_ingest_intent`] did not happen: it goes,
+    /// only while it is still `to`.
+    pub fn clear_ingest_intent(&self, id: i64, to: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_to = NULL WHERE id = ?1 AND ingest_to = ?2",
+            params![id, to],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Mark job `id` ingested by `actor`, in one IMMEDIATE transaction with its
+    /// job event: with `moved_to`, its file was moved from `current` (kept as
+    /// `ingest_from`) to `moved_to`; without, nothing was moved. Only a
+    /// delivered job not yet ingested whose recorded file is still `current`
+    /// (a job delivered again meanwhile is another file). `false` when nothing
+    /// was written. The audit row names both paths.
+    pub fn finish_ingest(
+        &self,
+        id: i64,
+        actor: &str,
+        current: &str,
+        moved_to: Option<&str>,
+        event: &str,
+    ) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET file_path = COALESCE(?1, file_path),
+                    ingest_from = CASE WHEN ?1 IS NULL THEN NULL ELSE file_path END,
+                    ingested_at = ?2, ingested_by = ?3, ingest_to = NULL, updated_at = ?2
+             WHERE id = ?4 AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?5",
+            params![moved_to, now, actor, id, current],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
+            params![id, now, format!("Ingest done by {actor}: {event}")],
+        )?;
+        tx.commit()?;
+        let audit = match moved_to {
+            Some(to) => format!("Ingest done Job #{id} by {actor}: {current} -> {to}"),
+            None => format!("Ingest done Job #{id} by {actor}: {current} (not in its folder; nothing moved)"),
+        };
+        self.log_audit("INFO", "QUEUE", &audit)?;
+        Ok(true)
+    }
+
+    /// «Αναίρεση» of «Έγινε ingest»: the mark goes, in one IMMEDIATE
+    /// transaction with its job event. With `back`, the file was moved back
+    /// from `current` to `back`; without, it stays where it is. Only while
+    /// the job is ingested and its recorded file is still `current`. `false`
+    /// when nothing was written.
+    pub fn clear_ingest(&self, id: i64, actor: &str, current: &str, back: Option<&str>, event: &str) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET file_path = COALESCE(?1, file_path),
+                    ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL, updated_at = ?2
+             WHERE id = ?3 AND ingested_at IS NOT NULL AND file_path = ?4",
+            params![back, now, id, current],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
+            params![id, now, format!("Ingest undone by {actor}: {event}")],
+        )?;
+        tx.commit()?;
+        let audit = match back {
+            Some(to) => format!("Ingest undone Job #{id} by {actor}: {current} -> {to}"),
+            None => format!("Ingest undone Job #{id} by {actor}: the file stays at {current}"),
+        };
+        self.log_audit("INFO", "QUEUE", &audit)?;
+        Ok(true)
+    }
+
+    /// The videos of the mail `key` that «Έγινε ingest (n)» marks: shown
+    /// (not removed or archived), delivered by the system, not yet ingested.
+    pub fn mail_ingest_jobs(&self, key: &str) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM queue
+             WHERE email_message_id = ? AND removed_at IS NULL AND status = 'COMPLETED'
+               AND ingested_at IS NULL AND file_path IS NOT NULL AND file_path <> ''
+             ORDER BY id",
+        )?;
+        let ids = stmt.query_map(params![key], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<Vec<i64>>>()?)
+    }
+
+    /// MCR's «Αρχειοθέτηση» of one job (P18.17): hidden from the lists like
+    /// «Αφαίρεση», but nothing is stopped, cancelled or deleted. Only a job
+    /// that neither waits nor runs: delivered, cancelled (or marked done), or
+    /// one that waits for a person (which is then touched, so no second chance
+    /// revives it). «Επαναφορά» ([`Self::restore_job`]) shows it again. One
+    /// IMMEDIATE transaction.
+    pub fn archive_job(&self, id: i64) -> Result<JobArchiveOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, bool)> = tx
+            .query_row("SELECT status, removed_at IS NOT NULL FROM queue WHERE id = ?", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((status, removed)) = row else {
+            return Ok(JobArchiveOutcome::NotArchivable);
+        };
+        let Some(was) = JobStatus::parse(&status) else {
+            return Ok(JobArchiveOutcome::NotArchivable);
+        };
+        if removed {
+            return Ok(JobArchiveOutcome::NotArchivable);
+        }
+        match was {
+            JobStatus::Pending | JobStatus::Running | JobStatus::AwaitingApproval => return Ok(JobArchiveOutcome::InWork),
+            JobStatus::Completed | JobStatus::CompletedManual | JobStatus::Cancelled => {}
+            JobStatus::RequiresReview | JobStatus::ManualDownload | JobStatus::Failed => {
+                tx.execute(
+                    "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'archive') WHERE id = ?",
+                    params![id],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE queue SET removed_at = ?1, cleared_at = ?1, removed_kind = 'archive', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        tx.commit()?;
+        self.log_audit("INFO", "QUEUE", &format!("Archived Job #{id}"))?;
+        Ok(JobArchiveOutcome::Archived { was })
     }
 
     // ==========================================
@@ -5041,6 +5450,8 @@ impl Repository {
                 completed_at = ?, updated_at = ?,
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'cancel')
             WHERE id = ? AND submitted_by_user_id = ? AND status = 'PENDING'
+              -- R2: its file may already be in Dalet; the marker check settles it.
+              AND NOT (delivery_wait = 1 AND delivering_to IS NOT NULL)
             "#,
             params![now, now, id, user_id],
         )?;
@@ -5295,6 +5706,13 @@ impl Repository {
             completed_at: timestamps::parse_opt(row.get("completed_at").ok().flatten()),
             cleared_at: timestamps::parse_opt(row.get("cleared_at").ok().flatten()),
             removed_at: timestamps::parse_opt(row.get("removed_at").ok().flatten()),
+            done_at: timestamps::parse_opt(row.get("done_at").ok().flatten()),
+            done_by: row.get("done_by").ok().flatten(),
+            removed_kind: row.get("removed_kind").ok().flatten(),
+            ingested_at: timestamps::parse_opt(row.get("ingested_at").ok().flatten()),
+            ingested_by: row.get("ingested_by").ok().flatten(),
+            ingest_from: row.get("ingest_from").ok().flatten(),
+            ingest_to: row.get("ingest_to").ok().flatten(),
             delivery_wait: row.get::<_, Option<i64>>("delivery_wait").ok().flatten().unwrap_or(0) != 0,
             ready_path: row.get("ready_path").ok().flatten(),
             ready_bytes: row.get("ready_bytes").ok().flatten(),
@@ -5304,6 +5722,7 @@ impl Repository {
             human_touched: row.get::<_, Option<i64>>("human_touched").ok().flatten().unwrap_or(0) != 0,
             touch_reason: row.get("touch_reason").ok().flatten(),
             first_error_code: row.get("first_error_code").ok().flatten(),
+            same_video_as: row.get("same_video_as").ok().flatten(),
 
             created_at: timestamps::parse_opt(row.get("created_at").ok()),
             updated_at: timestamps::parse_opt(row.get("updated_at").ok()),
@@ -7334,6 +7753,10 @@ impl Repository {
                 created_at: timestamps::parse_opt(r.get("created_at").ok().flatten()),
                 error_code: r.get("error_code")?,
                 removed: r.get::<_, Option<bool>>("removed")?.unwrap_or(false),
+                done_at: timestamps::parse_opt(r.get("done_at").ok().flatten()),
+                archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
+                ingested_at: timestamps::parse_opt(r.get("ingested_at").ok().flatten()),
+                has_file: r.get::<_, Option<bool>>("has_file")?.unwrap_or(false),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -7387,6 +7810,39 @@ impl Repository {
             });
             (id, parsed)
         }))
+    }
+
+    /// The handled mails whose time (received, else handled) is within
+    /// `window_hours` of `at` on either side, other than `except_key`, newest
+    /// first (P18.18). Archived and ignored mail are included. Reads only.
+    pub fn mails_near(&self, at: DateTime<Utc>, window_hours: i64, except_key: &str) -> Result<Vec<crate::models::NearbyMail>> {
+        if window_hours <= 0 {
+            return Ok(Vec::new());
+        }
+        let window = chrono::Duration::hours(window_hours);
+        let conn = self.pool.get()?;
+        // Spelled as `idx_processed_mail_when` is, so the index serves it.
+        let mut stmt = conn.prepare(
+            "SELECT internet_message_id, received_at, processed_at, from_address, from_name, parse_json, attachments_json
+             FROM processed_mail
+             WHERE COALESCE(received_at, processed_at) BETWEEN ?1 AND ?2 AND internet_message_id <> ?3
+             ORDER BY COALESCE(received_at, processed_at) DESC, internet_message_id",
+        )?;
+        let rows = stmt.query_map(
+            params![timestamps::format(at - window), timestamps::format(at + window), except_key],
+            |r| {
+                Ok(crate::models::NearbyMail {
+                    internet_message_id: r.get(0)?,
+                    received_at: timestamps::parse_opt(r.get(1)?),
+                    processed_at: timestamps::parse_opt(r.get(2)?),
+                    from_address: r.get(3)?,
+                    from_name: r.get(4)?,
+                    parse_json: r.get(5)?,
+                    attachments_json: r.get(6)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// The jobs mail `email_message_id` made itself, oldest first (P17.7): the
@@ -10233,10 +10689,224 @@ impl Repository {
     }
 }
 
+// ---------------------------------------------------------------- assist journal (P18.30)
+
+/// Days an assist journal row is kept (P18.30): as long as the handled-mail record.
+pub const ASSIST_JOURNAL_KEEP_DAYS: i64 = 90;
+/// At most this many rows; the oldest go first, on write.
+pub const ASSIST_JOURNAL_MAX_ROWS: i64 = 20_000;
+
+/// A roster surname or a house-form keyword, or nothing: at most 40
+/// characters, letters, digits, `_` and `-` only. Whatever else reaches the
+/// journal (an address, a sentence) is dropped, never stored.
+fn journal_name(s: Option<&str>) -> Option<String> {
+    let s = s?.trim();
+    let ok = !s.is_empty() && s.chars().count() <= 40 && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    ok.then(|| s.to_string())
+}
+
+/// The newest `cap` rows stay.
+fn cap_assist_journal(tx: &rusqlite::Transaction<'_>, cap: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM assist_journal WHERE id IN
+           (SELECT id FROM assist_journal ORDER BY id DESC LIMIT -1 OFFSET ?)",
+        params![cap.max(0)],
+    )?;
+    Ok(())
+}
+
+impl Repository {
+    /// One mail where the rules were not enough (P18.30), by its key: a
+    /// re-read of the mail replaces the row's assist columns and never
+    /// touches what MCR's renames noted. Every value is checked again here
+    /// (stable codes, roster surnames, one bounded word), so nothing from a
+    /// mail or a model answer is stored even if a caller passes it. An
+    /// unknown call code is an error and writes nothing.
+    pub fn record_assist_journal(&self, mail_key: &str, e: &crate::models::AssistJournalEntry, now: DateTime<Utc>) -> Result<()> {
+        self.write_assist_journal(mail_key, e, now, ASSIST_JOURNAL_MAX_ROWS)
+    }
+
+    /// [`Self::record_assist_journal`] with a smaller cap (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_assist_journal_capped(
+        &self,
+        mail_key: &str,
+        e: &crate::models::AssistJournalEntry,
+        now: DateTime<Utc>,
+        cap: i64,
+    ) -> Result<()> {
+        self.write_assist_journal(mail_key, e, now, cap)
+    }
+
+    fn write_assist_journal(
+        &self,
+        mail_key: &str,
+        e: &crate::models::AssistJournalEntry,
+        now: DateTime<Utc>,
+        cap: i64,
+    ) -> Result<()> {
+        use crate::models::{journal_word, ASSIST_CALLS, ASSIST_JOURNALIST_OUTCOMES, ASSIST_TRIGGERS};
+        if !ASSIST_CALLS.contains(&e.call_outcome.as_str()) {
+            anyhow::bail!("assist journal: unknown call outcome");
+        }
+        let mut triggers: Vec<&str> =
+            e.triggers.iter().map(String::as_str).filter(|t| ASSIST_TRIGGERS.contains(t)).collect();
+        triggers.sort_unstable();
+        triggers.dedup();
+        let journalist_outcome =
+            e.journalist_outcome.as_deref().filter(|o| ASSIST_JOURNALIST_OUTCOMES.contains(o)).map(str::to_string);
+        let rules_how = e
+            .rules_how
+            .as_deref()
+            .filter(|h| h.len() <= 40 && !h.is_empty() && h.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .map(str::to_string);
+        let for_word = e.for_word.as_deref().and_then(journal_word);
+        let latency = e.latency_ms.map(|ms| ms.min(i64::MAX as u64) as i64);
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO assist_journal (mail_key, recorded_at, triggers, rules_how, rules_journalist, call_outcome,
+               journalist_outcome, llm_journalist, keywords_set, rejected, latency_ms, for_word)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(mail_key) DO UPDATE SET recorded_at = excluded.recorded_at, triggers = excluded.triggers,
+               rules_how = excluded.rules_how, rules_journalist = excluded.rules_journalist,
+               call_outcome = excluded.call_outcome, journalist_outcome = excluded.journalist_outcome,
+               llm_journalist = excluded.llm_journalist, keywords_set = excluded.keywords_set,
+               rejected = excluded.rejected, latency_ms = excluded.latency_ms, for_word = excluded.for_word",
+            params![
+                mail_key,
+                timestamps::format(now),
+                triggers.join(","),
+                rules_how,
+                journal_name(e.rules_journalist.as_deref()),
+                e.call_outcome,
+                journalist_outcome,
+                journal_name(e.llm_journalist.as_deref()),
+                i64::from(e.keywords_set),
+                i64::from(e.rejected),
+                latency,
+                for_word
+            ],
+        )?;
+        cap_assist_journal(&tx, cap)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// MCR renamed a job of a mail (P18.30): count it on the mail's row, made
+    /// here when the model was never asked. Never touches the assist columns.
+    fn note_assist_rename(&self, mail_key: &str, journalist: &str, from: &str, to: &str) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO assist_journal (mail_key, recorded_at, triggers, rules_journalist, call_outcome,
+               mcr_renames, mcr_keyword_from, mcr_keyword_to, mcr_at)
+             VALUES (?1, ?2, 'desk', ?3, 'not_called', 1, ?4, ?5, ?2)
+             ON CONFLICT(mail_key) DO UPDATE SET mcr_renames = mcr_renames + 1,
+               mcr_keyword_from = excluded.mcr_keyword_from, mcr_keyword_to = excluded.mcr_keyword_to,
+               mcr_at = excluded.mcr_at",
+            params![
+                mail_key,
+                timestamps::now_string(),
+                journal_name(Some(journalist).filter(|j| *j != "MCR")),
+                journal_name(Some(from)),
+                journal_name(Some(to))
+            ],
+        )?;
+        cap_assist_journal(&tx, ASSIST_JOURNAL_MAX_ROWS)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The journal recorded at or after `since`, newest first, at most
+    /// `limit` rows. Never the mail key.
+    pub fn assist_journal(&self, since: DateTime<Utc>, limit: i64) -> Result<Vec<crate::models::AssistJournalRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, recorded_at, triggers, rules_how, rules_journalist, call_outcome, journalist_outcome,
+                    llm_journalist, keywords_set, rejected, latency_ms, for_word, mcr_renames, mcr_keyword_from,
+                    mcr_keyword_to, mcr_at
+               FROM assist_journal WHERE recorded_at >= ?
+              ORDER BY recorded_at DESC, id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![timestamps::format(since), limit.max(0)], |r| {
+            let triggers: String = r.get(2)?;
+            Ok(crate::models::AssistJournalRow {
+                id: r.get(0)?,
+                recorded_at: timestamps::parse_opt(r.get(1)?),
+                entry: crate::models::AssistJournalEntry {
+                    triggers: triggers.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+                    rules_how: r.get(3)?,
+                    rules_journalist: r.get(4)?,
+                    call_outcome: r.get(5)?,
+                    journalist_outcome: r.get(6)?,
+                    llm_journalist: r.get(7)?,
+                    keywords_set: r.get::<_, i64>(8)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    rejected: r.get::<_, i64>(9)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    latency_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                    for_word: r.get(11)?,
+                },
+                mcr_renames: r.get::<_, i64>(12)?.clamp(0, i64::from(u32::MAX)) as u32,
+                mcr_keyword_from: r.get(13)?,
+                mcr_keyword_to: r.get(14)?,
+                mcr_at: timestamps::parse_opt(r.get(15)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The nightly retention (P18.30): rows older than [`ASSIST_JOURNAL_KEEP_DAYS`].
+    pub fn purge_assist_journal(&self, now: DateTime<Utc>) -> Result<usize> {
+        let conn = self.pool.get()?;
+        let cutoff = timestamps::format(now - Duration::days(ASSIST_JOURNAL_KEEP_DAYS));
+        Ok(conn.execute("DELETE FROM assist_journal WHERE recorded_at < ?", params![cutoff])?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// P18.18: `mails_near` lists the mail on both sides of `at` within the
+    /// window, newest first, archived mail too; never `except_key`, nothing
+    /// outside the window, nothing for a window of 0.
+    #[test]
+    fn mails_near_lists_the_mail_within_the_window_on_both_sides() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        use chrono::SubsecRound;
+        let at = (Utc::now() - chrono::Duration::days(3)).trunc_subsecs(3);
+        let record = |key: &str, received: Option<DateTime<Utc>>| {
+            repo.record_processed_mail(&ProcessedMail {
+                internet_message_id: key.into(),
+                outcome: "JOBS".into(),
+                from_address: Some("a.sender@example.test".into()),
+                received_at: received,
+                parse_json: Some("{}".into()),
+                ..Default::default()
+            })
+        };
+        record("<before@example.test>", Some(at - chrono::Duration::hours(23)))?;
+        record("<after@example.test>", Some(at + chrono::Duration::hours(2)))?;
+        record("<self@example.test>", Some(at))?;
+        record("<too-old@example.test>", Some(at - chrono::Duration::hours(25)))?;
+        record("<too-new@example.test>", Some(at + chrono::Duration::hours(25)))?;
+        // No received time: its handled time (now) counts, days after `at`.
+        record("<undated@example.test>", None)?;
+        record("<archived@example.test>", Some(at - chrono::Duration::hours(1)))?;
+        assert!(matches!(repo.archive_mail("<archived@example.test>", "desk")?, ArchiveOutcome::Archived(_)));
+
+        let keys: Vec<String> =
+            repo.mails_near(at, DEFAULT_DEDUP_WINDOW_HOURS, "<self@example.test>")?.into_iter().map(|m| m.internet_message_id).collect();
+        assert_eq!(keys, ["<after@example.test>", "<archived@example.test>", "<before@example.test>"]);
+        let near = repo.mails_near(at, DEFAULT_DEDUP_WINDOW_HOURS, "<x@example.test>")?;
+        assert_eq!(near.len(), 4, "{near:?}");
+        assert_eq!(near[1].received_at, Some(at), "{near:?}");
+        assert_eq!(near[1].from_address.as_deref(), Some("a.sender@example.test"));
+        assert!(repo.mails_near(at, 0, "<x@example.test>")?.is_empty());
+        Ok(())
+    }
 
     /// P11.2b test 2: a share that does not answer the start-up look in time is
     /// not "no marker": the job waits for the watchfolder with its marker, and is

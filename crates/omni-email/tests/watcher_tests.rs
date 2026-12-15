@@ -1865,3 +1865,662 @@ async fn an_archived_mail_with_a_pending_reprocess_is_not_forgotten() {
         "a job came back to life"
     );
 }
+
+// ---------------------------------------------------------------------------
+// P18.18: a forward or re-send of a mail already taken in queues nothing again.
+// ---------------------------------------------------------------------------
+
+const ORIGINAL: &str = "<fixture-49@example.gr>";
+const FORWARD: &str = "<fixture-50@example.gr>";
+const STORY_VIDEO: &str = "https://www.youtube.com/watch?v=Fixture4901";
+const STORY_LOCKER: &str = "https://we.tl/t-Fixture4902";
+
+/// A golden fixture as the mailbox gives it, received `minutes_ago` before [`test_now`].
+fn fixture_mail(name: &str, id: &str, minutes_ago: i64) -> InboundMail {
+    let raw = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap();
+    let mut m = InboundMail::from_rfc822(id, &raw).unwrap();
+    m.received_at = Some(test_now() - Duration::minutes(minutes_ago));
+    m
+}
+
+/// Anna Papadaki's story: a video link and a WeTransfer link.
+fn original() -> InboundMail {
+    fixture_mail("49_story_from_a_journalist.eml", "f49", 50)
+}
+
+/// The same story forwarded by Kostas Dimitriou, on the roster too.
+fn forwarded() -> InboundMail {
+    fixture_mail("50_same_story_forwarded_by_a_colleague.eml", "f50", 40)
+}
+
+fn story_repo() -> (tempfile::TempDir, Repository) {
+    let (dir, repo) = repo();
+    repo.save_journalist("DIMITRIOU", "Kostas Dimitriou", &["k.dimitriou@example.gr".into()], 0).unwrap();
+    (dir, repo)
+}
+
+/// What a mail's record says came with an earlier copy: (job id, earlier mail).
+fn same_as_earlier(repo: &Repository, key: &str) -> Vec<(i64, String)> {
+    let row = repo.get_processed_mail(key).unwrap().expect("the mail is recorded");
+    let summary: serde_json::Value = serde_json::from_str(row.parse_json.as_deref().unwrap()).unwrap();
+    summary["same_as_earlier"]
+        .as_array()
+        .map(|list| list.iter().map(|e| (e["job_id"].as_i64().unwrap(), e["mail"].as_str().unwrap().to_string())).collect())
+        .unwrap_or_default()
+}
+
+fn job_for(jobs: &[omni_core::models::Job], url: &str) -> i64 {
+    jobs.iter().find(|j| j.url == url).unwrap_or_else(|| panic!("no job for {url}: {jobs:?}")).id
+}
+
+/// The original is taken in, `then` changes its jobs, the forward arrives and
+/// is read. Returns the original's jobs as they were before the forward.
+async fn forward_after(then: impl Fn(&Repository, &[omni_core::models::Job])) -> (tempfile::TempDir, Repository, Vec<omni_core::models::Job>) {
+    let (dir, repo) = story_repo();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let before = jobs_sorted(&repo);
+    assert_eq!(before.len(), 2, "{before:?}");
+    then(&repo, &before);
+    source.arrive(forwarded());
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    (dir, repo, before)
+}
+
+/// P18.18 (T1), the key test: a colleague forwards a mail already taken in
+/// whose video waits for review and whose locker link waits for MCR. Both pass
+/// `enqueue`'s duplicate rule; the forward still gets no job, and its record
+/// names the earlier jobs. The same for every other state the earlier jobs
+/// can be in, and for an earlier mail MCR archived.
+/// Negative control: with the `earlier_job` check in `enqueue_parsed` off,
+/// the forward makes 2 new jobs.
+#[tokio::test]
+async fn a_forward_of_a_mail_already_taken_in_queues_nothing() {
+    let (_d, repo, before) = forward_after(|repo, jobs| {
+        repo.update_job_status(job_for(jobs, STORY_VIDEO), JobStatus::RequiresReview, None, None, None).unwrap();
+        assert_eq!(repo.get_job(job_for(jobs, STORY_LOCKER)).unwrap().unwrap().status, JobStatus::ManualDownload);
+    })
+    .await;
+    let after = jobs_sorted(&repo);
+    assert_eq!(after.len(), 2, "the forward was queued again: {:?}", after.iter().map(|j| (&j.url, j.status)).collect::<Vec<_>>());
+    let row = repo.get_processed_mail(FORWARD).unwrap().unwrap();
+    assert_eq!((row.outcome.as_str(), row.jobs_json.as_str()), ("JOBS", "[]"));
+    let expected = vec![(job_for(&before, STORY_VIDEO), ORIGINAL.to_string()), (job_for(&before, STORY_LOCKER), ORIGINAL.to_string())];
+    assert_eq!(same_as_earlier(&repo, FORWARD), expected);
+
+    type SetState = Box<dyn Fn(&Repository, &[omni_core::models::Job])>;
+    let status = |s: JobStatus| -> SetState {
+        Box::new(move |repo: &Repository, jobs: &[omni_core::models::Job]| {
+            for j in jobs {
+                repo.update_job_status(j.id, s, None, None, None).unwrap();
+            }
+        })
+    };
+    let states: Vec<(&str, SetState)> = vec![
+        ("FAILED", status(JobStatus::Failed)),
+        ("CANCELLED", status(JobStatus::Cancelled)),
+        ("COMPLETED", status(JobStatus::Completed)),
+        ("COMPLETED_MANUAL", status(JobStatus::CompletedManual)),
+        ("AWAITING_APPROVAL", status(JobStatus::AwaitingApproval)),
+        (
+            "removed",
+            Box::new(|repo: &Repository, jobs: &[omni_core::models::Job]| {
+                for j in jobs {
+                    assert!(matches!(repo.remove_job(j.id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+                }
+            }),
+        ),
+        (
+            "mail archived",
+            Box::new(|repo: &Repository, _: &[omni_core::models::Job]| {
+                assert!(matches!(repo.archive_mail(ORIGINAL, "mcr").unwrap(), omni_core::repository::ArchiveOutcome::Archived(_)));
+            }),
+        ),
+    ];
+    for (name, set) in states {
+        let (_d, repo, before) = forward_after(set).await;
+        assert_eq!(jobs_sorted(&repo).len(), 2, "{name}: the forward was queued again");
+        assert_eq!(repo.get_processed_mail(FORWARD).unwrap().unwrap().jobs_json, "[]", "{name}");
+        let ids: Vec<i64> = same_as_earlier(&repo, FORWARD).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![job_for(&before, STORY_VIDEO), job_for(&before, STORY_LOCKER)], "{name}");
+    }
+}
+
+/// P18.18 (T2): a link the forward adds is a job; the two of the original are not.
+#[tokio::test]
+async fn a_forward_with_one_new_link_queues_only_that_link() {
+    let (_d, repo) = story_repo();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let mut forward = forwarded();
+    forward.body_text.push_str("\n3. ΝΕΟ\nhttps://www.youtube.com/watch?v=Fixture5003\n");
+    source.arrive(forward);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    let jobs = jobs_sorted(&repo);
+    let new: Vec<&omni_core::models::Job> = jobs.iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).collect();
+    assert_eq!(new.len(), 1, "{jobs:?}");
+    assert_eq!(new[0].url, "https://www.youtube.com/watch?v=Fixture5003");
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(recorded_ids(&repo, FORWARD), vec![new[0].id]);
+    assert_eq!(same_as_earlier(&repo, FORWARD).len(), 2);
+}
+
+/// P18.18 (T3, and B5/B6 test 6): another journalist's own mail (own subject,
+/// no forward) with the same link is not the same mail: `enqueue` decides,
+/// and another journalist's job never blocks (owner 2026-12-11). Delivered or
+/// still queued for the first journalist: a job of the second's own, marked
+/// as the same video, nothing shown as skipped. (Until B5 the queued case
+/// was `DuplicateActive` with no job.) The desk then forwards the first
+/// journalist's mail: nothing new.
+#[tokio::test]
+async fn the_same_link_in_another_journalists_own_mail_keeps_todays_rule() {
+    let own = || {
+        let mut m = mail("t3", "ΑΛΛΟ ΘΕΜΑ", &format!("1. ΣΕΙΣΜΟΣ\n{STORY_VIDEO}"));
+        m.from_address = "k.dimitriou@example.gr".into();
+        m.received_at = Some(test_now() - Duration::minutes(40));
+        m
+    };
+    for delivered in [true, false] {
+        let (_d, repo) = story_repo();
+        let source = FakeSource::with(vec![original()]);
+        let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+        watcher.poll_once().await.unwrap();
+        let video = job_for(&jobs_sorted(&repo), STORY_VIDEO);
+        if delivered {
+            repo.update_job_status(video, JobStatus::Completed, None, None, None).unwrap();
+        }
+        source.arrive(own());
+        assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+        let new: Vec<omni_core::models::Job> =
+            jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some("<t3@example.gr>")).collect();
+        assert!(same_as_earlier(&repo, "<t3@example.gr>").is_empty(), "delivered {delivered}");
+        assert_eq!(new.len(), 1, "delivered {delivered}: {new:?}");
+        assert_eq!((new[0].journalist.as_str(), new[0].url.as_str()), ("DIMITRIOU", STORY_VIDEO));
+        assert_eq!(new[0].same_video_as, Some(video), "delivered {delivered}");
+        assert_eq!(recorded_ids(&repo, "<t3@example.gr>"), vec![new[0].id]);
+
+        // The desk forwards the first journalist's mail: her story, nothing new.
+        let before = jobs_sorted(&repo).len();
+        source.arrive(forwarded());
+        assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+        assert_eq!(jobs_sorted(&repo).len(), before, "delivered {delivered}");
+        assert_eq!(same_as_earlier(&repo, FORWARD).len(), 2, "delivered {delivered}");
+    }
+}
+
+/// P18.18 (T4, D1): the same mail sent again by its sender, under a new
+/// Message-ID and with no forward header, is the same mail.
+#[tokio::test]
+async fn an_identical_resend_by_the_same_sender_is_the_same_mail() {
+    let (_d, repo) = story_repo();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    repo.update_job_status(job_for(&jobs_sorted(&repo), STORY_VIDEO), JobStatus::RequiresReview, None, None, None).unwrap();
+    let mut again = fixture_mail("49_story_from_a_journalist.eml", "f49-again", 30);
+    again.internet_message_id = "<fixture-49-again@example.gr>".into();
+    source.arrive(again);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    assert_eq!(jobs_sorted(&repo).len(), 2, "the re-send was queued again");
+    assert_eq!(same_as_earlier(&repo, "<fixture-49-again@example.gr>").len(), 2);
+}
+
+/// P18.18 (T5, D4): mail to mail, 30 hours apart is past the 24-hour window:
+/// the forward (replayed with `mail-ingest`) is read as new mail, as before.
+#[tokio::test]
+async fn a_forward_outside_the_window_is_read_as_new() {
+    let (_d, repo) = story_repo();
+    let watcher = watcher_at(test_config(), repo.clone(), FakeSource::with(vec![]));
+    let forward = forwarded();
+    let mut first = original();
+    first.received_at = Some(forward.received_at.unwrap() - Duration::hours(30));
+    watcher.ingest(&first).await.unwrap();
+    repo.update_job_status(job_for(&jobs_sorted(&repo), STORY_VIDEO), JobStatus::RequiresReview, None, None, None).unwrap();
+    watcher.ingest(&forward).await.unwrap();
+
+    let jobs = jobs_sorted(&repo);
+    let new: Vec<&str> = jobs.iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).map(|j| j.url.as_str()).collect();
+    assert_eq!(new, vec![STORY_VIDEO, STORY_LOCKER], "{jobs:?}");
+    assert!(same_as_earlier(&repo, FORWARD).is_empty());
+}
+
+/// P18.18 (T6): both copies arrive before one poll. In either order the first
+/// read makes the jobs and the second records them as the same as it.
+#[tokio::test]
+async fn original_and_forward_in_one_poll() {
+    for (first, second) in [(ORIGINAL, FORWARD), (FORWARD, ORIGINAL)] {
+        let (_d, repo) = story_repo();
+        let mails = if first == ORIGINAL { vec![original(), forwarded()] } else { vec![forwarded(), original()] };
+        let watcher = watcher_at(test_config(), repo.clone(), FakeSource::with(mails));
+        assert_eq!(watcher.poll_once().await.unwrap().processed, 2);
+
+        let jobs = jobs_sorted(&repo);
+        assert_eq!(jobs.len(), 2, "{first} first: {jobs:?}");
+        assert!(jobs.iter().all(|j| j.email_message_id.as_deref() == Some(first)), "{first} first: {jobs:?}");
+        let same = same_as_earlier(&repo, second);
+        assert_eq!(same, jobs.iter().map(|j| (j.id, first.to_string())).collect::<Vec<_>>(), "{first} first");
+        assert_eq!(repo.get_processed_mail(second).unwrap().unwrap().jobs_json, "[]");
+    }
+}
+
+/// P18.18 (T7): the forward's record fails after its links were found to be
+/// the original's (a crash before `processed_mail`). The next reading finds
+/// them the same way: no job, one record with the same list.
+#[tokio::test]
+async fn a_crash_before_the_forward_is_recorded_queues_nothing_on_the_next_reading() {
+    let (dir, repo) = story_repo();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let before = jobs_sorted(&repo);
+
+    break_mail_record(&dir);
+    source.arrive(forwarded());
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    assert!(repo.get_processed_mail(FORWARD).unwrap().is_none());
+    mend_mail_record(&dir);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    assert_eq!(jobs_sorted(&repo).len(), 2);
+    assert_eq!(repo.get_processed_mail(FORWARD).unwrap().unwrap().jobs_json, "[]");
+    let ids: Vec<i64> = same_as_earlier(&repo, FORWARD).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, before.iter().map(|j| j.id).collect::<Vec<_>>());
+}
+
+/// P18.18 (T8): the original's record fails after its jobs were made; on the
+/// next poll the original is read again with the forward behind it. The
+/// original's re-read finds its own jobs (never "the same as an earlier
+/// mail": a mail is never its own earlier copy) and the forward finds them as
+/// the original's: 2 jobs in all.
+/// The gap left (fail-open): were the forward read while the original is
+/// still unrecorded, it has no origin to match, and a link in MANUAL_DOWNLOAD
+/// would get a second card. Never a lost video.
+#[tokio::test]
+async fn a_crash_before_the_original_is_recorded_makes_no_second_job() {
+    let (dir, repo) = story_repo();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    break_mail_record(&dir);
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    let before = jobs_sorted(&repo);
+    assert_eq!(before.len(), 2);
+
+    mend_mail_record(&dir);
+    source.arrive(forwarded());
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 2);
+
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let mut own = recorded_ids(&repo, ORIGINAL);
+    own.sort_unstable();
+    assert_eq!(own, before.iter().map(|j| j.id).collect::<Vec<_>>());
+    assert!(same_as_earlier(&repo, ORIGINAL).is_empty(), "the re-read took its own links for another mail's");
+    assert_eq!(same_as_earlier(&repo, FORWARD).len(), 2);
+}
+
+/// P18.18 (T9, D2): a forwarded attached video of the same name and size as
+/// the original's is not queued or downloaded again; one of another size is.
+#[tokio::test]
+async fn a_reforwarded_attachment_is_not_downloaded_again() {
+    let (dir, repo) = story_repo();
+    let mut first = mail_with_video("m1");
+    first.received_at = Some(test_now() - Duration::minutes(50));
+    let source = FakeSource::with(vec![first]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+    let original_job = jobs_sorted(&repo)[0].id;
+
+    let forward = |id: &str, size: u64| {
+        let mut m = mail(
+            id,
+            "Πρ: Βίντεο από το λιμάνι",
+            "Δείτε το συνημμένο.\n\nΑπό: Anna Papadaki <a.papadaki@example.gr>\nΣτάλθηκε: Πέμπτη\nΠρος: desk@example.test\nΘέμα: Βίντεο από το λιμάνι\n",
+        );
+        m.from_address = "k.dimitriou@example.gr".into();
+        m.received_at = Some(test_now() - Duration::minutes(40));
+        m.attachments = vec![AttachmentMeta {
+            id: format!("att/{id}="),
+            name: "limani_kataplous.MP4".into(),
+            content_type: "video/mp4".into(),
+            size,
+        }];
+        m
+    };
+    source.arrive(forward("m2", 11));
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    assert_eq!(jobs_sorted(&repo).len(), 1, "the forwarded attachment was queued again");
+    assert_eq!(source.downloads.load(std::sync::atomic::Ordering::SeqCst), 1, "downloaded again");
+    assert_eq!(same_as_earlier(&repo, "<m2@example.gr>"), vec![(original_job, "<m1@example.gr>".to_string())]);
+
+    source.arrive(forward("m3", 12));
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 2, "another file of the same name was not queued");
+    assert_eq!(jobs[1].email_message_id.as_deref(), Some("<m3@example.gr>"));
+    assert!(same_as_earlier(&repo, "<m3@example.gr>").is_empty());
+}
+
+/// P18.18 (T10): «Επεξεργασία κανονικά» of a forward queues as before, with
+/// URL dedup only: the operator asked for it.
+#[tokio::test]
+async fn an_operators_reading_of_a_forward_queues_as_before() {
+    let (_d, repo, _) = forward_after(|repo, jobs| {
+        repo.update_job_status(job_for(jobs, STORY_VIDEO), JobStatus::RequiresReview, None, None, None).unwrap();
+    })
+    .await;
+    assert_eq!(jobs_sorted(&repo).len(), 2);
+    // The forward is still in the mailbox, under its provider id.
+    let source = FakeSource::with(vec![forwarded()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    repo.request_mail_reprocess(FORWARD, "it@station.test").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
+
+    let new: Vec<String> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).map(|j| j.url).collect();
+    assert_eq!(new, vec![STORY_VIDEO.to_string(), STORY_LOCKER.to_string()]);
+    assert!(same_as_earlier(&repo, FORWARD).is_empty());
+}
+
+/// P18.18 review C1: a colleague forwards a journalist's mail and names
+/// himself in it (the subject «ΓΙΑ ΔΗΜΗΤΡΙΟΥ», or «ΣΤΟ ΟΝΟΜΑ ΜΟΥ» in the body):
+/// the parser gives it to him, so it is his story too. Each link becomes a
+/// job of his own, marked as the same video as hers, nothing shown as
+/// skipped; whether her jobs are still queued (C1 d) or delivered (C1 a/b).
+/// The same forward with a plain subject queues nothing (T1, C1 c).
+/// Negative control: `in_origin` without the `!named` condition skips both
+/// links and he gets nothing.
+#[tokio::test]
+async fn a_colleague_who_names_himself_in_a_forward_gets_the_videos() {
+    // P18.27: «ΓΙΑ DHMHTRIOY» in his own text names him too (BodyFor).
+    // Negative control: without `BodyFor` in the watcher's `named` those
+    // cases get no jobs.
+    for (how, delivered) in
+        [("subject", true), ("subject", false), ("body", true), ("body", false), ("body-for", true), ("body-for", false)]
+    {
+        let (_d, repo) = story_repo();
+        let source = FakeSource::with(vec![original()]);
+        let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+        watcher.poll_once().await.unwrap();
+        let hers = jobs_sorted(&repo);
+        if delivered {
+            for j in &hers {
+                repo.update_job_status(j.id, JobStatus::Completed, None, None, None).unwrap();
+            }
+        }
+        let mut forward = forwarded();
+        if how == "subject" {
+            forward.subject = "Πρ: ΣΕΙΣΜΟΣ ΣΤΟ ΗΡΑΚΛΕΙΟ ΓΙΑ ΔΗΜΗΤΡΙΟΥ".into();
+        } else if how == "body-for" {
+            forward.body_text = forward.body_text.replacen("Το είδατε;", "ΓΙΑ DHMHTRIOY", 1);
+            assert!(forward.body_text.contains("ΓΙΑ DHMHTRIOY"));
+        } else {
+            forward.body_text = forward.body_text.replacen("Το είδατε;", "ΣΤΟ ΟΝΟΜΑ ΜΟΥ", 1);
+        }
+        source.arrive(forward);
+        assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+        let his: Vec<omni_core::models::Job> =
+            jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).collect();
+        let case = format!("{how}, delivered {delivered}");
+        assert_eq!(his.len(), 2, "{case}: {his:?}");
+        for (j, h) in his.iter().zip(&hers) {
+            assert_eq!((j.journalist.as_str(), j.url.as_str()), ("DIMITRIOU", h.url.as_str()), "{case}");
+            assert_eq!(j.same_video_as, Some(h.id), "{case}");
+        }
+        assert!(same_as_earlier(&repo, FORWARD).is_empty(), "{case}");
+    }
+}
+
+/// P18.27 review: Kostas Dimitriou forwards Anna Papadaki's story and writes
+/// «ΓΙΑ STAYRAKAKH» above it: the jobs are Maria Stavrakaki's, each marked as
+/// the same video as Anna's.
+#[tokio::test]
+async fn a_forward_with_gia_a_third_colleague_goes_to_her() {
+    let (_d, repo) = story_repo();
+    repo.save_journalist("STAVRAKAKI", "Maria Stavrakaki", &["m.stavrakaki@example.gr".into()], 0).unwrap();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let hers = jobs_sorted(&repo);
+    let mut forward = forwarded();
+    forward.body_text = forward.body_text.replacen("Το είδατε;", "ΓΙΑ STAYRAKAKH", 1);
+    assert!(forward.body_text.contains("ΓΙΑ STAYRAKAKH"));
+    source.arrive(forward);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let theirs: Vec<omni_core::models::Job> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).collect();
+    assert_eq!(theirs.len(), 2, "{theirs:?}");
+    for (j, h) in theirs.iter().zip(&hers) {
+        assert_eq!((j.journalist.as_str(), j.url.as_str()), ("STAVRAKAKI", h.url.as_str()));
+        assert_eq!(j.same_video_as, Some(h.id));
+    }
+}
+
+const PRESS_VIDEO: &str = "https://www.youtube.com/watch?v=Press0001";
+
+/// A press office's mail (not on the roster) as one journalist forwards it.
+fn press_forward(id: &str, from: &str, minutes_ago: i64) -> InboundMail {
+    let mut m = mail(
+        id,
+        "Fw: ΔΕΛΤΙΟ ΤΥΠΟΥ ΛΙΜΑΝΙ",
+        &format!(
+            "Για το δελτίο.\n\nFrom: Press Office <press@office.example.test>\nSent: Thursday\nTo: news@office.example.test\n\
+             Subject: ΔΕΛΤΙΟ ΤΥΠΟΥ ΛΙΜΑΝΙ\n\n{PRESS_VIDEO}\n"
+        ),
+    );
+    m.from_address = from.into();
+    m.received_at = Some(test_now() - Duration::minutes(minutes_ago));
+    m
+}
+
+/// P18.18 review B1 (a): a press office not on the roster mails two
+/// journalists and each forwards it to the desk. The origin is the same, but
+/// it names no journalist and the two forwards resolve to different people:
+/// each gets the video under their own name, nothing shown as skipped.
+/// Negative control: `earlier_job` taking every earlier job as ours (the
+/// owner condition dropped) leaves the second forward with no job.
+#[tokio::test]
+async fn two_journalists_forwarding_one_press_mail_each_get_the_video() {
+    let (_d, repo) = story_repo();
+    let source = FakeSource::with(vec![press_forward("pa", "a.papadaki@example.gr", 50)]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let anna = jobs_sorted(&repo);
+    assert_eq!((anna.len(), anna[0].journalist.as_str()), (1, "PAPADAKI"));
+    repo.update_job_status(anna[0].id, JobStatus::Completed, None, None, None).unwrap();
+    source.arrive(press_forward("pb", "k.dimitriou@example.gr", 40));
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    let jobs = jobs_sorted(&repo);
+    let who: Vec<&str> = jobs.iter().map(|j| j.journalist.as_str()).collect();
+    assert_eq!(who, vec!["PAPADAKI", "DIMITRIOU"], "{jobs:?}");
+    assert!(same_as_earlier(&repo, "<pb@example.gr>").is_empty());
+    assert_eq!(jobs[1].same_video_as, Some(anna[0].id));
+}
+
+/// P18.18 review B1 (c): the desk forwards a journalist's forward of a press
+/// mail after hers was taken in. The deepest origin is the press office, not
+/// on the roster, but the desk's forward resolves to her, the journalist of
+/// the earlier job: nothing new.
+#[tokio::test]
+async fn a_desk_forward_of_a_journalists_forward_of_a_press_mail_queues_nothing() {
+    let (_d, repo) = story_repo();
+    let source = FakeSource::with(vec![press_forward("pa", "a.papadaki@example.gr", 50)]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let anna = jobs_sorted(&repo);
+    repo.update_job_status(anna[0].id, JobStatus::RequiresReview, None, None, None).unwrap();
+
+    let mut chain = mail(
+        "pc",
+        "Fw: Fw: ΔΕΛΤΙΟ ΤΥΠΟΥ ΛΙΜΑΝΙ",
+        &format!(
+            "Δείτε το.\n\nFrom: Anna Papadaki <a.papadaki@example.gr>\nSent: Thursday\nTo: desk@example.test\n\
+             Subject: Fw: ΔΕΛΤΙΟ ΤΥΠΟΥ ΛΙΜΑΝΙ\n\nΓια το δελτίο.\n\n\
+             From: Press Office <press@office.example.test>\nSent: Thursday\nTo: news@office.example.test\n\
+             Subject: ΔΕΛΤΙΟ ΤΥΠΟΥ ΛΙΜΑΝΙ\n\n{PRESS_VIDEO}\n"
+        ),
+    );
+    chain.from_address = "editor@example.test".into();
+    chain.received_at = Some(test_now() - Duration::minutes(40));
+    source.arrive(chain);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    assert_eq!(jobs_sorted(&repo).len(), 1, "{:?}", jobs_sorted(&repo));
+    assert_eq!(same_as_earlier(&repo, "<pc@example.gr>"), vec![(anna[0].id, "<pa@example.gr>".to_string())]);
+}
+
+/// P18.18 review B1 (d): a sender not on the roster sends the same mail
+/// again; both copies resolve to the same journalist: nothing new.
+#[tokio::test]
+async fn a_resend_by_an_outside_sender_for_the_same_journalist_queues_nothing() {
+    let (_d, repo) = story_repo();
+    let stringer = |id: &str, minutes_ago: i64| {
+        let mut m = mail(id, "ΒΙΝΤΕΟ ΓΙΑ ΠΑΠΑΔΑΚΗ", "https://www.youtube.com/watch?v=Stringer01");
+        m.from_address = "stringer@outside.example.test".into();
+        m.received_at = Some(test_now() - Duration::minutes(minutes_ago));
+        m
+    };
+    let source = FakeSource::with(vec![stringer("s1", 50)]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    let first = jobs_sorted(&repo);
+    assert_eq!((first.len(), first[0].journalist.as_str()), (1, "PAPADAKI"), "{first:?}");
+    repo.update_job_status(first[0].id, JobStatus::RequiresReview, None, None, None).unwrap();
+    source.arrive(stringer("s2", 40));
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    assert_eq!(jobs_sorted(&repo).len(), 1);
+    assert_eq!(same_as_earlier(&repo, "<s2@example.gr>"), vec![(first[0].id, "<s1@example.gr>".to_string())]);
+}
+
+/// P18.18 review B3: the original's record fails while the forward is taken
+/// in (and makes jobs of its own, the original's being in review). On the
+/// original's next reading its own jobs win: they stay in its record, and
+/// nothing of it is shown as the same as the forward's.
+/// Negative control: the earlier-copy check before the own-job check in
+/// `enqueue_parsed` lists the original's links as the forward's.
+#[tokio::test]
+async fn a_mails_own_jobs_win_over_an_earlier_copys() {
+    let (dir, repo) = story_repo();
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER b3_no_record BEFORE INSERT ON processed_mail WHEN NEW.internet_message_id = '{ORIGINAL}'
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;"
+    ))
+    .unwrap();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    let own = jobs_sorted(&repo);
+    for j in &own {
+        repo.update_job_status(j.id, JobStatus::RequiresReview, None, None, None).unwrap();
+    }
+    source.arrive(forwarded());
+    let r = watcher.poll_once().await.unwrap();
+    assert_eq!((r.processed, r.retrying), (1, 1), "{r:?}");
+    let forward_jobs: Vec<i64> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).map(|j| j.id).collect();
+    assert_eq!(forward_jobs.len(), 2, "the forward made jobs of its own");
+
+    conn.execute_batch("DROP TRIGGER b3_no_record;").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let mut ids = recorded_ids(&repo, ORIGINAL);
+    ids.sort_unstable();
+    assert_eq!(ids, own.iter().map(|j| j.id).collect::<Vec<_>>());
+    assert!(same_as_earlier(&repo, ORIGINAL).is_empty(), "{:?}", same_as_earlier(&repo, ORIGINAL));
+    assert_eq!(jobs_sorted(&repo).len(), 4);
+}
+
+/// A video attached to a mail.
+fn attached(id: &str, name: &str, size: u64) -> AttachmentMeta {
+    AttachmentMeta { id: id.into(), name: name.into(), content_type: "video/mp4".into(), size }
+}
+
+/// P18.18 review B4 (b): the forward adds a video attached of its own (a new
+/// name and size): that is a job; the original's links are not.
+/// Negative control: the attachment check skipping whenever an earlier copy
+/// has an attachment (name and size ignored) leaves it with no job.
+#[tokio::test]
+async fn a_forward_with_a_new_attached_video_queues_only_that_video() {
+    let (dir, repo) = story_repo();
+    let mut first = original();
+    first.attachments = vec![attached("a49", "seismos.mp4", 11)];
+    let source = FakeSource::with(vec![first]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(jobs_sorted(&repo).len(), 3);
+
+    let mut forward = forwarded();
+    forward.attachments = vec![attached("a50", "zimies_limani.mp4", 99)];
+    source.arrive(forward);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    let new: Vec<omni_core::models::Job> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].url, "attachment://fixture-50@example.gr/a50");
+    assert_eq!(same_as_earlier(&repo, FORWARD).len(), 2);
+    assert_eq!(source.downloads.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// P18.18 review B4 (c): the forward carries the original's attached video
+/// (same name and size, another id) and a second one: only the second is a job.
+#[tokio::test]
+async fn a_forward_with_the_same_and_a_second_attachment_queues_only_the_second() {
+    let (dir, repo) = story_repo();
+    let mut first = mail_with_video("m1");
+    first.received_at = Some(test_now() - Duration::minutes(50));
+    let source = FakeSource::with(vec![first]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+    let original_job = jobs_sorted(&repo)[0].id;
+
+    let mut forward = mail(
+        "m2",
+        "Πρ: Βίντεο από το λιμάνι",
+        "Και ένα ακόμη.\n\nΑπό: Anna Papadaki <a.papadaki@example.gr>\nΣτάλθηκε: Πέμπτη\nΠρος: desk@example.test\nΘέμα: Βίντεο από το λιμάνι\n",
+    );
+    forward.from_address = "k.dimitriou@example.gr".into();
+    forward.received_at = Some(test_now() - Duration::minutes(40));
+    forward.attachments = vec![attached("att/2=", "limani_kataplous.MP4", 11), attached("att/3=", "limani_apo_psila.mp4", 20)];
+    source.arrive(forward);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    let new: Vec<String> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some("<m2@example.gr>")).map(|j| j.url).collect();
+    assert_eq!(new, vec!["attachment://m2@example.gr/att/3=".to_string()]);
+    assert_eq!(same_as_earlier(&repo, "<m2@example.gr>"), vec![(original_job, "<m1@example.gr>".to_string())]);
+}
+
+/// P18.18 review B4 (e): a forward whose old links the editor removed and
+/// that carries only new ones (and a new attached video): every one is a
+/// job, nothing is shown as the same as the earlier mail.
+#[tokio::test]
+async fn a_forward_with_only_new_items_queues_them_all() {
+    let (dir, repo) = story_repo();
+    let source = FakeSource::with(vec![original()]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_attachments_dir(dir.path().join("attachments"));
+    watcher.poll_once().await.unwrap();
+
+    let mut forward = forwarded();
+    let header_end = forward.body_text.find("1. ΣΕΙΣΜΟΣ").unwrap();
+    forward.body_text.truncate(header_end);
+    forward.body_text.push_str("1. ΝΕΑ ΠΛΑΝΑ\nhttps://www.youtube.com/watch?v=Fresh0001\n\n2. ΔΗΛΩΣΕΙΣ\nhttps://we.tl/t-Fresh0002\n");
+    forward.attachments = vec![attached("a50", "diloseis.mp4", 42)];
+    source.arrive(forward);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+
+    let new: Vec<String> =
+        jobs_sorted(&repo).into_iter().filter(|j| j.email_message_id.as_deref() == Some(FORWARD)).map(|j| j.url).collect();
+    assert_eq!(new.len(), 3, "{new:?}");
+    assert!(new.contains(&"https://www.youtube.com/watch?v=Fresh0001".to_string()));
+    assert!(new.contains(&"https://we.tl/t-Fresh0002".to_string()));
+    assert!(new.contains(&"attachment://fixture-50@example.gr/a50".to_string()));
+    assert!(same_as_earlier(&repo, FORWARD).is_empty());
+}

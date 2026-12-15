@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use omni_core::config::AppConfig;
-use omni_core::models::{JobStatus, UserRole};
+use omni_core::models::{JobStatus, NewJob, UserRole};
 use omni_core::repository::Repository;
 use omni_web::server::WebServer;
 use omni_web::state::AppState;
@@ -294,23 +294,60 @@ async fn my_jobs_shows_the_file_name_but_no_server_paths() -> Result<()> {
 #[tokio::test]
 async fn a_duplicate_of_someone_elses_job_does_not_name_it() -> Result<()> {
     let p = Panel::new()?;
-    let body = json!({"url": "https://example.test/v/shared", "keyword": "SECRETKW"});
-    let (_, ben_made) = p.send("POST", "/api/user/jobs", &p.ben, Some(body.clone())).await?;
-    let ben_job = ben_made[0]["job_id"].as_i64().unwrap();
+    // Since P18.18 only an active MCR job still blocks another journalist's
+    // link; that answer must not name the job.
+    let url = "https://example.test/v/shared";
+    let mut desk = NewJob::new(url, "1_MCR_SECRETKW".to_string(), "MCR".to_string());
+    desk.keyword = "SECRETKW".to_string();
+    desk.status = JobStatus::Pending;
+    p.repo.enqueue(&desk, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?;
 
-    let (status, ann_res) = p.send("POST", "/api/user/jobs", &p.ann, Some(body.clone())).await?;
+    let (status, ann_res) = p.send("POST", "/api/user/jobs", &p.ann, Some(json!({"url": url, "keyword": "MINE"}))).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ann_res[0]["duplicate"], true);
     assert!(ann_res[0]["job_id"].is_null() && ann_res[0]["slug"].is_null(), "leaked: {ann_res}");
     let text = ann_res.to_string();
-    assert!(!text.contains("BENOU") && !text.contains("SECRETKW"), "leaked: {text}");
+    assert!(!text.contains("MCR") && !text.contains("SECRETKW"), "leaked: {text}");
     assert_eq!(p.job_count(), 1);
 
     // Control: the owner resubmitting gets their own job back.
+    let body = json!({"url": "https://example.test/v/own", "keyword": "SECRETKW"});
+    let (_, ben_made) = p.send("POST", "/api/user/jobs", &p.ben, Some(body.clone())).await?;
+    let ben_job = ben_made[0]["job_id"].as_i64().unwrap();
     let (_, again) = p.send("POST", "/api/user/jobs", &p.ben, Some(body)).await?;
     assert_eq!(again[0]["duplicate"], true);
     assert_eq!(again[0]["job_id"].as_i64(), Some(ben_job));
     assert_eq!(again[0]["slug"], "1_BENOU_SECRETKW");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_link_another_journalist_has_queued_gives_a_job_of_ones_own_that_names_nothing_of_theirs() -> Result<()> {
+    let p = Panel::new()?;
+    let url = "https://example.test/v/cat";
+    let (_, ben_made) = p.send("POST", "/api/user/jobs", &p.ben, Some(json!({"url": url, "keyword": "SECRETKW"}))).await?;
+    let ben_job = ben_made[0]["job_id"].as_i64().unwrap();
+
+    let (status, ann_res) = p.send("POST", "/api/user/jobs", &p.ann, Some(json!({"url": url, "keyword": "CAT"}))).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ann_res[0]["duplicate"], false, "{ann_res}");
+    let ann_job = ann_res[0]["job_id"].as_i64().unwrap();
+    assert_ne!(ann_job, ben_job);
+    assert_eq!(ann_res[0]["slug"], "1_ANNOU_CAT");
+    assert_eq!(p.job_count(), 2);
+    // MCR sees the mark; the user does not.
+    assert_eq!(p.repo.get_job(ann_job)?.unwrap().same_video_as, Some(ben_job));
+    let text = ann_res.to_string();
+    assert!(!text.contains("BENOU") && !text.contains("SECRETKW"), "leaked: {text}");
+
+    let (status, mine) = p.send("GET", "/api/jobs/mine", &p.ann, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = mine["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["id"].as_i64(), Some(ann_job));
+    assert!(jobs[0].get("same_video_as").is_none(), "leaked: {}", jobs[0]);
+    let text = mine.to_string();
+    assert!(!text.contains("BENOU") && !text.contains("SECRETKW"), "leaked: {text}");
     Ok(())
 }
 

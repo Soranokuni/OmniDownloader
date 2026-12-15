@@ -1,0 +1,28 @@
+{
+  "ignored_urls": [],
+  "journalist": {
+    "how": "subject",
+    "surname": "STAVRAKAKI"
+  },
+  "outcome": "JOBS",
+  "sections": [
+    {
+      "index_str": "1",
+      "jobs": [
+        {
+          "confidence": 0.95,
+          "index_str": "1",
+          "keyword": "KATASKINOSIOROPEDIO",
+          "marker": false,
+          "status": "PENDING",
+          "tier": "tier1",
+          "url": "https://www.youtube.com/watch?v=Fixture5101"
+        }
+      ],
+      "keyword": "KATASKINOSIOROPEDIO",
+      "title": "ΚΑΤΑΣΚΗΝΩΣΗ ΣΤΟ ΟΡΟΠΕΔΙΟ GIA STAYRAKAKH"
+    }
+  ],
+  "urgent": false,
+  "warnings": []
+}

@@ -361,3 +361,31 @@ fn a_video_waiting_for_its_automatic_retry_keeps_its_mail_open() {
     assert!(night.keys.is_empty() && night.kept_open == 1, "{night:?}");
     assert!(repo.mail_archived_at(retrying).unwrap().is_none());
 }
+
+/// P18.17: a video MCR closed with «Ολοκληρώθηκε» ends its mail like a
+/// delivered one, and a video MCR archived no longer holds its mail open.
+#[test]
+fn a_mail_with_delivered_and_marked_done_videos_is_finished() {
+    use omni_core::repository::{DoneOutcome, JobArchiveOutcome};
+    let (_d, repo) = repo();
+    let done = "<done-and-closed@example.gr>";
+    mail(&repo, done, "JOBS");
+    ended(&repo, done, 1, JobStatus::Completed);
+    let running = job(&repo, done, 2);
+    assert!(repo.lease_job_by_id(running, OWNER, 120).unwrap());
+    assert!(repo.set_stage(running, OWNER, JobStage::Download).unwrap());
+    assert_eq!(repo.mark_job_done(running, "mcr-test").unwrap(), DoneOutcome::Closed { was: JobStatus::Running });
+
+    let archived = "<archived-review@example.gr>";
+    mail(&repo, archived, "JOBS");
+    ended(&repo, archived, 3, JobStatus::Completed);
+    let review = ended(&repo, archived, 4, JobStatus::RequiresReview);
+
+    let open = repo.finished_mail(window(), no_links_wait).unwrap();
+    assert!(open.keys.contains(&done.to_string()), "{open:?}");
+    assert!(!open.keys.contains(&archived.to_string()), "a review video holds its mail open");
+
+    assert!(matches!(repo.archive_job(review).unwrap(), JobArchiveOutcome::Archived { .. }));
+    let now = repo.finished_mail(window(), no_links_wait).unwrap();
+    assert!(now.keys.contains(&done.to_string()) && now.keys.contains(&archived.to_string()), "{now:?}");
+}

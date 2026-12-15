@@ -49,7 +49,11 @@ fn the_nightly_backup_is_a_checked_copy_and_keeps_seven_daily_and_four_weekly() 
     }
 
     // A worker commits a job while the backup holds its snapshot: it is not held
-    // up (it commits within two seconds), and the copy is the snapshot without it.
+    // up, and the copy is the snapshot without it. The wait stays inside the
+    // callback, so the write must finish while the snapshot is open. The limit
+    // is 20 s, not 2 s: two FULL-sync commits on a slow CI disk took more than
+    // 2 s (P17.11). It is still under the 30 s busy timeout, so a backup that
+    // blocked writers would fail here before the writer gave up.
     let mut written_during = None;
     let report = nightly_backup_with(
         &repo,
@@ -63,7 +67,7 @@ fn the_nightly_backup_is_a_checked_copy_and_keeps_seven_daily_and_four_weekly() 
             std::thread::spawn(move || {
                 let _ = tx.send(queue(&repo, 777));
             });
-            written_during = Some(rx.recv_timeout(std::time::Duration::from_secs(2)).expect("a worker's write waited for the backup"));
+            written_during = Some(rx.recv_timeout(std::time::Duration::from_secs(20)).expect("a worker's write waited for the backup"));
         },
     )
     .unwrap();

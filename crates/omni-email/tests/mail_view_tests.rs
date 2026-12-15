@@ -807,3 +807,117 @@ fn an_ignored_mail_shows_its_rule_and_its_links_can_be_queued() {
     let normal = ProcessedMail { outcome: "JOBS".into(), ignored_rule_id: None, ignored_rule_name: None, ..row };
     assert!(!build(&normal, &[], &ParserConfig::default()).notes.iter().any(|n| n.text.contains("Αγνοήθηκε")));
 }
+
+/// The forward of fixture 50 recorded with both its links already queued by
+/// the earlier mail (P18.18), `at` the earlier mail's time.
+fn forward_with_both_links_earlier(at: Option<chrono::DateTime<chrono::Utc>>) -> ProcessedMail {
+    let raw = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/50_same_story_forwarded_by_a_colleague.eml")).unwrap();
+    let mail = InboundMail::from_rfc822("fixture", &raw).unwrap();
+    let parsed = parse(&mail, &roster(), &ParserConfig::default());
+    let earlier = |url: &str, job_id: i64| mail_view::SameAsEarlier {
+        url: Some(url.into()),
+        attachment_id: None,
+        job_id,
+        mail: "<fixture-49@example.gr>".into(),
+        from: Some("Anna Papadaki".into()),
+        at,
+    };
+    let summary = MailParseSummary {
+        origin: omni_email::parser::mail_origin(&mail, &roster()),
+        same_as_earlier: vec![
+            earlier("https://www.youtube.com/watch?v=Fixture4901", 7),
+            earlier("https://we.tl/t-Fixture4902", 8),
+        ],
+        ..MailParseSummary::of(&parsed)
+    };
+    ProcessedMail {
+        internet_message_id: "<fixture-50@example.gr>".into(),
+        outcome: "JOBS".into(),
+        subject: Some(mail.subject.clone()),
+        jobs_json: "[]".into(),
+        body_text: Some(mail_view::stored_text(&mail.readable_body())),
+        parse_json: Some(serde_json::to_string(&summary).unwrap()),
+        ..Default::default()
+    }
+}
+
+/// P18.18 (T11): each link a forward did not queue because the earlier mail
+/// had, says so with the earlier job's number and keeps «Λήψη και αυτού»;
+/// the note names the earlier sender, with its time only when it is known.
+#[test]
+fn a_link_that_came_with_an_earlier_mail_says_so_and_can_be_queued() {
+    use chrono::TimeZone;
+    let at = chrono::Utc.with_ymd_and_hms(2026, 12, 10, 7, 10, 0).unwrap();
+    let view = build(&forward_with_both_links_earlier(Some(at)), &[], &ParserConfig::default());
+    let read: Vec<&mail_view::LinkView> = view.links.iter().filter(|l| l.role == LineRole::Read).collect();
+    assert_eq!(read.len(), 2, "{:?}", view.links);
+    for (l, id) in read.iter().zip([7, 8]) {
+        let skip = l.skip.clone().expect("not a job of this mail");
+        assert_eq!(
+            skip.reason,
+            format!("Ίδιο με προηγούμενο email: υπάρχει ήδη η εργασία #{id}. Δεν μπήκε ξανά στην ουρά."),
+            "{}",
+            l.url
+        );
+        assert!(skip.can_queue, "{}", l.url);
+    }
+    let local = at.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string();
+    let expected = format!("Ίδιο με το email από Anna Papadaki ({local}): δεν μπήκε κανένα νέο βίντεο στην ουρά.");
+    assert!(view.notes.iter().any(|n| n.level == NoteLevel::Info && n.text == expected), "{:?}", view.notes);
+
+    // No time known: none is shown, never "now".
+    let view = build(&forward_with_both_links_earlier(None), &[], &ParserConfig::default());
+    let expected = "Ίδιο με το email από Anna Papadaki: δεν μπήκε κανένα νέο βίντεο στην ουρά.";
+    assert!(view.notes.iter().any(|n| n.text == expected), "{:?}", view.notes);
+}
+
+/// P18.18 review B2: with no kept text (cut, or past the retention period)
+/// the links that came with the earlier mail are still listed, with their
+/// reason and «Λήψη και αυτού».
+#[test]
+fn a_link_that_came_with_an_earlier_mail_is_listed_without_the_text() {
+    let row = ProcessedMail { body_text: None, ..forward_with_both_links_earlier(None) };
+    let view = build(&row, &[], &ParserConfig::default());
+    let urls: Vec<&str> = view.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(urls, ["https://www.youtube.com/watch?v=Fixture4901", "https://we.tl/t-Fixture4902"]);
+    for (l, id) in view.links.iter().zip([7, 8]) {
+        let skip = l.skip.clone().expect("not a job of this mail");
+        assert!(skip.can_queue && skip.reason.contains(&format!("εργασία #{id}")), "{skip:?}");
+    }
+}
+
+/// P18.27: a journalist found by «ΓΙΑ X» in the text is stored as `body_for`
+/// and shown so; the older values read as before.
+#[test]
+fn a_journalist_named_by_gia_in_the_text_says_so() {
+    let stored = r#"{"journalist":"STAVRAKAKI","how":"body_for","outcome":"JOBS","sections":[{"index_str":"1"}]}"#;
+    let summary: MailParseSummary = serde_json::from_str(stored).unwrap();
+    assert_eq!(mail_view::how_el(summary.how), "από το κείμενο («ΓΙΑ …»)");
+    assert_eq!(serde_json::to_value(&summary).unwrap()["how"], "body_for");
+    for (old, label) in [("subject", "από το θέμα του email"), ("body_override", "από το κείμενο («ΣΤΟ ΟΝΟΜΑ …»)")] {
+        let s: MailParseSummary = serde_json::from_str(&stored.replace("body_for", old)).unwrap();
+        assert_eq!(mail_view::how_el(s.how), label);
+    }
+}
+
+/// P18.18 (T13): a summary stored before this item has neither field, and
+/// one without them is stored exactly as before: old rows read and view as
+/// they did.
+#[test]
+fn a_summary_stored_before_origins_reads_as_before() {
+    let (_d, repo) = repo();
+    let raw = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/49_story_from_a_journalist.eml")).unwrap();
+    let mail = InboundMail::from_rfc822("fixture", &raw).unwrap();
+    let (row, jobs) = ingest(&repo, &mail);
+    let stored: serde_json::Value = serde_json::from_str(row.parse_json.as_deref().unwrap()).unwrap();
+    assert!(stored.get("origin").is_none() && stored.get("same_as_earlier").is_none(), "{stored}");
+    let old = r#"{"journalist":"PAPADAKI","how":"sender","outcome":"JOBS","sections":[{"index_str":"1"},{"index_str":"2"}]}"#;
+    let summary: MailParseSummary = serde_json::from_str(old).unwrap();
+    assert!(summary.origin.is_none() && summary.same_as_earlier.is_empty());
+    let view = build(&row, &jobs, &ParserConfig::default());
+    let old_row = ProcessedMail { parse_json: Some(old.into()), ..row };
+    let old_view = build(&old_row, &jobs, &ParserConfig::default());
+    assert_eq!(view.links, old_view.links);
+    assert!(view.links.iter().filter(|l| l.role == LineRole::Read).all(|l| !l.jobs.is_empty() && l.skip.is_none()));
+    assert!(!old_view.notes.iter().any(|n| n.text.contains("Ίδιο με")), "{:?}", old_view.notes);
+}

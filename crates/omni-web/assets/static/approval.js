@@ -10,12 +10,12 @@
  */
 
 import { api, el, fmtDuration, safeHref } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=20';
-import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=37';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=20';
-import { navCard } from '/static/keys.js?v=18';
-import { statusBadge } from '/static/status.js?v=20';
-import { t, tn } from '/static/text.js?v=18';
+import { toast } from '/static/toast.js?v=23';
+import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=40';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=23';
+import { navCard } from '/static/keys.js?v=21';
+import { statusBadge } from '/static/status.js?v=23';
+import { t, tn } from '/static/text.js?v=21';
 
 const cards = new Map(); // job id -> { node, job, expiry }
 let wantedFocus = null;
@@ -246,9 +246,11 @@ function buildCard(job, ctx) {
   form.hidden = true;
   const toggle = mk('btn', t('approval.reject.open'), () => { form.hidden = !form.hidden; });
 
-  // desk.js's markDoneJob confirms and reports on its own and says nothing
-  // about the outcome, so this one is re-enabled afterwards (it refreshes).
-  const markDone = mk('btn', t('desk.markdone.button'), guarded(async () => { await ctx.markDone(job); return false; }));
+  // «Ολοκληρώθηκε» (P18.17): for a held video, put into Dalet by hand. desk.js's
+  // finishJob confirms and reports on its own and says nothing about the
+  // outcome, so this one is re-enabled afterwards (it refreshes).
+  const markDone = mk('btn', t('action.done'), guarded(async () => { await ctx.finish(job); return false; }));
+  markDone.title = t('desk.done.title_manual');
   const history = ctx.historyPanel(job);
   const media = mediaNode(job, held);
   const expiry = el('span', { class: 'note' }, expiryText(held.expires_at));
@@ -354,7 +356,7 @@ function pvFacts(job, held, repair) {
 /**
  * Bring the cards in `root` in line with `jobs` (oldest first) without
  * touching the ones already there. `ctx`: mailLink(job), historyPanel(job),
- * markDone(job), refresh().
+ * finish(job), refresh().
  */
 export function syncApproval(root, jobs, ctx) {
   const list = root.querySelector('.ap-list');

@@ -54,6 +54,8 @@ pub enum Resolution {
     BodyOverrideSender,
     /// `ΘΕΜΑΤΑ X`, `ΕΠΙΚΑΙΡΟΤΗΤΑ X`, `ΓΙΑ (ΜΟΝΤΑΖ) X` in the subject.
     Subject,
+    /// «ΓΙΑ X» on a mail-level line of the sender's own text (P18.27).
+    BodyFor,
     /// The sender address is on the roster.
     Sender,
     /// A transfer service's delivery names the sender, and the name is a
@@ -190,6 +192,25 @@ pub struct ParsedEmail {
     #[serde(skip)]
     pub held_urls: Vec<String>,
     pub warnings: Vec<Warning>,
+    /// A «ΓΙΑ X» the rules could not tie to one roster journalist (P18.27).
+    /// In memory only (the LLM assist reads it), like [`Self::held_urls`].
+    #[serde(skip)]
+    pub open_for: Option<OpenFor>,
+}
+
+/// A «ΓΙΑ X» whose X looks like a surname but is not exactly one roster
+/// journalist (P18.27): the one case the model is asked about a mail whose
+/// sender is on the roster.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OpenFor {
+    /// «ΓΙΑ» and the words as written in the mail: letters, spaces, dots and
+    /// hyphens only, at most 60 characters.
+    pub phrase: String,
+    /// X alone, as written (P18.30): the assist journal keeps it, bounded
+    /// by `omni_core::models::journal_word`.
+    pub word: String,
+    /// The roster surnames X can be (sorted), when several; else empty.
+    pub candidates: Vec<String>,
 }
 
 /// At most this many jobs are made from one mail (owner 2026-12-07, P17.67).
@@ -354,6 +375,111 @@ fn inflected(a: &str, b: &str) -> bool {
     short.len() >= 4 && long.len() - short.len() <= 2 && long.starts_with(short)
 }
 
+/// The spellings of one letter that fold together in a name (P18.27), the
+/// longest first at each position. Greeklish writes a name in many ways
+/// (ΣΤΑΥΡΑΚΑΚΗ: STAVRAKAKI, STAYRAKAKH, STAURAKAKH); this explicit table, and
+/// nothing else, makes them one.
+const SPELLINGS: &[(&str, &str)] = &[
+    // ου (ELOT OU; greeklish OU, OY, U)
+    ("OU", "U"),
+    ("OY", "U"),
+    // αυ, αβ, αφ (ELOT AV/AF; greeklish AY/AU)
+    ("AY", "AB"),
+    ("AU", "AB"),
+    ("AF", "AB"),
+    ("AV", "AB"),
+    // ευ, εβ, εφ
+    ("EY", "EB"),
+    ("EU", "EB"),
+    ("EF", "EB"),
+    ("EV", "EB"),
+    // ει, οι, υι written I; αι written E
+    ("EI", "I"),
+    ("OI", "I"),
+    ("YI", "I"),
+    ("AI", "E"),
+    // χ (ELOT CH), ξ (greeklish KS)
+    ("CH", "X"),
+    ("KS", "X"),
+    // μπ, ντ, γκ, γγ
+    ("MP", "B"),
+    ("NT", "D"),
+    ("GK", "G"),
+    ("GG", "G"),
+    ("NG", "G"),
+    ("U", "U"),
+    // ξ (ELOT) and χ (greeklish)
+    ("X", "X"),
+    // θ written 8 (ELOT TH becomes T + I below)
+    ("8", "TI"),
+    // η written H, υ or η written Y
+    ("H", "I"),
+    ("Y", "I"),
+    // ω
+    ("W", "O"),
+    // β (ELOT V; greeklish B)
+    ("V", "B"),
+    ("B", "B"),
+];
+
+/// A name's spelling skeleton (P18.27): its ELOT 743 Latin form with every
+/// spelling in [`SPELLINGS`] folded and double letters made single, so
+/// PAPADAKI, ΠΑΠΑΔΑΚΗ, PAPADAKH and papadakh are all `PAPADAKI`.
+///
+/// Not accepted, because each is also a common Greek spelling of something
+/// else: `PH` for φ (ΠΗ: KATSOUPH), `KH` for χ (ΚΗ: PAPADAKH), `U` for υ (U is
+/// ου), `Q` for θ.
+pub(crate) fn name_skeleton(word: &str) -> String {
+    let key = latin_key(word);
+    let mut folded = String::with_capacity(key.len());
+    let mut rest = key.as_str();
+    while !rest.is_empty() {
+        match SPELLINGS
+            .iter()
+            .filter(|(from, _)| rest.starts_with(from))
+            .max_by_key(|(from, _)| from.len())
+        {
+            Some((from, to)) => {
+                folded.push_str(to);
+                rest = &rest[from.len()..];
+            }
+            None => {
+                let c = rest.chars().next().unwrap_or_default();
+                folded.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    let mut out = String::with_capacity(folded.len());
+    for c in folded.chars() {
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether the spelling skeleton `token` is the roster key's skeleton `key`
+/// as one surname (P18.27): both five letters or more, and equal, or one is
+/// the other with a final `S` dropped (-ΗΣ/-Η, -ΑΣ/-Α, -ΟΣ/-Ο, -ΕΣ/-Ε), or
+/// the key ends in `OS` and the token is its genitive in `U` (-ΟΣ/-ΟΥ). Never
+/// the reverse: «ΠΑΥΛΟΣ», «ΝΙΚΟΛΑΟΣ» are first names, not ΠΑΥΛΟΥ, ΝΙΚΟΛΑΟΥ.
+/// No other ending, no edit distance, no prefix.
+fn same_spelling(key: &str, token: &str) -> bool {
+    if key.len() < 5 || token.len() < 5 {
+        return false;
+    }
+    let drop_s = |x: &str, y: &str| x.strip_suffix('S').is_some_and(|bare| bare == y);
+    let genitive = key.strip_suffix("OS").is_some_and(|stem| token.strip_suffix('U').is_some_and(|s| s == stem));
+    key == token || drop_s(key, token) || drop_s(token, key) || genitive
+}
+
+/// A word that is never a person after «ΓΙΑ» (P18.27): an article, a time, a
+/// programme, a topic or a generic word, by its ELOT 743 Latin key.
+fn never_a_person(key: &str) -> bool {
+    [STOPWORDS, NOT_A_NAME, ARTICLES, TOPIC_WORDS].iter().any(|list| list.contains(&key)) || is_generic_keyword(key)
+}
+
 /// What a roster key is of its journalist.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyKind {
@@ -450,6 +576,94 @@ impl<'a> Roster<'a> {
                 .any(|key| key.key == k || inflected(&key.key, &k))
     }
 
+    /// Whether `token` is `surname`'s surname in another spelling (P18.27):
+    /// for the «ΓΙΑ X» word only, so that X is not the keyword.
+    fn surname_spelt(&self, token: &str, surname: &str) -> bool {
+        let k = name_skeleton(token);
+        self.keys
+            .iter()
+            .filter(|key| key.surname == surname && key.kind == KeyKind::Surname)
+            .any(|key| same_spelling(&name_skeleton(&key.key), &k))
+    }
+
+    /// The people `token` names by the spelling of a surname or an alias
+    /// (P18.27), for a word the exact lookup did not place: STAYRAKAKH for
+    /// ΣΤΑΥΡΑΚΑΚΗ. Never by a first name, never `MCR`; a word that is never
+    /// a person after «ΓΙΑ», or a skeleton shorter than five letters, names
+    /// nobody.
+    fn by_spelling(&self, token: &str) -> Lookup {
+        let tok = latin_key(token);
+        let skeleton = name_skeleton(&tok);
+        if never_a_person(&tok) || skeleton.len() < 5 {
+            return Lookup::None;
+        }
+        pick(
+            self.keys
+                .iter()
+                .filter(|k| k.kind != KeyKind::FirstName && k.surname != "MCR")
+                .filter(|k| same_spelling(&name_skeleton(&k.key), &skeleton))
+                .map(|k| k.surname.clone())
+                .collect(),
+        )
+    }
+
+    /// The people `token` names as a surname or an alias, never as a first
+    /// name alone (P18.27): the exact keys and the genitive / nominative
+    /// forms together (ΠΑΠΑΔΑΚΗ is Anna Papadaki and Nikos Papadakis: no
+    /// decision), else [`Self::by_spelling`]. A key in -ΟΥ is not named by the
+    /// word with its ending cut («τον Παύλο» is not ΠΑΥΛΟΥ). Never `MCR`.
+    fn by_surname(&self, token: &str) -> Lookup {
+        let tok = latin_key(token);
+        if tok.len() < 3 {
+            return Lookup::None;
+        }
+        let cut_genitive = |key: &str| key.ends_with("OU") && key.len() > tok.len() && key.starts_with(tok.as_str());
+        let named: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|k| k.kind != KeyKind::FirstName && k.surname != "MCR")
+            .filter(|k| k.key == tok || (inflected(&k.key, &tok) && !cut_genitive(&k.key)))
+            .map(|k| k.surname.clone())
+            .collect();        if !named.is_empty() {
+            return pick(named);
+        }
+        self.by_spelling(token)
+    }
+
+    /// Who «ΓΙΑ W1 W2» in the text of a mail is for (P18.27): W1 as a surname
+    /// or alias; else, when W1 is a first name and W2 follows it, W2 as the
+    /// surname of someone with that first name. A first name alone names
+    /// nobody, nor does a word that is never a person.
+    fn for_whom(&self, w1: &str, w2: Option<&str>) -> Lookup {
+        if never_a_person(&latin_key(w1)) {
+            return Lookup::None;
+        }
+        match self.by_surname(w1) {
+            Lookup::None => {}
+            found => return found,
+        }
+        let Some(w2) = w2 else {
+            return Lookup::None;
+        };
+        let k1 = latin_key(w1);
+        let first_of: HashSet<&str> = self
+            .keys
+            .iter()
+            .filter(|k| k.kind == KeyKind::FirstName && (k.key == k1 || inflected(&k.key, &k1)))
+            .map(|k| k.surname.as_str())
+            .collect();
+        if first_of.is_empty() {
+            return Lookup::None;
+        }
+        // The full name of one person: «για τον Κώστα Δημητρίου».
+        let people = match self.by_surname(w2) {
+            Lookup::One(s) => vec![s],
+            Lookup::Ambiguous(all) => all,
+            Lookup::None => Vec::new(),
+        };
+        pick(people.into_iter().filter(|s| first_of.contains(s.as_str())).collect())
+    }
+
     fn lookup(&self, token: &str) -> Lookup {
         pick(self.candidates(token).into_iter().map(|(s, _)| s).collect())
     }
@@ -457,14 +671,17 @@ impl<'a> Roster<'a> {
     /// [`Self::lookup`] of a subject word, given the word after it (P15.8).
     /// A first name followed by someone else's surname («ΓΙΑΝΝΗΣ ΚΟΥΝΑΛΑΚΗΣ»)
     /// is not the person whose first name it is. `next` is the word after
-    /// it only when nothing but spaces stands between them.
-    fn lookup_before(&self, token: &str, next: Option<&str>) -> Lookup {
-        let on_roster = |w: &str| self.keys.iter().any(|k| k.kind == KeyKind::Surname && k.key == w);
+    /// it only when nothing but spaces stands between them. With `spelling`
+    /// (a «ΓΙΑ» subject, P18.27) that surname may also be in another spelling.
+    fn lookup_before(&self, token: &str, next: Option<&str>, spelling: bool) -> Lookup {
+        // A roster surname, also in another spelling (P18.27: «ΓΙΑΝΝΗ DRAKAKH»).
+        let spelt = |key: &str, w: &str| spelling && same_spelling(&name_skeleton(key), &name_skeleton(w));
+        let on_roster = |w: &str| self.keys.iter().any(|k| k.kind == KeyKind::Surname && (k.key == w || spelt(&k.key, w)));
         let next = next.filter(|n| looks_like_surname(n, on_roster)).map(latin_key);
         // Their own name after it, even misspelt by a letter («ΦΩΤΕΙΝΗ ΚΟΚΙΝΑΚΗ»).
         let theirs = |surname: &str, n: &str| {
             self.keys.iter().filter(|k| k.surname == surname).any(|k| match k.kind {
-                KeyKind::Surname => same_surname(&k.key, n),
+                KeyKind::Surname => same_surname(&k.key, n) || spelt(&k.key, n),
                 _ => k.key == n || inflected(&k.key, n),
             })
         };
@@ -607,14 +824,15 @@ fn forward_author(parties: &str, roster: &Roster) -> Option<String> {
     }
 }
 
-fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
-    let mut senders = Vec::new();
-    let mut everyone: HashSet<String> = HashSet::new();
-    for party in mail.to.iter().chain(&mail.cc) {
-        if let Some(s) = recipient(party, roster) {
-            everyone.insert(s);
-        }
-    }
+/// A mail's body lines with the roles the parser gives them, and whether the
+/// mail is a real forward (D2, P18.18).
+struct ForwardReading {
+    lines: Vec<String>,
+    roles: Vec<LineRole>,
+    forwarded: bool,
+}
+
+fn forward_reading(mail: &InboundMail) -> ForwardReading {
     let body = mail.readable_body().replace(INVISIBLE, "");
     let body = RE_CID_PLACEHOLDER.replace_all(&body, "");
     let lines: Vec<&str> = body.lines().collect();
@@ -632,6 +850,18 @@ fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
         .is_some_and(|i| lines[..i].iter().all(|l| l.trim().is_empty()));
     let forwarded =
         is_forward(&mail.subject) || block_at_top || lines.iter().any(|l| RE_FORWARD_MARKER.is_match(l.trim()));
+    ForwardReading { lines: lines.iter().map(|l| l.to_string()).collect(), roles, forwarded }
+}
+
+fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
+    let mut senders = Vec::new();
+    let mut everyone: HashSet<String> = HashSet::new();
+    for party in mail.to.iter().chain(&mail.cc) {
+        if let Some(s) = recipient(party, roster) {
+            everyone.insert(s);
+        }
+    }
+    let ForwardReading { lines, roles, forwarded } = forward_reading(mail);
     let mut forwarded_author: Option<Option<String>> = None;
     for (line, role) in lines.iter().zip(roles) {
         let Some(c) = RE_QUOTED_PARTIES.captures(line.trim()) else {
@@ -663,6 +893,82 @@ fn quoted_people(mail: &InboundMail, roster: &Roster) -> QuotedPeople {
     QuotedPeople { senders, everyone, forwarded_author: forwarded_author.flatten() }
 }
 
+/// Where a mail comes from (P18.18): who wrote it first and its subject
+/// without `Fw:`/`Re:` prefixes. A forward's origin is the deepest forwarded
+/// header block (the original author of a forward chain); any other mail's is
+/// its own sender. Text is lower-cased, trimmed and its inner spaces joined;
+/// `journalist` is the roster surname as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journalist: Option<String>,
+    pub subject: String,
+}
+
+impl MailOrigin {
+    /// The same mail: the same subject, and the same address (both known), or
+    /// when an address is missing the same roster person or the same written
+    /// name. Nothing else, no fuzzy match.
+    pub fn same_as(&self, other: &MailOrigin) -> bool {
+        if self.subject != other.subject {
+            return false;
+        }
+        let both = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a == b);
+        match (&self.address, &other.address) {
+            (Some(a), Some(b)) => a == b,
+            _ => both(&self.journalist, &other.journalist) || both(&self.name, &other.name),
+        }
+    }
+}
+
+/// Lower case, trimmed, inner whitespace one space; `None` when empty.
+fn origin_text(s: &str) -> Option<String> {
+    let t = s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    (!t.is_empty()).then_some(t)
+}
+
+static RE_HEADER_SUBJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\*?(subject|θέμα)\s*:\s*(.*)$").unwrap());
+
+/// The [`MailOrigin`] of `mail` (P18.18). `None` when it cannot be told
+/// without guessing: no subject left after the prefixes, or a forward whose
+/// deepest `From:` line or `Subject:` line is missing or names nobody.
+pub fn mail_origin(mail: &InboundMail, roster: &[Journalist]) -> Option<MailOrigin> {
+    let roster = Roster::new(roster);
+    let reading = forward_reading(mail);
+    let (address, name, journalist, subject) = if reading.forwarded {
+        let lines = &reading.lines;
+        let roles = &reading.roles;
+        let from_at = (0..lines.len())
+            .rev()
+            .find(|&i| roles[i] == LineRole::Forwarded && RE_HEADER_FROM.is_match(lines[i].trim()))?;
+        let parties = RE_QUOTED_PARTIES.captures(lines[from_at].trim())?.get(2)?.as_str().to_string();
+        let subject = (from_at + 1..lines.len())
+            .take_while(|&i| roles[i] == LineRole::Forwarded && !RE_HEADER_FROM.is_match(lines[i].trim()))
+            .find_map(|i| RE_HEADER_SUBJECT.captures(lines[i].trim()).map(|c| c[2].to_string()))?;
+        let party = parties.split([';', ',']).next().unwrap_or_default();
+        let clean = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || "*<>\"'()[]".contains(c)).to_string();
+        let (address, name) = match RE_ADDRESS.find(party) {
+            Some(m) => (Some(m.as_str().to_string()), clean(&name_beside(party, m.as_str()))),
+            None => (None, clean(party)),
+        };
+        (address, name, forward_author(&parties, &roster), subject)
+    } else {
+        let journalist = roster.by_sender(&mail.from_address);
+        (Some(mail.from_address.clone()), mail.from_name.clone(), journalist, mail.subject.clone())
+    };
+    let origin = MailOrigin {
+        address: address.as_deref().and_then(origin_text),
+        name: origin_text(&name),
+        journalist,
+        subject: origin_text(&bare_subject(&subject))?,
+    };
+    (origin.address.is_some() || origin.name.is_some()).then_some(origin)
+}
+
 /// The one of `candidates` the mail's headers name, when exactly one is.
 fn named_in_headers(candidates: &[String], quoted: &QuotedPeople) -> Option<String> {
     let named: Vec<&String> = candidates.iter().filter(|c| quoted.everyone.contains(*c)).collect();
@@ -672,6 +978,155 @@ fn named_in_headers(candidates: &[String], quoted: &QuotedPeople) -> Option<Stri
 static RE_OVERRIDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bSTO\s+ONOMA\s+(TIS|TOU|THS|MOU)\b(?:\s+([A-Z0-9]+))?(?:\s+([A-Z0-9]+))?").unwrap()
 });
+/// «ΓΙΑ (ΜΟΝΤΑΖ) (article) (κ.) W1 W2» on a transliterated line (P18.27). A
+/// neuter or plural article (ΤΟ, ΤΑ, ΤΟΥΣ, ΟΙ, ΕΝΑ, ΜΙΑ) is not in the
+/// article group, so it becomes W1, which [`never_a_person`] refuses. A
+/// «κ.», «κα», «κ.κ.», «κος», «κυρία», «κύριο(ς)» (group 2) marks someone
+/// outside the newsroom: «για τον κ. X» is about X, not for X.
+static RE_FOR_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\bGIA\s+(?:MONTAZ\s+)?(?:(TON|TIN|TI|TIS|TOU|THN|TH|THS)\s+)?(?:((?:K\.\s*K|KYRIOS|KYRIOU|KYRIO|KYRIAS|KYRIA|KOS|KOU|KO|KA|K)(?:\.\s*|\s+)))?([A-Z0-9]+)(?:[ \t]+([A-Z0-9]+))?",
+    )
+    .unwrap()
+});
+
+/// What may stand between «ΓΙΑ» and its name (ELOT 743 Latin): «μοντάζ» and
+/// the articles of [`RE_FOR_PHRASE`].
+const FOR_SKIPPED: &[&str] = &["MONTAZ", "TON", "TIN", "TI", "TIS", "TOU", "THN", "TH", "THS"];
+
+/// One «ΓΙΑ X» of a subject or a mail-level line (P18.27).
+struct ForPhrase {
+    /// Who it is for, by [`Roster::for_whom`].
+    found: Lookup,
+    /// Its X looks like a surname: worth the model's reading when `found`
+    /// is not exactly one person.
+    open: Option<OpenFor>,
+}
+
+/// Every «ΓΙΑ X» of `line` (original script), with who it is for. Links on
+/// the line are not read.
+fn for_phrases(line: &str, roster: &Roster) -> Vec<ForPhrase> {
+    let mut text = line.to_string();
+    for (r, _) in find_urls(line) {
+        text.replace_range(r.clone(), &" ".repeat(r.len()));
+    }
+    let latin = translit(&text);
+    // The line's words in their own script, by their Latin key, to show the
+    // model the phrase as written.
+    let words: Vec<(std::ops::Range<usize>, String)> = {
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+            match (c.is_alphanumeric(), start) {
+                (true, None) => start = Some(i),
+                (false, Some(b)) => {
+                    out.push((b..i, latin_key(&text[b..i])));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let on_roster = |w: &str| {
+        roster.keys.iter().any(|k| {
+            k.kind == KeyKind::Surname && (k.key == w || same_spelling(&name_skeleton(&k.key), &name_skeleton(w)))
+        })
+    };
+    let mut phrases = Vec::new();
+    for c in RE_FOR_PHRASE.captures_iter(&latin) {
+        // «για τον κ. X»: about X, never a decision, nothing for the model.
+        if c.get(2).is_some() {
+            phrases.push(ForPhrase { found: Lookup::None, open: None });
+            continue;
+        }
+        let w1 = &c[3];
+        let found = roster.for_whom(w1, c.get(4).map(|m| m.as_str()));
+        let decided = matches!(found, Lookup::One(_));
+        let surname_like = !never_a_person(w1)
+            && (looks_like_surname(w1, on_roster) || looks_like_surname(&name_skeleton(w1), on_roster));
+        let open = (!decided && surname_like).then(|| {
+            let span = words.iter().enumerate().find_map(|(i, (r, k))| {
+                (k == "GIA")
+                    .then(|| words[i + 1..].iter().take(4).find(|(_, k2)| k2 == w1).map(|(r2, _)| (r.start, r2.clone())))
+                    .flatten()
+            });
+            let as_written = span.as_ref().map(|(start, r2)| &text[*start..r2.end]);
+            let word = span.as_ref().map_or_else(|| w1.to_string(), |(_, r2)| text[r2.clone()].to_string());
+            let phrase: String = as_written
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("ΓΙΑ {w1}"))
+                .chars()
+                .filter(|c| c.is_alphabetic() || *c == ' ' || *c == '.' || *c == '-')
+                .take(60)
+                .collect();
+            OpenFor {
+                phrase: phrase.trim().to_string(),
+                word,
+                candidates: match &found {
+                    Lookup::Ambiguous(all) => all.clone(),
+                    _ => Vec::new(),
+                },
+            }
+        });
+        phrases.push(ForPhrase { found, open });
+    }
+    phrases
+}
+
+/// The sender's own text (P18.27): the body lines the parser reads, down to
+/// the first line it does not (a quote, a forwarded header, a signature),
+/// keeping only the *mail-level* ones. Links on one line only: every line
+/// (the one video's title too). Links on several lines: only the lines above
+/// the first item's title (the first numbered line, or the first link's
+/// line when text stands beside the link, else the text line right above
+/// it). No link: every line but numbered items. A «ΓΙΑ X» on one item among
+/// several links names that item's journalist, not the mail's, and is not
+/// read.
+fn mail_level_lines(mail: &InboundMail) -> Vec<String> {
+    let reading = forward_reading(mail);
+    let own: Vec<&String> =
+        reading.lines.iter().zip(&reading.roles).take_while(|(_, r)| **r == LineRole::Read).map(|(l, _)| l).collect();
+    let link_lines: Vec<usize> = own.iter().enumerate().filter(|(_, l)| !find_urls(l).is_empty()).map(|(i, _)| i).collect();
+    if link_lines.len() == 1 {
+        return own.into_iter().cloned().collect();
+    }
+    let item = |t: &str| {
+        list_item_number(t).is_some()
+            || (numbered(t, 0).is_some() && RE_NUMBERED.captures(t).is_some_and(|c| c.get(3).is_some()))
+    };
+    let beside = |i: usize| {
+        let mut text = own[i].clone();
+        for (r, _) in find_urls(own[i]) {
+            text.replace_range(r.clone(), &" ".repeat(r.len()));
+        }
+        text.chars().any(char::is_alphanumeric)
+    };
+    // Items have their own titles when a later link has text beside it or a
+    // text line between it and the link before; else the text above the
+    // first link («ΓΙΑ Χ», then bare links) is the mail's.
+    let numbered_items = own.iter().any(|l| item(l.trim()));
+    let titled_items = numbered_items
+        || link_lines
+            .windows(2)
+            .any(|w| beside(w[1]) || own[w[0] + 1..w[1]].iter().any(|l| !l.trim().is_empty()));
+    let first_title = link_lines.first().map(|&f| {
+        let title = if beside(f) || !titled_items {
+            f
+        } else {
+            (0..f).rev().find(|&i| !own[i].trim().is_empty()).unwrap_or(f)
+        };
+        let first_item = own.iter().position(|l| item(l.trim())).unwrap_or(title);
+        title.min(first_item)
+    });
+    let upto = first_title.unwrap_or(own.len());
+    own.into_iter()
+        .enumerate()
+        .filter(|(i, l)| *i < upto && !item(l.trim()))
+        .map(|(_, l)| l.clone())
+        .collect()
+}
+
 static RE_SUBJECT_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(RE|FW|FWD|AP|PRTH|PR|PROOTHISI|SCHET|TR|WG)\s*:\s*").unwrap());
 static RE_SUBJECT_NAME: LazyLock<Regex> =
@@ -715,6 +1170,7 @@ fn resolve_journalist(
     roster: &Roster,
     locker_sender: Option<&DeliverySender>,
     warnings: &mut Vec<Warning>,
+    open_for: &mut Option<OpenFor>,
 ) -> ResolvedJournalist {
     let mut ambiguous = false;
     // "ΓΙΑ ΕΥΗ" with two Evis on the roster: the one the forwarded headers
@@ -733,7 +1189,11 @@ fn resolve_journalist(
             }
         } else {
             for name in [c.get(2), c.get(3)].into_iter().flatten() {
-                match roster.lookup(name.as_str()) {
+                let found = match roster.lookup(name.as_str()) {
+                    Lookup::None => roster.by_spelling(name.as_str()),
+                    found => found,
+                };
+                match found {
                     Lookup::One(s) => {
                         return ResolvedJournalist {
                             surname: s,
@@ -778,8 +1238,20 @@ fn resolve_journalist(
         // The sender, when the subject's name could be them: a mail is rarely
         // for a namesake of the one who sent it (P15.8).
         let sender = roster.by_sender(&mail.from_address).filter(|s| s != "MCR");
-        for (t, next) in words {
-            match roster.lookup_before(t, next) {
+        // Another spelling of a surname, only after «ΓΙΑ» (P18.27): «GIA
+        // STAYRAKAKH». A «ΘΕΜΑΤΑ …» subject reads as before.
+        // Only the first word past the articles and «μοντάζ»: «ΓΙΑ ΤΟ ΔΕΛΤΙΟ
+        // ΔΗΛΩΣΕΙΣ ΝΤΑΛΑΚΑ» reads its later words as before.
+        let named_at = (&c[1] == "GIA")
+            .then(|| words.iter().position(|(t, _)| !FOR_SKIPPED.contains(&latin_key(t).as_str())))
+            .flatten();
+        for (i, (t, next)) in words.into_iter().enumerate() {
+            let spelling = named_at == Some(i);
+            let found = match roster.lookup_before(t, next, spelling) {
+                Lookup::None if spelling => roster.by_spelling(t),
+                found => found,
+            };
+            match found {
                 Lookup::One(s) => {
                     return ResolvedJournalist {
                         surname: s,
@@ -834,6 +1306,48 @@ fn resolve_journalist(
         }
     };
 
+    // A «ΓΙΑ X» of the subject the rules could not place (P18.27).
+    let mut open = for_phrases(&mail.subject, roster).into_iter().find_map(|p| p.open);
+
+    // b1. «ΓΙΑ X» on a mail-level line of the sender's own text (P18.27):
+    // one roster journalist named that way, and no other, is the mail's.
+    let sender = roster.by_sender(&mail.from_address).filter(|s| s != "MCR");
+    let mut people: Vec<String> = Vec::new();
+    let mut undecided = false;
+    for line in mail_level_lines(mail) {
+        for phrase in for_phrases(&line, roster) {
+            let person = match phrase.found {
+                Lookup::One(s) => Some(s),
+                // The sender, when the name could be them (as in the subject).
+                Lookup::Ambiguous(all) if sender.as_ref().is_some_and(|s| all.contains(s)) => sender.clone(),
+                Lookup::Ambiguous(all) => {
+                    let s = named_in_headers(&all, &quoted);
+                    undecided |= s.is_none();
+                    s
+                }
+                Lookup::None => None,
+            };
+            match person {
+                Some(s) => people.push(s),
+                None if open.is_none() => open = phrase.open,
+                None => {}
+            }
+        }
+    }
+    people.sort();
+    people.dedup();
+    if people.len() == 1 && !undecided {
+        return ResolvedJournalist {
+            surname: people.remove(0),
+            how: Resolution::BodyFor,
+        };
+    }
+    // Two roster people named: no decision, and nothing for the model either
+    // (P18.27, decision 6). Otherwise a «ΓΙΑ X» left open is remembered.
+    if people.len() < 2 {
+        *open_for = open;
+    }
+
     // b2. A transfer service's delivery names who sent the files: that
     // person (P15.8). By the address it names, which is exact; else by the
     // display name («Nikos Example has sent you…»), by surname.
@@ -853,7 +1367,6 @@ fn resolve_journalist(
     // header) is a DIFFERENT roster journalist, the files take the original
     // author's name." An author not on the roster (a press office, an
     // outsider) leaves the name to the forwarder, as before.
-    let sender = roster.by_sender(&mail.from_address).filter(|s| s != "MCR");
     if let (Some(from), Some(author)) = (&sender, &quoted.forwarded_author) {
         if author != from && author != "MCR" {
             return ResolvedJournalist {
@@ -2619,15 +3132,19 @@ fn subject_title(subject: &str, roster: &Roster, journalist: &str, own: &[String
         keyword_from_text_with(&words.join(" "), own)
     };
     let keyword = keyword_from_text_with(&kept.join(" "), own).or_else(unlisted_recipient)?;
+    Some((bare_subject(subject), keyword))
+}
+
+/// `subject` trimmed, without its `RE:`/`FW:`/`ΠΡ:` prefixes, as written.
+pub fn bare_subject(subject: &str) -> String {
     let mut display = subject.trim().to_string();
     loop {
         let next = RE_SUBJECT_PREFIX_ORIGINAL.replace(&display, "").into_owned();
         if next == display {
-            break;
+            return display;
         }
         display = next;
     }
-    Some((display, keyword))
 }
 
 /// The body the parser reads: invisible characters, quoted replies and the
@@ -2719,7 +3236,8 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         }
         _ => None,
     };
-    let journalist = resolve_journalist(mail, &body, &roster_ix, locker_sender.as_ref(), &mut warnings);
+    let mut open_for = None;
+    let journalist = resolve_journalist(mail, &body, &roster_ix, locker_sender.as_ref(), &mut warnings, &mut open_for);
     let unresolved = journalist.how == Resolution::Unresolved;
     // A service mail no template recognised, yet with a link to files: still
     // no job, but MCR is told to look (P15.1).
@@ -2765,6 +3283,19 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         let k = latin_key(t);
         sender_words.iter().any(|w| *w == k || inflected(w, &k))
     };
+    // The X of «ΓΙΑ X» in another spelling of the journalist's surname
+    // («ΦΩΤΙΑ ΓΙΑ STAYRAKAKH», P18.27): only that word, so that a title
+    // without «ΓΙΑ» keeps every word it kept before.
+    let is_for_word = |words: &[&str], i: usize| -> bool {
+        if !named || !roster_ix.surname_spelt(words[i], &journalist.surname) {
+            return false;
+        }
+        let mut j = i;
+        while j > 0 && FOR_SKIPPED.contains(&words[j - 1]) {
+            j -= 1;
+        }
+        j > 0 && words[j - 1] == "GIA"
+    };
     // Mail addresses ("<nikos.home@mail.example>"), dates and times are no
     // words of the story either.
     let without_names = |text: &str| -> String {
@@ -2775,7 +3306,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
             .enumerate()
             .filter(|(i, t)| {
                 let full_name = is_other_name(t) && words.get(i + 1).is_some_and(|n| is_surname(n));
-                !(is_sender(t) || is_surname(t) || full_name)
+                !(is_sender(t) || is_surname(t) || full_name || is_for_word(&words, *i))
             })
             .map(|(_, t)| *t)
             .collect::<Vec<_>>()
@@ -3113,6 +3644,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         held_urls,
         over_limit,
         warnings,
+        open_for,
     }
 }
 
@@ -3162,7 +3694,12 @@ pub fn resolve_name(roster: &[Journalist], name: &str) -> Option<String> {
     }
     let mut found: Option<String> = None;
     for w in words {
-        let Lookup::One(s) = ix.lookup(w) else {
+        // Another spelling of a surname too (P18.27): STAYRAKAKH.
+        let named = match ix.lookup(w) {
+            Lookup::None => ix.by_spelling(w),
+            named => named,
+        };
+        let Lookup::One(s) = named else {
             return None;
         };
         match &found {
@@ -3224,6 +3761,25 @@ pub fn adopt_journalist(parsed: &mut ParsedEmail, surname: String, cfg: &ParserC
             j.status = status_for(j.tier, j.confidence, cfg);
         }
     }
+}
+
+/// Adopt the journalist the model read in a «ΓΙΑ X» the rules left open
+/// (P18.27), over the roster sender the parser fell back to: only for such a
+/// mail, never `MCR`, and, when X can be several roster people, only one of
+/// them. Whether it was adopted. The sender had no confidence penalty, so
+/// the jobs stay as they are.
+pub fn adopt_named_journalist(parsed: &mut ParsedEmail, surname: &str) -> bool {
+    let allowed = parsed.journalist.how == Resolution::Sender
+        && surname != "MCR"
+        && surname != parsed.journalist.surname
+        && parsed.open_for.as_ref().is_some_and(|o| o.candidates.is_empty() || o.candidates.iter().any(|c| c == surname));
+    if allowed {
+        parsed.journalist = ResolvedJournalist {
+            surname: surname.to_string(),
+            how: Resolution::LlmAssist,
+        };
+    }
+    allowed
 }
 
 /// Sections whose title produced no keyword, so their jobs fell back to a
@@ -5056,5 +5612,462 @@ https://youtu.be/sent-on";
         // With no link above, it is still a marker without one.
         let p = parse(&mail("ΘΕΜΑΤΑ", "a.papadaki@example.gr", "1. ΑΓΩΝΑΣ\nΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ\n\n2. ΑΛΛΟ\nhttps://www.youtube.com/watch?v=p18above002"), &roster(), &ParserConfig::default());
         assert!(p.has_warning(warnings::MARKER_WITHOUT_URL), "{:?}", p.warnings);
+    }
+
+    fn fixture(raw: &[u8]) -> InboundMail {
+        InboundMail::from_rfc822("fixture", raw).unwrap()
+    }
+
+    /// P18.18: a colleague's forward of a journalist's mail has the origin of
+    /// that mail: her address, her name on the roster, the same bare subject.
+    #[test]
+    fn p18_18_a_forward_has_the_origin_of_the_mail_it_forwards() {
+        let r = roster();
+        let original = mail_origin(&fixture(include_bytes!("../tests/fixtures/49_story_from_a_journalist.eml")), &r).unwrap();
+        let forward =
+            mail_origin(&fixture(include_bytes!("../tests/fixtures/50_same_story_forwarded_by_a_colleague.eml")), &r).unwrap();
+        assert_eq!(original.address.as_deref(), Some("a.papadaki@example.gr"));
+        assert_eq!(original.journalist.as_deref(), Some("PAPADAKI"));
+        assert_eq!(original.subject, "σεισμος στο ηρακλειο");
+        assert_eq!(forward.address, original.address);
+        assert_eq!(forward.name.as_deref(), Some("anna papadaki"));
+        assert_eq!(forward.subject, original.subject);
+        assert!(forward.same_as(&original) && original.same_as(&forward));
+        // A desk relay of a forward: the deepest author, the subject under her.
+        let relay =
+            mail_origin(&fixture(include_bytes!("../tests/fixtures/26_desk_relay_of_a_journalists_forward.eml")), &r).unwrap();
+        assert_eq!(relay.address.as_deref(), Some("g.nikolaou@example.gr"));
+        assert_eq!(relay.journalist.as_deref(), Some("NIKOLAOU"));
+        assert_eq!(relay.subject, "για σταυρίδη");
+    }
+
+    /// P18.18: a reply that quotes a colleague's mail under its own text is
+    /// not a forward: its origin is its own sender.
+    #[test]
+    fn p18_18_a_reply_with_a_quoted_mail_keeps_its_own_origin() {
+        let body = "Εδώ το νέο: https://www.youtube.com/watch?v=p1818r001\n\n\
+                    Από: Giorgos Nikolaou <g.nikolaou@example.gr>\nΣτάλθηκε: Πέμπτη\nΘέμα: ΣΕΙΣΜΟΣ\n\nhttps://www.youtube.com/watch?v=p1818r002";
+        let o = mail_origin(&mail("Re: ΣΕΙΣΜΟΣ", "a.papadaki@example.gr", body), &roster()).unwrap();
+        assert_eq!(o.address.as_deref(), Some("a.papadaki@example.gr"));
+        assert_eq!(o.subject, "σεισμος");
+    }
+
+    /// P18.18: no subject, no match; a different subject or another address is
+    /// another mail; a From line with only a name matches by the roster person.
+    #[test]
+    fn p18_18_origins_match_only_exactly() {
+        let r = roster();
+        assert!(mail_origin(&mail("", "a.papadaki@example.gr", "x"), &r).is_none());
+        assert!(mail_origin(&mail("Fw: RE:", "a.papadaki@example.gr", "x"), &r).is_none());
+        let a = mail_origin(&mail("ΣΕΙΣΜΟΣ", "a.papadaki@example.gr", "x"), &r).unwrap();
+        let other_subject = mail_origin(&mail("ΣΕΙΣΜΟΣ ΣΤΑ ΧΑΝΙΑ", "a.papadaki@example.gr", "x"), &r).unwrap();
+        let other_sender = mail_origin(&mail("ΣΕΙΣΜΟΣ", "g.nikolaou@example.gr", "x"), &r).unwrap();
+        assert!(!a.same_as(&other_subject) && !a.same_as(&other_sender));
+        assert!(a.same_as(&mail_origin(&mail("RE: Fw:  σεισμος ", "A.Papadaki@example.gr", "x"), &r).unwrap()));
+        // Exchange shows a colleague by name only, surname first.
+        let by_name = "Δείτε\n\nΑπό: Παπαδάκη Άννα\nΣτάλθηκε: Πέμπτη\nΘέμα: ΣΕΙΣΜΟΣ\n\nhttps://www.youtube.com/watch?v=p1818n001";
+        let f = mail_origin(&mail("Πρ: ΣΕΙΣΜΟΣ", "k.dimitriou@example.gr", by_name), &r).unwrap();
+        assert_eq!((f.address.as_deref(), f.journalist.as_deref()), (None, Some("PAPADAKI")));
+        assert!(f.same_as(&a));
+        // A name the roster cannot place does not match (D5): no guessing.
+        let unknown = by_name.replace("Παπαδάκη Άννα", "Μαρία Αγνώστου");
+        assert!(!mail_origin(&mail("Πρ: ΣΕΙΣΜΟΣ", "k.dimitriou@example.gr", &unknown), &r).unwrap().same_as(&a));
+        // A forward with no header block to read cannot be placed.
+        assert!(mail_origin(&mail("Fw: ΣΕΙΣΜΟΣ", "k.dimitriou@example.gr", "https://www.youtube.com/watch?v=p1818n002"), &r).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // P18.27: «ΓΙΑ B» from roster journalist A names B, also in greeklish.
+    // -----------------------------------------------------------------------
+
+    fn person(surname: &str, full: &str, emails: &[&str], aliases: &[&str]) -> Journalist {
+        Journalist {
+            id: 0,
+            surname: surname.into(),
+            full_name: full.into(),
+            emails: emails.iter().map(|s| s.to_string()).collect(),
+            default_priority: 0,
+            aliases: aliases.iter().map(|s| s.to_string()).collect(),
+            groups: vec![],
+            created_at: None,
+        }
+    }
+
+    /// [`roster`] with two more invented colleagues of Anna Papadaki.
+    fn for_roster() -> Vec<Journalist> {
+        let mut r = roster();
+        r.push(person("STAVRAKAKI", "Maria Stavrakaki", &["m.stavrakaki@example.gr"], &["ΣΤΑΥΡΑΚΑΚΗ"]));
+        r.push(person("DIMITRIOU", "Kostas Dimitriou", &["k.dimitriou@example.gr"], &["ΔΗΜΗΤΡΙΟΥ", "ΚΩΣΤΑ"]));
+        r
+    }
+
+    /// Two people whose surnames are one name in greeklish.
+    fn kalyvaki_roster() -> Vec<Journalist> {
+        let mut r = for_roster();
+        r.push(person("KALYVAKI", "Eleni Kalyvaki", &[], &[]));
+        r.push(person("KALIVAKI", "Sofia Kalivaki", &[], &[]));
+        r
+    }
+
+    const LINK: &str = "https://www.youtube.com/watch?v=p1827a001";
+    const LINK2: &str = "https://www.youtube.com/watch?v=p1827a002";
+
+    fn who(r: &[Journalist], subject: &str, body: &str) -> (String, Resolution) {
+        let p = parse(&mail(subject, "a.papadaki@example.gr", body), r, &ParserConfig::default());
+        (p.journalist.surname, p.journalist.how)
+    }
+
+    fn open_for(r: &[Journalist], subject: &str, body: &str) -> Option<OpenFor> {
+        parse(&mail(subject, "a.papadaki@example.gr", body), r, &ParserConfig::default()).open_for
+    }
+
+    #[test]
+    fn name_skeleton_folds_each_spelling_family() {
+        let families: &[(&str, &[&str], &str)] = &[
+            ("H for η", &["PAPADAKI", "ΠΑΠΑΔΑΚΗ", "PAPADAKH", "papadakh"], "PAPADAKI"),
+            ("Y for υ", &["KALYVAKI", "KALIVAKI", "ΚΑΛΥΒΑΚΗ"], "KALIBAKI"),
+            ("OU/OY", &["DIMITRIOU", "ΔΗΜΗΤΡΙΟΥ", "DHMHTRIOY", "DIMHTRIOU"], "DIMITRIU"),
+            ("CH/X", &["CHATZIDAKIS", "ΧΑΤΖΗΔΑΚΗΣ", "XATZIDAKHS"], "XATZIDAKIS"),
+            ("KS/X", &["ΞΥΛΟΥΡΗ", "XYLOURI", "KSYLOURH"], "XILURI"),
+            ("8/TH, W", &["THEODORAKI", "ΘΕΟΔΩΡΑΚΗ", "8EODWRAKH"], "TIEODORAKI"),
+            ("B/MP", &["MPOURNAKI", "ΜΠΟΥΡΝΑΚΗ", "BOURNAKH"], "BURNAKI"),
+            ("B/V", &["VLACHOU", "ΒΛΑΧΟΥ", "BLAXOY"], "BLAXU"),
+            ("NT/D", &["NTALAKAS", "ΝΤΑΛΑΚΑΣ", "DALAKAS"], "DALAKAS"),
+            ("GK/GG/NG", &["GKIKAS", "ΓΚΙΚΑΣ", "GIKAS"], "GIKAS"),
+            ("GG/NG", &["ΑΓΓΕΛΑΚΗ", "AGGELAKH", "AGELAKI"], "AGELAKI"),
+            ("doubles", &["KOKKINAKI", "ΚΟΚΚΙΝΑΚΗ", "KOKINAKH"], "KOKINAKI"),
+            ("AY/AU/AV", &["STAVRAKAKI", "ΣΤΑΥΡΑΚΑΚΗ", "STAYRAKAKH", "STAURAKAKH"], "STABRAKAKI"),
+            ("AY/AF", &["ΚΑΥΚΑΛΑΣ", "KAFKALAS", "KAYKALAS"], "KABKALAS"),
+            ("EY/EF", &["ΛΕΥΚΑΚΗ", "LEFKAKI", "LEYKAKH", "LEUKAKH"], "LEBKAKI"),
+            ("EI", &["ΚΑΛΟΓΕΙΡΟΥ", "KALOGIROU"], "KALOGIRU"),
+            ("OI", &["ΚΟΙΤΑΚΗ", "KITAKH"], "KITAKI"),
+            ("AI", &["ΚΑΙΣΑΡΑΚΗ", "KESARAKH"], "KESARAKI"),
+        ];
+        for (family, spellings, skeleton) in families {
+            for s in *spellings {
+                assert_eq!(name_skeleton(s), *skeleton, "{family}: {s}");
+            }
+        }
+        // Not one name: other endings, other lengths, and the spellings the
+        // table leaves out on purpose (PH for φ, KH for χ).
+        let papadaki = name_skeleton("PAPADAKI");
+        for other in ["PAPADAKOS", "PAPADAK", "PAPADAKIDOU"] {
+            assert!(!same_spelling(&papadaki, &name_skeleton(other)), "{other}");
+        }
+        assert!(!same_spelling(&name_skeleton("ΚΑΤΣΟΥΦΗ"), &name_skeleton("KATSOUPH")), "PH for φ");
+        assert!(!same_spelling(&name_skeleton("ΠΑΠΑΧΡΗΣΤΟΥ"), &name_skeleton("PAPAKHRISTOU")), "KH for χ");
+    }
+
+    #[test]
+    fn same_spelling_follows_the_inflection_table() {
+        let same = |a: &str, b: &str| same_spelling(&name_skeleton(a), &name_skeleton(b));
+        assert!(same("DRAKAKIS", "DRAKAKH"));
+        assert!(same("PAPADOPOULOS", "PAPADOPOULOU"));
+        // One way only (review R1): «ΠΑΥΛΟΣ» is a first name, not ΠΑΥΛΟΥ.
+        assert!(!same("PAPADOPOULOU", "PAPADOPOULOS"));
+        assert!(!same("PAVLOU", "PAVLOS"));
+        assert!(!same("NIKOLAOU", "NIKOLAOS"));
+        assert!(same("PAPADOPOULOS", "PAPADOPOULO"));
+        assert!(same("PAPADAKI", "PAPADAKHS"));
+        assert!(!same("PAPADAKIS", "PAPADAKOU"));
+        assert!(!same("PAPADAKI", "PAPADAKIA"), "no other ending");
+        // Under five letters nothing folds: too many short words look alike.
+        assert!(!same("ΜΑΚΗ", "MAKH"));
+    }
+
+    #[test]
+    fn by_spelling_needs_exactly_one_roster_person() {
+        let r = kalyvaki_roster();
+        let ix = Roster::new(&r);
+        assert!(matches!(ix.by_spelling("KALIBAKH"), Lookup::Ambiguous(ref all) if all == &["KALIVAKI", "KALYVAKI"]));
+        assert!(matches!(ix.by_spelling("STAYRAKAKH"), Lookup::One(ref s) if s == "STAVRAKAKI"));
+        for word in ["ΔΕΛΤΙΟ", "ΑΥΡΙΟ", "ΕΚΠΟΜΠΗ", "ΦΩΤΙΑ", "ΠΛΑΝΑ", "ΤΗΝ"] {
+            assert!(matches!(ix.by_spelling(word), Lookup::None), "{word}");
+        }
+        // A first name is never matched by spelling, and MCR never named.
+        assert!(matches!(ix.by_spelling("MARHA"), Lookup::None));
+        let mut r = roster();
+        r[0].aliases = vec!["ΚΕΝΤΡΙΚΟ ΓΡΑΦΕΙΟ".into(), "ΚΕΝΤΡΙΚΟ".into()];
+        let ix = Roster::new(&r);
+        assert!(matches!(ix.by_spelling("KENTRIKO"), Lookup::None));
+        assert!(matches!(ix.by_surname("ΚΕΝΤΡΙΚΟ"), Lookup::None));
+    }
+
+    /// The key test. Negative control: without the `by_spelling` fallback in
+    /// the subject loop every case is (PAPADAKI, Sender).
+    #[test]
+    fn a_rostered_sender_writing_gia_b_in_greeklish_files_it_under_b() {
+        let r = for_roster();
+        for (subject, surname) in [
+            ("ΚΑΤΑΣΚΗΝΩΣΗ GIA STAYRAKAKH", "STAVRAKAKI"),
+            ("gia stayrakakh", "STAVRAKAKI"),
+            ("ΓΙΑ ΤΗΝ STAVRAKAKH", "STAVRAKAKI"),
+            ("ΣΥΝΕΝΤΕΥΞΗ ΓΙΑ ΤΟΝ DHMHTRIOY", "DIMITRIOU"),
+        ] {
+            assert_eq!(who(&r, subject, LINK), (surname.to_string(), Resolution::Subject), "{subject}");
+        }
+        // Without a «ΓΙΑ» the sender's mail stays hers, as before P18.27:
+        // other spellings are read only after «ΓΙΑ» (review R2).
+        for subject in ["ΚΑΤΑΣΚΗΝΩΣΗ", "ΘΕΜΑΤΑ DHMHTRIOY"] {
+            assert_eq!(who(&r, subject, LINK), ("PAPADAKI".to_string(), Resolution::Sender), "{subject}");
+        }
+    }
+
+    #[test]
+    fn a_for_line_in_the_text_names_the_journalist() {
+        let r = for_roster();
+        for body in [
+            format!("για την Σταυρακάκη\n{LINK}"),
+            format!("ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ:\n{LINK}"),
+            format!("gia stayrakakh\n{LINK}"),
+            format!("ΦΩΤΙΑ ΣΤΑ ΧΑΝΙΑ ΓΙΑ STAYRAKAKH {LINK}"),
+            format!("ΦΩΤΙΑ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n{LINK}"),
+            format!("Καλημέρα\n{LINK}\nγια την Σταυρακάκη"),
+            format!("Πλάνα για τη Μαρία Σταυρακάκη\n{LINK}"),
+        ] {
+            assert_eq!(who(&r, "ΒΙΝΤΕΟ", &body), ("STAVRAKAKI".to_string(), Resolution::BodyFor), "{body}");
+        }
+    }
+
+    #[test]
+    fn one_for_line_among_several_links_decides_nothing() {
+        let r = for_roster();
+        let sender = ("PAPADAKI".to_string(), Resolution::Sender);
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("1. ΦΩΤΙΑ\n{LINK}\n2. ΣΕΙΣΜΟΣ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n{LINK2}")), sender);
+        assert_eq!(
+            who(&r, "ΒΙΝΤΕΟ", &format!("ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n1. ΦΩΤΙΑ\n{LINK}\n2. ΣΕΙΣΜΟΣ\n{LINK2}")),
+            ("STAVRAKAKI".to_string(), Resolution::BodyFor)
+        );
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("1. ΦΩΤΙΑ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n{LINK}\n2. ΣΕΙΣΜΟΣ\n{LINK2}")), sender);
+        // Below the first of several links, unnumbered: nothing either.
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("ΦΩΤΙΑ\n{LINK}\nΣΕΙΣΜΟΣ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n{LINK2}")), sender);
+    }
+
+    #[test]
+    fn gia_before_a_thing_is_never_a_journalist() {
+        let mut r = for_roster();
+        r.push(person("LIMANI", "Maria Limani", &[], &[]));
+        let sender = ("PAPADAKI".to_string(), Resolution::Sender);
+        for subject in ["ΓΙΑ ΤΟ ΔΕΛΤΙΟ", "ΓΙΑ ΑΥΡΙΟ", "ΓΙΑ ΤΗΝ ΕΚΠΟΜΠΗ", "ΓΙΑ ΤΟ ΔΕΛΤΙΟ ΤΩΝ 8"] {
+            assert_eq!(who(&r, subject, LINK), sender, "{subject}");
+        }
+        for body in [
+            format!("ΓΙΑ ΤΟ ΔΕΛΤΙΟ\n{LINK}"),
+            format!("ΓΙΑ ΑΥΡΙΟ\n{LINK}"),
+            format!("ΓΙΑ ΤΗΝ ΕΚΠΟΜΠΗ\n{LINK}"),
+            format!("για τη φωτιά\n{LINK}"),
+            format!("ΓΙΑ ΠΛΑΝΑ: {LINK}"),
+            format!("Πλάνα για τον Γιώργο\n{LINK}"),
+            format!("για λιμάνι\n{LINK}"),
+            format!("ΓΙΑ ΤΑ ΠΑΙΔΙΑ\n{LINK}"),
+        ] {
+            assert_eq!(who(&r, "ΒΙΝΤΕΟ", &body), sender, "{body}");
+        }
+        // A forwarded press release, a quoted reply: not the sender's words.
+        let press = format!(
+            "Δείτε\n\nFrom: Press Office <press@office.example.test>\nSent: Thursday\nTo: news@office.example.test\n\
+             Subject: ΔΕΛΤΙΟ ΤΥΠΟΥ\n\nγια την Σταυρακάκη\n{LINK}"
+        );
+        assert_eq!(who(&r, "Fw: ΔΕΛΤΙΟ ΤΥΠΟΥ", &press), sender);
+        assert_eq!(who(&r, "ΔΕΛΤΙΟ ΤΥΠΟΥ", &press), sender);
+        let reply = format!("{LINK}\n\n> για την Σταυρακάκη\n> ευχαριστώ");
+        assert_eq!(who(&r, "Re: ΒΙΝΤΕΟ", &reply), sender);
+        // The sender's own name in greeklish, which also folds to a namesake.
+        r.push(person("PAPADAKIS", "Nikos Papadakis", &["n.papadakis@example.gr"], &[]));
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("ΓΙΑ PAPADAKH\n{LINK}")), ("PAPADAKI".to_string(), Resolution::BodyFor));
+    }
+
+    #[test]
+    fn two_people_in_for_lines_is_no_decision() {
+        let r = for_roster();
+        let body = format!("ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\nΓΙΑ ΔΗΜΗΤΡΙΟΥ\n{LINK}");
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &body), ("PAPADAKI".to_string(), Resolution::Sender));
+        assert_eq!(open_for(&r, "ΒΙΝΤΕΟ", &body), None);
+    }
+
+    #[test]
+    fn open_for_is_set_only_for_an_unmatched_name() {
+        let r = for_roster();
+        let open = |subject: &str, body: &str| open_for(&r, subject, body);
+        let o = open("ΣΥΝΕΝΤΕΥΞΗ ΓΙΑ ΚΑΛΟΓΕΡΑΚΗ", LINK).expect("open");
+        assert_eq!((o.phrase.as_str(), o.candidates.len()), ("ΓΙΑ ΚΑΛΟΓΕΡΑΚΗ", 0));
+        assert_eq!(o.word, "ΚΑΛΟΓΕΡΑΚΗ", "X alone, as written (P18.30)");
+        // E for η is not in the table.
+        assert_eq!(open("ΓΙΑ DEMETRIOU", LINK).map(|o| o.phrase), Some("ΓΙΑ DEMETRIOU".into()));
+        assert_eq!(who(&r, "ΓΙΑ DEMETRIOU", LINK), ("PAPADAKI".to_string(), Resolution::Sender));
+        // In the text, as written.
+        let o = open("ΒΙΝΤΕΟ", &format!("Πλάνα για τον Καλογεράκη, 10:30!\n{LINK}")).expect("open in the text");
+        assert_eq!(o.phrase, "για τον Καλογεράκη");
+        assert_eq!(o.word, "Καλογεράκη");
+        // Never longer than 60 characters.
+        let long = format!("ΓΙΑ {}ΑΚΗ", "Κ".repeat(80));
+        assert_eq!(open(&long, LINK).expect("open").phrase.chars().count(), 60);
+        // Several roster people: the phrase and both of them.
+        let k = kalyvaki_roster();
+        let o = open_for(&k, "ΓΙΑ KALIBAKH", LINK).expect("open");
+        assert_eq!(o.candidates, vec!["KALIVAKI".to_string(), "KALYVAKI".to_string()]);
+        // Not a person, a first name and a guest, or a name that resolved.
+        for (subject, body) in [
+            ("ΓΙΑ ΤΟ ΔΕΛΤΙΟ", LINK.to_string()),
+            ("Για την πρωινή εκπομπή", LINK.to_string()),
+            ("ΓΙΑ ΓΙΑΝΝΗ ΣΚΟΥΛΑΚΗ", LINK.to_string()),
+            ("ΓΙΑ STAYRAKAKH", LINK.to_string()),
+            ("ΒΙΝΤΕΟ", format!("για την Σταυρακάκη\n{LINK}")),
+            ("ΒΙΝΤΕΟ", format!("1. ΦΩΤΙΑ\n{LINK}\n2. ΣΕΙΣΜΟΣ ΓΙΑ ΚΑΛΟΓΕΡΑΚΗ\n{LINK2}")),
+        ] {
+            assert_eq!(open(subject, &body), None, "{subject} / {body}");
+        }
+    }
+
+    /// Negative control: without the «ΓΙΑ X» word in `without_names` the
+    /// keyword is FOTIASTAYRAKAKH.
+    #[test]
+    fn the_named_journalists_greeklish_surname_is_not_the_keyword() {
+        let r = for_roster();
+        let p = parse(&mail("ΒΙΝΤΕΟ", "a.papadaki@example.gr", &format!("ΦΩΤΙΑ ΓΙΑ STAYRAKAKH\n{LINK}")), &r, &ParserConfig::default());
+        assert_eq!(p.journalist.surname, "STAVRAKAKI");
+        let k = &p.jobs().next().unwrap().keyword;
+        assert!(!k.contains("STAYRAKAKH") && k.contains("FOTIA"), "{k}");
+    }
+
+    // P18.27 review: in doubt the mail stays with the sender, as before.
+
+    /// Colleagues whose surnames are a first name's genitive (-ΟΥ), and one
+    /// whose surname is in -ΟΣ. No aliases.
+    fn genitive_roster() -> Vec<Journalist> {
+        vec![
+            person("MCR", "Master Control Room", &[], &[]),
+            person("PAPADAKI", "Anna Papadaki", &["a.papadaki@example.gr"], &[]),
+            person("PAVLOU", "Eleni Pavlou", &[], &[]),
+            person("NIKOLAOU", "Eleni Nikolaou", &["e.nikolaou@example.gr"], &[]),
+            person("PETROU", "Sofia Petrou", &[], &[]),
+            person("MARKOU", "Ioanna Markou", &[], &[]),
+            person("STEFANOU", "Irini Stefanou", &[], &[]),
+            person("DIMITRIOU", "Kostas Dimitriou", &[], &[]),
+            person("PAPADOPOULOS", "Giorgos Papadopoulos", &[], &[]),
+        ]
+    }
+
+    /// R1. Negative controls: `same_spelling`'s OS/U rule made two-way again
+    /// fails the «ΠΑΥΛΟΣ»/«ΝΙΚΟΛΑΟΣ» cases; without `cut_genitive` in
+    /// `by_surname` the «Παύλο» cases fail.
+    #[test]
+    fn a_first_name_is_not_the_surname_in_ou() {
+        let mut r = genitive_roster();
+        let sender = ("PAPADAKI".to_string(), Resolution::Sender);
+        let cases = [
+            "Πλάνα για τον Παύλο",
+            "ΓΙΑ ΠΑΥΛΟΣ",
+            "gia ton pavlo",
+            "για τον Νικόλαο",
+            "ΓΙΑ ΝΙΚΟΛΑΟΣ",
+            "για τον Πέτρο",
+            "για τον Μάρκο",
+            "για τον Στέφανο",
+            "ΓΙΑ ΣΤΕΦΑΝΟΣ",
+        ];
+        for body in cases {
+            assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("{body}\n{LINK}")), sender, "{body}");
+        }
+        r.push(person("KALOGERAKIS", "Pavlos Kalogerakis", &[], &[]));
+        for body in cases {
+            assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("{body}\n{LINK}")), sender, "{body} with a Pavlos on the roster");
+        }
+        // Still named: the genitive of an -ΟΥ surname, the accusative and
+        // genitive of an -ΟΣ surname.
+        for (body, surname) in [
+            ("ΓΙΑ ΤΟΥ ΔΗΜΗΤΡΙΟΥ ΤΟ ΜΟΝΤΑΖ", "DIMITRIOU"),
+            ("για τον Δημητρίου", "DIMITRIOU"),
+            ("για τον Παπαδόπουλο", "PAPADOPOULOS"),
+            ("ΓΙΑ ΤΟΥ ΠΑΠΑΔΟΠΟΥΛΟΥ", "PAPADOPOULOS"),
+            ("gia ton papadopoylo", "PAPADOPOULOS"),
+        ] {
+            assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("{body}\n{LINK}")), (surname.to_string(), Resolution::BodyFor), "{body}");
+        }
+    }
+
+    /// R2: a place name after «ΘΕΜΑΤΑ»/«ΓΙΑ» is nobody, and a title without
+    /// «ΓΙΑ» keeps its words.
+    #[test]
+    fn a_place_name_is_not_a_journalist_and_keeps_its_keyword() {
+        let r = genitive_roster();
+        for subject in ["ΘΕΜΑΤΑ ΑΓΙΟΣ ΝΙΚΟΛΑΟΣ", "ΓΙΑ ΔΕΛΤΙΟ ΑΓΙΟΣ ΝΙΚΟΛΑΟΣ ΣΥΣΚΕΨΗ", "ΓΙΑ ΠΛΗΜΜΥΡΑ ΣΤΟΝ ΑΓΙΟ ΝΙΚΟΛΑΟΣ"] {
+            assert_eq!(who(&r, subject, LINK), ("PAPADAKI".to_string(), Resolution::Sender), "{subject}");
+        }
+        let p = parse(&mail("ΑΓΙΟΣ ΝΙΚΟΛΑΟΣ ΠΛΗΜΜΥΡΑ", "e.nikolaou@example.gr", LINK), &r, &ParserConfig::default());
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("NIKOLAOU", Resolution::Sender));
+        assert_eq!(p.jobs().next().unwrap().keyword, "AGIOSNIKOLAOS");
+        let p = parse(&mail("ΒΙΝΤΕΟ", "e.nikolaou@example.gr", &format!("ΑΓΙΟΣ ΝΙΚΟΛΑΟΣ ΠΛΗΜΜΥΡΑ\n{LINK}")), &r, &ParserConfig::default());
+        assert_eq!(p.jobs().next().unwrap().keyword, "AGIOSNIKOLAOS");
+    }
+
+    /// R3. Negative control: `by_surname` taking the exact match before the
+    /// inflected forms names Anna for «τον Παπαδάκη».
+    #[test]
+    fn a_surname_two_colleagues_share_decides_nothing() {
+        let mut r = for_roster();
+        r.push(person("PAPADAKIS", "Nikos Papadakis", &["n.papadakis@example.gr"], &[]));
+        let from_kostas = |subject: &str, body: &str| {
+            let p = parse(&mail(subject, "k.dimitriou@example.gr", body), &r, &ParserConfig::default());
+            (p.journalist.surname, p.journalist.how)
+        };
+        let sender = ("DIMITRIOU".to_string(), Resolution::Sender);
+        assert_eq!(from_kostas("ΒΙΝΤΕΟ", &format!("Πλάνα για τον Παπαδάκη\n{LINK}")), sender);
+        assert_eq!(from_kostas("ΒΙΝΤΕΟ", &format!("GIA PAPADAKH\n{LINK}")), sender);
+        assert_eq!(from_kostas("ΣΥΝΕΝΤΕΥΞΗ GIA PAPADAKH", LINK), sender);
+    }
+
+    /// R4: «κ.», «κα», «κ.κ.», «κος», «κυρία», «κύριο» mark someone the
+    /// video is about: no decision and nothing for the model.
+    #[test]
+    fn gia_with_a_title_of_courtesy_is_about_someone() {
+        let r = for_roster();
+        for body in [
+            "Δηλώσεις για τον κ. Σταυρακάκη",
+            "για την κα Σταυρακάκη",
+            "για την κα. Σταυρακάκη",
+            "ΓΙΑ Κ.Κ. ΣΤΑΥΡΑΚΑΚΗ",
+            "για τον κο Σταυρακάκη",
+            "για την κυρία Σταυρακάκη",
+            "για τον κύριο Καλογεράκη",
+            "ΓΙΑ ΤΟΝ Κ.ΚΑΛΟΓΕΡΑΚΗ",
+        ] {
+            let body = format!("{body}\n{LINK}");
+            assert_eq!(who(&r, "ΒΙΝΤΕΟ", &body), ("PAPADAKI".to_string(), Resolution::Sender), "{body}");
+            assert_eq!(open_for(&r, "ΒΙΝΤΕΟ", &body), None, "{body}");
+        }
+    }
+
+    /// R5: with several links, the first item's own title is that item's.
+    #[test]
+    fn the_first_items_title_is_not_the_mails() {
+        let r = for_roster();
+        let sender = ("PAPADAKI".to_string(), Resolution::Sender);
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("ΦΩΤΙΑ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n{LINK}\nΣΕΙΣΜΟΣ\n{LINK2}")), sender);
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("ΦΩΤΙΑ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n\n{LINK}\n\nΣΕΙΣΜΟΣ\n{LINK2}")), sender);
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("ΦΩΤΙΑ ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ {LINK}\nΣΕΙΣΜΟΣ {LINK2}")), sender);
+        // Text above the first item is the mail's.
+        let maria = ("STAVRAKAKI".to_string(), Resolution::BodyFor);
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("Καλημέρα, για την Σταυρακάκη\n\nΦΩΤΙΑ\n{LINK}\nΣΕΙΣΜΟΣ\n{LINK2}")), maria);
+        // The preamble decides, the items' titles do not.
+        assert_eq!(
+            who(&r, "ΒΙΝΤΕΟ", &format!("ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n\nΦΩΤΙΑ ΓΙΑ ΔΗΜΗΤΡΙΟΥ\n{LINK}\nΣΕΙΣΜΟΣ\n{LINK2}")),
+            maria
+        );
+        // Review S1: one text line, then bare links: that line is the mail's.
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ\n{LINK}\n{LINK2}")), maria);
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &format!("για την Σταυρακάκη\n\n{LINK}\n\n{LINK2}")), maria);
+    }
+
+    /// Review S2: after «ΓΙΑ» in the subject only the first word past the
+    /// articles is read in other spellings; later words as before.
+    #[test]
+    fn only_the_word_after_gia_is_read_in_other_spellings() {
+        let mut r = for_roster();
+        r.push(person("DALAKAS", "Petros Dalakas", &[], &[]));
+        let sender = ("PAPADAKI".to_string(), Resolution::Sender);
+        assert_eq!(who(&r, "ΓΙΑ ΤΟ ΔΕΛΤΙΟ ΔΗΛΩΣΕΙΣ ΝΤΑΛΑΚΑ", LINK), sender);
+        assert_eq!(who(&r, "ΓΙΑ ΝΤΑΛΑΚΑ ΔΗΛΩΣΕΙΣ", LINK), ("DALAKAS".to_string(), Resolution::Subject));
+        assert_eq!(who(&r, "ΓΙΑ ΤΟΝ ΝΤΑΛΑΚΑ", LINK), ("DALAKAS".to_string(), Resolution::Subject));
     }
 }

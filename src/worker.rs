@@ -804,7 +804,11 @@ async fn run_job_steps(
             Err(why) => return egress::end_job_internal_address(repo, job_id, owner, &why),
         }
     };
-    let orig_url = if orig_url.starts_with("http://") || orig_url.starts_with("https://") {
+    // Video K of an X post with several (P18.29): yt-dlp's download of that one
+    // video only. No link correction, no browser, no repair ladder: each would
+    // read the post, whose first video is another job's.
+    let post_item = omni_core::urlnorm::post_item(&orig_url).is_some();
+    let orig_url = if (orig_url.starts_with("http://") || orig_url.starts_with("https://")) && !post_item {
         let known = omni_email::parser::without_annotation(&orig_url);
         let (fixed, why) = if known != orig_url {
             (Some(known.to_string()), "the word the sender glued to it removed")
@@ -1074,6 +1078,11 @@ async fn run_job_steps(
             }
         }
     };
+    // The post's other videos are this job's children, queued now or by an earlier
+    // attempt (P18.29): the browser, or the repair ladder, could take one of them
+    // as this job's video (the sniffed streams are not their addresses). The job
+    // ends with its own download's failure, as an item job does.
+    let has_post_items = scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
 
     // A direct share's error text says the link that was sent, never the direct address (P11.15a2).
     if locker_direct {
@@ -1106,7 +1115,7 @@ async fn run_job_steps(
     let mut sniff_referer: Option<String> = None;
     let sniff = sniff_first
         || match &process_result {
-            Err(e) => !locker_direct && classify_pipeline_error(e).should_sniff(&orig_url),
+            Err(e) => !locker_direct && !post_item && !has_post_items && classify_pipeline_error(e).should_sniff(&orig_url),
             Ok(_) => false,
         };
     // The sniffer, taken first, found no usable video: yt-dlp's own pick is tried (P3.15).
@@ -1190,7 +1199,9 @@ async fn run_job_steps(
                     }
                     egress::Screened::AllInternal { dropped } => return egress::end_job_internal_hosts(repo, job_id, owner, &dropped),
                 };
-                let mut streams = without_videoless_posts(repo, engine, job_id, &pool, &cancel).await;
+                // This attempt's probes: a link asked by more than one step is asked of yt-dlp once (P18.23).
+                let probes = omni_broadcast::downloader::ProbeCache::new();
+                let mut streams = without_videoless_posts(repo, engine, &probes, job_id, &pool, &cancel).await;
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
@@ -1233,9 +1244,10 @@ async fn run_job_steps(
                     let session = &bundle;
                     let choice = omni_broadcast::downloader::choose_primary(&cands, omni_broadcast::downloader::MAX_LIVE_PROBES, |u| {
                         let cancel = &cancel;
+                        let probes = &probes;
                         async move {
                             tokio::select! {
-                                p = engine.probe_candidate(job_id, &u, Some(&session.referer), Some(&session.user_agent), session.cookies.as_deref()) => p,
+                                p = engine.probe_candidate(probes, job_id, &u, Some(&session.referer), Some(&session.user_agent), session.cookies.as_deref()) => p,
                                 _ = cancel.cancelled() => omni_broadcast::downloader::Probe::Unknown,
                             }
                         }
@@ -1295,7 +1307,7 @@ async fn run_job_steps(
                             warn!("Job #{job_id}: no longer ours; not queuing the article's other videos");
                             return Ok(());
                         }
-                        let facts = article_facts(engine, &retry_job, &primary, &streams, &bundle.meta, &cancel).await;
+                        let facts = article_facts(engine, &probes, &retry_job, &primary, &streams, &bundle.meta, &cancel).await;
                         if !still_ours(repo, job_id, owner) {
                             warn!("Job #{job_id}: no longer ours; not queuing the article's other videos");
                             return Ok(());
@@ -1580,7 +1592,7 @@ async fn run_job_steps(
                 // only with repair on; a held video waits for MCR.
                 let tried = repair::Tried::of(&job, &orig_url, page_referer.as_deref(), &sniffed_streams, sniff_referer.as_deref());
                 // Never for a file-locker share: its link is not a page (P11.15a2).
-                let ladder = if siblings_hold_the_rest || locker_direct {
+                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {
                     None
                 } else {
                     repair::after_failure_with(repair, &job, owner, &orig_url, code, &snapshot, tried, furniture_urls.clone(), &cancel).await
@@ -1960,6 +1972,8 @@ async fn ytdlp_attempt(
     egress_allow: &omni_core::net::CidrSet,
 ) -> Result<Option<YtdlpAttempt>> {
     let job_id = job.id;
+    // This attempt's probes: a link asked by more than one step is asked of yt-dlp once (P18.23).
+    let probes = omni_broadcast::downloader::ProbeCache::new();
     // yt-dlp's page scan names videos by any http(s) address: none on an internal address is probed,
     // queued or downloaded (P2.12). Nothing public left and something refused: the job ends here.
     // yt-dlp's own pick on a single-video page is among `fetch_urls` (every address its result names,
@@ -2013,9 +2027,10 @@ async fn ytdlp_attempt(
         let (cands, scan_meta) = page_scan_cands(&videos);
         let choice = omni_broadcast::downloader::choose_primary(&cands, omni_broadcast::downloader::MAX_LIVE_PROBES, |u| {
             let cancel = &cancel;
+            let probes = &probes;
             async move {
                 tokio::select! {
-                    i = engine.video_length(job_id, &u) => omni_broadcast::downloader::Probe::from_length(i),
+                    i = engine.video_length(probes, job_id, &u) => omni_broadcast::downloader::Probe::from_length(i),
                     _ = cancel.cancelled() => omni_broadcast::downloader::Probe::Unknown,
                 }
             }
@@ -2055,7 +2070,7 @@ async fn ytdlp_attempt(
                     warn!("Job #{job_id}: no longer ours; not queuing the article's other videos");
                     return Ok(None);
                 }
-                let facts = article_facts(engine, job, &first, &videos, &scan_meta, cancel).await;
+                let facts = article_facts(engine, &probes, job, &first, &videos, &scan_meta, cancel).await;
                 let count = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
                 scan_siblings =
                     omni_broadcast::article::plan_article_videos_facts(&job.url, &first, &videos, &job.index_str, count, &facts)
@@ -2073,6 +2088,30 @@ async fn ytdlp_attempt(
         // cookie jar joins the job's, and its name is in the login hint. The
         // download itself is unchanged.
         login_site = Some(videos[0].clone());
+    }
+    // An X post the journalist sent holds several videos (P18.29): this job takes
+    // the first, as before, and videos 2..N are queued now as its children, so
+    // they survive a crash and do not wait on this job. One probe, through this
+    // attempt's cache. A post inside an article, or one video of a post, is not asked.
+    if job.parent_job_id.is_none() && page_referer.is_none() {
+        if let Some(post) = omni_core::urlnorm::x_post(&job.url) {
+            let counted = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                n = engine.post_video_count(&probes, job_id, &job.url) => n,
+            };
+            match counted {
+                Ok(n) if n >= 2 => scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &post, n, queued)),
+                Ok(_) => {}
+                Err(code) => note_event(
+                    repo,
+                    job_id,
+                    "INFO",
+                    Some(JobStage::Extract),
+                    &format!("Could not count the videos of the post ({}); this job takes its first video", code.as_str()),
+                ),
+            }
+        }
     }
     if !still_ours(repo, job_id, owner) {
         warn!("Job #{job_id}: no longer ours; not downloading");
@@ -2276,6 +2315,7 @@ async fn save_page_evidence(
 /// chose those videos.
 async fn article_facts(
     engine: &BroadcastEngine,
+    probes: &omni_broadcast::downloader::ProbeCache,
     job: &omni_core::models::Job,
     primary: &str,
     streams: &[String],
@@ -2296,7 +2336,7 @@ async fn article_facts(
     let count = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
     probe_siblings(&job.url, primary, streams, &job.index_str, count, &mut facts, |url| async move {
         let info = tokio::select! {
-            i = engine.video_length(job.id, &url) => i,
+            i = engine.video_length(probes, job.id, &url) => i,
             _ = cancel.cancelled() => None,
         };
         info.map(|i| Probed { duration_secs: i.duration_secs, live: i.live })
@@ -2336,6 +2376,7 @@ fn page_scan_cands(
 async fn without_videoless_posts(
     repo: &Repository,
     engine: &BroadcastEngine,
+    probes: &omni_broadcast::downloader::ProbeCache,
     job_id: i64,
     streams: &[String],
     cancel: &CancellationToken,
@@ -2353,7 +2394,7 @@ async fn without_videoless_posts(
         let has_video = if ask {
             // Dropping the future kills yt-dlp (run_capture sets kill_on_drop).
             tokio::select! {
-                r = engine.post_has_video(job_id, url) => r,
+                r = engine.post_has_video(probes, job_id, url) => r,
                 _ = cancel.cancelled() => break,
             }
         } else {
@@ -3705,6 +3746,44 @@ mod tests {
         let dropped = tokio::time::timeout(std::time::Duration::from_secs(1), gone).await;
         assert!(matches!(dropped, Ok(Err(_))), "the sniff was not dropped: {dropped:?}");
         assert_eq!(wait.await.unwrap(), None);
+    }
+
+    /// P18.23: the probe cache lives for one extraction attempt: made once in the
+    /// yt-dlp attempt and once in the sniff branch, handed down, never shared across
+    /// jobs or attempts (a static would serve one job's stale answer to another, and
+    /// a per-run one a link whose download just failed).
+    #[test]
+    fn a_probe_cache_lives_for_one_attempt() {
+        let cut = |s: &'static str| -> &'static str {
+            // Up to the file's `mod tests`, which holds this test's own words; the whole file without one.
+            &s[..s.find("#[cfg(test)]\nmod tests {").or_else(|| s.find("#[cfg(test)]\r\nmod tests {")).unwrap_or(s.len())]
+        };
+        let src = cut(include_str!("worker.rs"));
+        let body = |name: &str| -> &'static str {
+            let start = src.find(&format!("async fn {name}(")).unwrap_or_else(|| panic!("{name}"));
+            let len = src[start..].find("\n}\n").or_else(|| src[start..].find("\n}\r\n")).expect("its end");
+            &src[start..start + len]
+        };
+        assert_eq!(body("ytdlp_attempt").matches("ProbeCache::new()").count(), 1, "one cache for the yt-dlp attempt");
+        assert_eq!(body("run_job_steps").matches("ProbeCache::new()").count(), 1, "one cache for the sniff");
+        assert_eq!(src.matches("ProbeCache::new()").count(), 2, "no other cache in the worker");
+        for name in ["without_videoless_posts", "article_facts"] {
+            let b = body(name);
+            let signature = &b[..b.find(") ->").expect("signature")];
+            assert!(signature.contains("probes: &omni_broadcast::downloader::ProbeCache,"), "{name} takes the attempt's cache: {signature}");
+            assert!(!b.contains("ProbeCache::new()"), "{name} makes no cache of its own");
+        }
+        for (file, code) in [
+            ("worker.rs", src),
+            ("main.rs", cut(include_str!("main.rs"))),
+            ("downloader.rs", cut(include_str!("../crates/omni-broadcast/src/downloader.rs"))),
+            ("pipeline.rs", cut(include_str!("../crates/omni-broadcast/src/pipeline.rs"))),
+        ] {
+            for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                let shared = ["static ", "OnceLock", "Lazy", "thread_local"].iter().any(|w| line.contains(w));
+                assert!(!(shared && line.contains("ProbeCache")), "{file}: a ProbeCache outlives its attempt: {line}");
+            }
+        }
     }
 
     /// P17.16: the job's sniff is awaited under the job's cancel.

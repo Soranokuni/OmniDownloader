@@ -74,9 +74,9 @@ pub fn normalize(raw: &str) -> String {
         return trimmed.to_ascii_lowercase();
     }
 
-    // Split host[:port] / path ? query # fragment. The fragment is always
-    // dropped: it never reaches the server.
-    let rest = rest.split('#').next().unwrap_or("");
+    // Split host[:port] / path ? query # fragment. The fragment is dropped (it
+    // never reaches the server), except our own video number on an X post (P18.29).
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (authority, path_and_query) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
@@ -134,7 +134,63 @@ pub fn normalize(raw: &str) -> String {
         out.push('?');
         out.push_str(&q.join("&"));
     }
+    // Video K of a post with several is its own asset (P18.29); the number is
+    // kept on a bare post only, so every other key is what it was.
+    if let Some(k) = item_of_fragment(fragment) {
+        if params.is_empty() && is_post_path(&host, &path) {
+            out.push('#');
+            out.push_str(POST_ITEM_FRAGMENT);
+            out.push_str(&k.to_string());
+        }
+    }
     out
+}
+
+/// The fragment that names video K of an X post with several (P18.29):
+/// `https://x.com/i/status/{id}#omni-item=K`, K in 2..=[`MAX_POST_ITEMS`]. It is
+/// ours: it never reaches yt-dlp, a browser or a log line.
+pub const POST_ITEM_FRAGMENT: &str = "omni-item=";
+
+/// At most this many videos of one post are downloaded (the job and its items).
+pub const MAX_POST_ITEMS: u32 = 10;
+
+/// `omni-item=K` with K in 2..=[`MAX_POST_ITEMS`], digits only, no leading zero.
+fn item_of_fragment(f: &str) -> Option<u32> {
+    let digits = f.strip_prefix(POST_ITEM_FRAGMENT)?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() > 2 {
+        return None;
+    }
+    let k: u32 = digits.parse().ok()?;
+    (2..=MAX_POST_ITEMS).contains(&k).then_some(k)
+}
+
+/// `host` and `path` (as [`normalize`] leaves them) are one bare X post.
+fn is_post_path(host: &str, path: &str) -> bool {
+    host == "x.com" && path.strip_prefix("/i/status/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A direct link to one whole X post (P18.29): its key,
+/// `https://x.com/i/status/{id}` (http when sent as http), whatever handle or
+/// tracking it was sent with. `None` for one video of a post (`/video/2`), a
+/// photo, an item URL, a profile, a list, or another site.
+pub fn x_post(url: &str) -> Option<String> {
+    let key = normalize(url);
+    let rest = key.strip_prefix("https://").or_else(|| key.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    is_post_path(host, &format!("/{path}")).then_some(key)
+}
+
+/// Video K of a post, from an item URL made by [`with_post_item`]: the post's
+/// address without the fragment, and K. `None` for any other URL.
+pub fn post_item(url: &str) -> Option<(&str, u32)> {
+    let (base, fragment) = url.split_once('#')?;
+    let k = item_of_fragment(fragment)?;
+    x_post(base).is_some().then_some((base, k))
+}
+
+/// The URL of video `k` of `post` (an [`x_post`] key).
+pub fn with_post_item(post: &str, k: u32) -> String {
+    format!("{post}#{POST_ITEM_FRAGMENT}{k}")
 }
 
 /// Per-platform rewrites that collapse several URL shapes onto one canonical
@@ -736,6 +792,88 @@ mod tests {
         assert_ne!(drive_keyed, normalize("https://drive.google.com/file/d/2ZzZ_other-file00/view?resourcekey=0-AbCdE"));
         for u in [&drive, &dropbox_old, &dropbox_new, &dropbox_named, &drive_keyed, &onedrive, &sharepoint, &live] {
             assert_eq!(normalize(u), *u, "idempotent: {u}");
+        }
+    }
+
+    /// P18.29: video K of a post is its own key; two videos of one post never
+    /// collapse into one job, and the post itself keeps its key.
+    #[test]
+    fn each_video_of_a_post_with_several_is_its_own_key() {
+        let two = normalize("https://x.com/i/status/123#omni-item=2");
+        let three = normalize("https://x.com/i/status/123#omni-item=3");
+        let post = normalize("https://x.com/someone/status/123");
+        assert_ne!(two, three);
+        assert_ne!(two, post);
+        assert_ne!(three, post);
+        assert_eq!(normalize("https://twitter.com/a/status/123?s=20#omni-item=2"), "https://x.com/i/status/123#omni-item=2");
+        assert_eq!(two, "https://x.com/i/status/123#omni-item=2");
+        assert_eq!(normalize(&two), two, "idempotent");
+        assert_eq!(post, "https://x.com/i/status/123");
+    }
+
+    /// P18.29: the fragment counts nowhere else; every other key is what it was.
+    #[test]
+    fn the_item_fragment_changes_no_other_key() {
+        for (with, without) in [
+            ("https://www.example.gr/news/1#omni-item=2", "https://www.example.gr/news/1"),
+            ("https://www.youtube.com/watch?v=abc#omni-item=2", "https://www.youtube.com/watch?v=abc"),
+            ("https://x.com/someone/status/123/video/2#omni-item=2", "https://x.com/someone/status/123/video/2"),
+            ("https://x.com/i/status/123#omni-item=1", "https://x.com/i/status/123"),
+            ("https://x.com/i/status/123#omni-item=01", "https://x.com/i/status/123"),
+            ("https://x.com/i/status/123#omni-item=11", "https://x.com/i/status/123"),
+            ("https://x.com/i/status/123#omni-item=", "https://x.com/i/status/123"),
+            ("https://x.com/i/status/123#comments", "https://x.com/i/status/123"),
+            ("https://x.com/NewsDeskOne#omni-item=2", "https://x.com/NewsDeskOne"),
+        ] {
+            assert_eq!(normalize(with), normalize(without), "{with}");
+        }
+    }
+
+    #[test]
+    fn x_post_is_a_whole_post_only() {
+        for url in [
+            "https://x.com/NewsDeskOne/status/123",
+            "https://x.com/i/status/123",
+            "https://x.com/i/web/status/123",
+            "https://twitter.com/NewsDeskOne/status/123?s=20&t=AbC",
+            "https://mobile.twitter.com/NewsDeskOne/status/123/",
+        ] {
+            assert_eq!(x_post(url).as_deref(), Some("https://x.com/i/status/123"), "{url}");
+        }
+        for url in [
+            "https://x.com/NewsDeskOne/status/123/video/2",
+            "https://x.com/NewsDeskOne/status/123/photo/1",
+            "https://x.com/i/status/123#omni-item=2",
+            "https://x.com/NewsDeskOne",
+            "https://x.com/i/lists/456",
+            "https://www.youtube.com/playlist?list=PLabc123",
+            "https://www.youtube.com/@NewsDeskOne/videos",
+            "https://www.example.gr/i/status/123",
+            "attachment://clip/1",
+        ] {
+            assert_eq!(x_post(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_item_url_round_trips_and_nothing_else_is_one() {
+        let post = x_post("https://x.com/NewsDeskOne/status/123").unwrap();
+        for k in 2..=MAX_POST_ITEMS {
+            let item = with_post_item(&post, k);
+            assert_eq!(post_item(&item), Some((post.as_str(), k)), "{item}");
+            assert_eq!(normalize(&item), item, "the item URL is its own key");
+        }
+        for url in [
+            "https://x.com/i/status/123#omni-item=0",
+            "https://x.com/i/status/123#omni-item=1",
+            "https://x.com/i/status/123#omni-item=11",
+            "https://x.com/i/status/123#omni-item=02",
+            "https://x.com/i/status/123#omni-item=2x",
+            "https://x.com/i/status/123",
+            "https://x.com/i/status/123/video/2#omni-item=2",
+            "https://www.example.gr/news/1#omni-item=2",
+        ] {
+            assert_eq!(post_item(url), None, "{url}");
         }
     }
 

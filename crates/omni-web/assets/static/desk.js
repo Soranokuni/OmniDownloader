@@ -9,11 +9,11 @@
  */
 
 import { api, el, render } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=20';
-import { STATUS } from '/static/status.js?v=20';
-import { undoToast } from '/static/undo.js?v=21';
-import { confirmDialog } from '/static/dialog.js?v=20';
-import { t, tn } from '/static/text.js?v=18';
+import { toast } from '/static/toast.js?v=23';
+import { STATUS } from '/static/status.js?v=23';
+import { undoToast } from '/static/undo.js?v=24';
+import { confirmDialog } from '/static/dialog.js?v=23';
+import { t, tn } from '/static/text.js?v=21';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -333,6 +333,148 @@ export async function cancelJob(job, after) {
   });
 }
 
+/* «Ολοκληρώθηκε» and «Αρχειοθέτηση» (P18.17). One button closes a job two
+ * ways, as the server decides by its status: a video that waits for a person
+ * is recorded as put into Dalet by hand (no undo, so it asks first); one that
+ * waits, runs or was cancelled is closed at once (the system sends no file)
+ * with «Αναίρεση». Archive hides a finished video and stops nothing. */
+
+/** What «Ολοκληρώθηκε» does to a job in its status (the server decides; this is for the words). */
+const MANUAL_DELIVERY = ['REQUIRES_REVIEW', 'MANUAL_DOWNLOAD', 'FAILED', 'AWAITING_APPROVAL'];
+export const finishKind = (job) => (MANUAL_DELIVERY.includes(job.status) ? 'manual_delivery' : 'closed');
+
+const ARCHIVABLE = ['COMPLETED', 'COMPLETED_MANUAL', 'CANCELLED', 'FAILED', 'REQUIRES_REVIEW', 'MANUAL_DOWNLOAD'];
+export const canArchive = (job) => !job.removed_at && ARCHIVABLE.includes(job.status);
+export const canFinish = (job) => !job.removed_at && !job.done_at
+  && job.status !== 'COMPLETED' && job.status !== 'COMPLETED_MANUAL'
+  && !(job.status === 'RUNNING' && ['DELIVER', 'ARCHIVE', 'DONE'].includes(job.stage));
+
+/** «Ολοκληρώθηκε». */
+export async function finishJob(job, after) {
+  const name = fileName(job);
+  if (finishKind(job) === 'manual_delivery' && !(await confirmDialog({
+    title: t('desk.markdone.title', { name }),
+    body: t('desk.markdone.body'),
+    confirm: t('action.done'),
+  }))) return;
+  let r;
+  try {
+    r = await api(`/api/jobs/${job.id}/done`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); return; }
+  after();
+  if (r?.kind !== 'closed') {
+    toast(t('desk.markdone.done', { name }), 'ok');
+    return;
+  }
+  // The server's status before, not this page's (it may be a refresh old).
+  const wasLive = r.was === 'PENDING' || r.was === 'RUNNING';
+  undoToast(t('desk.done.done', { name }), async () => {
+    try {
+      await api(`/api/jobs/${job.id}/undone`, { method: 'POST' });
+      if (wasLive) {
+        await api(`/api/jobs/${job.id}/retry`, { method: 'POST' });
+        toast(t('desk.retry.done', { name }), 'ok');
+      } else {
+        toast(t('desk.done.undone', { name }), 'ok');
+      }
+    } catch (e) { toast(e.message, 'bad'); }
+    after();
+  });
+}
+
+/** The «Αναίρεση» on a closed card: the mark goes, the job stays stopped. */
+export async function unfinishJob(job, after) {
+  try {
+    await api(`/api/jobs/${job.id}/undone`, { method: 'POST' });
+    toast(t('desk.done.undone', { name: fileName(job) }), 'ok');
+  } catch (e) { toast(e.message, 'bad'); }
+  after();
+}
+
+/** The «Ολοκληρώθηκε» button of a card, its tooltip saying what it does to this job. */
+export function finishButton(job, after, cls = 'btn') {
+  return el('button', {
+    class: cls, type: 'button',
+    title: t(finishKind(job) === 'manual_delivery' ? 'desk.done.title_manual' : 'desk.done.title_closed'),
+    onClick: () => finishJob(job, after),
+  }, t('action.done'));
+}
+
+/** «Αρχειοθέτηση»: hidden at once, nothing stopped or deleted; «Αναίρεση» shows it again. */
+export async function archiveJob(job, after) {
+  const done = job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL';
+  const name = done ? deliveredName(job) : fileName(job);
+  try {
+    await api(`/api/jobs/${job.id}/archive`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); return; }
+  after();
+  undoToast(t('desk.archive.done', { name }), async () => {
+    try {
+      await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
+      toast(t('desk.restore.done', { name }), 'ok');
+    } catch (e) { toast(e.message, 'bad'); }
+    after();
+  });
+}
+
+/** The «Αρχειοθέτηση» button of a card. */
+export function archiveButton(job, after, cls = 'btn') {
+  return el('button', { class: cls, type: 'button', title: t('desk.archive.title'), onClick: () => archiveJob(job, after) }, t('action.archive'));
+}
+
+/* «Έγινε ingest» (P18.28): MCR dragged a delivered video into Dalet by hand;
+ * the server moves its file into the sub-folder `Ingested` beside it, so the
+ * folder shows only what still waits. Acts at once, with «Αναίρεση» (the file
+ * goes back to its old name when that is free). */
+
+/** Only a video the system delivered, not yet marked. */
+export const canIngest = (job) => job.status === 'COMPLETED' && !!job.file_path && !job.ingested_at;
+
+/** The words for what the server did. */
+function ingestWords(r, job) {
+  const name = (r && r.name) || deliveredName(job);
+  return t(r && r.kind === 'missing' ? 'desk.ingest.missing' : 'desk.ingest.moved', { name });
+}
+
+/** «Έγινε ingest». */
+export async function ingestJob(job, after) {
+  let r;
+  try {
+    r = await api(`/api/jobs/${job.id}/ingested`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); after(); return; }
+  after();
+  if (r && r.status === 'pending') {
+    toast(r.message || t('desk.ingest.pending'), 'warn');
+    return;
+  }
+  undoToast(ingestWords(r, job), () => uningestJob(job, after));
+}
+
+/** «Αναίρεση» of «Έγινε ingest»: the server says where the file is now. */
+export async function uningestJob(job, after) {
+  let r;
+  try {
+    r = await api(`/api/jobs/${job.id}/uningested`, { method: 'POST' });
+  } catch (e) { toast(e.message, 'bad'); after(); return; }
+  if (r && r.status === 'pending') toast(r.message || t('desk.ingest.pending'), 'warn');
+  else if (r && r.kind === 'moved_back') toast(t('desk.ingest.undone', { name: r.at || deliveredName(job) }), 'ok');
+  else toast(t('desk.ingest.left', { at: (r && r.at) || '' }), 'warn');
+  after();
+}
+
+/** The «Έγινε ingest» button of a delivered video's card. */
+export function ingestButton(job, after, cls = 'btn btn-primary') {
+  return el('button', { class: cls, type: 'button', title: t('desk.ingest.title'), onClick: () => ingestJob(job, after) }, t('action.ingest'));
+}
+
+/** «Ίδιο βίντεο με #N» (P18.18): the same video queued before for another
+ *  journalist. Information only; null when it is not. */
+export function sameVideoNode(job) {
+  const n = Number(job && job.same_video_as) || 0;
+  if (!n) return null;
+  return el('span', { class: 'badge same-video', title: t('desk.same_video.title', { n }) }, t('desk.same_video', { n }));
+}
+
 /** Download a delivered video again: it goes on air again, so it is asked. */
 export async function redownloadJob(job, after) {
   const name = deliveredName(job);
@@ -344,21 +486,6 @@ export async function redownloadJob(job, after) {
   try {
     await api(`/api/jobs/${job.id}/redownload`, { method: 'POST' });
     toast(t('desk.retry.done', { name }), 'ok');
-    after();
-  } catch (e) { toast(e.message, 'bad'); }
-}
-
-/** MCR put the video into Dalet by hand: record it as done (P7.16). Closes the job for good. */
-export async function markDoneJob(job, after) {
-  const name = fileName(job);
-  if (!(await confirmDialog({
-    title: t('desk.markdone.title', { name }),
-    body: t('desk.markdone.body'),
-    confirm: t('desk.markdone.button'),
-  }))) return;
-  try {
-    await api(`/api/jobs/${job.id}/mark-done`, { method: 'POST' });
-    toast(t('desk.markdone.done', { name }), 'ok');
     after();
   } catch (e) { toast(e.message, 'bad'); }
 }

@@ -122,8 +122,16 @@ https://x.com/.../status/...
   always queues the attached videos. MCR sees the links after that point and
   can queue them one at a time. If you have more than 100 videos, send them
   in two or more mails.
-- If you send the mail for a different person, write the name of that person
-  in the subject or in the text (for example «για τον Γιώργο»).
+- If you send the mail for a colleague on the roster, write «ΓΙΑ» and the
+  surname of the colleague in the subject or in the text (for example «ΓΙΑ
+  ΠΑΠΑΔΑΚΗ», or `GIA PAPADAKI` in Latin letters). The system then files the
+  videos under that colleague. Use the surname, or the first name and the
+  surname together. A first name alone is not sufficient: the mail then
+  stays with you (§4.3).
+- A direct link to an X (Twitter) post with 2 to 10 videos gives all the
+  videos of the post: `1A`, `1B`, and so on.
+- If you forward the same mail again, the system does not queue its videos
+  again for the same journalist. It queues only the new links.
 
 ### 3.2 Send links from the web panel (`/user`)
 
@@ -236,6 +244,18 @@ The filters are at the top:
 | «Αρχειοθετημένα» | mails that a person or the nightly task archived (see *Discard and archive* below); they are not in «Όλα» |
 | «Αγνοημένα» | mails that an ignore rule stopped (see *Ignored mail* below); they are not in «Όλα» |
 
+A finished mail or video shows as one short line: the time, the sender, the
+subject and the count of videos (for example 3/3). The line is green when all
+videos are delivered or marked «Ολοκληρώθηκε», and grey when the videos were
+stopped. Click the line to see all of it. Only mails and videos that wait, run
+or need a check show at full height. The colour of a line tells the state:
+red — failed; amber — waits for you; no colour — the system works on it;
+green — complete; blue — «Έγινε ingest»; grey — stopped. Each line also keeps
+its status word and mark. A finished mail has the button «Αρχειοθέτηση»
+beside it. A mail with delivered videos that are not yet marked has the button
+«Έγινε ingest (n)» beside it: it marks all of them (see the table of card
+buttons).
+
 These labels can show on a mail:
 
 - «Χωρίς δημοσιογράφο» (No journalist) — the sender or the name is not in the
@@ -269,6 +289,16 @@ you check a mail:
   applies only to a real forward: the subject starts with `Fw:` or `Πρ:`, or a
   forward header is at the top of the mail. The system finds the writer by
   the address or by the surname. A first name alone is not sufficient.
+- «ΓΙΑ …» (for …) in the text of the sender, also in Latin letters (`GIA …`),
+  files the videos under that colleague. This occurs only when exactly one
+  person on the roster has that surname. The mail stays with the sender for a
+  first name alone, a place name, «κ.» (Mr / Ms) with a name, or two possible
+  persons. The open mail shows where the name came from, for example «από το
+  κείμενο («ΓΙΑ …»)» (from the text).
+- A mail that a person forwards again does not queue the same videos again
+  for the same journalist. The new links in it go into the queue. A
+  different journalist who sends the same video always gets a separate
+  delivery (§4.4).
 - A numbered list in the text of a story («1. … 2. …») is part of the story.
   It does not start new stories. An item with its own link is the exception.
 - «ΓΙΑ ΠΛΑΝΑ: ΠΑΡΑΠΑΝΩ ΒΙΝΤΕΟ» points to the link above it.
@@ -466,17 +496,24 @@ rules apply:
 | «Απέτυχε» | the job failed after its retries |
 | «Ακυρώθηκε» | cancelled |
 
+**The same video for a different journalist.** «Ίδιο βίντεο με #N» (Same
+video as #N) on a card tells you that the system queued the same link before,
+for a different journalist (job #N). This is only information. The video gets
+its own delivery, with its own name.
+
 **Buttons.** The card shows only the buttons that apply to the state of the
 job.
 
 | Button | Result |
 |---|---|
 | «Δοκιμή ξανά» | try again: the job goes back into the queue |
+| «Έγινε ingest» | on a delivered video: you put the file into Dalet. The system moves the file into the subfolder `Ingested` in its own folder (for example `PAPADAKI_2026-12-11\Ingested\`). It never replaces a file there: a name that is taken gets `_2`. The card stays as a blue line. «Αναίρεση» moves the file back if its old name is free. If the name is taken, or the watchfolder setting changed, the file and the mark stay, and a message tells you where the file is. If the file is open in another program, nothing changes: close it and push again. If the file is not in its folder, the system only sets the mark. Not for a video that you put into Dalet manually |
 | «Νέα λήψη» | download again; if the file is already in Dalet, the new file is `…_2.mxf` (the system overwrites nothing) |
 | «Μετονομασία…» | opens a field on the card: type the keyword (Greek or Latin) and the card shows the new file name; Enter saves, Escape closes |
 | «Ακύρωση» | cancel immediately: the system does not send the video to Dalet. «Αναίρεση» for 8 seconds puts it back in the queue |
-| «Το έβαλα στο Dalet» | you put the video into Dalet yourself; the job closes as complete (the desk asks first) |
+| «Ολοκληρώθηκε» | one button with two meanings; its tooltip tells you which. On a job that needs you («Χρειάζονται έλεγχο», «Για έγκριση»): you put the video into Dalet yourself, and the job closes as complete (the desk asks first; there is no «Αναίρεση»). On a job that waits, runs or was stopped: you finished this video yourself, or the system does not need to finish it. The job stops (also when it waits or runs). The system does not send a file to Dalet. The card stays in the list as a green line. «Αναίρεση» removes the mark: the job then shows «Ακυρώθηκε», and «Δοκιμή ξανά» runs it again. Not possible while the system delivers the file to Dalet, or after the delivery |
 | «Αφαίρεση» | stops the job, also when it waits or runs, and removes the card from the lists. The job stays in the history. «Αναίρεση» for 8 seconds puts it back as it was: a job that waited or ran goes back into the queue. Not possible while the system delivers the file to Dalet, or after the delivery (use «Αφαίρεση παραδοθέντων από τη λίστα») |
+| «Αρχειοθέτηση» | moves the card out of the list. It stops nothing and deletes nothing. Only for a job that does not wait or run: delivered, finished, stopped, failed, or one that needs a check. The card stays in its mail under «Εμφάνιση αρχειοθετημένων (n)»; «Επαναφορά» shows it again. When you archive the last card of a mail, the mail moves to «Αρχειοθετημένα» |
 | «Επαναφορά» | on a removed video, under «Εμφάνιση αφαιρεμένων (n)» in its mail: shows the job again. A job that the removal stopped stays «Ακυρώθηκε»; «Δοκιμή ξανά» runs it |
 | «Χρήση αυτού του συνδέσμου» («Χρήση» after «Άλλος σύνδεσμος…» on the «Εισερχόμενα» tab) | uses a link that you pasted instead of the link that the system found |
 | «Ιστορικό» | on a card in «Χρειάζονται έλεγχο»: the history of the job, step by step, with «Αυτόματη επανάληψη» (§4.10). On the «Εισερχόμενα» tab, the history shows below a selected card |
@@ -498,8 +535,8 @@ does not change. This prevents a second copy on air. Look at job #N first.
   left for 8 seconds: «Αφαίρεση», «Ακύρωση», «Απόκρυψη παλαιότερων από 3
   ημέρες» and «Αφαίρεση παραδοθέντων από τη λίστα».
 - These actions send a video to Dalet or close a job permanently. The desk
-  asks first, in a window on the page: «Έγκριση → Dalet», «Το έβαλα στο
-  Dalet», «Λάθος βίντεο», «Επόμενη επιλογή» and «Νέα λήψη».
+  asks first, in a window on the page: «Έγκριση → Dalet», «Ολοκληρώθηκε» (on
+  a job that needs you), «Λάθος βίντεο», «Επόμενη επιλογή» and «Νέα λήψη».
 - The window opens with the focus on «Άκυρο» (Cancel). Escape also closes it.
 
 **The «Χρειάζονται έλεγχο» tab is a work list.** It shows only the items that
@@ -510,7 +547,7 @@ wait for you. It sorts them by the action that you must do, not by date:
 | «Για έγκριση» | watch the video and approve it (§4.5) |
 | «Χρειάζεται σύνδεση (cookies)» | paste a different link for the same video; if this occurs frequently with that site, ask the administrator for cookies |
 | «Δεν βρέθηκε βίντεο» | paste the link to the video itself, or remove the card |
-| «Χειροκίνητη λήψη» | download the file manually, put it into Dalet and push «Το έβαλα στο Dalet» |
+| «Χειροκίνητη λήψη» | download the file manually, put it into Dalet and push «Ολοκληρώθηκε» |
 | «Άλλο» | usually «Δοκιμή ξανά»; the card tells you what to do |
 
 At the top of «Χρειάζεται σύνδεση (cookies)», there is one card for each site.
@@ -527,13 +564,13 @@ The videos stay in the list below that card. When the cookies work, the
 system tries the videos again automatically. You do not push a button.
 
 Each card gives the reason for the wait in one sentence and shows one main
-action. All other actions («Δοκιμή ξανά», «Το έβαλα στο Dalet»,
+action. All other actions («Δοκιμή ξανά», «Ολοκληρώθηκε»,
 «Μετονομασία…», «Αφαίρεση», «Ιστορικό», a different link) are under
 **«Περισσότερα»** (More). The error code and the message of the tool are under
 **«Τεχνικές λεπτομέρειες»**, for support.
 
 **CAUTION:** If a delivery stopped before the end (`DELIVERY_UNCONFIRMED`),
-the main action is «Το έβαλα στο Dalet». Look in Dalet first. If you do not,
+the main action is «Ολοκληρώθηκε». Look in Dalet first. If you do not,
 the video can go on air two times.
 
 A video that the system will try again automatically is not in this list. It
@@ -738,7 +775,7 @@ itself, because Dalet can have the file already. Only you can do the check.
 1. Get the file name of the job from the card or from «Ιστορικό» (for example
    `3_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
-3. If the video is in Dalet, push «Το έβαλα στο Dalet».
+3. If the video is in Dalet, push «Ολοκληρώθηκε».
 4. If the video is not in Dalet, push «Δοκιμή ξανά».
 
 **Second chance.** A job in «Χρειάζονται έλεγχο» goes back to the queue
@@ -759,8 +796,8 @@ Its history then shows «Αυτόματη επανάληψη: …» and the reas
   «Δοκιμή ξανά»).
 - It occurs a maximum of three times for one job.
 - It never occurs on a job that a person acted on. These actions stop it:
-  «Δοκιμή ξανά», «Τώρα», «Μετονομασία…», «Ακύρωση», «Νέα λήψη», «Το έβαλα στο
-  Dalet», a rejection, «Λάθος βίντεο», or an offered video put in the queue.
+  «Δοκιμή ξανά», «Τώρα», «Μετονομασία…», «Ακύρωση», «Νέα λήψη»,
+  «Ολοκληρώθηκε», «Αρχειοθέτηση», a rejection, «Λάθος βίντεο», or an offered video put in the queue.
   After such an action, the job waits for a person.
 - It does not occur when the same link is already in the queue or was
   delivered in the meantime.
@@ -820,18 +857,18 @@ The card always gives the reason in Greek. The usual reasons:
 | Reason | Action |
 |---|---|
 | Sign-in necessary (for example X, Instagram, Facebook) | the site needs the cookies of the station: tell the administrator (Admin → Cookies). When the cookies are added, a job younger than 2 hours that no person touched goes back to the queue automatically (§4.10). If not, push «Δοκιμή ξανά». |
-| No video on the page | open the link yourself. If there is a video, paste its direct link with «Χρήση αυτού του συνδέσμου», or download it manually and push «Το έβαλα στο Dalet». |
+| No video on the page | open the link yourself. If there is a video, paste its direct link with «Χρήση αυτού του συνδέσμου», or download it manually and push «Ολοκληρώθηκε». |
 | «Φωτογραφία» (Photo, blue-grey ▣ badge) | the link went to a photo, not to a video. MCR does not take photos, thus the job closes automatically. It does not count in «Θέλουν προσοχή». Known image servers (Google thumbnails, OpenAI images, Pinterest, Twitter media) make no job; the «Εισερχόμενα» tab shows them as «Φωτογραφία». If the journalist wanted a video, ask for the link to the video. |
 | Live broadcast | the system checks it again automatically for 2 hours (§4.10). If it stays live, ask the journalist for the clip, or push «Δοκιμή ξανά» when the recording is available. |
 | Video removed or private | ask the journalist for a different source. |
 | Network problem or time-out | the system tries again automatically (§4.10). When the card says that the tries stopped, push «Δοκιμή ξανά» or paste a different link. |
 | «Ο ιστότοπος περιορίζει προσωρινά τις λήψεις» (YouTube "confirm you're not a bot", "try again later") | the system tries again automatically for approximately 30 minutes. If it stops, push «Δοκιμή ξανά» later. If it occurs frequently, tell the administrator (cookies for that site). |
 | «Περιμένει τον φάκελο παράδοσης» | no action: the system delivers the video when the watchfolder answers (§4.10). If the wait is long, tell the administrator. |
-| «Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε…» | **CAUTION:** look in Dalet first. If the video is there, push «Το έβαλα στο Dalet». If it is not there, push «Δοκιμή ξανά» (§4.10). |
+| «Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε…» | **CAUTION:** look in Dalet first. If the video is there, push «Ολοκληρώθηκε». If it is not there, push «Δοκιμή ξανά» (§4.10). |
 | Failed the broadcast check | the system did *not* deliver the file. Push «Δοκιμή ξανά» one time. If it fails again, send the «Τεχνικές λεπτομέρειες» to support. |
 | «Απέτυχε η μετατροπή…» (the conversion failed) | the system already tried a second method one time. This also occurs when the system cannot measure the loudness of the sound. The system never sends a video with unmeasured loudness to Dalet. Push «Δοκιμή ξανά» one time. If it fails again, tell the administrator. |
 | «Το βίντεο διαρκεί πάνω από 3 ώρες…» | the system does not take a video longer than 3 hours. «Δοκιμή ξανά» does not help. Ask the journalist for the video in parts that are shorter than 3 hours. |
-| File locker (WeTransfer, MyAirBridge, TransferNow, SwissTransfer, Filemail, FEX, MEGA, kDrive, or a shared folder) | download the file manually, then push «Το έβαλα στο Dalet». See the notes below this table. |
+| File locker (WeTransfer, MyAirBridge, TransferNow, SwissTransfer, Filemail, FEX, MEGA, kDrive, or a shared folder) | download the file manually, then push «Ολοκληρώθηκε». See the notes below this table. |
 | «Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης» (on the «Εισερχόμενα» tab, no card) | a mail from a sender outside the newsroom (not the address or domain of a colleague) does not open links to sites that the system does not know. Newsletters and spam have many tracking links. YouTube, social video, known news sites and file lockers from such senders work as usual. If you need the link, push «Λήψη και αυτού» next to it. This does not apply to the mail of a colleague. |
 
 **File lockers, notes:**

@@ -28,6 +28,20 @@ fn group_of(name: &str) -> String {
     toolpins::pin_for(name).map(|p| p.tool.to_string()).unwrap_or_else(|| name.to_string())
 }
 
+/// What a tool swap answers while the daemon's start-up self-tests run the
+/// tools (P18.25): the panel is up by then, and a swap would change a file
+/// under the self-test.
+pub fn refuse_during_startup_checks(state: &AppState) -> Result<(), ApiError> {
+    if state.tool_installer.startup_checks_running() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "BUSY",
+            "The start-up checks are still running; try again in a minute.",
+        ));
+    }
+    Ok(())
+}
+
 /// How long the synchronous legacy routes wait for running jobs.
 pub const LEGACY_DRAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -100,6 +114,7 @@ pub async fn api_admin_tool_install(
     if !INSTALLABLE.contains(&name.as_str()) {
         return Err(ApiError::bad_request(format!("Unknown tool `{}`.", name.chars().take(40).collect::<String>())));
     }
+    refuse_during_startup_checks(&state)?;
     let group = group_of(&name);
     let guard = match state.tool_installer.try_begin(&group) {
         Ok(g) => g,

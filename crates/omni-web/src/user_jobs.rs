@@ -239,7 +239,8 @@ pub async fn api_get_my_jobs(RequireUser(user): RequireUser, State(state): State
     Ok(Json(serde_json::json!({ "jobs": jobs })))
 }
 
-/// Keys that say something about the server rather than about the video.
+/// Keys that say something about the server, or about another user's job,
+/// rather than about the video.
 const SERVER_ONLY_KEYS: &[&str] = &[
     "file_path",
     "source_path",
@@ -250,6 +251,15 @@ const SERVER_ONLY_KEYS: &[&str] = &[
     "stage_timings_json",
     "email_message_id",
     "url_normalized",
+    // Another journalist's job id (P18.18): its existence is not the caller's to see.
+    "same_video_as",
+    // Who in MCR closed it (P18.17): an operator's name or an allowlisted desk's address.
+    "done_by",
+    // MCR's «Έγινε ingest» (P18.28): who took it into Dalet, when, and the paths it moved between.
+    "ingested_at",
+    "ingested_by",
+    "ingest_from",
+    "ingest_to",
 ];
 
 fn job_for_user(job: &omni_core::models::Job) -> serde_json::Value {
