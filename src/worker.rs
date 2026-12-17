@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 use omni_broadcast::errors::ErrorCode;
 use omni_broadcast::pipeline::BroadcastEngine;
 use omni_browser::evidence::{Evidence, EvidenceClass};
-use omni_browser::sniffer::StreamSniffer;
+use omni_browser::sniffer::{log_addr, StreamSniffer, VendorOutcome, VendorStep};
 use omni_core::config::RepairMode;
 use omni_core::models::{JobStage, JobStatus};
 use omni_core::repository::{DeliverySettled, Repository};
@@ -557,6 +557,34 @@ pub(crate) async fn run_waiting_delivery(
 /// job is no longer this worker's.
 pub(crate) fn finish_held(repo: &Repository, job_id: i64, owner: &str) -> Result<bool> {
     repo.finish(job_id, owner, JobStatus::AwaitingApproval, None, None, None)
+}
+
+/// The review card's text when the article's own video player could not be
+/// read (P18.20c).
+pub const VENDOR_UNREAD_EL: &str = "Το βίντεο του άρθρου είναι σε player που δεν διαβάστηκε αυτόματα· δεν παραδόθηκε τίποτα, για να μην πάει λάθος βίντεο. Ανοίξτε τον σύνδεσμο και ελέγξτε το βίντεο. Το «Δοκιμή ξανά» ξαναδιαβάζει τη σελίδα.";
+
+/// The article's own player could not be read (P18.20c): review, nothing
+/// delivered. Called right after the sniff, before any candidate is probed
+/// or downloaded. A cancelled job is the canceller's (HANDOFF §4.3); a job
+/// that is no longer ours gets nothing.
+fn finish_vendor_unread(repo: &Repository, job_id: i64, owner: &str, url: &str, step: VendorStep, cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let step_word = match step {
+        VendorStep::EmbedCheck => "embed check",
+        VendorStep::SecondLook => "second look",
+    };
+    warn!("Job #{job_id}: the article's own video player on {} could not be read ({step_word}); to review", log_addr(url));
+    if !still_ours(repo, job_id, owner) {
+        warn!("Job #{job_id}: no longer ours; not sent to review");
+        return Ok(());
+    }
+    note_event(repo, job_id, "ERROR", Some(JobStage::Extract), VENDOR_UNREAD_EL);
+    if !repo.finish(job_id, owner, JobStatus::RequiresReview, Some(ErrorCode::VideoUnresolved.as_str()), Some(VENDOR_UNREAD_EL), None)? {
+        warn!("Job #{job_id}: no longer ours; not sent to review");
+    }
+    Ok(())
 }
 
 /// An approved held video: deliver exactly that file (P10.5). No download,
@@ -1149,7 +1177,14 @@ async fn run_job_steps(
             info!("Job #{job_id}: cancelled while the page was being read; the browser is closed");
             return Ok(());
         };
+        let vendor = sniffed.vendor;
         snapshot = Some(sniffed.snapshot);
+        // The article's own player was needed and could not be read (P18.20c):
+        // review before anything is probed, downloaded or handed to yt-dlp,
+        // which could take the same promo link.
+        if let VendorOutcome::Unread(step) = vendor {
+            return finish_vendor_unread(repo, job_id, owner, &orig_url, step, &cancel);
+        }
         let early_end = sniff_result_end(
             sniff_first,
             sniffed.media.is_ok(),
@@ -3473,6 +3508,79 @@ mod tests {
         assert_eq!(job.lease_owner, None);
         assert!(!finish_held(&repo, id, "w1").unwrap(), "the lease is gone once parked");
         assert!(repo.lease_job("w3", 180).unwrap().is_none(), "a parked job is not leased");
+    }
+
+    /// P18.20c W1: the article's own player could not be read: review with
+    /// VIDEO_UNRESOLVED and the card text, nothing delivered; a job that is not
+    /// ours or was cancelled is left exactly as it is.
+    #[test]
+    fn a_vendor_pass_that_could_not_run_sends_the_job_to_review() {
+        let (_db, repo) = ScratchDb::new();
+        let enqueue = |url: &str, slug: &str| {
+            repo.enqueue(&omni_core::models::NewJob::new(url, slug, "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+                .unwrap()
+                .job_id()
+        };
+        let live = CancellationToken::new();
+        let errors = |id: i64| repo.get_job_events(id, 100).unwrap().into_iter().filter(|e| e.level == "ERROR").collect::<Vec<_>>();
+
+        // (a) Ours: review, the code, the text, no file, one ERROR event.
+        let id = enqueue("https://www.news.example/a?x=1", "1_ANNA_VENDOR");
+        assert_eq!(repo.lease_job("w1", 180).unwrap().map(|j| j.id), Some(id));
+        finish_vendor_unread(&repo, id, "w1", "https://www.news.example/a?x=1", VendorStep::SecondLook, &live).unwrap();
+        let job = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::RequiresReview);
+        assert_eq!(job.error_code.as_deref(), Some("VIDEO_UNRESOLVED"));
+        assert_eq!(job.error_message.as_deref(), Some(VENDOR_UNREAD_EL));
+        assert_eq!(job.file_path, None);
+        // The card text once (`finish` adds its own "Finished as …" line).
+        let ev = errors(id);
+        assert_eq!(ev.iter().filter(|e| e.message == VENDOR_UNREAD_EL).count(), 1, "{ev:?}");
+        assert!(ErrorCode::VideoUnresolved.retry_delays().is_empty(), "no automatic retry for this code");
+
+        // (b) Leased by another worker: nothing written.
+        let id = enqueue("https://www.news.example/b", "2_ANNA_VENDOR");
+        assert_eq!(repo.lease_job("w2", 180).unwrap().map(|j| j.id), Some(id));
+        finish_vendor_unread(&repo, id, "w1", "https://www.news.example/b", VendorStep::EmbedCheck, &live).unwrap();
+        let job = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Running);
+        assert_eq!(job.lease_owner.as_deref(), Some("w2"));
+        assert!(errors(id).is_empty());
+
+        // (c) Cancelled: the canceller owns the status; the row is unchanged.
+        let id = enqueue("https://www.news.example/c", "3_ANNA_VENDOR");
+        assert_eq!(repo.lease_job("w3", 180).unwrap().map(|j| j.id), Some(id));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        finish_vendor_unread(&repo, id, "w3", "https://www.news.example/c", VendorStep::SecondLook, &cancelled).unwrap();
+        let job = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Running);
+        assert_eq!(job.error_code, None);
+        assert!(errors(id).is_empty());
+    }
+
+    /// P18.20c W2: in the job's run the vendor check comes after the sniff and
+    /// before its media is used, and returns at once (the job is settled once).
+    #[test]
+    fn a_vendor_unread_sniff_settles_before_its_media_is_used() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        let start = src.find("async fn run_job_steps(").expect("run_job_steps");
+        let body = &src[start..];
+        let sniff = body.find("extract_with_evidence(").expect("the sniff");
+        let check = body.find("VendorOutcome::Unread").expect("the vendor check");
+        let used = body.find("match sniffed.media").expect("the media");
+        assert!(sniff < check && check < used, "sniff {sniff}, check {check}, media {used}");
+        assert!(check < body.find("without_videoless_posts(").unwrap());
+        assert_eq!(src.matches("return finish_vendor_unread(").count(), 1);
+    }
+
+    /// P18.20c W3: the card text is Greek and names the review card's retry button.
+    #[test]
+    fn the_vendor_unread_text_is_greek_and_names_the_retry_button() {
+        assert!(!VENDOR_UNREAD_EL.is_empty());
+        assert!(VENDOR_UNREAD_EL.chars().any(|c| ('\u{0370}'..='\u{03FF}').contains(&c)));
+        assert!(VENDOR_UNREAD_EL.contains("«Δοκιμή ξανά»"));
     }
 
     /// P10.5: a changed held file is a terminal, named failure, never "unexpected".

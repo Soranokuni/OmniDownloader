@@ -16,7 +16,7 @@ use axum::routing::get;
 use axum::Router;
 
 use omni_browser::adblock::UnifiedAdBlocker;
-use omni_browser::sniffer::StreamSniffer;
+use omni_browser::sniffer::{StreamSniffer, VendorOutcome};
 use omni_browser::DiscoveredMedia;
 
 const FIXTURE: &str = include_str!("fixtures/article_connatix_elements.html");
@@ -69,11 +69,11 @@ async fn serve(pages: Vec<(&'static str, String)>) -> (u16, Vec<Arc<AtomicUsize>
     (port, hits, server)
 }
 
-async fn extract(port: u16, route: &str) -> DiscoveredMedia {
+async fn extract(port: u16, route: &str) -> (DiscoveredMedia, VendorOutcome) {
     let sniffed = StreamSniffer::extract_with_evidence(&format!("http://127.0.0.1:{port}{route}"), 10).await;
     let media = sniffed.media.unwrap_or_else(|e| panic!("{route}: {e:#}"));
-    eprintln!("{route}: {:?}", media.all_streams);
-    media
+    eprintln!("{route}: {:?} {:?}", media.all_streams, sniffed.vendor);
+    (media, sniffed.vendor)
 }
 
 #[tokio::test]
@@ -98,7 +98,8 @@ async fn the_vendor_pass_takes_only_the_articles_embed_media() {
     // (a) Editorial embed, a banner anchor in the article and a menu anchor:
     // the first sniff and exactly one vendor pass; the embed's media leads,
     // the anchors follow as the first sniff had them; the recommendation's never appears.
-    let media = extract(port, "/article").await;
+    let (media, vendor) = extract(port, "/article").await;
+    assert_eq!(vendor, VendorOutcome::Supplied);
     assert_eq!(hits[0].load(Ordering::SeqCst), 2, "one first sniff and one vendor pass");
     assert_eq!(media.primary_stream, EMBED_MEDIA);
     assert_eq!(media.all_streams, vec![EMBED_MEDIA.to_string(), BANNER_LINK.to_string(), MENU_LINK.to_string()]);
@@ -109,18 +110,21 @@ async fn the_vendor_pass_takes_only_the_articles_embed_media() {
     assert!(!media.all_streams.iter().any(|u| u == OTHER_MEDIA) && !media.meta.contains_key(OTHER_MEDIA));
 
     // (b) A real player in the article: one sniff, no Connatix media.
-    let media = extract(port, "/with-iframe").await;
+    let (media, vendor) = extract(port, "/with-iframe").await;
+    assert_eq!(vendor, VendorOutcome::NotNeeded);
     assert_eq!(hits[1].load(Ordering::SeqCst), 1, "no vendor pass beside a real embed");
     assert_eq!(media.primary_stream, IFRAME_VIDEO);
     assert!(!media.all_streams.iter().any(|u| u.contains("connatix")));
 
     // (c) Anchors only, no editorial embed: one sniff, the anchors as before.
-    let media = extract(port, "/no-player-id").await;
+    let (media, vendor) = extract(port, "/no-player-id").await;
+    assert_eq!(vendor, VendorOutcome::NotNeeded);
     assert_eq!(hits[2].load(Ordering::SeqCst), 1, "no vendor pass without an editorial embed");
     assert_eq!(media.all_streams, vec![BANNER_LINK.to_string(), MENU_LINK.to_string()]);
 
     // (d) Editorial embed, but the vendor pass finds none of its media: the first sniff's result.
-    let media = extract(port, "/no-embed-media").await;
+    let (media, vendor) = extract(port, "/no-embed-media").await;
+    assert_eq!(vendor, VendorOutcome::NoEmbedMedia);
     assert_eq!(hits[3].load(Ordering::SeqCst), 2, "the vendor pass ran");
     assert_eq!(media.primary_stream, BANNER_LINK);
     assert_eq!(media.all_streams, vec![BANNER_LINK.to_string(), MENU_LINK.to_string()]);

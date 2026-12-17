@@ -10,6 +10,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -301,6 +302,48 @@ fn has_story_video<'a>(meta: &HashMap<String, StreamMeta>, mut urls: impl Iterat
 pub struct Sniffed {
     pub media: Result<DiscoveredMedia>,
     pub snapshot: PageSnapshot,
+    /// What the vendor pass came to (P18.20c); `NotNeeded` outside the
+    /// normal extraction.
+    pub vendor: VendorOutcome,
+}
+
+impl Sniffed {
+    /// A sniff's outcome with no vendor pass behind it.
+    pub fn new(media: Result<DiscoveredMedia>, snapshot: PageSnapshot) -> Self {
+        Self { media, snapshot, vendor: VendorOutcome::NotNeeded }
+    }
+}
+
+/// What the vendor pass (P18.20) came to for this extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VendorOutcome {
+    /// No pass was due: a story video was found, the page has no editorial
+    /// embed, or the first sniff failed. The 1.1.3 path.
+    #[default]
+    NotNeeded,
+    /// The pass supplied the article's own video.
+    Supplied,
+    /// The pass ran, the page loaded, and the embed requested no media: the first sniff's result.
+    NoEmbedMedia,
+    /// The pass was (or may have been) needed and could not be done: the job goes to review (P18.20c).
+    Unread(VendorStep),
+}
+
+/// Which step of the vendor pass could not be done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorStep {
+    /// The page's editorial embed ids could not be read (twice).
+    EmbedCheck,
+    /// The second look, with the vendor's player allowed, failed.
+    SecondLook,
+}
+
+/// The first sniff's answer to "does the article have a Connatix editorial
+/// embed?" (P18.20c). Only a sniff without a pass and without a story video asks.
+enum EmbedCheck {
+    NotAsked,
+    Answered(Vec<String>),
+    Failed,
 }
 
 /// Shared between the diagnostic run's listeners and its caller, so a run
@@ -478,7 +521,7 @@ impl StreamSniffer {
 
         let mut session = match HeadlessBrowserManager::launch_guarded_by(tokio::time::Instant::now() + crate::browser::SLOT_WAIT).await {
             Ok(s) => s,
-            Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
+            Err(e) => return Sniffed::new(Err(e), PageSnapshot::new(target_url)),
         };
         let result = Self::sniff_with_vendor_pass(&session.browser, target_url, timeout_secs).await;
         session.shutdown().await;
@@ -495,7 +538,7 @@ impl StreamSniffer {
         let slot_by = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
         let mut session = match HeadlessBrowserManager::launch_guarded_by(slot_by).await {
             Ok(s) => s,
-            Err(e) => return Sniffed { media: Err(e), snapshot: PageSnapshot::new(target_url) },
+            Err(e) => return Sniffed::new(Err(e), PageSnapshot::new(target_url)),
         };
         let secs = sniff_secs_after_wait(budget_secs, session.slot_wait());
         let result = Self::sniff(&session.browser, target_url, secs).await;
@@ -801,7 +844,7 @@ impl StreamSniffer {
     }
 
     async fn sniff(browser: &Browser, target_url: &str, timeout_secs: u64) -> Sniffed {
-        Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut Vec::new()).await
+        Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut EmbedCheck::NotAsked).await
     }
 
     /// The normal extraction's sniff (P18.20): the usual sniff first; when it
@@ -812,39 +855,55 @@ impl StreamSniffer {
     /// own media. The second gives only that media ([`pick_pass`]); without
     /// it the first is returned unchanged. Not used by the repair ladder.
     /// Reached through `extract_with_evidence`: the worker's job sniff, the
-    /// `browser-test` command, the benchmark and the self-check.
+    /// `browser-test` command, the benchmark and the self-check. The flow and
+    /// its retries are in [`vendor_pass_flow`] (P18.20c).
     async fn sniff_with_vendor_pass(browser: &Browser, target_url: &str, timeout_secs: u64) -> Sniffed {
-        let mut ids = Vec::new();
-        let first = Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut ids).await;
-        let found_story = first.media.as_ref().is_ok_and(|m| has_story_video(&m.meta, m.all_streams.iter()));
-        if !vendor::needs_vendor_pass(found_story, &ids) {
-            return first;
-        }
-        info!("StreamSniffer: no story video with the blocker on; one more look with the Connatix player allowed on {}", log_addr(target_url));
-        let pass = VendorPass { media_ids: ids };
-        let second = Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, Some(&pass), &mut Vec::new()).await;
-        pick_pass(first, second, &pass)
+        let mut check = EmbedCheck::NotAsked;
+        let first = Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, None, &mut check).await;
+        vendor_pass_flow(first, check, target_url, |pass| async move {
+            Self::sniff_within(browser, target_url, timeout_secs, SNIFF_OVERRUN, Some(&pass), &mut EmbedCheck::NotAsked).await
+        })
+        .await
+    }
+
+    /// The page's Connatix editorial embed ids (P18.20), read-only and fixed
+    /// text, asked once more after a short pause when the page does not
+    /// answer (P18.20c). `None`: both attempts failed.
+    async fn read_connatix_ids(page: &chromiumoxide::Page, target_url: &str) -> Option<Vec<String>> {
+        ask_twice(
+            |n| async move {
+                match tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(CONNATIX_EMBEDS_JS)).await {
+                    Ok(Ok(eval)) => Some(eval.value().map(vendor::connatix_ids).unwrap_or_default()),
+                    _ => {
+                        warn!("StreamSniffer: the Connatix embed check did not answer on {} (attempt {n} of 2)", log_addr(target_url));
+                        None
+                    }
+                }
+            },
+            Duration::from_millis(300),
+        )
+        .await
     }
 
     /// `sniff` cut at `timeout_secs + overrun` whatever the page does (P17.16).
     /// A cut run returns `BrowserError::Timeout` and keeps what the browser saw
     /// on the network; what it had found is dropped. `pass` is a vendor pass
-    /// (P18.20); `vendor_ids` receives the page's editorial embed ids when the
-    /// run without a pass found no story video.
+    /// (P18.20); `embed_check` receives the answer to the page's editorial
+    /// embed check when the run without a pass found no story video.
     async fn sniff_within(
         browser: &Browser,
         target_url: &str,
         timeout_secs: u64,
         overrun: Duration,
         pass: Option<&VendorPass>,
-        vendor_ids: &mut Vec<String>,
+        embed_check: &mut EmbedCheck,
     ) -> Sniffed {
         let mut snapshot = PageSnapshot::new(target_url);
         // Passive record of what the page requested and got back (P10.1); it
         // lives out here so a cut run still hands it back.
         let net_log = Arc::new(std::sync::Mutex::new(NetworkLog::default()));
         let limit = Duration::from_secs(timeout_secs) + overrun;
-        let run = Self::sniff_page(browser, target_url, timeout_secs, &mut snapshot, net_log.clone(), pass, vendor_ids);
+        let run = Self::sniff_page(browser, target_url, timeout_secs, &mut snapshot, net_log.clone(), pass, embed_check);
         let cut = tokio::time::timeout(limit, run).await;
         let media = match cut {
             Ok(media) => media,
@@ -857,7 +916,7 @@ impl StreamSniffer {
                 Err(BrowserError::Timeout(log_addr(target_url)).into())
             }
         };
-        Sniffed { media, snapshot }
+        Sniffed::new(media, snapshot)
     }
 
     async fn sniff_page(
@@ -867,7 +926,7 @@ impl StreamSniffer {
         snapshot: &mut PageSnapshot,
         net_log: Arc<std::sync::Mutex<NetworkLog>>,
         pass: Option<&VendorPass>,
-        vendor_ids: &mut Vec<String>,
+        embed_check: &mut EmbedCheck,
     ) -> Result<DiscoveredMedia> {
         // Open blank, install the blocker and every listener, and only then navigate: a
         // player that fetches its playlist the instant the page starts loading is otherwise missed.
@@ -1551,13 +1610,13 @@ impl StreamSniffer {
         let (sorted_candidates, meta) = final_candidates(candidates.lock().await.clone(), &*dom_meta.lock().await);
 
         // No story video (P18.20): does the article have a Connatix editorial
-        // embed the blocker stopped? Read-only, fixed text; never fails the sniff.
+        // embed the blocker stopped? Read-only, fixed text; never fails the
+        // sniff. A check that does not answer twice is told to the flow (P18.20c).
         if pass.is_none() && !has_story_video(&meta, sorted_candidates.iter().map(|(_, u)| u)) {
-            if let Ok(Ok(eval)) = tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(CONNATIX_EMBEDS_JS)).await {
-                if let Some(v) = eval.value() {
-                    *vendor_ids = vendor::connatix_ids(v);
-                }
-            }
+            *embed_check = match Self::read_connatix_ids(&page, target_url).await {
+                Some(ids) => EmbedCheck::Answered(ids),
+                None => EmbedCheck::Failed,
+            };
         }
 
         // What the browser saw goes in whether or not a stream was found: a
@@ -1931,8 +1990,8 @@ fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
             meta.entry(u.clone()).or_insert(m);
         }
     }
-    Sniffed {
-        media: Ok(DiscoveredMedia {
+    Sniffed::new(
+        Ok(DiscoveredMedia {
             primary_stream: all_streams[0].clone(),
             all_streams,
             meta,
@@ -1940,8 +1999,107 @@ fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
             referer: m2.referer,
             cookies: m2.cookies,
         }),
-        snapshot: first.snapshot,
+        first.snapshot,
+    )
+}
+
+/// A read-only page call, asked once more after `pause` when it errors or
+/// does not answer. An answer, even an empty one, is final. The call gets
+/// the attempt number (1 or 2) for its log.
+async fn ask_twice<T, F, Fut>(mut call: F, pause: Duration) -> Option<T>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    if let Some(answer) = call(1).await {
+        return Some(answer);
     }
+    tokio::time::sleep(pause).await;
+    call(2).await
+}
+
+/// Whether the second look never got as far as the page (P18.20c): the
+/// browser could not open a tab or register a listener. Those are the only
+/// errors of `sniff_page` that are not a [`BrowserError`]; a cut run
+/// (`Timeout`) or a page that showed nothing is not one.
+fn second_failed_to_open(s: &Sniffed) -> bool {
+    s.media.as_ref().is_err_and(|e| e.downcast_ref::<BrowserError>().is_none())
+}
+
+/// Whether the page requested anything from a vendor host (P18.20c): the
+/// browser's own network log, which page scripts cannot hide.
+fn vendor_signal(network: &[NetworkEntry]) -> bool {
+    network.iter().any(|n| {
+        reqwest::Url::parse(&n.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| vendor::is_vendor_host(&h))
+    })
+}
+
+/// The vendor pass's decisions (P18.20, P18.20c), without a browser:
+/// `first` is the sniff without a pass, `check` its embed check, and
+/// `run_second` one more look with the vendor's player allowed. A look that
+/// did not open is run once more; when the pass was needed and still could
+/// not be done, the first's media comes back marked `Unread`, so the worker
+/// sends the job to review rather than deliver a promo's video. `Unread`
+/// only when the first sniff found something: with nothing found, nothing
+/// wrong can be delivered, and the first's error stands.
+async fn vendor_pass_flow<F, Fut>(first: Sniffed, check: EmbedCheck, target_url: &str, mut run_second: F) -> Sniffed
+where
+    F: FnMut(VendorPass) -> Fut,
+    Fut: Future<Output = Sniffed>,
+{
+    let found_story = first.media.as_ref().is_ok_and(|m| has_story_video(&m.meta, m.all_streams.iter()));
+    if found_story {
+        return first;
+    }
+    let first_ok = first.media.is_ok();
+    let ids = match check {
+        EmbedCheck::NotAsked => return first,
+        EmbedCheck::Answered(ids) => ids,
+        EmbedCheck::Failed if !first_ok => {
+            warn!("StreamSniffer: the Connatix embed check failed twice on {}; the first look found nothing", log_addr(target_url));
+            return first;
+        }
+        EmbedCheck::Failed if vendor_signal(&first.snapshot.network) => {
+            warn!("StreamSniffer: the Connatix embed check failed twice on {}; the page loads Connatix: review", log_addr(target_url));
+            return Sniffed { vendor: VendorOutcome::Unread(VendorStep::EmbedCheck), ..first };
+        }
+        EmbedCheck::Failed => {
+            warn!("StreamSniffer: the Connatix embed check failed twice on {}; no Connatix request seen: the first look is kept", log_addr(target_url));
+            return first;
+        }
+    };
+    // An answer with no ids: the page has no editorial embed (the 1.1.3 path).
+    if ids.is_empty() {
+        return first;
+    }
+    info!("StreamSniffer: no story video with the blocker on; one more look with the Connatix player allowed on {}", log_addr(target_url));
+    let pass = VendorPass { media_ids: ids };
+    let mut second = run_second(pass.clone()).await;
+    if second_failed_to_open(&second) {
+        warn!("StreamSniffer: the Connatix look did not open on {} (attempt 1 of 2)", log_addr(target_url));
+        second = run_second(pass.clone()).await;
+    }
+    if let Err(e) = &second.media {
+        // A fixed word, never the error's own text (it can hold an address).
+        let kind = match e.downcast_ref::<BrowserError>() {
+            None => "did not open",
+            Some(BrowserError::Timeout(_)) => "cut",
+            Some(_) => "nothing found",
+        };
+        if !first_ok {
+            warn!("StreamSniffer: the Connatix look failed on {} ({kind}); the first look found nothing", log_addr(target_url));
+            return first;
+        }
+        warn!("StreamSniffer: the Connatix look failed on {} ({kind}): review", log_addr(target_url));
+        return Sniffed { vendor: VendorOutcome::Unread(VendorStep::SecondLook), ..first };
+    }
+    let mut out = pick_pass(first, second, &pass);
+    let supplied = out.media.as_ref().is_ok_and(|m| pass.allows(&m.primary_stream));
+    out.vendor = if supplied { VendorOutcome::Supplied } else { VendorOutcome::NoEmbedMedia };
+    out
 }
 
 /// What a live run can say about the recipe that asked for it.
@@ -2414,8 +2572,8 @@ mod tests {
 
         let mut s = HeadlessBrowserManager::launch().await.expect("the browser starts");
         let started = std::time::Instant::now();
-        let mut ids = Vec::new();
-        let run = StreamSniffer::sniff_within(&s.browser, &url, 8, Duration::from_secs(3), None, &mut ids);
+        let mut check = EmbedCheck::NotAsked;
+        let run = StreamSniffer::sniff_within(&s.browser, &url, 8, Duration::from_secs(3), None, &mut check);
         let sniffed = tokio::time::timeout(Duration::from_secs(120), run).await;
         let elapsed = started.elapsed();
         s.shutdown().await;
@@ -2757,8 +2915,8 @@ mod tests {
     }
 
     fn sniffed_with(streams: &[&str], meta: HashMap<String, StreamMeta>) -> Sniffed {
-        Sniffed {
-            media: Ok(DiscoveredMedia {
+        Sniffed::new(
+            Ok(DiscoveredMedia {
                 primary_stream: streams[0].to_string(),
                 all_streams: streams.iter().map(|s| s.to_string()).collect(),
                 meta,
@@ -2766,8 +2924,8 @@ mod tests {
                 referer: "https://www.example.gr/news/a-story".into(),
                 cookies: None,
             }),
-            snapshot: PageSnapshot::new("https://www.example.gr/news/a-story"),
-        }
+            PageSnapshot::new("https://www.example.gr/news/a-story"),
+        )
     }
 
     /// Review G1: the second sniff gives only the embed's own media; whatever
@@ -2886,13 +3044,13 @@ mod tests {
         let out = pick_pass(sniffed_with(&[header], header_meta()), sniffed_with(&[other.as_str()], HashMap::new()), &pass);
         assert_eq!(out.media.unwrap().primary_stream, header, "another embed's media: the first");
 
-        let failed = Sniffed { media: Err(anyhow!("no stream")), snapshot: PageSnapshot::new("https://www.example.gr/x") };
+        let failed = Sniffed::new(Err(anyhow!("no stream")), PageSnapshot::new("https://www.example.gr/x"));
         let out = pick_pass(sniffed_with(&[header], header_meta()), failed, &pass);
         assert_eq!(out.media.unwrap().primary_stream, header, "the second failed: the first");
 
         // A first run that failed stays failed when the second found nothing either.
-        let first = Sniffed { media: Err(anyhow!("first")), snapshot: PageSnapshot::new("https://www.example.gr/x") };
-        let second = Sniffed { media: Err(anyhow!("second")), snapshot: PageSnapshot::new("https://www.example.gr/y") };
+        let first = Sniffed::new(Err(anyhow!("first")), PageSnapshot::new("https://www.example.gr/x"));
+        let second = Sniffed::new(Err(anyhow!("second")), PageSnapshot::new("https://www.example.gr/y"));
         let out = pick_pass(first, second, &pass);
         assert_eq!(format!("{:#}", out.media.unwrap_err()), "first");
     }
@@ -2913,19 +3071,217 @@ mod tests {
         let first = sniffed_with(&[header], [(header.to_string(), StreamMeta { link: true, ..Default::default() })].into());
         let m = first.media.as_ref().unwrap();
         assert!(vendor::needs_vendor_pass(has_story_video(&m.meta, m.all_streams.iter()), &ids));
-        // The extraction returns the first run before any second one when needs_vendor_pass is false.
+        // That the flow then makes no second sniff is T9 (`no_vendor_pass_where_1_1_3_had_none`).
+        // The embed ids are read only by a run without a pass, by one page call in one place.
         let production = production_source();
-        let start = production.find("async fn sniff_with_vendor_pass(").unwrap();
-        let body = &production[start..production.find("async fn sniff_within(").unwrap()];
-        let check = body.find("if !vendor::needs_vendor_pass(found_story, &ids) {\n            return first;").or_else(|| body.find("if !vendor::needs_vendor_pass(found_story, &ids) {\r\n            return first;"));
-        let check = check.expect("the early return of the first sniff");
-        let second = body.find("Some(&pass)").expect("the second sniff");
-        assert!(check < second, "the second sniff must come after the early return");
-        // The embed ids are read only by a run without a pass.
         let start = production.find("async fn sniff_page(").unwrap();
         let sniff = &production[start..production.find("async fn consent_all_frames").unwrap()];
-        assert_eq!(sniff.matches("evaluate(CONNATIX_EMBEDS_JS)").count(), 1);
+        assert_eq!(sniff.matches("read_connatix_ids(").count(), 1);
         assert!(sniff.contains("if pass.is_none() && !has_story_video(&meta, sorted_candidates.iter().map(|(_, u)| u))"));
+        assert_eq!(production.matches("evaluate(CONNATIX_EMBEDS_JS)").count(), 1);
+    }
+
+    // P18.20c: the vendor pass's retries and its review outcome, without a browser.
+
+    const ARTICLE: &str = "https://www.example.gr/news/a-story";
+    const BANNER: &str = "https://www.youtube.com/watch?v=bAnNeRlInK1";
+    const MENU: &str = "https://www.youtube.com/watch?v=mEnUlInKaa1";
+
+    fn cnx_media() -> String {
+        format!("https://vid.connatix.com/{CNX_ID}/v3/playlist.m3u8")
+    }
+
+    /// The first sniff of a links-only article: a banner anchor in the
+    /// article and a menu anchor outside it, no story video.
+    fn links_only(network: &[&str]) -> Sniffed {
+        let meta: HashMap<String, StreamMeta> = [
+            (BANNER.to_string(), StreamMeta { in_article: Some(true), link: true, ..Default::default() }),
+            (MENU.to_string(), StreamMeta { in_article: Some(false), link: true, ..Default::default() }),
+        ]
+        .into();
+        let mut s = sniffed_with(&[BANNER, MENU], meta);
+        for u in network {
+            s.snapshot.network.push(NetworkEntry { url: u.to_string(), method: None, status: None, mime: None, resource_type: None, frame_id: None });
+        }
+        s
+    }
+
+    fn embed_found() -> Sniffed {
+        let u = cnx_media();
+        sniffed_with(&[u.as_str()], [(u.clone(), StreamMeta { in_article: Some(true), ..Default::default() })].into())
+    }
+
+    fn failed_open() -> Sniffed {
+        Sniffed::new(Err(anyhow!("Failed opening page: x")), PageSnapshot::new(ARTICLE))
+    }
+
+    fn failed_with(e: BrowserError) -> Sniffed {
+        Sniffed::new(Err(e.into()), PageSnapshot::new(ARTICLE))
+    }
+
+    fn json(s: &Sniffed) -> String {
+        match &s.media {
+            Ok(m) => serde_json::to_string(m).unwrap(),
+            Err(e) => format!("Err({e:#})"),
+        }
+    }
+
+    /// Run the flow with `seconds` handed out in order; returns the result and the call count.
+    async fn flow(first: Sniffed, check: EmbedCheck, seconds: Vec<Sniffed>) -> (Sniffed, usize) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(seconds)));
+        let (c, q) = (calls.clone(), queue.clone());
+        let out = vendor_pass_flow(first, check, ARTICLE, move |pass| {
+            let (c, q) = (c.clone(), q.clone());
+            async move {
+                assert_eq!(pass.media_ids, vec![CNX_ID.to_string()]);
+                c.fetch_add(1, Ordering::SeqCst);
+                q.lock().unwrap().pop_front().unwrap_or_else(failed_open)
+            }
+        })
+        .await;
+        (out, calls.load(Ordering::SeqCst))
+    }
+
+    fn ids() -> EmbedCheck {
+        EmbedCheck::Answered(vec![CNX_ID.to_string()])
+    }
+
+    /// T1: a page call that did not answer is asked once more; an answer,
+    /// even an empty one, is final; two misses give nothing after two calls.
+    #[tokio::test]
+    async fn ask_twice_asks_once_more_only_after_no_answer() {
+        let ask = |answers: Vec<Option<Vec<String>>>| async move {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c = calls.clone();
+            let got = ask_twice(
+                move |n| {
+                    let i = c.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(n as usize, i + 1, "the attempt number");
+                    let a = answers.get(i).cloned().flatten();
+                    async move { a }
+                },
+                Duration::ZERO,
+            )
+            .await;
+            (got, calls.load(Ordering::SeqCst))
+        };
+        assert_eq!(ask(vec![None, Some(vec![CNX_ID.to_string()])]).await, (Some(vec![CNX_ID.to_string()]), 2));
+        assert_eq!(ask(vec![Some(vec![]), Some(vec![CNX_ID.to_string()])]).await, (Some(vec![]), 1), "an empty answer is final");
+        assert_eq!(ask(vec![None, None, Some(vec![])]).await, (None, 2), "two misses, no third call");
+    }
+
+    /// T2: ids read (after a retry), the second look finds the embed: the embed's media, `Supplied`.
+    #[tokio::test]
+    async fn an_answered_check_runs_the_pass_and_supplies_the_embed() {
+        let (out, calls) = flow(links_only(&[]), ids(), vec![embed_found()]).await;
+        assert_eq!(calls, 1);
+        assert_eq!(out.media.as_ref().unwrap().primary_stream, cnx_media());
+        assert_eq!(out.vendor, VendorOutcome::Supplied);
+    }
+
+    /// T3: the check failed twice and the page loads Connatix: review, no second look.
+    #[tokio::test]
+    async fn a_failed_check_on_a_connatix_page_goes_to_review() {
+        let first = links_only(&["https://cdn.news.example/a.js", "https://assets.connatix.com/x/video.js"]);
+        let before = json(&first);
+        let (out, calls) = flow(first, EmbedCheck::Failed, vec![]).await;
+        assert_eq!(calls, 0);
+        assert_eq!(json(&out), before, "the first sniff's media, unchanged");
+        assert_eq!(out.vendor, VendorOutcome::Unread(VendorStep::EmbedCheck));
+    }
+
+    /// T4: the check failed twice and nothing came from a Connatix host
+    /// (a look-alike host is not one): the first look is kept, as in 1.1.3.
+    #[tokio::test]
+    async fn a_failed_check_without_connatix_keeps_the_first_look() {
+        let first = links_only(&["https://cdn.news.example/a.js", "https://evilconnatix.com/a.js"]);
+        let before = json(&first);
+        let (out, calls) = flow(first, EmbedCheck::Failed, vec![]).await;
+        assert_eq!(calls, 0);
+        assert_eq!(json(&out), before);
+        assert_eq!(out.vendor, VendorOutcome::NotNeeded);
+    }
+
+    /// T5: a second look that did not open is run once more, and its find is used.
+    #[tokio::test]
+    async fn a_second_look_that_did_not_open_is_run_once_more() {
+        let (out, calls) = flow(links_only(&[]), ids(), vec![failed_open(), embed_found()]).await;
+        assert_eq!(calls, 2);
+        assert_eq!(out.vendor, VendorOutcome::Supplied);
+        let m = out.media.unwrap();
+        assert_eq!(m.primary_stream, cnx_media());
+        assert!(is_demoted(&m.meta, BANNER), "the banner link is held beside the embed");
+    }
+
+    /// T6: a look that does not open twice: no third, review.
+    #[tokio::test]
+    async fn a_second_look_that_never_opens_goes_to_review_after_two_tries() {
+        let first = links_only(&[]);
+        let before = json(&first);
+        let (out, calls) = flow(first, ids(), vec![failed_open(), failed_open(), embed_found()]).await;
+        assert_eq!(calls, 2);
+        assert_eq!(json(&out), before);
+        assert_eq!(out.vendor, VendorOutcome::Unread(VendorStep::SecondLook));
+    }
+
+    /// T7: a cut look and a look that showed nothing are not run again, and go to review.
+    #[tokio::test]
+    async fn a_cut_or_empty_second_look_is_not_retried_and_goes_to_review() {
+        for second in [failed_with(BrowserError::Timeout("x".into())), failed_with(BrowserError::NoStreamFound("x".into()))] {
+            let (out, calls) = flow(links_only(&[]), ids(), vec![second, embed_found()]).await;
+            assert_eq!(calls, 1);
+            assert!(out.media.is_ok());
+            assert_eq!(out.vendor, VendorOutcome::Unread(VendorStep::SecondLook));
+        }
+    }
+
+    /// T8 (case c): the look ran and the embed requested no media: the first sniff, as in 1.1.3.
+    #[tokio::test]
+    async fn a_pass_that_found_no_embed_media_keeps_the_first_sniff() {
+        let first = links_only(&[]);
+        let before = json(&first);
+        let second = sniffed_with(&[BANNER, MENU], HashMap::new());
+        let (out, calls) = flow(first, ids(), vec![second]).await;
+        assert_eq!(calls, 1);
+        assert_eq!(json(&out), before);
+        assert_eq!(out.media.unwrap().meta[BANNER].in_article, Some(true));
+        assert_eq!(out.vendor, VendorOutcome::NoEmbedMedia);
+    }
+
+    /// T9 (the 1.1.3 guarantee): with a story video, an empty answer, or no
+    /// check, there is no second look and the first is returned unchanged.
+    #[tokio::test]
+    async fn no_vendor_pass_where_1_1_3_had_none() {
+        let net = "https://cdn.news.example/master.m3u8";
+        for (first, check) in [
+            (sniffed_with(&[net], HashMap::new()), ids()),
+            (links_only(&["https://assets.connatix.com/x/video.js"]), EmbedCheck::Answered(vec![])),
+            (links_only(&["https://assets.connatix.com/x/video.js"]), EmbedCheck::NotAsked),
+        ] {
+            let before = json(&first);
+            let (out, calls) = flow(first, check, vec![embed_found()]).await;
+            assert_eq!(calls, 0);
+            assert_eq!(json(&out), before);
+            assert_eq!(out.vendor, VendorOutcome::NotNeeded);
+        }
+    }
+
+    /// T10 (A1): a first sniff that found nothing keeps its error whatever
+    /// the pass does; never review.
+    #[tokio::test]
+    async fn a_first_sniff_that_found_nothing_is_never_sent_to_review() {
+        let first = || failed_with(BrowserError::NoStreamFound("x".into()));
+        let (out, calls) = flow(first(), ids(), vec![failed_open(), failed_open()]).await;
+        assert_eq!(calls, 2);
+        assert_eq!(json(&out), json(&first()));
+        assert_eq!(out.vendor, VendorOutcome::NotNeeded);
+        // A failed check on a Connatix page: also the first's error.
+        let mut f = first();
+        f.snapshot.network.push(NetworkEntry { url: "https://assets.connatix.com/x/video.js".into(), method: None, status: None, mime: None, resource_type: None, frame_id: None });
+        let (out, calls) = flow(f, EmbedCheck::Failed, vec![]).await;
+        assert_eq!((calls, out.vendor), (0, VendorOutcome::NotNeeded));
+        assert!(out.media.is_err());
     }
 
     /// P18.20 (live gazzetta run): a promotional banner anchor in the article
