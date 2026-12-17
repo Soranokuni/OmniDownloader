@@ -1303,6 +1303,13 @@ fn the_desk_works_from_the_keyboard() {
     let approval = code("approval.js");
     assert!(approval.contains("navCard(node, {") && approval.contains("approve: () => { if (!approve.disabled) approve.click(); }"), "A does not go through the approve button (and its dialog)");
     assert!(code("inbox.js").contains("navCard(head)"), "J/K do not walk the mails");
+    // P19.1: the arrows on a mail's head skip the rows of a folded day (they are `hidden`, so
+    // they have no offsetParent), as J/K in keys.js `cards()` already did, and stop on a day's bar.
+    let arrows = function_body(&code("inbox.js"), "moveFocus").to_string();
+    assert!(
+        arrows.contains("'#inbox-list .mail-head, #inbox-list .day-bar'") && arrows.contains(".filter((n) => n.offsetParent !== null)"),
+        "the arrows on a mail land on the rows of a folded day, or skip the day's bar:\n{arrows}"
+    );
 
     // Real buttons only.
     let desk_modules = [
@@ -1332,6 +1339,156 @@ fn the_desk_works_from_the_keyboard() {
     let motion = css.split("@media (prefers-reduced-motion: reduce) {").nth(1).expect("no reduced-motion rule");
     assert!(motion.contains("animation-duration: 0.01ms !important") && motion.contains("transition-duration: 0.01ms !important"), "motion is not reduced");
     assert!(code("desk.js").contains("matchMedia('(prefers-reduced-motion: reduce)')"), "scrolling ignores the reduced-motion setting");
+}
+
+/// P19.1: in «Εισερχόμενα» only today is open; every earlier day is a bar (a real button with
+/// `aria-expanded`) that folds its rows in place. The session remembers what the operator opened
+/// (storage that may be denied), a filter, a search or the open/sought mail show a day open, a day
+/// that turned «Χθες» at midnight stays open, and the bars are kept across the 5 s refresh.
+#[test]
+fn earlier_days_start_folded() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let inbox = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+
+    // Headers: a bar for an earlier day, a heading (no button) for today; kept by day key.
+    let node = function_body(&inbox, "dayNode");
+    let (today, earlier) = node.split_once("} else {").expect("dayNode has a today branch and an earlier-day branch");
+    assert!(today.contains("if (isToday)") && today.contains("el('div', { class: 'ib-day ib-day-head' }"), "today is not a plain heading:\n{node}");
+    assert!(!today.contains("el('button'"), "today's heading can be folded:\n{node}");
+    assert!(
+        earlier.contains("el('button', {") && earlier.contains("class: 'ib-day day-bar', type: 'button', 'aria-expanded': 'false'")
+            && earlier.contains("onClick: () => flipDay(key)") && earlier.contains("navCard(node)"),
+        "an earlier day is not a button that folds, with aria-expanded, reachable by J/K:\n{node}"
+    );
+    assert!(node.contains("dayNodes.get(key)") && node.contains("dayNodes.set(key, d)"), "the day headers are not kept across refreshes");
+    let paint = function_body(&inbox, "paintDay");
+    for needle in ["t('day.count', { n: g.n })", "tn('day.attention', g.k)", "d.att.hidden = g.k === 0", "t('day.more_pages')", "'aria-controls'"] {
+        assert!(paint.contains(needle), "a day's header lacks {needle}:\n{paint}");
+    }
+    assert!(inbox.contains("const NEEDS_MCR = new Set(['attention', 'approval', 'failed']);"), "the bar counts the wrong mails");
+
+    // The list: groups by day, records today for the midnight rule, folds in place. Rows and bars
+    // are the same nodes from one refresh to the next (the caches are looked up first).
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const today = dayKey(new Date());", "wasToday.add(today);", "foldedNow.clear();", "dayGroups = groups;",
+        "g.day = dayNode(g.key, g.key === today);", "let c = cards.get(id);\n    if (!c) {\n      c = createCard(id);",
+    ] {
+        assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
+    }
+    assert!(node.contains("let d = dayNodes.get(key);\n  if (d && d.today === isToday) return d;"), "a day's bar is rebuilt on every refresh:\n{node}");
+    let folds = function_body(&inbox, "applyFolds");
+    assert!(folds.contains("c.card.hidden = !show") && folds.contains("'aria-expanded'") && folds.contains("t(show ? 'day.hide' : 'day.show')"), "folding does not hide the rows in place:\n{folds}");
+
+    // The one guard: a refresh never folds a day that is showing. Only the operator's variant
+    // may, and under it a day holding the focus or the open mail still stays (remembered).
+    assert!(inbox.contains("function applyFolds({ byOperator = false } = {}) {"), "applyFolds has no operator/refresh split");
+    for needle in [
+        "const wasShown = !g.day.today && g.day.node.isConnected && g.day.node.getAttribute('aria-expanded') === 'true';",
+        "const keep = wasShown && (byOperator ? (holdsFocus(g) || holdsOpenMail(g)) : !show);",
+        "openedDays.add(g.key);",
+        "show = true;",
+        "if (remembered) saveDays();",
+    ] {
+        assert!(folds.contains(needle), "a refresh can fold a showing day: applyFolds lacks {needle}:\n{folds}");
+    }
+    // Its callers: renderList is the operator's only when the filter or the search changed (or on
+    // the first load); the bar's click is; every other call is the refresh variant.
+    assert!(
+        list.contains("const byOperator = ctx !== foldCtx;") && list.contains("applyFolds({ byOperator });"),
+        "renderList folds on a poll, not only after the operator's own filter or search:\n{list}"
+    );
+    let mut calls = 0;
+    for (i, _) in inbox.match_indices("applyFolds(") {
+        let rest = &inbox[i + "applyFolds(".len()..];
+        if rest.starts_with("{ byOperator = false }") {
+            continue; // the definition
+        }
+        calls += 1;
+        let owner = inbox[..i].rfind("function ").map(|f| inbox[f + 9..].split('(').next().unwrap().to_string()).unwrap_or_default();
+        let args = rest.split(')').next().unwrap();
+        match owner.as_str() {
+            "renderList" => assert_eq!(args, "{ byOperator }", "renderList's call"),
+            "flipDay" => assert_eq!(args, "{ byOperator: true }", "the bar's click"),
+            other => assert_eq!(args, "", "{other} folds as if it were the operator"),
+        }
+    }
+    assert!(calls >= 4, "applyFolds is called from renderList, flipDay, close and openMail ({calls} calls)");
+
+    // Closing a mail (Esc, its head) keeps its day: one that showed only for this mail is remembered
+    // at once, so the next poll does not fold the row just read. Folding by the bar closes without that.
+    let closing = function_body(&inbox, "close");
+    for needle in [
+        "function close({ keepDay = true } = {})",
+        "const dayWasShown = !!day && !day.day.today && dayShown(day);",
+        "if (keepDay && dayWasShown && !dayShown(day)) {\n    openedDays.add(day.key);\n    saveDays();\n    applyFolds();",
+    ] {
+        assert!(inbox.contains(needle) && (needle.starts_with("function") || closing.contains(needle)), "close() can let a poll fold the day: lacks {needle}:\n{closing}");
+    }
+    let escape = function_body(&inbox, "initInbox");
+    assert!(escape.contains("ev.key !== 'Escape'") && escape.contains("    close();\n    if (c) c.head.focus();"), "Esc does not close through the day-keeping close():\n{escape}");
+
+    // Which days show: today; the open or sought mail's day; a filter or a search (unless folded by
+    // hand meanwhile); otherwise only what was opened, or was today in this page load. The default
+    // is the last line: an earlier day nobody opened starts folded.
+    let shown = function_body(&inbox, "dayShown");
+    for needle in [
+        "if (g.day && g.day.today) return true;",
+        "if (holdsOpenMail(g)) return true;",
+        "if (foldedNow.has(g.key)) return false;",
+        "if (list.filter !== 'all' || list.q) return true;",
+    ] {
+        assert!(shown.contains(needle), "dayShown lacks {needle}:\n{shown}");
+    }
+    let last = shown.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap();
+    assert_eq!(last, "return openedDays.has(g.key) || wasToday.has(g.key);", "an earlier day does not start folded:\n{shown}");
+
+    // A bar's click: the open mail of that day is closed first; a fold under a filter or a search is
+    // not remembered; an opened day is.
+    assert!(
+        inbox.contains("const holdsOpenMail = (g) => g.cards.some((c) => c.entry && ((open && open.id === entryId(c.entry)) || focus === entryId(c.entry)));"),
+        "the open or sought mail does not keep its day open"
+    );
+    let flip = function_body(&inbox, "flipDay");
+    for needle in ["close({ keepDay: false });", "foldedNow.add(key);", "openedDays.add(key);", "openedDays.delete(key);", "wasToday.delete(key);", "saveDays();", "applyFolds({ byOperator: true });"] {
+        assert!(flip.contains(needle), "flipDay lacks {needle}:\n{flip}");
+    }
+    // A mail opened from a notification or a «→ email» link inside a folded day becomes visible.
+    let open_mail = inbox.split("export async function openMail(").nth(1).expect("openMail");
+    assert!(open_mail.contains("openedDays.add(g.key);") && open_mail.contains("applyFolds();"), "openMail leaves its mail in a folded day");
+
+    // Session memory: its key, and every storage access in the module inside a try block.
+    assert!(inbox.contains("const DAYS_KEY = 'omni.mcr.inbox.days';"), "no session key for the opened days");
+    assert!(function_body(&inbox, "loadDays").contains("sessionStorage.getItem(DAYS_KEY)"), "the opened days are not read back");
+    assert!(function_body(&inbox, "saveDays").contains("sessionStorage.setItem(DAYS_KEY"), "the opened days are not remembered");
+    assert!(inbox.matches("sessionStorage.").count() >= 2, "the opened days are not kept in sessionStorage");
+    for store in ["sessionStorage.", "localStorage."] {
+        for (i, _) in inbox.match_indices(store) {
+            let before = &inbox[..i];
+            let tried = before.rfind("try {");
+            let caught = before.rfind("} catch");
+            assert!(tried.is_some_and(|t| caught.is_none_or(|c| t > c)), "a {store} access in inbox.js is outside a try block: {}", inbox[i..].chars().take(40).collect::<String>());
+        }
+    }
+
+    // Words and look.
+    for (key, value) in [
+        ("day.show", "Εμφάνιση"),
+        ("day.hide", "Απόκρυψη"),
+        ("day.count", "{n} email"),
+        ("day.attention.one", "1 θέλει προσοχή"),
+        ("day.attention.other", "{n} θέλουν προσοχή"),
+        ("day.more_pages", "συνεχίζεται στην επόμενη σελίδα"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(value), "text.el.js `{key}`");
+    }
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    assert!(css.contains(".ib-day.day-bar {") && css.contains("min-height: 36px;"), "no day bar style");
+    assert!(css.contains(".day-bar:focus-visible {"), "a focused day bar is not shown");
+    assert!(css.contains(".day-bar[aria-expanded=\"true\"] .db-chev { transform: rotate(90deg); }"), "the chevron does not say open or folded");
+    assert!(css.contains("@media (prefers-reduced-motion: reduce) { .day-bar, .day-bar .db-chev { transition: none; } }"), "the chevron turns whatever the person asked for");
 }
 
 /// P12.9: sound. One volume, a switch per event (delivered, needs a person, health, held video),

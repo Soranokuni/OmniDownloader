@@ -571,6 +571,48 @@ body.desk-wide main { max-width: 1480px; }
 .ib-list > .ib-day:first-child { margin-top: 4px; }
 .ib-list > .mail + .mail { margin-top: 8px; }
 
+/* Days (P19.1): today's heading with a quiet count; every earlier day is one
+ * bar that opens in place. A bar is not a mail row: no panel, a faint border. */
+.ib-day.ib-day-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ib-day .day-end { display: inline-flex; gap: 8px; flex-wrap: wrap; }
+.ib-day .day-sum, .ib-day .db-cont { text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--text-dim); }
+.ib-day.day-bar {
+  appearance: none;
+  width: 100%;
+  min-height: 36px;
+  margin: 10px 0 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 5px 14px 5px 12px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.ib-list > .ib-day.day-bar:first-child { margin-top: 4px; }
+.day-bar:hover { color: var(--text); background: var(--line-soft); border-color: rgba(255, 255, 255, 0.12); }
+.day-bar:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; color: var(--text); }
+.day-bar[aria-expanded="true"] { color: var(--text-dim); }
+.day-bar > span { flex: none; white-space: nowrap; }
+.day-bar .db-chev { display: inline-block; width: 14px; text-align: center; color: var(--text-dim); transition: transform 0.15s ease; }
+.day-bar[aria-expanded="true"] .db-chev { transform: rotate(90deg); }
+.day-bar .badge { text-transform: none; letter-spacing: 0; }
+.day-bar .db-act { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--text-dim); }
+.ib-list > .day-bar + .mail { margin-top: 8px; }
+/* Narrow: the counts stay, «Εμφάνιση / Απόκρυψη» goes (the chevron says it). */
+@media (max-width: 1023px) { .day-bar .db-act { display: none; } }
+@media (prefers-reduced-motion: reduce) { .day-bar, .day-bar .db-chev { transition: none; } }
+
 /* One entry. The stripe on the left is its state: where the eye goes first. */
 .mail {
   background: var(--panel);

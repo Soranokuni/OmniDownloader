@@ -497,6 +497,12 @@ export default {
   'day.today': 'Σήμερα',
   'day.yesterday': 'Χθες · {date}',
   'day.open': 'Ανοιχτό',
+  'day.show': 'Εμφάνιση',
+  'day.hide': 'Απόκρυψη',
+  'day.count': '{n} email',
+  'day.attention.one': '1 θέλει προσοχή',
+  'day.attention.other': '{n} θέλουν προσοχή',
+  'day.more_pages': 'συνεχίζεται στην επόμενη σελίδα',
 
   // ---- The Email tab (inbox.js) ----
   'stage_short.EXTRACT': 'αναζήτηση στη σελίδα',

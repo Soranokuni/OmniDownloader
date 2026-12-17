@@ -46,7 +46,12 @@ let newestShown = null;
 
 /** entry id -> { card, head, inner, entry, sig } */
 const cards = new Map();
+/** Day key (`YYYY-MM-DD`) -> its header: today's heading or an earlier day's bar (P19.1). */
 const dayNodes = new Map();
+/** The day groups on screen, newest first: { key, at, day, cards, n, k }. */
+let dayGroups = [];
+/** How many entries the list has over all its pages (the pager's total). */
+let listTotal = 0;
 
 /** The open entry: { id, kind, key } */
 let open = null;
@@ -152,6 +157,14 @@ function dayLabel(at) {
   return long;
 }
 
+/** The day of `at` in this browser's zone, `YYYY-MM-DD` ('none' without a date). */
+function dayKey(at) {
+  const d = at instanceof Date ? at : (at ? new Date(at) : null);
+  if (!d || Number.isNaN(d.getTime())) return 'none';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 /** A job's link as a person reads it: without our own `#omni-item=K` (P18.29b). */
 const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
 
@@ -209,6 +222,36 @@ function updateUnreadBadge() {
   badge.textContent = String(n);
   badge.title = t('mail.unread_count');
 }
+
+/* ------------------------------------------------------------------ *
+ * Which earlier days are open (P19.1): for this browser sitting
+ * ------------------------------------------------------------------ */
+
+const DAYS_KEY = 'omni.mcr.inbox.days';
+
+function loadDays() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(DAYS_KEY) || '[]');
+    if (Array.isArray(v)) return new Set(v.filter((k) => typeof k === 'string'));
+  } catch { /* storage blocked: this page's memory only */ }
+  return new Set();
+}
+
+function saveDays() {
+  try {
+    sessionStorage.setItem(DAYS_KEY, JSON.stringify([...openedDays].slice(-60)));
+  } catch { /* ignore: the in-memory set still holds them */ }
+}
+
+/** Days the operator opened (remembered for the sitting). */
+const openedDays = loadDays();
+/** Days that were today at some render of this page load: one that turns
+ *  «Χθες» at midnight stays open under the operator's hands. */
+const wasToday = new Set();
+/** Days folded by hand while a filter or a search shows every day open;
+ *  forgotten when the filter or the search changes. */
+const foldedNow = new Set();
+let foldCtx = '';
 
 /* ------------------------------------------------------------------ *
  * Loading
@@ -280,6 +323,7 @@ async function loadOnce() {
   list.page = data.page || list.page;
   hooks.onCounts(data.job_counts);
   entries = data.entries || [];
+  listTotal = data.total || 0;
   renderFilters(data.counts || {});
   renderList();
   pager('inbox-pager', list, data.total || 0, loadInbox);
@@ -335,25 +379,40 @@ function renderList() {
   const host = document.getElementById('inbox-list');
   if (!entries.length && !open) {
     cards.clear();
+    dayGroups = [];
     render(host, el('div', { class: 'card center' }, list.q || list.filter !== 'all'
       ? t('mail.list.no_match')
       : t('mail.list.empty', { n: windowDays })));
     return;
+  }
+  const today = dayKey(new Date());
+  wasToday.add(today);
+  // A fold made by hand under a filter or a search lasts as long as they do.
+  // Their change (and the page's first load) is the operator's act: the only
+  // render that may fold a showing day; the poll's renders never do.
+  const ctx = `${list.filter}\n${list.q}`;
+  const byOperator = ctx !== foldCtx;
+  if (byOperator) {
+    foldCtx = ctx;
+    foldedNow.clear();
   }
   const wanted = [];
   const ids = new Set(entries.map(entryId));
   // The open mail stays where the operator is reading it, even if it no
   // longer matches the filter (it just finished, say).
   if (open && !ids.has(open.id) && cards.has(open.id)) {
-    wanted.push(dayNode(t('day.open')), cards.get(open.id).card);
+    const c = cards.get(open.id);
+    c.card.hidden = false;
+    wanted.push(openHead(), c.card);
   }
-  let day = null;
+  const groups = [];
+  let group = null;
   for (const e of entries) {
     const id = entryId(e);
-    const label = dayLabel(e.at);
-    if (label !== day) {
-      wanted.push(dayNode(label));
-      day = label;
+    const key = dayKey(e.at);
+    if (!group || group.key !== key) {
+      group = { key, at: e.at, day: null, cards: [], n: 0, k: 0 };
+      groups.push(group);
     }
     let c = cards.get(id);
     if (!c) {
@@ -369,21 +428,146 @@ function renderList() {
     }
     c.entry = e;
     paintHead(c);
-    wanted.push(c.card);
+    group.cards.push(c);
+    group.n += 1;
+    if (NEEDS_MCR.has(e.state)) group.k += 1;
   }
+  const more = list.page * list.perPage < listTotal;
+  groups.forEach((g, i) => {
+    g.day = dayNode(g.key, g.key === today);
+    paintDay(g, dayLabel(g.at), more && i === groups.length - 1);
+    wanted.push(g.day.node, ...g.cards.map((c) => c.card));
+  });
   for (const id of [...cards.keys()]) {
     if (!ids.has(id) && !(open && open.id === id)) cards.delete(id);
   }
+  dayGroups = groups;
+  applyFolds({ byOperator });
   reconcile(host, wanted);
 }
 
-function dayNode(label) {
-  let n = dayNodes.get(label);
-  if (!n) {
-    n = el('div', { class: 'ib-day' }, label);
-    dayNodes.set(label, n);
+/** A mail's `state` that still needs MCR: what a day's bar counts. */
+const NEEDS_MCR = new Set(['attention', 'approval', 'failed']);
+
+let openHeadNode = null;
+/** «Ανοιχτό»: the heading over the open mail when it is not on this page. */
+function openHead() {
+  if (!openHeadNode) openHeadNode = el('div', { class: 'ib-day' }, t('day.open'));
+  return openHeadNode;
+}
+
+/** The header of day `key`, kept across refreshes (focus on a bar survives
+ *  them): today a heading that never folds, an earlier day a bar that does. */
+function dayNode(key, isToday) {
+  let d = dayNodes.get(key);
+  if (d && d.today === isToday) return d;
+  const label = el('span', { class: 'db-label' });
+  const cont = el('span', { class: 'db-cont' });
+  if (isToday) {
+    const sum = el('span', { class: 'day-sum' });
+    d = { today: true, label, sum, cont, node: el('div', { class: 'ib-day ib-day-head' }, label, el('span', { class: 'day-end' }, cont, sum)) };
+  } else {
+    const count = el('span', { class: 'badge db-count' });
+    const attText = el('span');
+    const att = el('span', { class: 'badge warn db-att' }, el('span', { class: 'mark', 'aria-hidden': 'true' }, '!'), attText);
+    const act = el('span', { class: 'db-act' });
+    const node = el('button', {
+      class: 'ib-day day-bar', type: 'button', 'aria-expanded': 'false', 'data-day': key,
+      onClick: () => flipDay(key),
+    }, el('span', { class: 'db-chev', 'aria-hidden': 'true' }, '▸'), label, count, att, cont, act);
+    // A stop for J/K between the mails around it; Enter and Space open it, as a button does.
+    navCard(node);
+    d = { today: false, label, count, att, attText, cont, act, node };
   }
-  return n;
+  dayNodes.set(key, d);
+  return d;
+}
+
+const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+
+/** A day header's words: its label, how many mails, how many need MCR. */
+function paintDay(g, label, lastOfMany) {
+  const d = g.day;
+  setText(d.label, label);
+  d.cont.hidden = !lastOfMany;
+  setText(d.cont, `· ${t('day.more_pages')}`);
+  if (d.today) {
+    setText(d.sum, g.k ? `${t('day.count', { n: g.n })} · ${tn('day.attention', g.k)}` : t('day.count', { n: g.n }));
+    return;
+  }
+  setText(d.count, t('day.count', { n: g.n }));
+  d.att.hidden = g.k === 0;
+  setText(d.attText, tn('day.attention', g.k));
+  const controls = g.cards.map((c) => c.card.id).join(' ');
+  if (d.node.getAttribute('aria-controls') !== controls) d.node.setAttribute('aria-controls', controls);
+}
+
+/** Whether day `g` shows its mails. Today always; a day holding the open (or
+ *  sought) mail always; a filter or a search opens every day unless folded
+ *  by hand meanwhile; otherwise what the operator opened, or a day that was
+ *  today during this page load. */
+function dayShown(g) {
+  if (g.day && g.day.today) return true;
+  if (holdsOpenMail(g)) return true;
+  if (foldedNow.has(g.key)) return false;
+  if (list.filter !== 'all' || list.q) return true;
+  return openedDays.has(g.key) || wasToday.has(g.key);
+}
+
+/** Day `g` holds the open mail, or the one `openMail` is loading. */
+const holdsOpenMail = (g) => g.cards.some((c) => c.entry && ((open && open.id === entryId(c.entry)) || focus === entryId(c.entry)));
+/** The keyboard focus is on one of day `g`'s rows. */
+const holdsFocus = (g) => g.cards.some((c) => c.card.contains(document.activeElement));
+
+/** Show or hide each day's mails, in place: no row is rebuilt.
+ *
+ *  The one guard: only the operator folds a day that is showing (a click on
+ *  its bar, a page load, a filter or a search they changed). Any other call
+ *  (the 5 s poll, a job event, closing a mail) leaves a showing day open and
+ *  remembers it; under the operator's own change a day still holding the
+ *  focus or the open mail stays open, remembered too. */
+function applyFolds({ byOperator = false } = {}) {
+  let remembered = false;
+  for (const g of dayGroups) {
+    let show = dayShown(g);
+    const wasShown = !g.day.today && g.day.node.isConnected && g.day.node.getAttribute('aria-expanded') === 'true';
+    const keep = wasShown && (byOperator ? (holdsFocus(g) || holdsOpenMail(g)) : !show);
+    if (keep) {
+      foldedNow.delete(g.key);
+      openedDays.add(g.key);
+      remembered = true;
+      show = true;
+    }
+    for (const c of g.cards) if (c.card.hidden === show) c.card.hidden = !show;
+    if (g.day.today) continue;
+    const expanded = String(show);
+    if (g.day.node.getAttribute('aria-expanded') !== expanded) g.day.node.setAttribute('aria-expanded', expanded);
+    setText(g.day.act, t(show ? 'day.hide' : 'day.show'));
+  }
+  if (remembered) saveDays();
+}
+
+/** A click on a day's bar. Folding the day of the open mail closes the mail
+ *  first; a fold under a filter or a search is not remembered. */
+function flipDay(key) {
+  const g = dayGroups.find((x) => x.key === key);
+  if (!g) return;
+  const filtered = list.filter !== 'all' || !!list.q;
+  if (dayShown(g)) {
+    if (open && g.cards.some((c) => c.card.dataset.id === open.id)) close({ keepDay: false });
+    if (filtered) {
+      foldedNow.add(key);
+    } else {
+      openedDays.delete(key);
+      wasToday.delete(key);
+    }
+  } else if (filtered) {
+    foldedNow.delete(key);
+  } else {
+    openedDays.add(key);
+  }
+  saveDays();
+  applyFolds({ byOperator: true });
 }
 
 /** Put `wanted` in `host` in that order, moving only what is out of place:
@@ -405,7 +589,8 @@ function reconcile(host, wanted) {
 }
 
 function createCard(id) {
-  const card = el('article', { class: 'mail', 'data-id': id });
+  // The id lets a day's bar name the rows it folds (`aria-controls`).
+  const card = el('article', { class: 'mail', 'data-id': id, id: `ib-${id.replace(/[^A-Za-z0-9_-]/g, '_')}` });
   const head = el('button', { class: 'mail-head', type: 'button', 'aria-expanded': 'false' });
   head.addEventListener('click', () => toggle(id));
   head.addEventListener('keydown', moveFocus);
@@ -421,7 +606,8 @@ function createCard(id) {
 function moveFocus(ev) {
   if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
   ev.preventDefault();
-  const heads = [...document.querySelectorAll('#inbox-list .mail-head')];
+  // A folded day's rows are skipped; its bar is a stop (P19.1).
+  const heads = [...document.querySelectorAll('#inbox-list .mail-head, #inbox-list .day-bar')].filter((n) => n.offsetParent !== null);
   const i = heads.indexOf(ev.currentTarget);
   const next = heads[i + (ev.key === 'ArrowDown' ? 1 : -1)];
   if (next) next.focus();
@@ -582,9 +768,19 @@ async function loadDetail(c, want) {
   }
 }
 
-function close() {
+/** Close the open mail. Its day stays open (remembered) when it was showing,
+ *  unless the operator is folding that day (`keepDay: false`, P19.1). */
+function close({ keepDay = true } = {}) {
   const c = open && cards.get(open.id);
+  const day = c ? dayGroups.find((g) => g.cards.includes(c)) : null;
+  const dayWasShown = !!day && !day.day.today && dayShown(day);
   open = null;
+  // The day showed only for this mail: it stays, remembered, so the next poll does not fold it.
+  if (keepDay && dayWasShown && !dayShown(day)) {
+    openedDays.add(day.key);
+    saveDays();
+    applyFolds();
+  }
   detail = null;
   index = null;
   selected = null;
@@ -1701,6 +1897,14 @@ export async function openMail(kind, key) {
     toast(t('mail.gone', { n: windowDays }), 'bad');
     return;
   }
+  // A mail in a folded day (P19.1): its day opens, and stays open once the mail is closed.
+  const g = dayGroups.find((x) => x.cards.includes(c));
+  if (g && !g.day.today) {
+    foldedNow.delete(g.key);
+    openedDays.add(g.key);
+    saveDays();
+  }
   if (!open || open.id !== id) toggle(id);
+  applyFolds();
   c.card.scrollIntoView({ block: 'start', behavior: smooth() });
 }
