@@ -669,6 +669,52 @@ body.desk-wide main { max-width: 1480px; }
 .day-bar.novideo-bar > .new-pill[hidden] { display: none; }
 .novideo-rows > .mail { margin-top: 8px; }
 
+/* The answer where the click was (P19.3): the row becomes a one-line receipt
+ * with «Αναίρεση» for 8 s, in its own place; the bar shrinks from `--p` (the
+ * share of the 8 s left) over `--p` × 8 s and stops where it is while paused.
+ * With less motion: no bar and no fold, the seconds in words instead. */
+.row-receipt {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+  max-height: 48px;
+  padding: 5px 14px 5px 18px;
+  background: var(--panel);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  font-size: 13px;
+  color: var(--text);
+  transition: max-height 0.18s ease, min-height 0.18s ease, padding 0.18s ease, margin 0.18s ease, border-width 0.18s ease, opacity 0.18s ease;
+}
+.row-receipt::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--ok); }
+.row-receipt[hidden] { display: none; }
+.row-receipt .rc-mark { flex: none; font-weight: 800; color: var(--ok); }
+.row-receipt .rc-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-receipt .btn { flex: none; min-height: 24px; padding: 3px 10px; font-size: 12px; }
+.row-receipt.rc-fold { max-height: 0; min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; border-width: 0; opacity: 0; }
+.ib-list > .mail + .row-receipt,
+.ib-list > .row-receipt + .mail,
+.ib-list > .row-receipt + .row-receipt,
+.ib-list > .day-bar + .row-receipt,
+.novideo-rows > .row-receipt,
+.rail-sticky > .jcard + .row-receipt,
+.rail-sticky > .row-receipt + .jcard,
+.rail-sticky > .row-receipt + .row-receipt,
+.rail-sticky > .row-receipt + .skipcard { margin-top: 8px; }
+.rail-sticky > .row-receipt { border-radius: 10px; }
+.rc-secs { display: none; flex: none; min-width: 2.4em; text-align: right; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.rc-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; }
+.rc-bar i { display: block; height: 100%; width: 100%; background: var(--accent); transform-origin: left center; transform: scaleX(var(--p, 1)); }
+.rc-bar.rc-run i { transform: scaleX(0); transition: transform calc(var(--p, 1) * 8s) linear; }
+@media (prefers-reduced-motion: reduce) {
+  .row-receipt { transition: none; }
+  .rc-bar { display: none; }
+  .rc-secs { display: inline; }
+}
+
 /* One entry. The stripe on the left is its state: where the eye goes first. */
 .mail {
   background: var(--panel);

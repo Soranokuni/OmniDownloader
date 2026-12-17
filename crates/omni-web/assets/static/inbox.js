@@ -22,9 +22,9 @@ import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
-  ingestButton, uningestJob, canIngest, keepFocus, focusAddress, restoreFocus,
+  ingestButton, uningestJob, canIngest, keepFocus, focusAddress, restoreFocus, rowOf,
 } from '/static/desk.js?v=40';
-import { visible, undoToast } from '/static/undo.js?v=24';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=24';
 import {
   STATUS, jobInfo, tone, needsAttention, isPhoto, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
@@ -328,9 +328,25 @@ const ACTED_MS = 15000;
 
 /** The server answered the action on row `id`. The first load REQUESTED after
  *  this (a higher request number, whatever order the answers arrive in) draws
- *  the row's change at once; a poll that was already on its way does not. */
-function markActed(id) {
-  if (id) acted.set(id, { seq: loadSeq, at: Date.now() });
+ *  the row's change at once; a poll that was already on its way does not.
+ *  `seq` below the drawn one: the data on screen already holds the change (a
+ *  receipt's end, P19.3), so the next render draws it. */
+function markActed(id, seq = loadSeq) {
+  if (id) acted.set(id, { seq, at: Date.now() });
+}
+
+/** A row's receipt ended (P19.3): its time ran out and it folded, «Αναίρεση» put the row
+ *  back, or it went on in the strip. Its fold is the operator's own act on that row: the
+ *  row is drawn as it is now at once, even while the operator is in the list. */
+function receiptEnded(ev) {
+  const id = ev.detail && ev.detail.key;
+  if (id != null && cards.has(id)) {
+    markActed(id, shownSeq - 1);
+    renderList();
+  }
+  // A video's card in the open mail: the rail is drawn again when what it shows changed.
+  const rail = openRoot()?.querySelector('.rail-sticky');
+  if (rail && detail && rail.dataset.shape !== railShape()) paintRail(rail);
 }
 
 /** The operator left the list: draw what was kept back. */
@@ -438,6 +454,7 @@ export function initInbox(h) {
     }, 300);
   });
   watchList(listHost());
+  window.addEventListener('undo:place', receiptEnded);
   document.addEventListener('keydown', (ev) => {
     if (ev.key !== 'Escape' || !open || !isActiveTab()) return;
     if (ev.target.closest && ev.target.closest('input, textarea, select')) return;
@@ -607,6 +624,19 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
     // Under «Ανοιχτό» it was, under «Ανοιχτό» it stays.
     if (open && openAbove === open.id) order = order.filter((e) => entryId(e) !== openAbove);
   }
+  // A row answering an action in its place (P19.3: its receipt, or its «Αναίρεση» bringing it
+  // back) keeps that place though the server no longer lists it. Another filter, search or page
+  // lets it go; its «Αναίρεση» goes on in the strip (undo.js).
+  const sameList = !ctxChanged && list.page === drawnPage;
+  drawnPage = list.page;
+  if (sameList) {
+    for (const id of shownOrder) {
+      const e = cards.get(id)?.entry;
+      if (!e || !keptInPlace(id) || order.some((x) => entryId(x) === id)) continue;
+      if (order === entries) order = [...entries];
+      placeByDate(order, e);
+    }
+  }
   // The open mail stays where the operator is reading it, even if it no
   // longer matches the filter (it just finished, say).
   if (open && cards.has(open.id) && !order.some((e) => entryId(e) === open.id)) above = open.id;
@@ -698,8 +728,9 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   // The focus stays on its control, or its row's head; a row the operator
   // removed hands it to the next row's head (the previous one at the end).
   const addr = focusAddress(host) || (applied.size ? actedFocus : null);
-  for (const g of groups) if (g.strip) reconcile(g.strip.rows, g.quiet.map((c) => c.card));
-  reconcile(host, wanted);
+  // A row with a live receipt is drawn as its receipt (P19.3): kept, never rebuilt.
+  for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));
+  reconcile(host, withReceipts(wanted));
   restoreFocus(host, addr);
   if (applied.size) actedFocus = null;
   for (const id of applied) acted.delete(id);
@@ -709,6 +740,16 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
     if (!Number.isNaN(at) && (newestShown === null || at > newestShown)) newestShown = at;
   }
   if (newestShown === null) newestShown = 0;
+}
+
+/** The page of the list drawn last: a row keeps its receipt's place only on it (P19.3). */
+let drawnPage = 1;
+
+/** Put entry `e` into `order` (newest first) at its time: after every row as new or newer. */
+function placeByDate(order, e) {
+  const at = Date.parse(e.at || '');
+  const i = order.findIndex((x) => !(Date.parse(x.at || '') >= at));
+  order.splice(i < 0 ? order.length : i, 0, e);
 }
 
 /** A mail's `state` that still needs MCR: what a day's bar counts. */
@@ -781,8 +822,9 @@ function dayShown(g) {
 
 /** Day `g` holds the open mail, or the one `openMail` is loading. */
 const holdsOpenMail = (g) => g.cards.some((c) => c.entry && ((open && open.id === entryId(c.entry)) || focus === entryId(c.entry)));
-/** The keyboard focus is on one of day `g`'s rows. */
-const holdsFocus = (g) => g.cards.some((c) => c.card.contains(document.activeElement));
+/** The keyboard focus is on one of day `g`'s rows (or on the receipt standing for one, P19.3). */
+const holdsFocus = (g) => g.cards.some((c) => c.card.contains(document.activeElement)
+  || !!receiptFor(c.card.dataset.id)?.contains(document.activeElement));
 
 /** Show or hide each day's mails, in place: no row is rebuilt.
  *
@@ -803,7 +845,12 @@ function applyFolds({ byOperator = false } = {}) {
       remembered = true;
       show = true;
     }
-    for (const c of g.cards) if (c.card.hidden === show) c.card.hidden = !show;
+    for (const c of g.cards) {
+      if (c.card.hidden === show) c.card.hidden = !show;
+      // A row's receipt (P19.3) folds with its day; its «Αναίρεση» goes on in the strip (undo.js).
+      const receipt = receiptFor(c.card.dataset.id);
+      if (receipt && receipt.hidden === show) receipt.hidden = !show;
+    }
     if (foldStrip(g, show, byOperator)) remembered = true;
     if (g.day.today) continue;
     const expanded = String(show);
@@ -1460,7 +1507,15 @@ async function ingestMail(button, e) {
     if (done) toast(done, 'ok');
     if (stayed.length) toast(stayed.join(' · '), 'warn');
     afterAction();
-  });
+    // Not one mark taken back: the row is not shown as restored (undo.js, P19.3).
+    return back + cleared > 0;
+  }, answerAt(row));
+}
+
+/** Where a mail action answers (P19.3): in the row `id`, with its subject. */
+function answerAt(id) {
+  const c = id ? cards.get(id) : null;
+  return { anchor: c ? c.card : null, name: (c && c.entry && c.entry.subject) || null };
 }
 
 /** «Αρχειοθέτηση» of a finished mail: the «Καθαρισμός λίστας» of one mail,
@@ -1484,9 +1539,14 @@ async function archiveDoneMail(button, key) {
     try {
       await api('/api/mails/unarchive-batch', { method: 'POST', body: { keys: [key] } });
       toast(t('mail.unarchive.done'), 'ok');
-    } catch (e) { toast(e.message, 'bad'); }
+    } catch (e) {
+      toast(e.message, 'bad');
+      afterAction();
+      // Still archived: the row is not shown as restored (undo.js, P19.3).
+      return false;
+    }
     afterAction();
-  });
+  }, answerAt(row));
 }
 
 /** The mail's «Απόρριψη», or «Επαναφορά» once archived. None for a link
@@ -1531,6 +1591,8 @@ async function archiveMail(button, key) {
     return;
   }
   markActed(row);
+  // An opened mail closes first; then its row answers in its place (P19.3).
+  if (open && open.id === row) close();
   afterAction();
   if (r?.already) return;
   // The server's status before the archive, never this page's (it may be a refresh old).
@@ -1544,7 +1606,8 @@ async function archiveMail(button, key) {
     } catch (e) {
       toast(e.message, 'bad');
       afterAction();
-      return;
+      // Still archived: the row is not shown as restored (undo.js, P19.3).
+      return false;
     }
     // Each video on its own: one that is still stopping does not keep the others back.
     let failed = null;
@@ -1554,7 +1617,7 @@ async function archiveMail(button, key) {
     if (failed) toast(failed.message, 'bad');
     else toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');
     afterAction();
-  });
+  }, answerAt(row));
 }
 
 /** The undo's unarchive. A video that ran a moment ago may still be stopping
@@ -1806,9 +1869,11 @@ function paintChip(chip) {
 
 function paintRail(rail) {
   const d = detail;
-  const shown = d.jobs.filter((j) => !j.removed_at);
-  const removed = d.jobs.filter((j) => j.removed_at && j.removed_kind !== 'archive');
-  const archived = d.jobs.filter((j) => j.removed_at && j.removed_kind === 'archive');
+  // A card answering an action in its place keeps it, though the video was removed or archived (P19.3).
+  const kept = (j) => keptInPlace(String(j.id));
+  const shown = d.jobs.filter((j) => !j.removed_at || kept(j));
+  const removed = d.jobs.filter((j) => j.removed_at && !kept(j) && j.removed_kind !== 'archive');
+  const archived = d.jobs.filter((j) => j.removed_at && !kept(j) && j.removed_kind === 'archive');
   const nodes = [el('div', { class: 'pane-title' }, el('span', {},
     t(d.kind === 'manual' ? 'mail.rail.link' : 'mail.rail.mail', { n: shown.length })))];
   if (!shown.length) nodes.push(el('p', { class: 'empty-mail' }, t('mail.rail.none')));
@@ -1842,14 +1907,15 @@ function paintRail(rail) {
     for (const l of skipped) nodes.push(skipCard(l));
   }
   // A video archived or removed here hands the focus to the next video (P19.10).
-  keepFocus(rail, () => rail.replaceChildren(...nodes));
+  // A card with a live receipt is drawn as its receipt (P19.3): kept, never rebuilt.
+  keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));
   rail.dataset.shape = railShape();
 }
 
 /** What, if it changes, means the rail is rebuilt rather than patched. */
 function railShape() {
   return JSON.stringify([
-    detail.jobs.map((j) => [j.id, j.place, !!j.removed_at, j.removed_kind]),
+    detail.jobs.map((j) => [j.id, j.place, !!j.removed_at, j.removed_kind, keptInPlace(String(j.id))]),
     removedShown,
     archivedShown,
     detail.offers.map((o) => o.url),
@@ -2006,7 +2072,9 @@ function moreNode(j, sel, compact) {
   // «Ολοκληρώθηκε» and «Αρχειοθέτηση» (P18.17), beside «Αφαίρεση».
   const finish = (cls = 'btn') => (canFinish(j) ? finishButton(j, afterAction, cls) : null);
   const archive = () => (canArchive(j) ? archiveButton(j, afterAction) : null);
-  const remove = (cls = 'btn btn-danger') => el('button', { class: cls, type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'));
+  const remove = (cls = 'btn btn-danger') => el('button', {
+    class: cls, type: 'button', onClick: (ev) => removeJob(j, afterAction, rowOf(ev.currentTarget)),
+  }, t('action.remove'));
   const href = safeHref(j.url);
   const openLink = href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(j.url) }, icon('external-link'), t('mail.open')) : null;
   // «Άλλος σύνδεσμος»: the button that opens the card's own field, and the field.
@@ -2086,7 +2154,7 @@ function moreNode(j, sel, compact) {
           el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button')), archive()]
         : live
           // A running video can be removed too (P18.12): it stops at once, as on «Ακύρωση».
-          ? [el('button', { class: 'btn btn-danger', type: 'button', onClick: () => cancelJob(j, afterAction) }, t('action.cancel')),
+          ? [el('button', { class: 'btn btn-danger', type: 'button', onClick: (ev) => cancelJob(j, afterAction, rowOf(ev.currentTarget)) }, t('action.cancel')),
             finish(), remove('btn')]
           : [finish(), archive(), remove()]));
     if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));

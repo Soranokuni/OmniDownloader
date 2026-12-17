@@ -584,7 +584,8 @@ fn mcr_lists_are_reconciled_not_rebuilt_every_refresh() {
     assert!(!quick_sig.contains("e.jobs"), "the quick buttons are rebuilt on a video's progress: {quick_sig}");
     let job = function_body(inbox, "paintJob");
     assert!(job.contains("keepFocus(card, () => card.replaceChildren(...parts));") && !job.contains("hadFocus"), "a video card keeps only its name's focus");
-    assert!(function_body(inbox, "paintRail").contains("keepFocus(rail, () => rail.replaceChildren(...nodes));"), "the rail drops the focus");
+    // P19.3: a card's live receipt is drawn in its place, under the same focus keeper.
+    assert!(function_body(inbox, "paintRail").contains("keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));"), "the rail drops the focus");
     let sync = function_body(mcr, "syncKeyedList");
     assert!(sync.contains("const focused = focusAddress(host);") && sync.contains("restoreFocus(host, focused);"), "the keyed lists drop a focused button");
     assert!(sync.contains("(prev.sig === s || underPress(prev.node))"), "a card is rebuilt under a pressed pointer");
@@ -921,6 +922,60 @@ fn the_desk_uses_no_native_dialogs() {
     }
     assert!(function_body(&desk, "finishJob").contains("finishKind(job) === 'manual_delivery' && !(await confirmDialog({"));
     assert!(function_body(&desk, "finishJob").contains("undoToast("), "closing a job has no «Αναίρεση»");
+
+    // P19.3: every desk action with a row or card answers in its place. The anchor goes from the
+    // pressed control's row through every caller to undoToast; a batch passes none (the strip).
+    assert!(desk.contains("export function rowOf(node) {") && function_body(&desk, "rowOf").contains("return node && node.closest ? node.closest(ROWS) : null;"), "no anchor for an action");
+    for name in ["removeJob", "cancelJob", "finishJob", "archiveJob", "ingestJob"] {
+        assert!(desk.contains(&format!("export async function {name}(job, after, anchor = null) {{")), "{name} takes no anchor");
+        assert!(function_body(&desk, name).contains("{ anchor });"), "{name} does not answer in its card");
+    }
+    for (name, call) in [("finishButton", "finishJob"), ("archiveButton", "archiveJob"), ("ingestButton", "ingestJob")] {
+        assert!(function_body(&desk, name).contains(&format!("onClick: (ev) => {call}(job, after, rowOf(ev.currentTarget))")), "{name} does not pass its card");
+    }
+    // «Ολοκληρώθηκε» of a video put into Dalet by hand keeps its question and has no «Αναίρεση».
+    let finish = function_body(&desk, "finishJob");
+    let manual = finish.find("if (r?.kind !== 'closed') {\n    toast(t('desk.markdone.done', { name }), 'ok');\n    return;\n  }").expect("the manual delivery has an undo");
+    assert!(manual < finish.find("undoToast(").unwrap(), "the manual delivery reaches the undo");
+    let inbox = code("inbox.js");
+    let more = function_body(&inbox, "moreNode");
+    for call in ["removeJob(j, afterAction, rowOf(ev.currentTarget))", "cancelJob(j, afterAction, rowOf(ev.currentTarget))"] {
+        assert!(more.contains(call), "a video card of the Email tab does not pass its card: {call}");
+    }
+    for name in ["archiveMail", "archiveDoneMail", "ingestMail"] {
+        assert!(function_body(&inbox, name).contains("}, answerAt(row));"), "{name} does not answer in its row");
+    }
+    let answer = function_body(&inbox, "answerAt");
+    assert!(answer.contains("anchor: c ? c.card : null") && answer.contains("c.entry.subject"), "a mail answers away from its row:\n{answer}");
+    assert!(!function_body(&inbox, "cleanList").contains("answerAt("), "«Καθαρισμός λίστας» is a batch: it answers in the strip");
+    for call in ["onClick: (ev) => cancelJob(job, rowOf(ev.currentTarget))", "const removeJob = (job, anchor) => deskRemove(job, refresh, anchor);", "const cancelJob = (job, anchor) => deskCancel(job, refresh, anchor);"] {
+        assert!(mcr.contains(call), "the queue or review card does not pass its card: {call}");
+    }
+    assert_eq!(mcr.matches("onClick: (ev) => removeJob(job, rowOf(ev.currentTarget))").count(), 2, "a queue or review «Αφαίρεση» does not pass its card");
+    // The receipt is a status line; the clock pauses on the pointer, the focus and a hidden tab;
+    // `undoLast()` is there for the Z key (P19.8).
+    let receipt = function_body(&undo, "toReceipt");
+    assert!(receipt.contains("el('div', { class: 'row-receipt', role: 'status',"), "the receipt is not a status line");
+    let holds = function_body(&undo, "watchHolds");
+    for needle in [
+        "node.addEventListener('pointerenter', () => pause(line, 'pointer'));",
+        "node.addEventListener('pointerleave', () => resume(line, 'pointer'));",
+        "node.addEventListener('focusin', () => pause(line, 'focus'));",
+        "node.addEventListener('focusout', (ev) => { if (!node.contains(ev.relatedTarget)) resume(line, 'focus'); });",
+    ] {
+        assert!(holds.contains(needle), "the 8 s do not pause: {needle}");
+    }
+    assert!(receipt.contains("watchHolds(line, node);") && function_body(&undo, "toStrip").contains("watchHolds(line, node);"), "an answer does not pause");
+    assert!(
+        undo.contains("document.addEventListener('visibilitychange', () => {")
+            && undo.contains("if (document.hidden) pause(line, 'hidden');\n    else resume(line, 'hidden');"),
+        "a hidden tab does not stop the clock"
+    );
+    let start = function_body(&undo, "start");
+    assert!(start.contains("if (!line.settled && !line.timer && !line.holds.size) {") && start.contains("setTimeout(() => expire(line), line.left);"), "the clock runs while held:\n{start}");
+    let pause = function_body(&undo, "pause");
+    assert!(pause.contains("line.left = remaining(line);\n  clearTimeout(line.timer);"), "a pause does not keep what is left:\n{pause}");
+    assert!(undo.contains("export function undoLast() {") && function_body(&undo, "undoLast").contains("const line = lines[lines.length - 1];\n  return line ? undo(line) : false;"), "no undoLast() for the newest answer");
     assert!(function_body(&desk, "wrongVideoJob").contains("await confirmWrongVideo("), "«Λάθος βίντεο» (delivered) does not ask");
     let approval = code("approval.js");
     assert!(
@@ -950,6 +1005,172 @@ fn the_desk_uses_no_native_dialogs() {
     for gate in ["sel ||", "sel &&", "else if (sel)"] {
         assert!(!more.contains(gate), "an Email-tab card still hides actions until selected: {gate}");
     }
+}
+
+/// P19.3: the answer where the click was. The acted row becomes a one-line receipt (`.row-receipt`,
+/// a status line with ✓, the words, «Αναίρεση» and a bar that shrinks over the 8 s; with less
+/// motion no bar, no fold, the seconds in words hidden from screen readers). The lists keep it in
+/// the row's place across their refreshes, even once the server no longer lists the row; another
+/// filter, search, page or tab, a folded day or a closed mail sends its «Αναίρεση» on to the strip
+/// (bottom centre, right after the tab strip; it stacks the newest three lines, older ones keep
+/// their own time hidden). Nothing but its own time or its «Αναίρεση» ends an answer (a deferred
+/// request also goes after 30 s of pause). The timer and «Αναίρεση» never both run; «Αναίρεση» puts
+/// the row back with the focus on its head, or, when it failed, the receipt without its button; the
+/// focus goes to «Αναίρεση» only from the keyboard. An opened mail closes before its row answers.
+/// Negative controls: drop the pointer pause in `watchHolds` → fails; drop `{ anchor }` from
+/// removeJob → fails (the_desk_uses_no_native_dialogs); a move to the strip that expires the line
+/// there → fails.
+#[test]
+fn an_action_answers_where_the_click_was() {
+    let assets = all_assets();
+    let code = |module: &str| -> String {
+        let src = assets.get(&format!("static/{module}")).unwrap_or_else(|| panic!("{module} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let undo = code("undo.js");
+    let inbox = code("inbox.js");
+    let mcr = code("mcr.js");
+    let words = desk_dictionary(&assets);
+
+    // The look, from the approved mock-up, and less motion.
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    for rule in [".row-receipt {", ".row-receipt::before {", ".row-receipt .rc-text {", ".row-receipt.rc-fold {", ".rc-bar {", ".rc-secs {"] {
+        assert!(css.contains(rule), "app.css lacks {rule}");
+    }
+    let receipt_rule = css.split(".row-receipt {").nth(1).and_then(|s| s.split('}').next()).unwrap();
+    assert!(receipt_rule.contains("min-height: 38px;") && receipt_rule.contains("background: var(--panel);"), "the receipt is not a compact row:\n{receipt_rule}");
+    // The bar's 8 s are UNDO_MS's.
+    assert!(undo.contains("export const UNDO_MS = 8000;") && css.contains(".rc-bar.rc-run i { transform: scaleX(0); transition: transform calc(var(--p, 1) * 8s) linear; }"), "the bar does not shrink over the 8 s");
+    let reduced = css.split("@media (prefers-reduced-motion: reduce) {\n  .row-receipt").nth(1).and_then(|s| s.split("\n}").next()).expect("no reduced-motion rule for the receipt");
+    assert!(reduced.contains("{ transition: none; }") && reduced.contains(".rc-bar { display: none; }") && reduced.contains(".rc-secs { display: inline; }"), "less motion still animates the receipt:\n{reduced}");
+    let expire = function_body(&undo, "expire");
+    let fold = function_body(&undo, "foldAway");
+    assert!(expire.contains("foldAway(line);") && fold.contains("if (line.mode === 'receipt' && node.isConnected && !lessMotion.matches) {"), "the fold ignores less motion:\n{fold}");
+    // No announcement loop: the countdown and the bar are hidden from screen readers; one polite region.
+    assert!(undo.contains("secs: el('span', { class: 'rc-secs', 'aria-hidden': 'true' }),") && undo.contains("el('span', { class: 'rc-bar', 'aria-hidden': 'true' }, line.fill)"), "the countdown is announced");
+    assert!(function_body(&undo, "strip").contains("el('div', { class: 'undo-host', role: 'status', 'aria-live': 'polite' })"));
+    assert_eq!(words.get("undo.seconds").map(String::as_str), Some("{n}″"));
+    assert_eq!(words.get("undo.named").map(String::as_str), Some("«{name}» · {text}"));
+    assert!(undo.contains("const words = name ? t('undo.named', { name: shorten(name), text }) : text;"), "the subject is not shown");
+
+    // In place when the row is on screen, the strip otherwise; the strip is one at a time, early in
+    // the Tab order, bottom centre.
+    let line = function_body(&undo, "undoLine");
+    assert!(line.contains("const row = findRow(anchor);\n  if (row && onScreen(row)) toReceipt(line, row);\n  else toStrip(line);"), "no strip without an anchor:\n{line}");
+    // Review round 1: nothing ends an answer before its own time but its «Αναίρεση». The strip shows
+    // the newest line; the older ones keep running behind it and show again when it ends.
+    // Negative control: a move to the strip (or a new answer) that expires the line there → fails.
+    let to_strip = function_body(&undo, "toStrip");
+    assert!(!to_strip.contains("expire(") && to_strip.contains("showNewest();"), "a new strip line ends the one there:\n{to_strip}");
+    assert_eq!(
+        undo.matches("expire(").count(),
+        3,
+        "something other than the clock (and the 30 s cap of a deferred request) ends an answer"
+    );
+    assert!(undo.contains("line.timer = setTimeout(() => expire(line), line.left);"));
+    let newest = function_body(&undo, "showNewest");
+    // Review round 2: up to three live lines stacked (newest nearest the bottom), a fourth runs on hidden
+    // and takes a place when one ends. Negative control: show only the newest → fails.
+    assert!(undo.contains("export const STRIP_LINES = 3;"), "the strip does not stack three lines");
+    assert!(
+        newest.contains("const shown = lines.filter((l) => l.mode === 'strip');")
+            && newest.contains("const hide = i < shown.length - STRIP_LINES;")
+            && newest.contains("if (at && at.nextElementSibling !== l.node) at.after(l.node);")
+            && newest.contains("if (!hide) paint(l);"),
+        "the strip does not show the newest three lines in order:\n{newest}"
+    );
+    assert!(assets["static/status.css"].split(".undo-host {").nth(1).unwrap().split('}').next().unwrap().contains("gap: 6px;"));
+    assert!(function_body(&undo, "settle").contains("if (i >= 0) lines.splice(i, 1);\n  showNewest();"), "an ended strip line does not hand over to the next");
+    assert!(assets["static/status.css"].contains(".toast.undo[hidden] { display: none; }"), "an older strip line still shows");
+
+    // Follow-up 2: a deferred request (not sent yet) is held by a pause 30 s at most in all; an
+    // answer whose request was sent may stay while pointed at or focused.
+    assert!(undo.contains("export const HOLD_MAX_MS = 30000;"));
+    let tick_body = function_body(&undo, "tick");
+    assert!(tick_body.contains("if (line.deferred && !line.timer && heldFor(line) >= HOLD_MAX_MS) {\n      expire(line);"), "a deferred request can be held for ever:\n{tick_body}");
+    assert!(function_body(&undo, "deferAction").contains("deferred: true,") && !function_body(&undo, "undoToast").contains("deferred"), "the cap is not for the deferred requests only");
+    assert!(function_body(&undo, "pause").contains("if (line.heldAt === null) line.heldAt = Date.now();") && function_body(&undo, "start").contains("if (line.heldAt !== null) line.heldMs += Date.now() - line.heldAt;"), "the paused time is not summed");
+
+    // Follow-up 3: a failed «Αναίρεση» (the undo answers `false`, its error shown as usual) does not
+    // show the row as restored: the receipt comes back without its button, then the real state.
+    let back_fn = function_body(&undo, "undo");
+    assert!(back_fn.contains("if (ok === false) {\n        undoFailed(line);\n        return;\n      }"), "a failed undo shows the row restored:\n{back_fn}");
+    let failed = function_body(&undo, "undoFailed");
+    for needle in ["restoring.delete(key);", "line.button.remove();", "failedLines.add(line);", "anchor.replaceWith(node);", "failedLines.delete(line);\n    foldAway(line);"] {
+        assert!(failed.contains(needle), "undoFailed lacks {needle}:\n{failed}");
+    }
+    assert!(function_body(&undo, "receiptLine").contains("[...failedLines].find((l) => l.key === k)"), "the lists drop a failed receipt");
+    let desk = code("desk.js");
+    for name in ["removeJob", "cancelJob", "finishJob", "archiveJob"] {
+        assert!(function_body(&desk, name).contains("toast(e.message, 'bad');\n      after();\n      return false;"), "{name}'s undo does not say it failed");
+    }
+    assert!(function_body(&desk, "uningestJob").contains("catch (e) { toast(e.message, 'bad'); after(); return false; }"));
+    for name in ["archiveMail", "archiveDoneMail"] {
+        assert!(function_body(&inbox, name).contains("afterAction();\n      return false;"), "{name}'s undo does not say it failed");
+    }
+    assert!(function_body(&inbox, "ingestMail").contains("return back + cleared > 0;"), "the mail's ingest undo does not say it failed");
+    let host = function_body(&undo, "strip");
+    assert!(host.contains("const tabs = document.querySelector('.tabs');") && host.contains("if (tabs) tabs.after(host);"), "the strip is not early in the Tab order");
+    let status = assets.get("static/status.css").expect("status.css shipped");
+    let strip_rule = status.split(".undo-host {").nth(1).and_then(|s| s.split('}').next()).unwrap();
+    assert!(strip_rule.contains("left: 50%;") && strip_rule.contains("transform: translateX(-50%);"), "the strip is not at the bottom centre");
+    for (what, batch) in [("clear-finished", "text: tn('queue.cleared', n),"), ("hide-old", "text: hidden === null ?")] {
+        let at = mcr.find(batch).unwrap_or_else(|| panic!("{what}"));
+        let call: String = mcr[at..].chars().take(300).collect();
+        assert!(call.contains("after: refresh,") && !call.contains("anchor"), "the batch {what} answers in a row:\n{call}");
+    }
+
+    // (a) The timer and «Αναίρεση» at the same moment: one of the two, once.
+    assert!(function_body(&undo, "settle").contains("if (line.settled) return false;\n  line.settled = true;"));
+    assert!(expire.starts_with("line) {\n  if (!settle(line)) return;") && function_body(&undo, "undo").starts_with("line) {\n  if (!settle(line)) return false;"), "the timer and «Αναίρεση» can both run");
+    // (c) A deferred request is sent by the same clock (so it waits while paused); leaving the page sends it.
+    let defer = function_body(&undo, "deferAction");
+    assert!(defer.contains("onExpire: send,") && expire.contains("if (line.onExpire) line.onExpire();"), "a deferred request does not wait for the clock");
+    assert!(defer.contains("if (!settle(line)) return;") && undo.contains("window.addEventListener('pagehide', () => {\n  for (const w of [...waiting.values()]) w.send();"), "leaving the page drops a waiting request");
+
+    // (d) Kept across refreshes: the lists draw the receipt for the row, and keep a row the server no
+    // longer lists while it answers; a receipt that cannot be seen goes on in the strip.
+    let with = function_body(&undo, "withReceipts");
+    assert!(with.contains("if (!line || line.node === n || line.kind !== kindOf(n)) return n;") && with.contains("return line.node;"), "a list rebuilds or drops the receipt:\n{with}");
+    assert!(with.contains("const keptHere = (n, key) => receiptLine(key)?.node === n || restoringNow(key)?.kind === kindOf(n);"), "another list's row is kept for a receipt:\n{with}");
+    assert!(mcr.contains("reconcileChildren(host, withReceipts(wanted, host));"), "the queue and review lists drop the receipt");
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const sameList = !ctxChanged && list.page === drawnPage;",
+        "if (!e || !keptInPlace(id) || order.some((x) => entryId(x) === id)) continue;",
+        "placeByDate(order, e);",
+        "reconcile(host, withReceipts(wanted));",
+    ] {
+        assert!(list.contains(needle), "the Email list drops a receipt: {needle}");
+    }
+    let rail = function_body(&inbox, "paintRail");
+    assert!(rail.contains("const shown = d.jobs.filter((j) => !j.removed_at || kept(j));") && function_body(&inbox, "railShape").contains("keptInPlace(String(j.id))"), "the rail drops a card's receipt");
+    let folds = function_body(&inbox, "applyFolds");
+    assert!(folds.contains("const receipt = receiptFor(c.card.dataset.id);\n      if (receipt && receipt.hidden === show) receipt.hidden = !show;"), "a folded day leaves its receipt showing");
+    let tick = function_body(&undo, "tick");
+    assert!(tick.contains("if (line.mode === 'receipt' && !document.hidden && (!line.node.isConnected || line.node.offsetParent === null)) move(line);"), "a receipt that cannot be seen loses its «Αναίρεση»");
+    // Its end is the operator's own act on that row: drawn at once, also while the list holds still.
+    assert!(function_body(&undo, "tellLists").contains("window.dispatchEvent(new CustomEvent('undo:place', { detail: { key, how } }));"));
+    assert!(function_body(&inbox, "initInbox").contains("window.addEventListener('undo:place', receiptEnded);"));
+    assert!(function_body(&inbox, "receiptEnded").contains("markActed(id, shownSeq - 1);\n    renderList();"), "the fold waits for the operator to leave the list");
+
+    // (e) «Αναίρεση»: the row back in place at once (kept until the list lists it again), focus on its head.
+    let back = function_body(&undo, "undo");
+    let kept = back.find("restoring.set(key, { until: Infinity, kind });").expect("the row is not kept while it comes back");
+    assert!(kept < back.find("running = line.onUndo();").unwrap(), "the row is kept only after the undo started");
+    assert!(back.contains("node.replaceWith(line.anchor);") && back.contains("const head = headOf(line.anchor);") && back.contains("head.focus({ preventScroll: true });"), "«Αναίρεση» does not put the row back with the focus on its head");
+    // An opened mail closes first, then its row answers.
+    let archive = function_body(&inbox, "archiveMail");
+    let closed = archive.find("if (open && open.id === row) close();").expect("«Απόρριψη» leaves the mail open");
+    assert!(archive.find("markActed(row);").unwrap() < closed && closed < archive.find("undoToast(").unwrap(), "the mail closes after its receipt:\n{archive}");
+
+    // (g) The focus moves to «Αναίρεση» only when the action came from the keyboard; when the receipt
+    // goes with the focus in it, the focus goes to the row (or the next row's) head.
+    assert!(undo.contains("lastPress = { key: keyOf(row), keys: ev.detail === 0, at: Date.now() };"), "a click cannot be told from a key press");
+    let receipt = function_body(&undo, "toReceipt");
+    assert!(receipt.contains("const fromKeys = !!lastPress && lastPress.keys && lastPress.key === key") && receipt.contains("if (fromKeys) line.button.focus({ preventScroll: true });"), "the focus moves on a click:\n{receipt}");
+    assert_eq!(undo.matches("line.button.focus(").count(), 1, "the focus is moved to «Αναίρεση» elsewhere");
+    assert!(fold.contains("if (hadFocus) focusNear([line.row, ...near]);"), "a receipt leaves with the focus");
 }
 
 /// `(selector, font-size in px)` of every CSS rule that sets a px font size.
@@ -1650,7 +1871,8 @@ fn the_list_holds_still_while_the_operator_aims() {
     }
     let act = function_body(&inbox, "actOn");
     assert!(act.contains("actedFocus = focusAddress(listHost());") && !act.contains("acted.set("), "actOn marks the row at the click:\n{act}");
-    assert!(function_body(&inbox, "markActed").contains("acted.set(id, { seq: loadSeq, at: Date.now() });"));
+    // P19.3: a receipt's end passes a request number already drawn (its data is on screen).
+    assert!(inbox.contains("function markActed(id, seq = loadSeq) {") && function_body(&inbox, "markActed").contains("acted.set(id, { seq, at: Date.now() });"));
     assert!(inbox.contains("const ACTED_MS = 15000;"), "an acted mark never expires");
     assert!(
         list.contains("for (const [id, a] of [...acted]) if (Date.now() - a.at > ACTED_MS) acted.delete(id);")
@@ -1660,7 +1882,8 @@ fn the_list_holds_still_while_the_operator_aims() {
     assert!(load.contains("const seq = ++loadSeq;") && load.contains("shownSeq = seq;"), "the drawn data's request number is not kept");
     assert!(
         // P19.2: the no-video strips' rows are placed between the two, under the same address.
-        list.contains("const addr = focusAddress(host) || (applied.size ? actedFocus : null);\n  for (const g of groups) if (g.strip) reconcile(g.strip.rows, g.quiet.map((c) => c.card));\n  reconcile(host, wanted);\n  restoreFocus(host, addr);"),
+        // P19.3: rows with a live receipt are drawn as it, under the same address.
+        list.contains("const addr = focusAddress(host) || (applied.size ? actedFocus : null);\n  for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));\n  reconcile(host, withReceipts(wanted));\n  restoreFocus(host, addr);"),
         "the list drops the focus, or a removed row's focus goes nowhere:\n{list}"
     );
 
@@ -1736,7 +1959,8 @@ fn mail_without_video_is_folded_at_the_end_of_its_day() {
         "g.strip = g.quiet.length ? stripNode(g.key) : null;",
         "wanted.push(g.day.node, ...loud.map((c) => c.card));",
         "if (g.strip) {\n      paintStrip(g);\n      wanted.push(g.strip.node, g.strip.rows);",
-        "for (const g of groups) if (g.strip) reconcile(g.strip.rows, g.quiet.map((c) => c.card));",
+        // P19.3: a row with a live receipt is drawn as its receipt.
+        "for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));",
     ] {
         assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
     }
@@ -2973,6 +3197,8 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(retry.contains("Date.now() + 10000") && retry.contains("setTimeout(resolve, 1000)"), "not every 1 s for 10 s");
     assert!(archive.contains("(r?.jobs || []).filter((j) => j.was === 'PENDING' || j.was === 'RUNNING')"), "the undo does not use the server's `was`");
     assert!(archive.contains("undoToast("), "no «Αναίρεση»");
+    // P19.3: it answers in the mail's row.
+    assert!(archive.contains("}, answerAt(row));"), "«Απόρριψη» answers away from its row");
     assert!(!archive.contains("confirmDialog") && !archive.contains("formDialog"), "«Απόρριψη» asks first");
     assert!(function_body(inbox, "unarchiveMail").contains("api('/api/mails/unarchive', { method: 'POST', body: { key } })"));
 
@@ -3036,8 +3262,9 @@ fn job_cards_offer_done_and_archive_beside_remove() {
     let desk = &assets["static/desk.js"];
     let more = function_body(inbox, "moreNode");
     assert!(more.contains("finishButton(") && more.contains("archiveButton("), "the card has no «Ολοκληρώθηκε» / «Αρχειοθέτηση»");
-    assert!(function_body(desk, "finishButton").contains("finishJob(job, after)"));
-    assert!(function_body(desk, "archiveButton").contains("archiveJob(job, after)"));
+    // P19.3: the button's card is the anchor of the answer.
+    assert!(function_body(desk, "finishButton").contains("finishJob(job, after, rowOf(ev.currentTarget))"));
+    assert!(function_body(desk, "archiveButton").contains("archiveJob(job, after, rowOf(ev.currentTarget))"));
     assert!(function_body(desk, "finishJob").contains("`/api/jobs/${job.id}/done`"), "«Ολοκληρώθηκε» does not call /done");
     assert!(function_body(desk, "archiveJob").contains("`/api/jobs/${job.id}/archive`"));
     assert!(!desk.contains("/mark-done") && !inbox.contains("/mark-done") && !assets["static/mcr.js"].contains("/mark-done"), "the desk still calls /mark-done");
@@ -3166,7 +3393,8 @@ fn ingest_done_is_wired_coloured_and_worded() {
     let more = function_body(inbox, "moreNode");
     assert!(more.contains("ingestButton(") && more.contains("canIngest(j)"), "the delivered card has no «Έγινε ingest»");
     assert!(more.contains("uningestJob(j, afterAction)") && more.contains("t('action.undo_ingest')"), "an ingested card has no «Αναίρεση»");
-    assert!(function_body(desk, "ingestButton").contains("ingestJob(job, after)"));
+    // P19.3: the button's card is the anchor of the answer.
+    assert!(function_body(desk, "ingestButton").contains("ingestJob(job, after, rowOf(ev.currentTarget))"));
     assert!(function_body(desk, "ingestJob").contains("`/api/jobs/${job.id}/ingested`"));
     assert!(function_body(desk, "ingestJob").contains("undoToast(") && function_body(desk, "ingestJob").contains("uningestJob(job, after)"));
     assert!(function_body(desk, "uningestJob").contains("`/api/jobs/${job.id}/uningested`"));

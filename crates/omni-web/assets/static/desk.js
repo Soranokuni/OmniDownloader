@@ -296,7 +296,14 @@ export function keepFocus(container, redraw) {
  * (undo.js); what sends a video on air or closes a job for good asks in
  * the page's dialog (dialog.js). Each says what happened and calls `after`
  * so the list it came from refreshes. No confirm() or prompt() (P12.4).
+ * `anchor`: the card the action was taken on; its «Αναίρεση» answers in
+ * the card's place (P19.3).
  * ------------------------------------------------------------------ */
+
+/** The row or card a control belongs to: the anchor of its action's answer (P19.3). */
+export function rowOf(node) {
+  return node && node.closest ? node.closest(ROWS) : null;
+}
 
 export async function retryJob(job, after) {
   try {
@@ -397,7 +404,7 @@ export function renameForm(job, after, rerender) {
  *  so a running tool stops now; the job leaves the lists and stays in its
  *  mail behind «Εμφάνιση αφαιρεμένων». «Αναίρεση» brings it back, and runs a
  *  video that was waiting or running again. */
-export async function removeJob(job, after) {
+export async function removeJob(job, after, anchor = null) {
   const name = fileName(job);
   let removed;
   try {
@@ -415,9 +422,14 @@ export async function removeJob(job, after) {
       } else {
         toast(t('desk.restore.done', { name }), 'ok');
       }
-    } catch (e) { toast(e.message, 'bad'); }
+    } catch (e) {
+      toast(e.message, 'bad');
+      after();
+      // Failed: the row is not shown as restored (undo.js, P19.3).
+      return false;
+    }
     after();
-  });
+  }, { anchor });
 }
 
 /** «Επαναφορά» of a removed job (P18.12): it is shown again, with the status it has. */
@@ -431,7 +443,7 @@ export async function restoreJob(job, after) {
 
 /** MCR cancels a waiting or running video; the row and its history stay (P7.20).
  *  Sent at once, so a running tool stops now; «Αναίρεση» puts it back in the queue. */
-export async function cancelJob(job, after) {
+export async function cancelJob(job, after, anchor = null) {
   const name = fileName(job);
   try {
     await api(`/api/jobs/${job.id}/cancel`, { method: 'POST' });
@@ -441,9 +453,14 @@ export async function cancelJob(job, after) {
     try {
       await api(`/api/jobs/${job.id}/retry`, { method: 'POST' });
       toast(t('desk.retry.done', { name }), 'ok');
-    } catch (e) { toast(e.message, 'bad'); }
+    } catch (e) {
+      toast(e.message, 'bad');
+      after();
+      // Failed: the row is not shown as restored (undo.js, P19.3).
+      return false;
+    }
     after();
-  });
+  }, { anchor });
 }
 
 /* «Ολοκληρώθηκε» and «Αρχειοθέτηση» (P18.17). One button closes a job two
@@ -463,7 +480,7 @@ export const canFinish = (job) => !job.removed_at && !job.done_at
   && !(job.status === 'RUNNING' && ['DELIVER', 'ARCHIVE', 'DONE'].includes(job.stage));
 
 /** «Ολοκληρώθηκε». */
-export async function finishJob(job, after) {
+export async function finishJob(job, after, anchor = null) {
   const name = fileName(job);
   if (finishKind(job) === 'manual_delivery' && !(await confirmDialog({
     title: t('desk.markdone.title', { name }),
@@ -490,9 +507,14 @@ export async function finishJob(job, after) {
       } else {
         toast(t('desk.done.undone', { name }), 'ok');
       }
-    } catch (e) { toast(e.message, 'bad'); }
+    } catch (e) {
+      toast(e.message, 'bad');
+      after();
+      // Failed: the row is not shown as restored (undo.js, P19.3).
+      return false;
+    }
     after();
-  });
+  }, { anchor });
 }
 
 /** The «Αναίρεση» on a closed card: the mark goes, the job stays stopped. */
@@ -509,12 +531,12 @@ export function finishButton(job, after, cls = 'btn') {
   return el('button', {
     class: cls, type: 'button',
     title: t(finishKind(job) === 'manual_delivery' ? 'desk.done.title_manual' : 'desk.done.title_closed'),
-    onClick: () => finishJob(job, after),
+    onClick: (ev) => finishJob(job, after, rowOf(ev.currentTarget)),
   }, t('action.done'));
 }
 
 /** «Αρχειοθέτηση»: hidden at once, nothing stopped or deleted; «Αναίρεση» shows it again. */
-export async function archiveJob(job, after) {
+export async function archiveJob(job, after, anchor = null) {
   const done = job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL';
   const name = done ? deliveredName(job) : fileName(job);
   try {
@@ -525,14 +547,22 @@ export async function archiveJob(job, after) {
     try {
       await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
       toast(t('desk.restore.done', { name }), 'ok');
-    } catch (e) { toast(e.message, 'bad'); }
+    } catch (e) {
+      toast(e.message, 'bad');
+      after();
+      // Failed: the row is not shown as restored (undo.js, P19.3).
+      return false;
+    }
     after();
-  });
+  }, { anchor });
 }
 
 /** The «Αρχειοθέτηση» button of a card. */
 export function archiveButton(job, after, cls = 'btn') {
-  return el('button', { class: cls, type: 'button', title: t('desk.archive.title'), onClick: () => archiveJob(job, after) }, t('action.archive'));
+  return el('button', {
+    class: cls, type: 'button', title: t('desk.archive.title'),
+    onClick: (ev) => archiveJob(job, after, rowOf(ev.currentTarget)),
+  }, t('action.archive'));
 }
 
 /* «Έγινε ingest» (P18.28): MCR dragged a delivered video into Dalet by hand;
@@ -550,7 +580,7 @@ function ingestWords(r, job) {
 }
 
 /** «Έγινε ingest». */
-export async function ingestJob(job, after) {
+export async function ingestJob(job, after, anchor = null) {
   let r;
   try {
     r = await api(`/api/jobs/${job.id}/ingested`, { method: 'POST' });
@@ -560,15 +590,15 @@ export async function ingestJob(job, after) {
     toast(r.message || t('desk.ingest.pending'), 'warn');
     return;
   }
-  undoToast(ingestWords(r, job), () => uningestJob(job, after));
+  undoToast(ingestWords(r, job), () => uningestJob(job, after), { anchor });
 }
 
-/** «Αναίρεση» of «Έγινε ingest»: the server says where the file is now. */
+/** «Αναίρεση» of «Έγινε ingest»: the server says where the file is now. `false` when it refused. */
 export async function uningestJob(job, after) {
   let r;
   try {
     r = await api(`/api/jobs/${job.id}/uningested`, { method: 'POST' });
-  } catch (e) { toast(e.message, 'bad'); after(); return; }
+  } catch (e) { toast(e.message, 'bad'); after(); return false; }
   if (r && r.status === 'pending') toast(r.message || t('desk.ingest.pending'), 'warn');
   else if (r && r.kind === 'moved_back') toast(t('desk.ingest.undone', { name: r.at || deliveredName(job) }), 'ok');
   else toast(t('desk.ingest.left', { at: (r && r.at) || '' }), 'warn');
@@ -577,7 +607,10 @@ export async function uningestJob(job, after) {
 
 /** The «Έγινε ingest» button of a delivered video's card. */
 export function ingestButton(job, after, cls = 'btn btn-primary') {
-  return el('button', { class: cls, type: 'button', title: t('desk.ingest.title'), onClick: () => ingestJob(job, after) }, t('action.ingest'));
+  return el('button', {
+    class: cls, type: 'button', title: t('desk.ingest.title'),
+    onClick: (ev) => ingestJob(job, after, rowOf(ev.currentTarget)),
+  }, t('action.ingest'));
 }
 
 /** «Ίδιο βίντεο με #N» (P18.18): the same video queued before for another

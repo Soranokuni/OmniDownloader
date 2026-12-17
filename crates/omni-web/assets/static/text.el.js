@@ -872,6 +872,8 @@ export default {
 
   // ---- «Αναίρεση», the dialog, messages (undo.js, dialog.js, toast.js) ----
   'undo.button': 'Αναίρεση',
+  'undo.named': '«{name}» · {text}',
+  'undo.seconds': '{n}″',
   'dialog.cancel': 'Άκυρο',
   'toast.close': 'Κλείσιμο του μηνύματος',
 };

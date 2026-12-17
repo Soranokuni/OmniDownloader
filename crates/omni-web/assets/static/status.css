@@ -68,21 +68,26 @@
 .wl-more > .wl-override { margin-top: 10px; }
 .card .tech p { margin: 6px 0 0; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
 
-/* No native dialogs (plan P12.4): «Αναίρεση» at the bottom left (the
- * other messages are at the bottom right), the in-page dialog, the inline
- * rename field. */
+/* No native dialogs (plan P12.4): «Αναίρεση» in a strip at the bottom
+ * centre (P19.3: only when the row is not on screen, or for a batch; one at
+ * a time; the other messages are at the bottom right), the in-page dialog,
+ * the inline rename field. */
 .undo-host {
   position: fixed;
-  left: 16px;
+  left: 50%;
   bottom: 16px;
+  transform: translateX(-50%);
   z-index: 80;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-width: min(460px, calc(100vw - 32px));
+  gap: 6px;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
 }
-.toast.undo { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.toast.undo { position: relative; overflow: hidden; display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.toast.undo .rc-text { flex: 1 1 auto; min-width: 0; }
 .toast.undo .btn { flex: 0 0 auto; }
+.toast.undo[hidden] { display: none; }
 .dlg { max-width: 480px; }
 .dlg-title { margin: 0 0 10px; font-size: 17px; font-weight: 700; color: var(--text); }
 .dlg-text { margin: 0 0 10px; font-size: 14px; line-height: 1.5; color: var(--text-dim); }

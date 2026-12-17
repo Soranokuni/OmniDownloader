@@ -21,9 +21,9 @@ import {
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus,
+  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus, rowOf,
 } from '/static/desk.js?v=40';
-import { deferAction, visible } from '/static/undo.js?v=24';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=24';
 import { infoDialog } from '/static/dialog.js?v=23';
 import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=23';
 import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=22';
@@ -601,12 +601,12 @@ function activeCard(job) {
           class: 'btn btn-danger',
           type: 'button',
           title: t('queue.cancel.title'),
-          onClick: () => cancelJob(job),
+          onClick: (ev) => cancelJob(job, rowOf(ev.currentTarget)),
         }, t('action.cancel')),
         // P18.17: closed, the system sends no file; it stays on the desk with «Αναίρεση».
         canFinish(job) ? finishButton(job, refresh) : null,
         // P18.12: cancel and hide; it stays in its mail behind «Εμφάνιση αφαιρεμένων».
-        el('button', { class: 'btn', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
+        el('button', { class: 'btn', type: 'button', onClick: (ev) => removeJob(job, rowOf(ev.currentTarget)) }, t('action.remove')),
       ),
     ),
     canRename(job) ? renameFormFor(job) : null,
@@ -869,7 +869,8 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
   }
   list.days = days;
   for (const id of [...list.cards.keys()]) if (!seen.has(id)) list.cards.delete(id);
-  reconcileChildren(host, wanted);
+  // A card answering an action in its place (P19.3) keeps its receipt, though the job left the list.
+  reconcileChildren(host, withReceipts(wanted, host));
   for (const restore of restores) restore();
   restoreFocus(host, focused);
   if (focusAfterSync) {
@@ -1125,7 +1126,7 @@ function reviewCard(job) {
       canArchive(job) ? archiveButton(job, refresh) : null,
       job.removed_at
         ? el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(job) }, t('action.restore'))
-        : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
+        : el('button', { class: 'btn btn-danger', type: 'button', onClick: (ev) => removeJob(job, rowOf(ev.currentTarget)) }, t('action.remove')),
       history[0]),
     history[1],
     !locker && primary !== 'override' ? overrideForm() : null);
@@ -1171,9 +1172,9 @@ function reviewCard(job) {
 
 const retryJob = (job) => deskRetry(job, refresh);
 const overrideJob = (job, url) => deskOverride(job, url, refresh);
-const removeJob = (job) => deskRemove(job, refresh);
+const removeJob = (job, anchor) => deskRemove(job, refresh, anchor);
 const restoreJob = (job) => deskRestore(job, refresh);
-const cancelJob = (job) => deskCancel(job, refresh);
+const cancelJob = (job, anchor) => deskCancel(job, refresh, anchor);
 /** «Μετονομασία…»: open (or close) the card's own field (P12.4); the
  *  refresh redraws the card with it, and the field takes the focus. */
 let focusAfterSync = null;
