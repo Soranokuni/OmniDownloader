@@ -152,9 +152,12 @@ function dayLabel(at) {
   return long;
 }
 
+/** A job's link as a person reads it: without our own `#omni-item=K` (P18.29b). */
+const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
+
 /** `portal.gr/kosmos/…`: enough of a link to recognise it. */
 function shortUrl(url) {
-  const s = String(url || '').replace(/^https?:\/\/(www\.)?/i, '');
+  const s = shownUrl(url).replace(/^https?:\/\/(www\.)?/i, '');
   return s.length > 64 ? `${s.slice(0, 61)}…` : s;
 }
 
@@ -1348,7 +1351,7 @@ function subLine(j) {
 /** Where the video came from, when that is not just «its link». */
 function originLine(j) {
   if (j.place.parent) {
-    return el('div', { class: 'jc-found', title: j.url }, t('mail.origin.in_article', { url: shortUrl(j.url) }));
+    return el('div', { class: 'jc-found', title: shownUrl(j.url) }, t('mail.origin.in_article', { url: shortUrl(j.url) }));
   }
   if (j.place.shared) {
     return el('div', { class: 'jc-found' }, t('mail.origin.shared', { id: j.id }));
@@ -1357,7 +1360,7 @@ function originLine(j) {
   const link = j.place.link ? index.linkById.get(j.place.link) : null;
   if (!j.place.link) return el('div', { class: 'jc-found' }, t('mail.origin.not_in_text'));
   if (link && link.url !== j.url) {
-    return el('div', { class: 'jc-found', title: j.url }, t('mail.origin.mcr_link', { url: shortUrl(j.url) }));
+    return el('div', { class: 'jc-found', title: shownUrl(j.url) }, t('mail.origin.mcr_link', { url: shortUrl(j.url) }));
   }
   return null;
 }
@@ -1369,7 +1372,7 @@ function moreNode(j, sel, compact) {
   const archive = () => (canArchive(j) ? archiveButton(j, afterAction) : null);
   const remove = (cls = 'btn btn-danger') => el('button', { class: cls, type: 'button', onClick: () => removeJob(j, afterAction) }, t('action.remove'));
   const href = safeHref(j.url);
-  const openLink = href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: j.url }, icon('external-link'), t('mail.open')) : null;
+  const openLink = href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(j.url) }, icon('external-link'), t('mail.open')) : null;
   // «Άλλος σύνδεσμος»: the button that opens the card's own field, and the field.
   const otherLinkButton = () => el('button', {
     class: 'btn btn-warn',
