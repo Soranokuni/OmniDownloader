@@ -1744,6 +1744,16 @@ fn file_name_of(path: &std::path::Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// A path as a person reads it on Windows: one kind of separator (P18.28c).
+fn shown_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s.into_owned()
+    }
+}
+
 const INGEST_PENDING: &str = "Η μεταφορά συνεχίζεται. Ανανεώστε σε λίγο.";
 
 /// What one «Έγινε ingest» answers: `Ok((kind, name))` when the job was
@@ -1889,9 +1899,9 @@ pub async fn api_uningested_job(
         .map_err(internal_error("Could not take back the mark."))?;
     let (kind, at) = match outcome {
         U::MovedBack { to } => ("moved_back", file_name_of(&to)),
-        U::ClearedLeftInPlace { at, .. } => ("left", at.to_string_lossy().into_owned()),
+        U::ClearedLeftInPlace { at, .. } => ("left", shown_path(&at)),
         U::Kept { at, why } => {
-            let at = at.to_string_lossy();
+            let at = shown_path(&at);
             let message = match why {
                 KeptWhy::NameTaken => format!(
                     "Το αρχείο μένει στο {at}: στον φάκελο υπάρχει ήδη αρχείο με το ίδιο όνομα. Η σήμανση ingest μένει."
@@ -1909,7 +1919,7 @@ pub async fn api_uningested_job(
                 "JOB_CHANGED",
                 format!(
                     "Το αρχείο γύρισε στο {}, αλλά στο μεταξύ η εργασία ξεκίνησε ξανά («Νέα λήψη»).",
-                    to.to_string_lossy()
+                    shown_path(&to)
                 ),
             ));
         }

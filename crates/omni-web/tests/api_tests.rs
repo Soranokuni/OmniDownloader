@@ -3077,6 +3077,43 @@ async fn mail_ingest_reports_each_job() -> Result<()> {
     Ok(())
 }
 
+/// P18.28c. A watchfolder set with `/` gives mixed recorded paths (delivery
+/// joins with `\`); the undo answers show them with one kind of separator.
+/// Negative control: return `s.into_owned()` unconditionally in `shown_path`
+/// → both assertions on `/` fail.
+#[cfg(windows)]
+#[tokio::test]
+async fn undo_answers_show_a_path_with_one_kind_of_separator() -> Result<()> {
+    let wf_dir = TempDir::new()?;
+    let wf = wf_dir.path().join("watch");
+    std::fs::create_dir_all(&wf)?;
+    let forward = wf.to_string_lossy().replace('\\', "/");
+    let app = App::with_config(|c| c.watchfolder_path = forward.clone())?;
+    let base = std::path::PathBuf::from(&forward);
+
+    let (id, file) = delivered_job(&app, &base, 1, None, None)?;
+    assert!(file.to_string_lossy().contains('/') && file.to_string_lossy().contains('\\'), "not a mixed path: {file:?}");
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    std::fs::write(&file, b"A PERSON'S FILE")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("KEPT")), "{json}");
+    let message = json["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("\\Ingested\\1_ANNA_INGEST.mxf"), "{message}");
+    assert!(!message.contains('/'), "{message}");
+
+    let (other, other_file) = delivered_job(&app, &base, 2, None, None)?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{other}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    std::fs::remove_file(other_file.parent().unwrap().join("Ingested").join("2_ANNA_INGEST.mxf"))?;
+    assert!(!other_file.exists());
+    let (status, json) = app.send("POST", &format!("/api/jobs/{other}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["kind"].as_str()), (StatusCode::OK, Some("left")), "{json}");
+    let at = json["at"].as_str().unwrap_or("/");
+    assert!(at.ends_with("\\Ingested\\2_ANNA_INGEST.mxf") && !at.contains('/'), "{at}");
+    Ok(())
+}
+
 /// A3. The journalist who sent the video sees none of the ingest fields (who
 /// in MCR, when, the paths); `delivered_name` stays the file name after the move.
 /// Negative control: drop `"ingested_by"` from `SERVER_ONLY_KEYS` → fails.
