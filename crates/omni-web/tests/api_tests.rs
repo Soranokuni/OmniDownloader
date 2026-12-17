@@ -3032,6 +3032,27 @@ async fn a_refused_undo_keeps_the_mark_and_an_unusable_folder_says_so() -> Resul
     Ok(())
 }
 
+/// P18.28b (E). A folder in place of the delivered file: the press answers
+/// UNREACHABLE, the folder stays where it is and the job is not marked.
+/// Negative control: drop the `Seen::Other` arm in `ingest::mark_blocking`
+/// → the folder is moved into `Ingested\` and the press answers 200.
+#[tokio::test]
+async fn a_folder_in_place_of_the_file_is_unreachable() -> Result<()> {
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    std::fs::remove_file(&file)?;
+    std::fs::create_dir(&file)?;
+    std::fs::write(file.join("inside.txt"), b"INSIDE")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("UNREACHABLE")), "{json}");
+    assert!(file.is_dir() && file.join("inside.txt").exists());
+    assert!(!file.parent().unwrap().join("Ingested").exists());
+    let row = app.repo.get_job(id)?.unwrap();
+    assert!(row.ingested_at.is_none() && row.ingest_to.is_none());
+    assert_eq!(row.file_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+    Ok(())
+}
+
 /// A2. «Έγινε ingest (n)» of a mail marks each shown delivered video not yet
 /// marked, one by one, and leaves a running one alone.
 #[tokio::test]
