@@ -22,7 +22,7 @@ import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
-  ingestButton, uningestJob, canIngest,
+  ingestButton, uningestJob, canIngest, keepFocus, focusAddress, restoreFocus,
 } from '/static/desk.js?v=40';
 import { visible, undoToast } from '/static/undo.js?v=24';
 import {
@@ -254,6 +254,165 @@ const foldedNow = new Set();
 let foldCtx = '';
 
 /* ------------------------------------------------------------------ *
+ * The list holds still while the operator aims (P19.10)
+ *
+ * While the pointer is over the list, the keyboard focus is in it, or a
+ * finger is on it (and 3 s after), a refresh moves nothing: new mail waits in
+ * «↑ N νέα email», a mail that left the list stays in place, a row that
+ * finished keeps its height. Text, colours and counts still change. The
+ * operator's own acts (a filter, a search, a page, the bar, an action on a
+ * row) are drawn at once: the same `byOperator` that may fold a day (P19.1).
+ * ------------------------------------------------------------------ */
+
+/** New mail waits at most this long while the operator is in the list. */
+const HOLD_NEW_MS = 30000;
+/** After a finger leaves the screen the list stays still this long. */
+const TOUCH_GRACE_MS = 3000;
+
+let mouseIn = false;
+let touching = false;
+let touchUntil = 0;
+let touchTimer = null;
+let holdTimer = null;
+/** Ids of new entries not drawn yet (newest first). */
+let held = [];
+/** The last render kept something back. */
+let renderedFrozen = false;
+/** Ids of finished rows kept at full height. */
+const heightHeld = new Set();
+/** Rows the operator acted on: id -> { seq: the last load requested before the server answered, at }. */
+const acted = new Map();
+/** Where the focus was when the operator acted on a row. */
+let actedFocus = null;
+/** Loads started; the load whose entries are drawn. */
+let loadSeq = 0;
+let shownSeq = 0;
+/** The next load is the operator's own (a filter, a search, a page). */
+let operatorNext = false;
+/** The ids drawn last time, in their order on screen; the one under «Ανοιχτό». */
+let shownOrder = [];
+let openAbove = null;
+
+const listHost = () => document.getElementById('inbox-list');
+
+/** The operator is in the list: pointer over it, keyboard focus in it, a finger on it (and 3 s after). */
+function inList() {
+  const host = listHost();
+  // A tab not on screen is aimed at by no one.
+  if (!host || !isActiveTab()) return false;
+  return mouseIn || touching || Date.now() < touchUntil || !!host.querySelector(':focus-visible');
+}
+
+/** Load the list for the operator's own act: nothing is held back. */
+function operatorLoad() {
+  operatorNext = true;
+  return loadInbox();
+}
+
+/** The operator acts on the row of `button`: remember where the focus is
+ *  (it goes to the next row if this one leaves). Returns the row's id. */
+function actOn(button) {
+  const card = button && button.closest('.mail');
+  if (!card) return null;
+  actedFocus = focusAddress(listHost());
+  return card.dataset.id;
+}
+
+/** An acted row stays exempt from the freeze this long at most (a lost answer cannot exempt it for ever). */
+const ACTED_MS = 15000;
+
+/** The server answered the action on row `id`. The first load REQUESTED after
+ *  this (a higher request number, whatever order the answers arrive in) draws
+ *  the row's change at once; a poll that was already on its way does not. */
+function markActed(id) {
+  if (id) acted.set(id, { seq: loadSeq, at: Date.now() });
+}
+
+/** The operator left the list: draw what was kept back. */
+function leftSoon() {
+  if (renderedFrozen && !inList()) renderList();
+}
+
+/** One set of listeners on the list itself (none per row, P19.10). */
+function watchList(host) {
+  host.addEventListener('pointerenter', (ev) => { if (ev.pointerType !== 'touch') mouseIn = true; });
+  host.addEventListener('pointerleave', (ev) => {
+    if (ev.pointerType === 'touch') return;
+    mouseIn = false;
+    leftSoon();
+  });
+  host.addEventListener('pointerdown', (ev) => { if (ev.pointerType === 'touch') touching = true; });
+  const lift = (ev) => {
+    if (ev.pointerType !== 'touch') return;
+    touching = false;
+    touchUntil = Date.now() + TOUCH_GRACE_MS;
+    clearTimeout(touchTimer);
+    touchTimer = setTimeout(leftSoon, TOUCH_GRACE_MS + 50);
+  };
+  host.addEventListener('pointerup', lift);
+  host.addEventListener('pointercancel', lift);
+  host.addEventListener('focusout', (ev) => {
+    releaseRow(ev);
+    setTimeout(leftSoon, 0);
+  });
+  host.addEventListener('pointerout', releaseRow);
+}
+
+/** A finished row kept at full height folds once the pointer and the focus have left it. */
+function releaseRow(ev) {
+  const card = ev.target && ev.target.closest ? ev.target.closest('.mail') : null;
+  const id = card ? card.dataset.id : null;
+  if (!id || !heightHeld.has(id) || (ev.relatedTarget && card.contains(ev.relatedTarget))) return;
+  setTimeout(() => {
+    const c = cards.get(id);
+    if (!c || c.card !== card || card.matches(':hover') || card.contains(document.activeElement)) return;
+    heightHeld.delete(id);
+    paintHead(c);
+  }, 0);
+}
+
+/** «↑ N νέα email · Εμφάνιση», above the first day; its wrapper announces it. */
+const newWrap = el('div', { class: 'new-wrap', 'aria-live': 'polite' });
+
+function paintNewBar() {
+  if (!held.length) {
+    if (newWrap.firstChild) newWrap.replaceChildren();
+    return;
+  }
+  let bar = newWrap.firstChild;
+  if (!bar) {
+    bar = el('button', { class: 'new-bar', type: 'button', 'data-act': 'new-bar', onClick: showHeld });
+    newWrap.append(bar);
+  }
+  setText(bar, `↑ ${tn('inbox.new_bar', held.length)} · ${t('inbox.new_bar.show')}`);
+}
+
+/** The bar's click: the held mail in, the focus on the first of them. */
+function showHeld() {
+  const first = held[0];
+  renderList({ byOperator: true });
+  const c = first ? cards.get(first) : null;
+  if (!c) return;
+  c.head.focus();
+  c.card.scrollIntoView({ block: 'nearest', behavior: smooth() });
+}
+
+/** Held mail goes in 30 s after the first of it, at the latest. */
+function holdClock() {
+  if (!held.length) {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    return;
+  }
+  if (!holdTimer) {
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      renderList({ release: true });
+    }, HOLD_NEW_MS);
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * Loading
  * ------------------------------------------------------------------ */
 
@@ -270,9 +429,10 @@ export function initInbox(h) {
     timer = setTimeout(() => {
       list.q = search.value.trim();
       list.page = 1;
-      loadInbox();
+      operatorLoad();
     }, 300);
   });
+  watchList(listHost());
   document.addEventListener('keydown', (ev) => {
     if (ev.key !== 'Escape' || !open || !isActiveTab()) return;
     if (ev.target.closest && ev.target.closest('input, textarea, select')) return;
@@ -310,12 +470,17 @@ export function loadInbox() {
 
 async function loadOnce() {
   let data;
+  const seq = ++loadSeq;
+  const byOperator = operatorNext;
+  operatorNext = false;
   try {
     const params = new URLSearchParams({ filter: list.filter, page: String(list.page), per_page: String(list.perPage) });
     if (list.q) params.set('q', list.q);
     if (focus) params.set('focus', focus);
     data = await api(`/api/mails?${params}`);
   } catch (e) {
+    // The operator's act is still to be drawn by the next load.
+    operatorNext = operatorNext || byOperator;
     hooks.onLoadError(e);
     return;
   }
@@ -324,15 +489,12 @@ async function loadOnce() {
   hooks.onCounts(data.job_counts);
   entries = data.entries || [];
   listTotal = data.total || 0;
+  shownSeq = seq;
   renderFilters(data.counts || {});
-  renderList();
-  pager('inbox-pager', list, data.total || 0, loadInbox);
+  renderList({ byOperator });
+  pager('inbox-pager', list, data.total || 0, operatorLoad);
+  // From the data, so a mail held back in «↑ N νέα email» is counted too.
   updateUnreadBadge();
-  for (const e of entries) {
-    const at = Date.parse(e.at || '');
-    if (!Number.isNaN(at) && (newestShown === null || at > newestShown)) newestShown = at;
-  }
-  if (newestShown === null) newestShown = 0;
   if (open && detail) await refreshOpen();
 }
 
@@ -351,63 +513,131 @@ const FILTERS = [
   ['archived', 'none'],
   ['ignored', 'none'],
 ];
-let filtersSig = '';
+/** filter key -> { chip, count }: built once, then changed in place (P19.10). */
+const chips = new Map();
 
 function renderFilters(counts) {
-  const sig = JSON.stringify([list.filter, counts]);
-  if (sig === filtersSig) return;
-  filtersSig = sig;
-  render('inbox-filters', FILTERS.map(([key, color]) => el('button', {
-    class: 'fchip',
-    type: 'button',
-    'aria-pressed': String(list.filter === key),
-    onClick: () => {
-      if (list.filter === key) return;
-      list.filter = key;
-      list.page = 1;
-      loadInbox();
-    },
-  }, color ? el('span', { class: `pip ${color}`, 'aria-hidden': 'true' }) : null, t(`filter.${key}`),
-  el('span', { class: 'n' }, String(counts[key] ?? 0)))));
+  // A poll changes a count or the pressed chip, never the chips themselves:
+  // a chip with the focus keeps it.
+  if (!chips.size || ![...chips.values()].every((x) => x.chip.isConnected)) {
+    chips.clear();
+    render('inbox-filters', FILTERS.map(([key, color]) => {
+      const count = el('span', { class: 'n' });
+      const chip = el('button', {
+        class: 'fchip',
+        type: 'button',
+        'data-act': `filter-${key}`,
+        onClick: () => {
+          if (list.filter === key) return;
+          list.filter = key;
+          list.page = 1;
+          operatorLoad();
+        },
+      }, color ? el('span', { class: `pip ${color}`, 'aria-hidden': 'true' }) : null, t(`filter.${key}`), count);
+      chips.set(key, { chip, count });
+      return chip;
+    }));
+  }
+  for (const [key, { chip, count }] of chips) {
+    const pressed = String(list.filter === key);
+    if (chip.getAttribute('aria-pressed') !== pressed) chip.setAttribute('aria-pressed', pressed);
+    setText(count, String(counts[key] ?? 0));
+  }
 }
 
 /* ------------------------------------------------------------------ *
  * The list
  * ------------------------------------------------------------------ */
 
-function renderList() {
+/**
+ * Draw the list from `entries`. `byOperator`: the operator's own act (a
+ * filter, a search, a page, «↑ N νέα email»); `release`: the 30 s cap of held
+ * mail. Any other call is a refresh: while the operator is in the list it
+ * moves nothing (see «holds still» above).
+ */
+function renderList({ byOperator: asked = false, release = false } = {}) {
   const host = document.getElementById('inbox-list');
-  if (!entries.length && !open) {
-    cards.clear();
-    dayGroups = [];
-    render(host, el('div', { class: 'card center' }, list.q || list.filter !== 'all'
-      ? t('mail.list.no_match')
-      : t('mail.list.empty', { n: windowDays })));
-    return;
-  }
   const today = dayKey(new Date());
   wasToday.add(today);
   // A fold made by hand under a filter or a search lasts as long as they do.
   // Their change (and the page's first load) is the operator's act: the only
   // render that may fold a showing day; the poll's renders never do.
   const ctx = `${list.filter}\n${list.q}`;
-  const byOperator = ctx !== foldCtx;
-  if (byOperator) {
+  const ctxChanged = ctx !== foldCtx;
+  if (ctxChanged) {
     foldCtx = ctx;
     foldedNow.clear();
   }
-  const wanted = [];
-  const ids = new Set(entries.map(entryId));
+  // One notion of the operator's act (P19.1, P19.10): it may fold a showing
+  // day and move rows. A refresh while the operator is in the list may not.
+  const byOperator = asked || ctxChanged;
+  const frozen = !byOperator && !release && shownOrder.length > 0 && inList();
+  // Rows the operator acted on, now that a load after the act came back: drawn at once.
+  for (const [id, a] of [...acted]) if (Date.now() - a.at > ACTED_MS) acted.delete(id);
+  const applied = new Set([...acted].filter(([, a]) => shownSeq > a.seq).map(([id]) => id));
+  const data = new Map(entries.map((e) => [entryId(e), e]));
+  let order = entries;
+  let above = null;
+  const waiting = [];
+  if (frozen) {
+    // Same rows, same places: one that left the data stays until the operator leaves the list.
+    const onScreen = new Set(shownOrder);
+    order = [];
+    for (const id of shownOrder) {
+      const e = data.get(id) || (applied.has(id) ? null : cards.get(id)?.entry);
+      if (e) order.push(e);
+    }
+    for (const e of entries) {
+      const id = entryId(e);
+      if (onScreen.has(id)) continue;
+      // An urgent mail is never held; nor is the operator's own.
+      if (e.urgent || applied.has(id)) {
+        const at = Date.parse(e.at || '');
+        const i = order.findIndex((x) => !(Date.parse(x.at || '') >= at));
+        order.splice(i < 0 ? order.length : i, 0, e);
+      } else {
+        waiting.push(id);
+      }
+    }
+    // Under «Ανοιχτό» it was, under «Ανοιχτό» it stays.
+    if (open && openAbove === open.id) order = order.filter((e) => entryId(e) !== openAbove);
+  }
   // The open mail stays where the operator is reading it, even if it no
   // longer matches the filter (it just finished, say).
-  if (open && !ids.has(open.id) && cards.has(open.id)) {
-    const c = cards.get(open.id);
+  if (open && cards.has(open.id) && !order.some((e) => entryId(e) === open.id)) above = open.id;
+  held = waiting;
+  holdClock();
+  paintNewBar();
+  renderedFrozen = frozen;
+  if (!order.length && !above) {
+    cards.clear();
+    dayGroups = [];
+    shownOrder = [];
+    heightHeld.clear();
+    render(host, el('div', { class: 'card center' }, list.q || list.filter !== 'all'
+      ? t('mail.list.no_match')
+      : t('mail.list.empty', { n: windowDays })));
+    return;
+  }
+  const wanted = [newWrap];
+  if (above) {
+    const c = cards.get(above);
     c.card.hidden = false;
     wanted.push(openHead(), c.card);
   }
+  // Each day's counts come from the data, held mail included (P19.10).
+  const perDay = new Map();
+  for (const e of entries) {
+    const d = perDay.get(dayKey(e.at)) || { n: 0, k: 0 };
+    d.n += 1;
+    if (NEEDS_MCR.has(e.state)) d.k += 1;
+    perDay.set(dayKey(e.at), d);
+  }
+  const ids = new Set(order.map(entryId));
+  if (above) ids.add(above);
   const groups = [];
   let group = null;
-  for (const e of entries) {
+  for (const e of order) {
     const id = entryId(e);
     const key = dayKey(e.at);
     if (!group || group.key !== key) {
@@ -427,13 +657,12 @@ function renderList() {
       }
     }
     c.entry = e;
-    paintHead(c);
+    paintHead(c, { frozen: frozen && !applied.has(id) });
     group.cards.push(c);
-    group.n += 1;
-    if (NEEDS_MCR.has(e.state)) group.k += 1;
   }
   const more = list.page * list.perPage < listTotal;
   groups.forEach((g, i) => {
+    Object.assign(g, perDay.get(g.key) || { n: g.cards.length, k: 0 });
     g.day = dayNode(g.key, g.key === today);
     paintDay(g, dayLabel(g.at), more && i === groups.length - 1);
     wanted.push(g.day.node, ...g.cards.map((c) => c.card));
@@ -441,9 +670,24 @@ function renderList() {
   for (const id of [...cards.keys()]) {
     if (!ids.has(id) && !(open && open.id === id)) cards.delete(id);
   }
+  for (const id of [...heightHeld]) if (!cards.has(id)) heightHeld.delete(id);
   dayGroups = groups;
+  shownOrder = [...(above ? [above] : []), ...order.map(entryId)];
+  openAbove = above;
   applyFolds({ byOperator });
+  // The focus stays on its control, or its row's head; a row the operator
+  // removed hands it to the next row's head (the previous one at the end).
+  const addr = focusAddress(host) || (applied.size ? actedFocus : null);
   reconcile(host, wanted);
+  restoreFocus(host, addr);
+  if (applied.size) actedFocus = null;
+  for (const id of applied) acted.delete(id);
+  // Only what is drawn is "seen": held mail arrives (and slides in) when drawn.
+  for (const e of order) {
+    const at = Date.parse(e.at || '');
+    if (!Number.isNaN(at) && (newestShown === null || at > newestShown)) newestShown = at;
+  }
+  if (newestShown === null) newestShown = 0;
 }
 
 /** A mail's `state` that still needs MCR: what a day's bar counts. */
@@ -472,7 +716,7 @@ function dayNode(key, isToday) {
     const att = el('span', { class: 'badge warn db-att' }, el('span', { class: 'mark', 'aria-hidden': 'true' }, '!'), attText);
     const act = el('span', { class: 'db-act' });
     const node = el('button', {
-      class: 'ib-day day-bar', type: 'button', 'aria-expanded': 'false', 'data-day': key,
+      class: 'ib-day day-bar', type: 'button', 'aria-expanded': 'false', 'data-day': key, 'data-act': `day-${key}`,
       onClick: () => flipDay(key),
     }, el('span', { class: 'db-chev', 'aria-hidden': 'true' }, '▸'), label, count, att, cont, act);
     // A stop for J/K between the mails around it; Enter and Space open it, as a button does.
@@ -590,7 +834,8 @@ function reconcile(host, wanted) {
 
 function createCard(id) {
   // The id lets a day's bar name the rows it folds (`aria-controls`).
-  const card = el('article', { class: 'mail', 'data-id': id, id: `ib-${id.replace(/[^A-Za-z0-9_-]/g, '_')}` });
+  // `data-key`: the row's address for the focus kept across redraws (desk.js, P19.10).
+  const card = el('article', { class: 'mail', 'data-id': id, 'data-key': id, id: `ib-${id.replace(/[^A-Za-z0-9_-]/g, '_')}` });
   const head = el('button', { class: 'mail-head', type: 'button', 'aria-expanded': 'false' });
   head.addEventListener('click', () => toggle(id));
   head.addEventListener('keydown', moveFocus);
@@ -600,7 +845,7 @@ function createCard(id) {
   // «Απόρριψη» / «Επαναφορά» (P18.14) beside the head, not in it: a button holds no button.
   const quick = el('div', { class: 'mail-quick' });
   card.append(el('div', { class: 'mail-top' }, head, quick), el('div', { class: 'mail-x' }, inner));
-  return { card, head, quick, inner, entry: null, sig: '' };
+  return { card, head, quick, inner, entry: null, sig: '', quickSig: '' };
 }
 
 function moveFocus(ev) {
@@ -631,7 +876,9 @@ function entryRowState(e) {
   return mostUrgent(states);
 }
 
-function paintHead(c) {
+/** Paint a mail's row. `frozen`: a refresh while the operator is in the list
+ *  (P19.10); every other caller (open, close, an action) draws at once. */
+function paintHead(c, { frozen = false } = {}) {
   const e = c.entry;
   if (!e) return;
   const id = entryId(e);
@@ -640,7 +887,17 @@ function paintHead(c) {
   const row = entryRowState(e);
   // A finished mail is one line until it is opened (P18.17); toggled before the
   // signature check, so opening and closing it fold it without a rebuild.
-  const compact = isCompactState(row) && !isOpen;
+  let compact = isCompactState(row) && !isOpen;
+  // While the operator is in the list a refresh does not fold (or unfold) a
+  // row: it takes its new colour and words, and keeps its height until the
+  // pointer and the focus have left it (releaseRow) or the operator leaves the list.
+  const shownCompact = c.card.classList.contains('compact');
+  if (frozen && c.card.isConnected && compact !== shownCompact) {
+    compact = shownCompact;
+    heightHeld.add(id);
+  } else {
+    heightHeld.delete(id);
+  }
   c.card.dataset.state = e.state;
   for (const s of ROW_STATES) c.card.classList.toggle(rowClass(s), s === row);
   c.card.classList.toggle('compact', compact);
@@ -654,7 +911,13 @@ function paintHead(c) {
     compact, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested]);
   if (sig === c.sig) return;
   c.sig = sig;
-  c.quick.replaceChildren(...quickButtons(e));
+  // The quick buttons are rebuilt only when the set of them changes, never on
+  // a video's progress, and a focused one keeps the focus (P19.10).
+  const quickSig = JSON.stringify([e.kind, e.key, e.state, e.mail_archived, e.to_ingest]);
+  if (quickSig !== c.quickSig) {
+    c.quickSig = quickSig;
+    keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));
+  }
 
   const who = e.kind === 'manual'
     ? t('mail.manual_by', { name: e.added_by_name || 'MCR' })
@@ -795,7 +1058,8 @@ function close({ keepDay = true } = {}) {
   setTimeout(() => {
     if (!c.card.classList.contains('open')) c.inner.replaceChildren();
   }, 320);
-  if (!entries.some((e) => entryId(e) === c.card.dataset.id)) renderList();
+  // Closing is the operator's act: a mail no longer in the list leaves it now.
+  if (!entries.some((e) => entryId(e) === c.card.dataset.id)) renderList({ byOperator: true });
 }
 
 const openRoot = () => (open ? cards.get(open.id)?.inner : null);
@@ -961,7 +1225,7 @@ function quickButtons(e) {
   if (e.state === 'archived') return [...ingest, ...(e.mail_archived ? mailButtons(e.kind, e.key, true) : [])];
   if (e.state === 'done') {
     return [...ingest, el('button', {
-      class: 'btn', type: 'button', title: t('mail.archive_done.title'),
+      class: 'btn', type: 'button', title: t('mail.archive_done.title'), 'data-act': 'archive-done',
       onClick: (ev) => archiveDoneMail(ev.currentTarget, e.key),
     }, t('mail.archive_done.button'))];
   }
@@ -971,8 +1235,9 @@ function quickButtons(e) {
 /** «Έγινε ingest (n)» of a list line (P18.28). */
 function ingestMailButton(e) {
   return el('button', {
-    class: 'btn btn-primary', type: 'button', title: t('desk.ingest.title'),
-    onClick: (ev) => ingestMail(ev.currentTarget, e),
+    class: 'btn btn-primary', type: 'button', title: t('desk.ingest.title'), 'data-act': 'ingest',
+    // The row's entry as it is now: the button outlives refreshes that change only progress (P19.10).
+    onClick: (ev) => ingestMail(ev.currentTarget, cards.get(entryId(e))?.entry || e),
   }, t('mail.ingest.button', { n: e.to_ingest }));
 }
 
@@ -981,6 +1246,7 @@ function ingestMailButton(e) {
  *  video's. One toast for what was done, one for what was refused, and
  *  «Αναίρεση» for each video that was marked. */
 async function ingestMail(button, e) {
+  const row = actOn(button);
   button.disabled = true;
   let jobs = [];
   try {
@@ -1000,6 +1266,7 @@ async function ingestMail(button, e) {
     button.disabled = false;
     return;
   }
+  markActed(row);
   afterAction();
   const moved = jobs.filter((j) => j.kind === 'moved').length;
   const missing = jobs.filter((j) => j.kind === 'missing').length;
@@ -1033,6 +1300,7 @@ async function ingestMail(button, e) {
  *  so the server archives it only while it is still finished. «Αναίρεση»
  *  lists it again. */
 async function archiveDoneMail(button, key) {
+  const row = actOn(button);
   button.disabled = true;
   let r;
   try {
@@ -1042,6 +1310,7 @@ async function archiveDoneMail(button, key) {
     button.disabled = false;
     return;
   }
+  markActed(row);
   afterAction();
   if (!(r?.keys || []).includes(key)) return;
   undoToast(t('mail.archive.done'), async () => {
@@ -1055,15 +1324,16 @@ async function archiveDoneMail(button, key) {
 
 /** The mail's «Απόρριψη», or «Επαναφορά» once archived. None for a link
  *  added by hand: it is not a mail. */
-function mailButtons(kind, key, archived) {
+function mailButtons(kind, key, archived, slot = 'row') {
   if (kind === 'manual') return [];
+  // `slot`: the list line or the open mail's body; the two never share a focus address (P19.10).
   return [archived
     ? el('button', {
-      class: 'btn', type: 'button', title: t('mail.unarchive.title'),
+      class: 'btn', type: 'button', title: t('mail.unarchive.title'), 'data-act': `restore-${slot}`,
       onClick: (ev) => unarchiveMail(ev.currentTarget, key),
     }, t('action.restore'))
     : el('button', {
-      class: 'btn btn-danger', type: 'button', title: t('mail.archive.title'),
+      class: 'btn btn-danger', type: 'button', title: t('mail.archive.title'), 'data-act': `reject-${slot}`,
       onClick: (ev) => archiveMail(ev.currentTarget, key),
     }, t('mail.archive.button'))];
 }
@@ -1072,7 +1342,7 @@ function mailButtons(kind, key, archived) {
 function archiveNode(d) {
   const archived = !!d.archived_at;
   return el('div', { class: 'md-actions row' },
-    ...mailButtons(d.kind, d.key, archived),
+    ...mailButtons(d.kind, d.key, archived, 'body'),
     el('span', { class: 'note' }, archived ? t('mail.archived.text') : t('mail.archive.title')));
 }
 
@@ -1083,6 +1353,7 @@ function archiveNode(d) {
  * (as removeJob in desk.js does for one video).
  */
 async function archiveMail(button, key) {
+  const row = actOn(button);
   button.disabled = true;
   let r;
   try {
@@ -1092,6 +1363,7 @@ async function archiveMail(button, key) {
     button.disabled = false;
     return;
   }
+  markActed(row);
   afterAction();
   if (r?.already) return;
   // The server's status before the archive, never this page's (it may be a refresh old).
@@ -1135,9 +1407,11 @@ async function unarchiveWhenStopped(key) {
 
 /** «Επαναφορά» of an archived mail: listed again, its videos shown with the status they have. */
 async function unarchiveMail(button, key) {
+  const row = actOn(button);
   button.disabled = true;
   try {
     await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    markActed(row);
     toast(t('mail.unarchive.done'), 'ok');
   } catch (e) {
     toast(e.message, 'bad');
@@ -1379,7 +1653,7 @@ function paintRail(rail) {
   const hiddenGroup = (jobs, isOpen, setOpen, hide, show) => {
     if (!jobs.length) return;
     nodes.push(el('button', {
-      class: 'btn rail-sep', type: 'button', 'aria-expanded': String(isOpen),
+      class: 'btn rail-sep', type: 'button', 'aria-expanded': String(isOpen), 'data-act': show,
       onClick: () => {
         setOpen(!isOpen);
         paintRail(rail);
@@ -1400,7 +1674,8 @@ function paintRail(rail) {
     nodes.push(el('div', { class: 'rail-sep' }, t('mail.rail.skipped', { n: skipped.length })));
     for (const l of skipped) nodes.push(skipCard(l));
   }
-  rail.replaceChildren(...nodes);
+  // A video archived or removed here hands the focus to the next video (P19.10).
+  keepFocus(rail, () => rail.replaceChildren(...nodes));
   rail.dataset.shape = railShape();
 }
 
@@ -1456,7 +1731,6 @@ function paintJob(card, j, force) {
   card.classList.toggle('off', !!j.removed_at);
   card.classList.toggle('compact', compact);
   for (const s of ROW_STATES) card.classList.toggle(rowClass(s), s === state);
-  const hadFocus = !!card.querySelector('.jc-name') && card.querySelector('.jc-name') === document.activeElement;
 
   const done = j.status === 'COMPLETED' || j.status === 'COMPLETED_MANUAL';
   const name = done ? deliveredName(j) : fileName(j);
@@ -1467,7 +1741,7 @@ function paintJob(card, j, force) {
     // The card's own button (P12.8): selects it, with its history and the link in the text;
     // on a one-line card it opens it out (P18.17).
     el('button', {
-      class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel), 'aria-expanded': String(!compact),
+      class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel), 'aria-expanded': String(!compact), 'data-head': true,
       onClick: () => {
         if (compact) expandedJobs.add(j.id);
         else if (sel) expandedJobs.delete(j.id);
@@ -1480,8 +1754,8 @@ function paintJob(card, j, force) {
   if (compact) {
     // One line, its actions still on it (small; a touch screen has no hover).
     const more = moreNode(j, false, true);
-    card.replaceChildren(top, ...(more ? [more] : []));
-    if (hadFocus) card.querySelector('.jc-name')?.focus({ preventScroll: true });
+    // Any focused control of the card keeps the focus, not only its name (P19.10).
+    keepFocus(card, () => card.replaceChildren(top, ...(more ? [more] : [])));
     return;
   }
   const parts = [top, subLine(j)];
@@ -1497,8 +1771,7 @@ function paintJob(card, j, force) {
   if (auto) parts.push(auto);
   const more = moreNode(j, sel, false);
   if (more) parts.push(more);
-  card.replaceChildren(...parts);
-  if (hadFocus) card.querySelector('.jc-name')?.focus({ preventScroll: true });
+  keepFocus(card, () => card.replaceChildren(...parts));
 }
 
 function subLine(j) {
@@ -1671,7 +1944,8 @@ function renameButton(j) {
 
 function offerCard(j, o) {
   const href = safeHref(o.url);
-  return el('div', { class: 'skipcard offer' },
+  // Keyed, so a focused «Λήψη και αυτού ως N» is found again after a redraw (P19.10).
+  return el('div', { class: 'skipcard offer', 'data-key': `offer:${j.id}:${o.url}` },
     el('div', { class: 'why' }, t('mail.offer', { index: o.index_str })),
     el('div', { class: 'u', title: o.url }, shortUrl(o.url)),
     el('div', { class: 'row tight' },
@@ -1685,7 +1959,7 @@ function skipCard(l) {
   const button = canQueue
     ? el('button', { class: 'btn', type: 'button', onClick: (ev) => queueLink(l, ev.currentTarget) }, icon('plus'), t('mail.skip.queue', { index: detail.next_index }))
     : null;
-  const card = el('div', { class: 'skipcard', 'data-url': l.url },
+  const card = el('div', { class: 'skipcard', 'data-url': l.url, 'data-key': `skip:${l.url}` },
     el('div', { class: 'u', title: l.url }, shortUrl(l.url)),
     el('div', { class: 'why' }, l.skip.reason),
     (href || button) ? el('div', { class: 'row tight' },
@@ -1887,7 +2161,7 @@ export async function openMail(kind, key) {
     if (search) search.value = '';
     focus = id;
     try {
-      await loadInbox();
+      await operatorLoad();
     } finally {
       focus = null;
     }

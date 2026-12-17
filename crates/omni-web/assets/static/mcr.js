@@ -21,7 +21,7 @@ import {
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-  canFinish, canArchive, sameVideoNode,
+  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus,
 } from '/static/desk.js?v=40';
 import { deferAction, visible } from '/static/undo.js?v=24';
 import { infoDialog } from '/static/dialog.js?v=23';
@@ -577,7 +577,8 @@ function activeCard(job) {
   const progress = Number(job.progress) || 0;
   const running = job.status === 'RUNNING';
   // J/K reach it (P12.8); its actions are its own buttons. The tint of its state (P18.17).
-  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}` },
+  // `data-job`: its address for the focus kept across redraws (P19.10).
+  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
       el('div', { class: 'row head-row' },
         el('span', { class: 'job-id' }, String(job.id)),
@@ -632,7 +633,7 @@ function activeCard(job) {
 }
 
 function deliveredCard(job) {
-  return navCard(el('div', { class: `card ${rowClass(rowState(job))}` },
+  return navCard(el('div', { class: `card ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
       el('div', { class: 'row head-row' },
         el('span', { class: 'job-id' }, String(job.id)),
@@ -729,6 +730,19 @@ const completedList = { cards: new Map(), days: new Map() };
 
 const CONTROLS = 'input, textarea, select';
 
+/* A press (pointerdown … pointerup) on a card that is replaced in between is
+ * lost: the click never fires. So a card under a pressed pointer is not
+ * rebuilt; the next refresh draws it (P19.10). */
+let pressed = null;
+let pressedAt = 0;
+document.addEventListener('pointerdown', (ev) => { pressed = ev.target; pressedAt = Date.now(); }, true);
+const unpress = () => setTimeout(() => { pressed = null; }, 0);
+document.addEventListener('pointerup', unpress, true);
+document.addEventListener('pointercancel', unpress, true);
+window.addEventListener('blur', unpress);
+// A press released outside the window sends no pointerup: it counts for 10 s at most.
+const underPress = (node) => !!pressed && Date.now() - pressedAt < 10000 && node.contains(pressed);
+
 /** True when the operator changed the control after it was built. */
 function controlEdited(c) {
   if (c.tagName === 'SELECT') return [...c.options].some((o) => o.selected !== o.defaultSelected);
@@ -797,6 +811,9 @@ function reconcileChildren(host, wanted) {
  *  `headingText(label, n)` words it, with `n` the jobs under it. */
 function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingText = (label) => label, afterHeading = null }) {
   if (!host) return;
+  // A focused button keeps the focus across the rebuild; a card that left
+  // (after the operator's action) hands it to the next card (P19.10).
+  const focused = focusAddress(host);
   const wanted = [];
   const restores = [];
   const seen = new Set();
@@ -839,7 +856,8 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
     const s = sig(job);
     const prev = list.cards.get(job.id);
     let node;
-    if (prev && prev.sig === s && prev.node.parentNode === host) {
+    if (prev && prev.node.parentNode === host && (prev.sig === s || underPress(prev.node))) {
+      // Unchanged, or under a pressed pointer (its old signature stays, so the next refresh redraws it).
       node = prev.node;
     } else {
       node = build(job);
@@ -853,6 +871,7 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
   for (const id of [...list.cards.keys()]) if (!seen.has(id)) list.cards.delete(id);
   reconcileChildren(host, wanted);
   for (const restore of restores) restore();
+  restoreFocus(host, focused);
   if (focusAfterSync) {
     const target = document.getElementById(focusAfterSync);
     if (target && host.contains(target)) {
@@ -1248,7 +1267,7 @@ async function loadCompleted() {
 
 function completedRow(job) {
   const href = safeHref(job.url);
-  return el('tr', {},
+  return el('tr', { 'data-job': String(job.id) },
     el('td', {},
       el('div', { class: 'strong' }, deliveredName(job), limitNote(job),
         // No file was made here: the name is the slug, not a file in the watchfolder (P7.16).
@@ -1455,7 +1474,8 @@ async function runNow(job, button) {
 }
 
 function lateRow(job) {
-  return el('div', { class: 'late-row', 'data-id': String(job.id) },
+  // `data-job`: the row's focus address, so a refresh never hands its focus to another late row (P19.10).
+  return el('div', { class: 'late-row', 'data-id': String(job.id), 'data-job': String(job.id) },
     el('span', { class: 'late-name' }, fileName(job)),
     Number(job.priority) >= URGENT_PRIORITY ? el('span', { class: 'badge warn' }, t('mail.urgent')) : null,
     el('span', { class: 'late-reason' }, lateReason(job)),
@@ -1524,8 +1544,11 @@ function onLiveMessage(message) {
   if (typeof ev.stage === 'string' && ev.status === 'RUNNING') seenStage.set(ev.id, ev.stage);
   else seenStage.delete(ev.id);
   if (entry && entry.node.isConnected && applyJobEvent(entry.job, ev)) {
+    // Not under a pressed pointer (the click would be lost); the poll draws it next.
+    if (underPress(entry.node)) return;
     const node = activeCard(entry.job);
-    entry.node.replaceWith(node);
+    // A focused button of the card keeps the focus (P19.10).
+    keepFocus(entry.node.parentNode, () => entry.node.replaceWith(node));
     entry.node = node;
     // Keep the reconciler's record of this card in step with what is on screen.
     queueList.cards.set(entry.job.id, { node, sig: queueSig(entry.job) });

@@ -568,7 +568,31 @@ body.desk-wide main { max-width: 1480px; }
   color: var(--text-faint);
   margin: 18px 2px 8px;
 }
-.ib-list > .ib-day:first-child { margin-top: 4px; }
+.ib-list > .ib-day:first-child,
+.ib-list > .new-wrap:first-child + .ib-day { margin-top: 4px; }
+
+/* New mail waits in a thin bar while the operator is in the list (P19.10). */
+.new-bar {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  margin: 4px 0 8px;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  border-radius: var(--radius);
+  background: rgba(34, 211, 238, 0.12);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+.new-bar:hover { background: rgba(34, 211, 238, 0.2); }
+.new-bar:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .ib-list > .mail + .mail { margin-top: 8px; }
 
 /* Days (P19.1): today's heading with a quiet count; every earlier day is one
@@ -599,7 +623,8 @@ body.desk-wide main { max-width: 1480px; }
   cursor: pointer;
   transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
-.ib-list > .ib-day.day-bar:first-child { margin-top: 4px; }
+.ib-list > .ib-day.day-bar:first-child,
+.ib-list > .new-wrap:first-child + .ib-day.day-bar { margin-top: 4px; }
 .day-bar:hover { color: var(--text); background: var(--line-soft); border-color: rgba(255, 255, 255, 0.12); }
 .day-bar:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; color: var(--text); }
 .day-bar[aria-expanded="true"] { color: var(--text-dim); }

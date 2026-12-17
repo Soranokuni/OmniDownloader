@@ -503,6 +503,9 @@ export default {
   'day.attention.one': '1 θέλει προσοχή',
   'day.attention.other': '{n} θέλουν προσοχή',
   'day.more_pages': 'συνεχίζεται στην επόμενη σελίδα',
+  'inbox.new_bar.one': '1 νέο email',
+  'inbox.new_bar.other': '{n} νέα email',
+  'inbox.new_bar.show': 'Εμφάνιση',
 
   // ---- The Email tab (inbox.js) ----
   'stage_short.EXTRACT': 'αναζήτηση στη σελίδα',

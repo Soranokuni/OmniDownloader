@@ -166,7 +166,9 @@ export function pager(targetId, state, total, onChange) {
   const first = (state.page - 1) * state.perPage + 1;
   const last = Math.min(total, state.page * state.perPage);
   const go = (p) => { state.page = p; onChange(); window.scrollTo({ top: 0, behavior: scrollBehavior() }); };
-  render(targetId, el('div', { class: 'section-head card pager' },
+  const host = document.getElementById(targetId);
+  // A pressed «Επόμενη ›» keeps the focus across the redraw (P19.10).
+  keepFocus(host, () => render(targetId, el('div', { class: 'section-head card pager' },
     el('span', { class: 'note' }, t('pager.showing', { first, last, total })),
     el('div', { class: 'row tight' },
       el('button', { class: 'btn', type: 'button', disabled: state.page <= 1, onClick: () => go(1) }, t('pager.first')),
@@ -175,7 +177,118 @@ export function pager(targetId, state, total, onChange) {
       el('button', { class: 'btn', type: 'button', disabled: state.page >= pageCount, onClick: () => go(state.page + 1) }, t('pager.next')),
       el('button', { class: 'btn', type: 'button', disabled: state.page >= pageCount, onClick: () => go(pageCount) }, t('pager.last')),
     ),
-  ));
+  )));
+}
+
+/* ------------------------------------------------------------------ *
+ * Focus that survives a redraw (P19.10). The lists redraw every few
+ * seconds and on server events; a rebuilt node takes the focus with it, and
+ * the operator's next key lands on <body>. Before a redraw the focused
+ * control is remembered by a stable address: the key of its row (`data-key`,
+ * or `data-job` for a video) and the control's own name (`data-act`, else
+ * its tag and words). After it, the focus goes back to that control; if the
+ * control is gone, to its row's head; if the row is gone, to the next row's
+ * head (the previous one's when it was the last). Never when the operator
+ * has put the focus somewhere else meanwhile.
+ * ------------------------------------------------------------------ */
+
+const ROWS = '[data-key], [data-job]';
+const CONTROLS = 'button, a[href], input, select, textarea, summary, [tabindex]';
+const rowKey = (n) => n.dataset.key ?? n.dataset.job;
+const controlName = (c) => c.dataset.act || `${c.tagName}|${(c.textContent || '').trim()}`;
+
+/** The rows of `container` that are not inside another of its rows. */
+function topRows(container) {
+  return [...container.querySelectorAll(ROWS)].filter((n) => {
+    const up = n.parentElement && n.parentElement.closest(ROWS);
+    return !up || up === container || !container.contains(up);
+  });
+}
+
+/** A row's head: the row itself when the keyboard walks it, else its own head control. */
+function headOf(row) {
+  if (!row) return null;
+  return row.matches('[data-nav]') ? row : row.querySelector('[data-nav], [data-head]');
+}
+
+/** Where the focus is in `container`, as an address that outlives its nodes; null when it is elsewhere.
+ *  `path`: the keys of the rows around the focus, outermost first (a video in a mail: [mail, video]). */
+export function focusAddress(container) {
+  const active = document.activeElement;
+  if (!container || !active || active === document.body || !container.contains(active)) return null;
+  const path = [];
+  for (let n = active.closest(ROWS); n && (n === container || container.contains(n)); n = n.parentElement && n.parentElement.closest(ROWS)) {
+    path.unshift(rowKey(n));
+    if (n === container) break;
+  }
+  const innermost = active.closest(ROWS);
+  return {
+    node: active,
+    path,
+    act: path.length && active === innermost ? null : controlName(active),
+    keys: topRows(container).map(rowKey),
+  };
+}
+
+/** The row with `key` among `within`'s rows (or `within` itself). */
+function rowIn(within, key) {
+  if (within.matches(ROWS) && rowKey(within) === key) return within;
+  return [...within.querySelectorAll(ROWS)].find((n) => rowKey(n) === key) || null;
+}
+
+/** Put the focus back at `addr` (from `focusAddress`) after `container` was redrawn. */
+export function restoreFocus(container, addr) {
+  if (!container || !addr) return;
+  const now = document.activeElement;
+  // Kept (the node was not rebuilt), or the operator is elsewhere now: leave it.
+  if (now === addr.node && now.isConnected) return;
+  if (now && now !== document.body && now.isConnected) return;
+  const usable = (c) => !c.disabled && c.offsetParent !== null;
+  // Only a control the address names alone: two with the same name (two rows'
+  // «Τώρα», a line's and a body's button) are refused, never "the first one".
+  const named = (scope, own) => {
+    if (!addr.act) return null;
+    const hits = [...scope.querySelectorAll(CONTROLS)].filter((c) => own(c) && controlName(c) === addr.act);
+    return hits.length === 1 && usable(hits[0]) ? hits[0] : null;
+  };
+  let target = null;
+  if (!addr.path.length) {
+    // A control of the container itself (a pager button): never one inside a row.
+    target = named(container, (c) => !c.closest(ROWS));
+  } else {
+    // Row by row, by key: never a control of another row with the same words.
+    let row = null;
+    let whole = true;
+    for (const key of addr.path) {
+      const next = rowIn(row || container, key);
+      if (!next) {
+        whole = false;
+        break;
+      }
+      row = next;
+    }
+    if (row && whole) {
+      target = named(row, (c) => c.closest(ROWS) === row) || headOf(row);
+    } else if (row) {
+      // The inner row is gone (a video left its mail): its mail's head.
+      target = headOf(row);
+    } else {
+      // The row is gone: the next row's head, or the previous one's at the end.
+      const rows = new Map(topRows(container).filter((n) => n.offsetParent !== null).map((n) => [rowKey(n), n]));
+      const at = addr.keys.indexOf(addr.path[0]);
+      const next = addr.keys.slice(at + 1).find((k) => rows.has(k)) ?? addr.keys.slice(0, Math.max(0, at)).reverse().find((k) => rows.has(k));
+      if (next !== undefined) target = headOf(rows.get(next));
+    }
+  }
+  if (target && target.isConnected) target.focus({ preventScroll: true });
+}
+
+/** Run `redraw()` on `container` and keep the focus where it was (see above). */
+export function keepFocus(container, redraw) {
+  const addr = focusAddress(container);
+  const out = redraw();
+  restoreFocus(container, addr);
+  return out;
 }
 
 /* ------------------------------------------------------------------ *

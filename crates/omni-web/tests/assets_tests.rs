@@ -542,6 +542,60 @@ fn mcr_lists_are_reconciled_not_rebuilt_every_refresh() {
     ] {
         assert!(mcr.contains(new), "mcr.js no longer reconciles its lists: {new}");
     }
+
+    // P19.10: focus survives a redraw. One helper in desk.js, by a stable address (row key, then
+    // the control's name), that never takes the focus back from where the operator put it.
+    let desk = assets.get("static/desk.js").expect("desk.js shipped");
+    for export in ["export function focusAddress(container)", "export function restoreFocus(container, addr)", "export function keepFocus(container, redraw)"] {
+        assert!(desk.contains(export), "desk.js lacks {export}");
+    }
+    let restore = function_body(desk, "restoreFocus");
+    for needle in [
+        "if (now && now !== document.body && now.isConnected) return;",
+        "const next = rowIn(row || container, key);",
+        "target = named(row, (c) => c.closest(ROWS) === row) || headOf(row);",
+        "const next = addr.keys.slice(at + 1).find((k) => rows.has(k)) ?? addr.keys.slice(0, Math.max(0, at)).reverse().find((k) => rows.has(k));",
+    ] {
+        assert!(restore.contains(needle), "restoreFocus lacks {needle}:\n{restore}");
+    }
+    assert!(desk.contains("const ROWS = '[data-key], [data-job]';") && desk.contains("const controlName = (c) => c.dataset.act ||"), "no stable focus address");
+    // Never "the first match": a name that two controls share is refused (focus to the head, or nowhere).
+    assert!(
+        restore.contains("const hits = [...scope.querySelectorAll(CONTROLS)].filter((c) => own(c) && controlName(c) === addr.act);")
+            && restore.contains("return hits.length === 1 && usable(hits[0]) ? hits[0] : null;"),
+        "restoreFocus can put the focus on another row's control with the same words:\n{restore}"
+    );
+    // Every row a redraw can rebuild carries its key: late rows, offers and skipped links in the
+    // rail; the list line's and the open mail's «Απόρριψη» have names of their own.
+    assert!(function_body(mcr, "lateRow").contains("'data-job': String(job.id)"), "a late row has no focus address");
+    let inbox_src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    assert!(function_body(inbox_src, "offerCard").contains("'data-key': `offer:${j.id}:${o.url}`"), "an offer card has no focus address");
+    assert!(function_body(inbox_src, "skipCard").contains("'data-key': `skip:${l.url}`"), "a skipped link has no focus address");
+    let buttons = function_body(inbox_src, "mailButtons");
+    assert!(buttons.contains("'data-act': `reject-${slot}`") && buttons.contains("'data-act': `restore-${slot}`"), "the line's and the body's «Απόρριψη» share a name");
+    assert!(function_body(inbox_src, "archiveNode").contains("mailButtons(d.kind, d.key, archived, 'body')"), "the body's «Απόρριψη» takes the line's name");
+    // Its places: the pager, the quick buttons, a video card, the rail, the keyed lists of the
+    // other tabs (queue, review after an action, completed) and the queue's live replace.
+    assert!(function_body(desk, "pager").contains("keepFocus(host, () => render(targetId,"), "the pager drops the focus");
+    let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let head = function_body(inbox, "paintHead");
+    assert!(head.contains("keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));"), "the quick buttons drop the focus");
+    let quick_sig = head.split("const quickSig = ").nth(1).and_then(|s| s.split(";\n").next()).expect("a quick-button signature");
+    assert!(!quick_sig.contains("e.jobs"), "the quick buttons are rebuilt on a video's progress: {quick_sig}");
+    let job = function_body(inbox, "paintJob");
+    assert!(job.contains("keepFocus(card, () => card.replaceChildren(...parts));") && !job.contains("hadFocus"), "a video card keeps only its name's focus");
+    assert!(function_body(inbox, "paintRail").contains("keepFocus(rail, () => rail.replaceChildren(...nodes));"), "the rail drops the focus");
+    let sync = function_body(mcr, "syncKeyedList");
+    assert!(sync.contains("const focused = focusAddress(host);") && sync.contains("restoreFocus(host, focused);"), "the keyed lists drop a focused button");
+    assert!(sync.contains("(prev.sig === s || underPress(prev.node))"), "a card is rebuilt under a pressed pointer");
+    let live = function_body(mcr, "onLiveMessage");
+    assert!(
+        live.contains("if (underPress(entry.node)) return;") && live.contains("keepFocus(entry.node.parentNode, () => entry.node.replaceWith(node));"),
+        "the live replace loses a press or the focus:\n{live}"
+    );
+    for card in ["activeCard", "deliveredCard"] {
+        assert!(function_body(mcr, card).contains("'data-job': String(job.id)"), "{card} has no focus address");
+    }
 }
 
 /// P12.1: one vocabulary. Every status the server sends has its words, its colour family and a
@@ -1395,9 +1449,11 @@ fn earlier_days_start_folded() {
         assert!(folds.contains(needle), "a refresh can fold a showing day: applyFolds lacks {needle}:\n{folds}");
     }
     // Its callers: renderList is the operator's only when the filter or the search changed (or on
-    // the first load); the bar's click is; every other call is the refresh variant.
+    // the first load), or when its caller says so (P19.10: a page, «↑ N νέα email»); the bar's
+    // click is; every other call is the refresh variant.
     assert!(
-        list.contains("const byOperator = ctx !== foldCtx;") && list.contains("applyFolds({ byOperator });"),
+        list.contains("const ctxChanged = ctx !== foldCtx;") && list.contains("const byOperator = asked || ctxChanged;")
+            && list.contains("applyFolds({ byOperator });"),
         "renderList folds on a poll, not only after the operator's own filter or search:\n{list}"
     );
     let mut calls = 0;
@@ -1489,6 +1545,125 @@ fn earlier_days_start_folded() {
     assert!(css.contains(".day-bar:focus-visible {"), "a focused day bar is not shown");
     assert!(css.contains(".day-bar[aria-expanded=\"true\"] .db-chev { transform: rotate(90deg); }"), "the chevron does not say open or folded");
     assert!(css.contains("@media (prefers-reduced-motion: reduce) { .day-bar, .day-bar .db-chev { transition: none; } }"), "the chevron turns whatever the person asked for");
+}
+
+/// P19.10: while the pointer is over the Email list, the keyboard focus is in it or a finger is on
+/// it (and 3 s after), a refresh moves nothing. New mail waits in «↑ N νέα email» (never an urgent
+/// one, never for more than 30 s, and it goes in when the operator leaves), a mail that left stays
+/// in place, a finished row keeps its height; the operator's own acts are drawn at once, and the
+/// counts come from the data, held mail included.
+#[test]
+fn the_list_holds_still_while_the_operator_aims() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let inbox = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+
+    // In the list: pointer (not a finger's hover), keyboard focus, a finger and 3 s after it.
+    assert!(inbox.contains("const HOLD_NEW_MS = 30000;") && inbox.contains("const TOUCH_GRACE_MS = 3000;"));
+    let aim = function_body(&inbox, "inList");
+    assert!(
+        aim.contains("return mouseIn || touching || Date.now() < touchUntil || !!host.querySelector(':focus-visible');"),
+        "the list does not know when the operator is in it:\n{aim}"
+    );
+    let watch = function_body(&inbox, "watchList");
+    for needle in [
+        "host.addEventListener('pointerenter', (ev) => { if (ev.pointerType !== 'touch') mouseIn = true; });",
+        "host.addEventListener('pointerleave', (ev) => {",
+        "mouseIn = false;\n    leftSoon();",
+        "touchUntil = Date.now() + TOUCH_GRACE_MS;",
+        "touchTimer = setTimeout(leftSoon, TOUCH_GRACE_MS + 50);",
+        "host.addEventListener('focusout', (ev) => {",
+        "setTimeout(leftSoon, 0);",
+        "host.addEventListener('pointerout', releaseRow);",
+    ] {
+        assert!(watch.contains(needle), "watchList lacks {needle}:\n{watch}");
+    }
+    assert!(function_body(&inbox, "initInbox").contains("watchList(listHost());"), "nobody watches the list");
+    // No listener per row: every pointer listener of the module is the list's own.
+    let pointer = inbox.matches("addEventListener('pointer").count();
+    assert!(pointer >= 5 && watch.matches("addEventListener('pointer").count() == pointer, "pointer listeners outside watchList (one per row leaks)");
+    assert!(function_body(&inbox, "leftSoon").contains("if (renderedFrozen && !inList()) renderList();"), "leaving the list does not draw what waited");
+
+    // The frozen render: same rows, same places; new mail held unless urgent (or the operator's own).
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const frozen = !byOperator && !release && shownOrder.length > 0 && inList();",
+        "const e = data.get(id) || (applied.has(id) ? null : cards.get(id)?.entry);",
+        "if (e.urgent || applied.has(id)) {",
+        "waiting.push(id);",
+        "held = waiting;\n  holdClock();\n  paintNewBar();",
+        "paintHead(c, { frozen: frozen && !applied.has(id) });",
+        "shownOrder = [...(above ? [above] : []), ...order.map(entryId)];",
+    ] {
+        assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
+    }
+    // The 30 s cap: one clock from the first held mail, then the held mail goes in.
+    let clock = function_body(&inbox, "holdClock");
+    assert!(
+        clock.contains("if (!holdTimer) {") && clock.contains("renderList({ release: true });") && clock.contains("}, HOLD_NEW_MS);"),
+        "held mail can wait for ever:\n{clock}"
+    );
+    // The bar: words, a live wrapper, and its click draws the held mail with the focus on the first.
+    assert!(inbox.contains("const newWrap = el('div', { class: 'new-wrap', 'aria-live': 'polite' });"));
+    let bar = function_body(&inbox, "paintNewBar");
+    assert!(bar.contains("el('button', { class: 'new-bar', type: 'button', 'data-act': 'new-bar', onClick: showHeld })") && bar.contains("tn('inbox.new_bar', held.length)") && bar.contains("t('inbox.new_bar.show')"));
+    let show = function_body(&inbox, "showHeld");
+    assert!(show.contains("renderList({ byOperator: true });") && show.contains("c.head.focus();"), "the bar does not show the held mail:\n{show}");
+    assert_eq!(words.get("inbox.new_bar.one").map(String::as_str), Some("1 νέο email"));
+    assert_eq!(words.get("inbox.new_bar.other").map(String::as_str), Some("{n} νέα email"));
+    assert_eq!(words.get("inbox.new_bar.show").map(String::as_str), Some("Εμφάνιση"));
+
+    // Counts from the data: a held mail is counted on its day's bar and in the unread badge.
+    assert!(list.contains("for (const e of entries) {\n    const d = perDay.get(dayKey(e.at))") && list.contains("Object.assign(g, perDay.get(g.key)"), "a day's counts miss its held mail");
+    let load = function_body(&inbox, "loadOnce");
+    assert!(load.contains("renderList({ byOperator });") && load.find("renderList(").unwrap() < load.find("updateUnreadBadge();").unwrap());
+
+    // A row keeps its height under a refresh while the operator is in the list, until they leave it.
+    let head = function_body(&inbox, "paintHead");
+    assert!(inbox.contains("function paintHead(c, { frozen = false } = {})"), "paintHead cannot tell a refresh from the operator");
+    assert!(head.contains("if (frozen && c.card.isConnected && compact !== shownCompact) {\n    compact = shownCompact;\n    heightHeld.add(id);"), "a refresh folds a row under the operator:\n{head}");
+    assert!(function_body(&inbox, "releaseRow").contains("heightHeld.delete(id);\n    paintHead(c);"), "a held row never folds");
+
+    // The operator's acts are drawn at once: a filter, a search, a page, a mail opened from elsewhere,
+    // and an action on a row (with the focus handed to the next row when that row leaves).
+    assert!(function_body(&inbox, "loadOnce").contains("const byOperator = operatorNext;"));
+    assert!(function_body(&inbox, "renderFilters").contains("operatorLoad();"), "a filter waits for the operator to leave");
+    assert!(function_body(&inbox, "initInbox").contains("operatorLoad();"), "a search waits for the operator to leave");
+    assert!(load.contains("pager('inbox-pager', list, data.total || 0, operatorLoad);"), "a page waits for the operator to leave");
+    let open_mail = inbox.split("export async function openMail(").nth(1).unwrap();
+    assert!(open_mail.contains("await operatorLoad();"));
+    // The act is marked when the SERVER answered, not at the click: a poll already on its way
+    // returns old data and must not use the mark up. Only a load requested later (a higher request
+    // number) draws the row at once; a mark expires by itself; a failed act marks nothing.
+    for action in ["archiveMail", "archiveDoneMail", "unarchiveMail", "ingestMail"] {
+        let body = function_body(&inbox, action);
+        assert!(body.contains(") {\n  const row = actOn(button);\n  button.disabled = true;"), "{action} does not note where the focus was:\n{body}");
+        let mark = body.find("markActed(row);").unwrap_or_else(|| panic!("{action} never marks its row"));
+        let answer = body.find("await api(").expect("an API call");
+        let caught = body.find("} catch (").expect("a catch");
+        assert!(answer < mark && caught < mark || (action == "unarchiveMail" && answer < mark && mark < caught), "{action} marks its row before the server answered:\n{body}");
+        assert!(body.matches("markActed(").count() == 1, "{action} marks more than once");
+        let failed = &body[caught..];
+        assert!(failed.contains("button.disabled = false;"), "{action} leaves its button disabled after a failure");
+    }
+    let act = function_body(&inbox, "actOn");
+    assert!(act.contains("actedFocus = focusAddress(listHost());") && !act.contains("acted.set("), "actOn marks the row at the click:\n{act}");
+    assert!(function_body(&inbox, "markActed").contains("acted.set(id, { seq: loadSeq, at: Date.now() });"));
+    assert!(inbox.contains("const ACTED_MS = 15000;"), "an acted mark never expires");
+    assert!(
+        list.contains("for (const [id, a] of [...acted]) if (Date.now() - a.at > ACTED_MS) acted.delete(id);")
+            && list.contains("const applied = new Set([...acted].filter(([, a]) => shownSeq > a.seq).map(([id]) => id));"),
+        "the act is not compared by request number, or never expires:\n{list}"
+    );
+    assert!(load.contains("const seq = ++loadSeq;") && load.contains("shownSeq = seq;"), "the drawn data's request number is not kept");
+    assert!(
+        list.contains("const addr = focusAddress(host) || (applied.size ? actedFocus : null);\n  reconcile(host, wanted);\n  restoreFocus(host, addr);"),
+        "the list drops the focus, or a removed row's focus goes nowhere:\n{list}"
+    );
+
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    assert!(css.contains(".new-bar {") && css.contains(".new-bar:focus-visible {"), "no new-mail bar style");
 }
 
 /// P12.9: sound. One volume, a switch per event (delivered, needs a person, health, held video),
@@ -2483,6 +2658,16 @@ fn the_desk_skips_unchanged_redraws() {
     let status = code(function_body(mcr, "loadStatusOnce"));
     let at = status.find("render(banner,").expect("loadStatusOnce renders the banner");
     assert!(compares(&status).iter().any(|&i| i < at), "the health banner redraws every poll:\n{status}");
+
+    // P19.10: the filter chips are built once; a poll changes a count or the pressed chip in place,
+    // so a chip with the focus keeps it.
+    let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let filters = code(function_body(inbox, "renderFilters"));
+    let build = filters.find("if (!chips.size || ![...chips.values()].every((x) => x.chip.isConnected)) {").expect("renderFilters builds the chips only once");
+    let render_at = filters.find("render('inbox-filters'").expect("renderFilters builds the chips");
+    assert!(build < render_at && filters.matches("render(").count() == 1, "renderFilters replaces the chips on a count change:\n{filters}");
+    assert!(filters.contains("setText(count, String(counts[key] ?? 0));") && filters.contains("chip.setAttribute('aria-pressed', pressed);"), "the counts are not changed in place:\n{filters}");
+    assert!(!inbox.contains("filtersSig"), "the old rebuild-on-signature is still there");
 }
 
 /// P18.12: «Αφαίρεση» on the desk is cancel and hide, never the hard delete; both lists use it,
