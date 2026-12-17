@@ -8,6 +8,7 @@ use chrono::{Duration, Utc};
 use omni_core::models::{JobStatus, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
 use omni_email::inbox::{self, EntryKind, EntryState, InboxFilter};
+use omni_email::parser::ParserConfig;
 
 fn repo() -> (tempfile::TempDir, Repository) {
     let dir = tempfile::tempdir().unwrap();
@@ -61,7 +62,7 @@ fn list(repo: &Repository) -> Vec<inbox::Entry> {
     let mails = repo.inbox_mail_rows(since).unwrap();
     let extra = inbox::referenced_job_ids(&mails);
     let jobs = repo.inbox_job_rows(since, &extra).unwrap();
-    inbox::entries(mails, jobs, since)
+    inbox::entries(mails, jobs, since, &ParserConfig::default())
 }
 
 #[test]
@@ -151,6 +152,73 @@ fn a_mail_that_could_not_be_read_needs_attention() {
     assert_eq!(entries[0].state, EntryState::Failed);
     let page = inbox::page(entries, InboxFilter::Attention, "", 1, 20);
     assert_eq!(page.total, 1, "a failed mail is under «needs attention»");
+}
+
+/// P19.2: each entry says how many of its links that became no job its view
+/// offers, read from the stored summary (`mail_view::link_counts`): `open`
+/// (MCR may well want them) and `other` (offered, unlikely). A summary stored
+/// before the offer count, or no summary and no job, is never "nothing to
+/// see"; a photo is offered nowhere; a manual entry has none.
+#[test]
+fn an_entry_counts_the_links_its_view_offers() {
+    let (_d, repo) = repo();
+    let stored = |key: &str, parse_json: Option<String>| {
+        repo.record_processed_mail(&ProcessedMail {
+            internet_message_id: key.into(),
+            outcome: "NO_LINKS".into(),
+            jobs_json: "[]".into(),
+            received_at: Some(Utc::now()),
+            parse_json,
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    // `offers`: the stored count of offers the summary does not list; `None` = stored before it.
+    let summary = |ignored: &[&str], warnings: &str, offers: Option<u32>| {
+        Some(format!(
+            r#"{{"journalist":"MCR","how":"unresolved","outcome":"NO_LINKS","ignored_urls":{},"warnings":{warnings}{}}}"#,
+            serde_json::to_string(ignored).unwrap(),
+            offers.map(|n| format!(r#","unread_offers":{n}"#)).unwrap_or_default()
+        ))
+    };
+    stored("<photo@x>", summary(&["https://www.example.org/p/one.jpg"], "[]", Some(0)));
+    stored("<front@x>", summary(&["https://www.front-only.example/", "https://www.example.org/p/two.jpg"], "[]", Some(0)));
+    stored(
+        "<held@x>",
+        summary(&["https://www.held-site.example/news/one"], r#"[{"code":"OUTSIDER_UNKNOWN_SITES"}]"#, Some(0)),
+    );
+    stored("<quoted@x>", summary(&[], "[]", Some(2)));
+    stored("<older@x>", summary(&[], "[]", None));
+    stored("<bare@x>", None);
+    repo.enqueue(&NewJob::new("https://www.ertnews.gr/video/manual/", "1_MCR_MANUAL", "MCR"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+
+    let entries = list(&repo);
+    let counts = |key: &str| {
+        let e = entries.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("{key}"));
+        (e.open_links, e.other_links)
+    };
+    assert_eq!(counts("<photo@x>"), (0, 0), "a photo is offered nowhere: nothing to see");
+    assert_eq!(counts("<front@x>"), (0, 1), "a front page is offered: unlikely, but not nothing");
+    assert_eq!(counts("<held@x>"), (1, 0), "a link held for an unknown site is worth a look");
+    assert_eq!(counts("<quoted@x>"), (2, 0), "the offers the summary does not list");
+    // Unknown: never folded, but nothing claimed. The 1 is in the quiet count, which the row's
+    // words never read (only `open_links` says «N σύνδεσμοι δεν κατέβηκαν»).
+    assert_eq!(counts("<older@x>"), (0, 1), "stored before the offer count: unknown, quiet");
+    assert_eq!(counts("<bare@x>"), (0, 1), "no summary and no job: unknown, quiet");
+    let manual = entries.iter().find(|e| e.kind == EntryKind::Manual).unwrap();
+    assert_eq!((manual.open_links, manual.other_links), (0, 0));
+    // Both go out with the entry.
+    let json = serde_json::to_value(entries.iter().find(|e| e.key == "<front@x>").unwrap()).unwrap();
+    assert_eq!((&json["open_links"], &json["other_links"]), (&serde_json::json!(0), &serde_json::json!(1)));
+}
+
+/// P19.2: the list counts from the stored summary, never from the whole kept
+/// text: its query reads only the head of the text, for the preview.
+#[test]
+fn the_list_never_reads_the_whole_mail_text() {
+    let sql = omni_core::repository::INBOX_MAIL_SQL;
+    assert!(sql.contains("substr(body_text, 1, 4000) AS body_head"), "{sql}");
+    assert!(!sql.replace("substr(body_text, 1, 4000)", "").contains("body_text"), "the list reads the whole text: {sql}");
 }
 
 #[test]

@@ -1467,7 +1467,8 @@ fn earlier_days_start_folded() {
         let args = rest.split(')').next().unwrap();
         match owner.as_str() {
             "renderList" => assert_eq!(args, "{ byOperator }", "renderList's call"),
-            "flipDay" => assert_eq!(args, "{ byOperator: true }", "the bar's click"),
+            // P19.2: a «Χωρίς βίντεο» strip's bar is the operator's click too.
+            "flipDay" | "flipStrip" => assert_eq!(args, "{ byOperator: true }", "the bar's click"),
             other => assert_eq!(args, "", "{other} folds as if it were the operator"),
         }
     }
@@ -1658,12 +1659,199 @@ fn the_list_holds_still_while_the_operator_aims() {
     );
     assert!(load.contains("const seq = ++loadSeq;") && load.contains("shownSeq = seq;"), "the drawn data's request number is not kept");
     assert!(
-        list.contains("const addr = focusAddress(host) || (applied.size ? actedFocus : null);\n  reconcile(host, wanted);\n  restoreFocus(host, addr);"),
+        // P19.2: the no-video strips' rows are placed between the two, under the same address.
+        list.contains("const addr = focusAddress(host) || (applied.size ? actedFocus : null);\n  for (const g of groups) if (g.strip) reconcile(g.strip.rows, g.quiet.map((c) => c.card));\n  reconcile(host, wanted);\n  restoreFocus(host, addr);"),
         "the list drops the focus, or a removed row's focus goes nowhere:\n{list}"
     );
 
     let css = assets.get("static/app.css").expect("app.css shipped");
     assert!(css.contains(".new-bar {") && css.contains(".new-bar:focus-visible {"), "no new-mail bar style");
+}
+
+/// P19.2: mail that needs no action is gathered at the end of its day under one folded «Χωρίς
+/// βίντεο» strip: no video (`state === 'empty'`), no journalist of the roster, and no link its view
+/// offers (`open_links === 0 && other_links === 0`; missing counts as links). A mail with likely
+/// links says so in its row instead. A mail that is no longer quiet never stays hidden there; the
+/// «Χωρίς βίντεο» filter shows the rows with no strip; a
+/// search, the open or sought mail and the keyboard focus show it open; a refresh never folds it;
+/// the bar is kept across refreshes, is a J/K stop, names three senders at most through `el()`,
+/// counts the rows it holds on screen and says «Νέο» while one of them is unread.
+#[test]
+fn mail_without_video_is_folded_at_the_end_of_its_day() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let inbox = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+
+    // (a) Only a quiet mail goes in: no video, no roster journalist (exactly the row's «Χωρίς
+    // δημοσιογράφο», one function for both), and no link its view offers, likely or not; a missing
+    // count (an older server) keeps it out. Strict `=== 0`: `undefined` is never zero.
+    assert!(
+        inbox.contains("const quietMail = (e) => e.state === 'empty' && noJournalist(e) && e.open_links === 0 && e.other_links === 0;"),
+        "the strip takes a mail whose view offers a download"
+    );
+    let nobody = function_body(&inbox, "noJournalist");
+    assert!(
+        nobody.contains("return e.kind !== 'manual' && e.state !== 'failed' && (!e.journalist || e.journalist === 'MCR');"),
+        "the strip's journalist rule is not the badge's:\n{nobody}"
+    );
+    assert!(
+        function_body(&inbox, "paintHead").contains("journalist = noJournalist(e)\n      ? el('span', { class: 'badge warn', title: t('mail.no_journalist.title') }, t('mail.no_journalist'))"),
+        "«Χωρίς δημοσιογράφο» is drawn by another rule than the strip's"
+    );
+    // While the list holds still a row keeps its side, but a row that is no longer quiet stays only
+    // in a strip that is showing; every return is one of these.
+    let goes_in = function_body(&inbox, "inStrip");
+    assert!(goes_in.contains("const quiet = quietMail(c.entry);") && !goes_in.contains("c.entry.state"), "the strip has a rule of its own:\n{goes_in}");
+    let returns: Vec<&str> = goes_in.lines().map(str::trim).filter(|l| l.contains("return ")).collect();
+    assert_eq!(
+        returns,
+        [
+            "if (!still || !c.card.isConnected) return quiet;",
+            "if (!box || !box.classList.contains('novideo-rows')) return false;",
+            "return quiet || !box.hidden;",
+        ],
+        "a mail that may need MCR can be hidden in the strip:\n{goes_in}"
+    );
+    // Kept out because of its links, the row says so (the ! mark, the text's own colour); the
+    // photos-only and «Δεν βρέθηκε βίντεο» words stay for the rest; a change of the count repaints.
+    let sum = function_body(&inbox, "summary");
+    let links_at = sum
+        .find("if (e.open_links > 0) {\n      return [el('span', { class: 'open-links' }, markNode('warn'), ' ', tn('mail.sum.open_links', e.open_links))];")
+        .expect("a mail kept out for its links does not say so");
+    assert!(links_at < sum.find("'mail.photos_only' : 'mail.no_video'").expect("the other words stay"), "{sum}");
+    // Only unlikely links (`other_links`): no own words; the row stays as at HEAD.
+    assert!(!sum.contains("other_links"), "a front page is announced as a missed download:\n{sum}");
+    assert!(function_body(&inbox, "paintHead").contains("e.to_ingest, e.ingested, e.open_links, e.other_links]);"), "a new count does not repaint the row");
+    assert_eq!(words.get("mail.sum.open_links.one").map(String::as_str), Some("1 σύνδεσμος δεν κατέβηκε · ανοίξτε για έλεγχο"));
+    assert_eq!(words.get("mail.sum.open_links.other").map(String::as_str), Some("{n} σύνδεσμοι δεν κατέβηκαν · ανοίξτε για έλεγχο"));
+
+    // The list: per day, the strip's rows after the others, in a box of their own; none under the
+    // «Χωρίς βίντεο» filter; frozen only for rows the operator did not act on (P19.10).
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const strips = list.filter !== 'empty';",
+        "g.quiet = strips ? g.cards.filter((c) => inStrip(c, frozen && !applied.has(c.card.dataset.id))) : [];",
+        "const loud = g.cards.filter((c) => !g.quiet.includes(c));\n    g.cards = [...loud, ...g.quiet];",
+        "g.strip = g.quiet.length ? stripNode(g.key) : null;",
+        "wanted.push(g.day.node, ...loud.map((c) => c.card));",
+        "if (g.strip) {\n      paintStrip(g);\n      wanted.push(g.strip.node, g.strip.rows);",
+        "for (const g of groups) if (g.strip) reconcile(g.strip.rows, g.quiet.map((c) => c.card));",
+    ] {
+        assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
+    }
+    assert!(!list.contains("...g.cards.map((c) => c.card)"), "the strip's rows are drawn among the day's stories too:\n{list}");
+
+    // (b), (f) The bar: kept by day across refreshes, a real button with aria-expanded, a stop for
+    // J/K and the arrows (class `day-bar`), with a stable focus address; its rows in a hidden box.
+    let node = function_body(&inbox, "stripNode");
+    for needle in [
+        "let s = stripNodes.get(key);\n  if (s) return s;",
+        "stripNodes.set(key, s);",
+        "el('div', { class: 'novideo-rows', id: `nv-${key}`, hidden: true })",
+        "class: 'day-bar novideo-bar', type: 'button', 'aria-expanded': 'false', 'aria-controls': rows.id,",
+        "'data-act': `novideo-${key}`, onClick: () => flipStrip(key),",
+        "navCard(node);",
+        "t('inbox.novideo.title')",
+        "t('inbox.novideo.note')",
+        "el('span', { class: 'new-pill' }, t('mail.new'))",
+    ] {
+        assert!(node.contains(needle), "the strip's bar lacks {needle}:\n{node}");
+    }
+    assert!(inbox.contains("const stripKey = (day) => `${day}:novideo`;"), "the strip's fold is not kept with the days");
+
+    // (c), (e), (g) Its words, from the rows in the strip (what is on screen; a held new mail is
+    // counted in «↑ N νέα email»): the count, three names at most (each one a node of `el()`, an
+    // ellipsis node only when there are more), «Νέο» while one of them is unread by the row's rule.
+    let paint = function_body(&inbox, "paintStrip");
+    for needle in [
+        "const mails = g.quiet.map((c) => c.entry);",
+        "setText(s.count, t('day.count', { n: mails.length }));",
+        "const names = [...new Set(mails.map(senderName))];",
+        "const parts = names.slice(0, 3).map((n, i) => el('span', {}, i ? `, ${n}` : n));\n    if (names.length > 3) parts.push(el('span', {}, ', …'));\n    s.who.replaceChildren(...parts);",
+        "const unread = mails.some(isUnread);",
+        "if (s.pill.hidden === unread) s.pill.hidden = !unread;",
+    ] {
+        assert!(paint.contains(needle), "the strip's bar lacks {needle}:\n{paint}");
+    }
+    // `replaceChildren(…, null)` writes the text "null" (seen in the browser): only nodes go in.
+    let fill = paint.split("s.who.replaceChildren(").nth(1).and_then(|s| s.split(");").next()).expect("the names are filled");
+    assert_eq!(fill, "...parts", "the names' box gets something other than the name nodes:\n{paint}");
+    assert!(!paint.contains(": null") && !paint.contains("textContent") && !paint.contains("innerHTML"), "a sender's name is written as text or markup:\n{paint}");
+    // Opening a mail of the strip is the operator's act: its «Νέο» goes at once, not at the next poll.
+    let opening = function_body(&inbox, "toggle");
+    let seen_at = opening.find("markSeen(id);").expect("toggle marks the mail seen");
+    let strip_at = opening.find("if (strip) paintStrip(strip);").expect("opening a mail does not repaint its strip");
+    assert!(seen_at < strip_at, "the strip is repainted before the mail is seen:\n{opening}");
+    let sender = function_body(&inbox, "senderName");
+    assert!(sender.contains("return e.from_name || e.from_address || t('mail.unknown_sender');"), "the strip names a sender otherwise than the row:\n{sender}");
+    assert!(function_body(&inbox, "paintHead").contains("const who = senderName(e);"), "the row and the strip name senders differently");
+
+    // (d), (h) When it shows: the open or sought mail, the keyboard focus, a search (unless folded by
+    // hand meanwhile), else only what the operator opened. Folded by default (the last line).
+    let shown = function_body(&inbox, "stripShown");
+    for needle in ["if (holdsOpenMail(quiet) || holdsFocus(quiet)) return true;", "if (foldedNow.has(key)) return false;", "if (list.q) return true;"] {
+        assert!(shown.contains(needle), "stripShown lacks {needle}:\n{shown}");
+    }
+    let last = shown.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap();
+    assert_eq!(last, "return openedDays.has(key);", "the strip does not start folded:\n{shown}");
+
+    // (b) The guard of the days: a refresh never folds a showing strip; it is remembered instead.
+    let fold = function_body(&inbox, "foldStrip");
+    for needle in [
+        "const wasShown = s.node.isConnected && s.node.getAttribute('aria-expanded') === 'true';",
+        "if (wasShown && !show && !byOperator) {\n    foldedNow.delete(s.key);\n    openedDays.add(s.key);\n    remembered = true;\n    show = true;",
+        "if (s.node.hidden === dayShows) s.node.hidden = !dayShows;",
+        "const rows = dayShows && show;\n  if (s.rows.hidden === rows) s.rows.hidden = !rows;",
+        "t(show ? 'day.hide' : 'day.show')",
+    ] {
+        assert!(fold.contains(needle), "foldStrip lacks {needle}:\n{fold}");
+    }
+    let folds = function_body(&inbox, "applyFolds");
+    let strip_at = folds.find("if (foldStrip(g, show, byOperator)) remembered = true;").expect("applyFolds never folds the strips");
+    assert!(strip_at < folds.find("if (g.day.today) continue;").unwrap(), "today's strip is never folded or shown");
+    assert!(strip_at > folds.find("show = true;").unwrap(), "the strip follows its day before the day's guard");
+
+    // The bar's click; closing a mail of the strip keeps it open; a mail opened from elsewhere opens it.
+    let flip = function_body(&inbox, "flipStrip");
+    for needle in [
+        "if (open && g.quiet.some((c) => c.card.dataset.id === open.id)) close({ keepDay: false });",
+        "foldedNow.add(key);", "openedDays.delete(key);", "foldedNow.delete(key);", "openedDays.add(key);", "saveDays();",
+        "applyFolds({ byOperator: true });",
+    ] {
+        assert!(flip.contains(needle), "flipStrip lacks {needle}:\n{flip}");
+    }
+    let closing = function_body(&inbox, "close");
+    assert!(
+        closing.contains("const stripWasShown = !!strip && stripShown(strip);\n  open = null;")
+            && closing.contains("if (keepDay && stripWasShown && !stripShown(strip)) {\n    openedDays.add(strip.strip.key);"),
+        "closing a mail of the strip lets a poll fold it:\n{closing}"
+    );
+    let open_mail = inbox.split("export async function openMail(").nth(1).expect("openMail");
+    assert!(open_mail.contains("if (g && g.strip && g.quiet.includes(c)) {\n    foldedNow.delete(g.strip.key);\n    openedDays.add(g.strip.key);"), "openMail leaves its mail in a folded strip");
+
+    // Words and look.
+    for (key, value) in [
+        ("inbox.novideo.title", "Χωρίς βίντεο"),
+        ("inbox.novideo.note", "δεν χρειάζονται ενέργεια"),
+        ("day.count", "{n} email"),
+        ("day.show", "Εμφάνιση"),
+        ("day.hide", "Απόκρυψη"),
+        ("mail.new", "Νέο"),
+        ("mail.unknown_sender", "Άγνωστος αποστολέας"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(value), "text.el.js `{key}`");
+    }
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    let bar = css.split(".day-bar.novideo-bar {").nth(1).and_then(|s| s.split('}').next()).expect("no strip style");
+    for needle in ["min-height: 36px;", "flex-wrap: nowrap;", "dashed", "text-transform: none;"] {
+        assert!(bar.contains(needle), "the strip's bar lacks {needle}:\n{bar}");
+    }
+    assert!(
+        css.contains(".day-bar.novideo-bar > .nv-who {") && css.contains("text-overflow: ellipsis; }") && css.contains(".novideo-rows > .mail {"),
+        "the names do not take the ellipsis, or the strip's rows have no spacing"
+    );
+    assert!(css.contains(".mail-sum .open-links { color: var(--text); }"), "the open links are said in the muted colour");
 }
 
 /// P12.9: sound. One volume, a switch per event (delivered, needs a person, health, held video),

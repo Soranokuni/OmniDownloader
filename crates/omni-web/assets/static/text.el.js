@@ -506,6 +506,8 @@ export default {
   'inbox.new_bar.one': '1 νέο email',
   'inbox.new_bar.other': '{n} νέα email',
   'inbox.new_bar.show': 'Εμφάνιση',
+  'inbox.novideo.title': 'Χωρίς βίντεο',
+  'inbox.novideo.note': 'δεν χρειάζονται ενέργεια',
 
   // ---- The Email tab (inbox.js) ----
   'stage_short.EXTRACT': 'αναζήτηση στη σελίδα',
@@ -540,6 +542,8 @@ export default {
   'mail.sum.photo.other': '{n} φωτογραφίες, όχι βίντεο',
   'mail.sum.done.one': '1 παραδόθηκε',
   'mail.sum.done.other': '{n} παραδόθηκαν',
+  'mail.sum.open_links.one': '1 σύνδεσμος δεν κατέβηκε · ανοίξτε για έλεγχο',
+  'mail.sum.open_links.other': '{n} σύνδεσμοι δεν κατέβηκαν · ανοίξτε για έλεγχο',
   'mail.unread_count': 'Νέα που δεν έχετε ανοίξει ακόμη',
   'mail.list.no_match': 'Τίποτα δεν ταιριάζει με την αναζήτηση ή το φίλτρο.',
   'mail.list.empty': 'Δεν έχει έρθει κανένα email τις τελευταίες {n} ημέρες. Τα νέα εμφανίζονται εδώ αυτόματα.',

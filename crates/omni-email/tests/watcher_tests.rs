@@ -632,6 +632,33 @@ async fn a_mail_asked_for_again_is_fetched_and_parsed_as_new_adding_only_what_is
     assert_eq!(repo.get_all_jobs().unwrap().len(), 1, "a reprocess duplicated a job");
 }
 
+/// P19.2: every reading stores how many links the mail view will offer that the
+/// summary does not list (a quoted reply's): the mailbox's, a saved `.eml`'s
+/// (`mail-ingest`), and a reprocess, which counts again.
+#[tokio::test]
+async fn every_reading_stores_the_offers_the_summary_does_not_list() {
+    let offers = |repo: &Repository, key: &str| {
+        let row = repo.get_processed_mail(key).unwrap().unwrap();
+        omni_email::mail_view::MailParseSummary::stored(&row).unwrap().unread_offers
+    };
+    let quoted = "Δείτε παρακάτω.\n\nΣτις Τρί 6 Οκτ 2026 στις 19:02, ο/η Master Desk έγραψε:\n> https://www.youtube.com/watch?v=quoted00001";
+    let (_dir, repo) = repo();
+    let source = FakeSource::with(vec![mail("m1", "RE: θέματα", quoted)]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+    assert_eq!(offers(&repo, "<m1@example.gr>"), Some(1), "the mailbox's reading");
+
+    // Read again with the quoted part gone: counted again, not kept.
+    source.inbox.lock().unwrap()[0].mail.body_text = "Δείτε παρακάτω.".into();
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
+    assert_eq!(offers(&repo, "<m1@example.gr>"), Some(0), "a reprocess kept the old count");
+
+    // A saved mail (`mail-ingest --eml`).
+    watcher.ingest(&mail("m2", "RE: θέματα", quoted)).await.unwrap();
+    assert_eq!(offers(&repo, "<m2@example.gr>"), Some(1), "a saved mail's reading");
+}
+
 #[tokio::test]
 async fn a_reprocess_of_a_mail_that_left_the_mailbox_is_dropped_and_logged() {
     let (_dir, repo) = repo();

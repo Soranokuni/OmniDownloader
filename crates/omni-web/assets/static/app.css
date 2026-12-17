@@ -638,6 +638,37 @@ body.desk-wide main { max-width: 1480px; }
 @media (max-width: 1023px) { .day-bar .db-act { display: none; } }
 @media (prefers-reduced-motion: reduce) { .day-bar, .day-bar .db-chev { transition: none; } }
 
+/* «Χωρίς βίντεο» (P19.2): a day's mail with no video, in one quiet strip at its end.
+ * A day bar's shape with a dashed border, on one line: the names take the ellipsis. */
+.day-bar.novideo-bar {
+  appearance: none;
+  width: 100%;
+  min-height: 36px;
+  margin: 8px 0 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 5px 14px 5px 12px;
+  background: transparent;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-dim);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.day-bar.novideo-bar > .nv-who { flex: 0 1 auto; min-width: 6ch; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.day-bar.novideo-bar > .nv-why { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--text-faint); }
+.day-bar.novideo-bar > .nv-why::before { content: '— '; }
+.day-bar.novideo-bar > .new-pill[hidden] { display: none; }
+.novideo-rows > .mail { margin-top: 8px; }
+
 /* One entry. The stripe on the left is its state: where the eye goes first. */
 .mail {
   background: var(--panel);
@@ -778,6 +809,9 @@ body.desk-wide main { max-width: 1480px; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .mail-sum b { color: var(--text); font-weight: 600; }
+/* A mail with no video but links MCR may still want (P19.2): said in the text's own colour, with the ! mark. */
+.mail-sum .open-links { color: var(--text); }
+.mail-sum .open-links .mark { color: var(--warn); font-weight: 700; }
 .mail-time { text-align: right; font-size: 12px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .mail.unread .mail-time { color: var(--text); font-weight: 600; }
 .chev { color: var(--text-faint); transition: transform 0.25s ease; }

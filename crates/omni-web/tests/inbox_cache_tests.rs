@@ -124,7 +124,8 @@ fn direct(repo: &Repository, days: i64) -> Vec<inbox::Entry> {
     let mails = repo.inbox_mail_rows(since).unwrap();
     let extra = inbox::referenced_job_ids(&mails);
     let jobs = repo.inbox_job_rows(since - Days::days(1), &extra).unwrap();
-    inbox::entries(mails, jobs, since)
+    // The app's parser settings (AppConfig::default()), as the route reads them.
+    inbox::entries(mails, jobs, since, &AppConfig::default().parser)
 }
 
 fn q(key: &str) -> String {
@@ -244,6 +245,11 @@ async fn the_list_is_the_same_as_before() -> Result<()> {
         });
         assert_eq!(serde_json::to_string(&got)?, serde_json::to_string(&want)?, "{uri}");
     }
+    // P19.2: each entry carries how many of its links its view offers; this summary is stored
+    // without the offer count: unknown, never folded, nothing claimed (the quiet count).
+    let empty = app.get("/api/mails?filter=empty").await?;
+    assert_eq!(empty["entries"][0]["key"], "<a4@example.gr>");
+    assert_eq!((&empty["entries"][0]["open_links"], &empty["entries"][0]["other_links"]), (&json!(0), &json!(1)), "{empty}");
     assert_eq!(app.cache.builds(), 1);
     Ok(())
 }

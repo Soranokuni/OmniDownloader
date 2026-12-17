@@ -12,6 +12,7 @@ use omni_core::translit::translit;
 
 use crate::mail::AttachmentMeta;
 use crate::mail_view::{how_el, index_order, preview, MailParseSummary};
+use crate::parser::ParserConfig;
 use crate::watcher::QueuedFromMail;
 
 /// How long the list's one-line preview may be.
@@ -136,6 +137,15 @@ pub struct Entry {
     pub to_ingest: usize,
     /// Shown videos marked «Έγινε ingest».
     pub ingested: usize,
+    /// Links of the mail that became no job, that its view offers and MCR may
+    /// well want (P19.2, [`crate::mail_view::link_counts`]): the row says so.
+    /// 0 for a manual entry.
+    pub open_links: usize,
+    /// Links its view offers that are unlikely to be a video (a front page, a
+    /// profile), and 1 when it is not known (no stored count, or no summary and
+    /// no job): the row says nothing of them. A mail with no video, no
+    /// journalist and neither kind of link needs no action.
+    pub other_links: usize,
     /// Lowercase text the search looks in, in both scripts.
     #[serde(skip)]
     haystack: String,
@@ -180,7 +190,8 @@ pub fn referenced_job_ids(mails: &[InboxMailRow]) -> Vec<i64> {
 /// The list, newest first: every mail in `mails`, and every job in `jobs`
 /// added by hand since `since` (older ones are there only because a mail's
 /// duplicate link points at them).
-pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime<Utc>) -> Vec<Entry> {
+/// `cfg`: the parser's settings now, for [`Entry::open_links`].
+pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime<Utc>, cfg: &ParserConfig) -> Vec<Entry> {
     let by_id: HashMap<i64, &InboxJobRow> = jobs.iter().map(|j| (j.id, j)).collect();
     let mut by_mail: HashMap<&str, Vec<&InboxJobRow>> = HashMap::new();
     let mut children: HashMap<i64, Vec<&InboxJobRow>> = HashMap::new();
@@ -241,6 +252,12 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             }
             s => s,
         };
+        let links = match &summary {
+            Some(s) => crate::mail_view::link_counts(s, &m.outcome, &queued, cfg),
+            // Unknown: never folded, and nothing claimed (the quiet count).
+            None if js.is_empty() => crate::mail_view::LinkCounts { open: 0, other: 1 },
+            None => crate::mail_view::LinkCounts::default(),
+        };
         let journalist = summary
             .as_ref()
             .map(|s| s.journalist.clone())
@@ -276,6 +293,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             archived_jobs,
             mail_archived: m.archived_at.is_some(),
             ignored_rule: m.ignored_rule_name.clone().filter(|_| m.outcome == crate::watcher::IGNORED_OUTCOME),
+            open_links: links.open,
+            other_links: links.other,
             journalist,
             haystack,
         });
@@ -315,6 +334,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             archived_jobs,
             mail_archived: false,
             ignored_rule: None,
+            open_links: 0,
+            other_links: 0,
         });
     }
 

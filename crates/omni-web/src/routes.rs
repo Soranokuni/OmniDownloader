@@ -3175,7 +3175,8 @@ async fn mail_window(state: &AppState) -> (i64, i64) {
 /// Read from the Email tab's shared build (P17.32).
 pub async fn api_get_mail_settlements(RequireMcr(_): RequireMcr, State(state): State<AppState>) -> JsonResult {
     let (_, window) = mail_window(&state).await;
-    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
+    let parser = state.config.read().await.parser.clone();
+    let all = state.inbox.get(&state.repo, window, &parser).await.map_err(internal_error("Could not read the mail list."))?;
     let since = chrono::Utc::now() - chrono::Duration::days(2);
     Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&all, since) })))
 }
@@ -3188,7 +3189,9 @@ pub async fn api_get_mails(
     State(state): State<AppState>,
 ) -> JsonResult {
     let (days, window) = mail_window(&state).await;
-    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
+    // The parser's settings now: the list counts each mail's links still worth a look (P19.2).
+    let parser = state.config.read().await.parser.clone();
+    let all = state.inbox.get(&state.repo, window, &parser).await.map_err(internal_error("Could not read the mail list."))?;
     let since = chrono::Utc::now() - chrono::Duration::days(days);
     let entries = crate::inbox_cache::received_since(&all, since);
     let page = omni_email::inbox::page_with_focus(

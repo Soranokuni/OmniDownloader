@@ -120,6 +120,11 @@ function summary(e) {
   if (e.state === 'ignored') return [t('mail.ignored.by', { name: e.ignored_rule || '' })];
   const js = e.jobs || [];
   if (!js.length) {
+    // Links MCR may well want (P19.2): said, in the text's own colour. Only unlikely
+    // ones (`other_links`, a front page): the row stays as it always was.
+    if (e.open_links > 0) {
+      return [el('span', { class: 'open-links' }, markNode('warn'), ' ', tn('mail.sum.open_links', e.open_links))];
+    }
     return [t(e.outcome === 'PHOTOS_ONLY' ? 'mail.photos_only' : 'mail.no_video')];
   }
   const c = { ok: 0, run: 0, wait: 0, warn: 0, bad: 0, approval: 0, off: 0, photo: 0, ingested: 0 };
@@ -611,6 +616,7 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   renderedFrozen = frozen;
   if (!order.length && !above) {
     cards.clear();
+    stripNodes.clear();
     dayGroups = [];
     shownOrder = [];
     heightHeld.clear();
@@ -661,12 +667,26 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
     group.cards.push(c);
   }
   const more = list.page * list.perPage < listTotal;
+  // Mail with no video goes to the end of its day, under one folded strip (P19.2); under the
+  // «Χωρίς βίντεο» filter it is the whole list, so there is no strip.
+  const strips = list.filter !== 'empty';
   groups.forEach((g, i) => {
     Object.assign(g, perDay.get(g.key) || { n: g.cards.length, k: 0 });
+    g.quiet = strips ? g.cards.filter((c) => inStrip(c, frozen && !applied.has(c.card.dataset.id))) : [];
+    const loud = g.cards.filter((c) => !g.quiet.includes(c));
+    g.cards = [...loud, ...g.quiet];
+    g.strip = g.quiet.length ? stripNode(g.key) : null;
     g.day = dayNode(g.key, g.key === today);
     paintDay(g, dayLabel(g.at), more && i === groups.length - 1);
-    wanted.push(g.day.node, ...g.cards.map((c) => c.card));
+    wanted.push(g.day.node, ...loud.map((c) => c.card));
+    if (g.strip) {
+      paintStrip(g);
+      wanted.push(g.strip.node, g.strip.rows);
+    }
   });
+  for (const key of [...stripNodes.keys()]) {
+    if (!groups.some((g) => g.strip && g.key === key)) stripNodes.delete(key);
+  }
   for (const id of [...cards.keys()]) {
     if (!ids.has(id) && !(open && open.id === id)) cards.delete(id);
   }
@@ -678,6 +698,7 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   // The focus stays on its control, or its row's head; a row the operator
   // removed hands it to the next row's head (the previous one at the end).
   const addr = focusAddress(host) || (applied.size ? actedFocus : null);
+  for (const g of groups) if (g.strip) reconcile(g.strip.rows, g.quiet.map((c) => c.card));
   reconcile(host, wanted);
   restoreFocus(host, addr);
   if (applied.size) actedFocus = null;
@@ -783,6 +804,7 @@ function applyFolds({ byOperator = false } = {}) {
       show = true;
     }
     for (const c of g.cards) if (c.card.hidden === show) c.card.hidden = !show;
+    if (foldStrip(g, show, byOperator)) remembered = true;
     if (g.day.today) continue;
     const expanded = String(show);
     if (g.day.node.getAttribute('aria-expanded') !== expanded) g.day.node.setAttribute('aria-expanded', expanded);
@@ -806,6 +828,130 @@ function flipDay(key) {
       wasToday.delete(key);
     }
   } else if (filtered) {
+    foldedNow.delete(key);
+  } else {
+    openedDays.add(key);
+  }
+  saveDays();
+  applyFolds({ byOperator: true });
+}
+
+/* ------------------------------------------------------------------ *
+ * «Χωρίς βίντεο» (P19.2): a day's mail with no video, at its end,
+ * under one folded strip. It needs no action; the nightly archive takes it.
+ * ------------------------------------------------------------------ */
+
+/** The strips on screen, by day key: kept across refreshes, as the day bars are. */
+const stripNodes = new Map();
+/** A strip's fold, remembered with the days (`openedDays`, `foldedNow`). */
+const stripKey = (day) => `${day}:novideo`;
+
+/** A mail that needs no action: no video, no journalist of the roster (the row's
+ *  «Χωρίς δημοσιογράφο»), and no link its view offers to download, likely
+ *  (`open_links`) or not (`other_links`). An answer without either (an older
+ *  server) counts as links to check. */
+const quietMail = (e) => e.state === 'empty' && noJournalist(e) && e.open_links === 0 && e.other_links === 0;
+
+/** Whether row `c` goes in its day's strip: only a quiet mail. While the list
+ *  holds still (`still`, P19.10) a row keeps its side, except that a mail that
+ *  is no longer quiet never stays hidden in a folded strip. */
+function inStrip(c, still) {
+  const quiet = quietMail(c.entry);
+  if (!still || !c.card.isConnected) return quiet;
+  const box = c.card.parentElement;
+  if (!box || !box.classList.contains('novideo-rows')) return false;
+  return quiet || !box.hidden;
+}
+
+/** The strip of day `key`: a bar like a day's (J/K stop on it) and the box of its rows. */
+function stripNode(key) {
+  let s = stripNodes.get(key);
+  if (s) return s;
+  const count = el('span', { class: 'badge db-count' });
+  const who = el('span', { class: 'nv-who' });
+  const pill = el('span', { class: 'new-pill' }, t('mail.new'));
+  const act = el('span', { class: 'db-act' });
+  const rows = el('div', { class: 'novideo-rows', id: `nv-${key}`, hidden: true });
+  const node = el('button', {
+    class: 'day-bar novideo-bar', type: 'button', 'aria-expanded': 'false', 'aria-controls': rows.id,
+    'data-act': `novideo-${key}`, onClick: () => flipStrip(key),
+  }, el('span', { class: 'db-chev', 'aria-hidden': 'true' }, '▸'), el('span', { class: 'nv-title' }, t('inbox.novideo.title')),
+  count, who, pill, el('span', { class: 'nv-why' }, t('inbox.novideo.note')), act);
+  navCard(node);
+  s = { key: stripKey(key), node, rows, count, who, whoText: null, pill, act };
+  stripNodes.set(key, s);
+  return s;
+}
+
+/** A strip's words: how many mails, who sent them (three names at most), «Νέο»
+ *  while one is unread. From the rows in the strip: what is on screen (held new
+ *  mail is counted in «↑ N νέα email», P19.10). */
+function paintStrip(g) {
+  const s = g.strip;
+  const mails = g.quiet.map((c) => c.entry);
+  setText(s.count, t('day.count', { n: mails.length }));
+  const names = [...new Set(mails.map(senderName))];
+  const text = names.join('\n');
+  if (s.whoText !== text) {
+    s.whoText = text;
+    s.who.title = names.join(', ');
+    const parts = names.slice(0, 3).map((n, i) => el('span', {}, i ? `, ${n}` : n));
+    if (names.length > 3) parts.push(el('span', {}, ', …'));
+    s.who.replaceChildren(...parts);
+  }
+  const unread = mails.some(isUnread);
+  if (s.pill.hidden === unread) s.pill.hidden = !unread;
+}
+
+/** Whether day `g`'s strip shows its rows: when it holds the open or sought mail or
+ *  the keyboard focus; under a search unless folded by hand meanwhile; otherwise
+ *  only when the operator opened it. Folded by default. */
+function stripShown(g) {
+  const quiet = { cards: g.quiet || [] };
+  if (holdsOpenMail(quiet) || holdsFocus(quiet)) return true;
+  const key = stripKey(g.key);
+  if (foldedNow.has(key)) return false;
+  if (list.q) return true;
+  return openedDays.has(key);
+}
+
+/** Fold or show day `g`'s strip in place (`dayShows`: its day is open). The guard of
+ *  the days: a refresh never folds a strip that is showing, it remembers it. */
+function foldStrip(g, dayShows, byOperator) {
+  const s = g.strip;
+  if (!s) return false;
+  let show = stripShown(g);
+  let remembered = false;
+  const wasShown = s.node.isConnected && s.node.getAttribute('aria-expanded') === 'true';
+  if (wasShown && !show && !byOperator) {
+    foldedNow.delete(s.key);
+    openedDays.add(s.key);
+    remembered = true;
+    show = true;
+  }
+  if (s.node.hidden === dayShows) s.node.hidden = !dayShows;
+  const rows = dayShows && show;
+  if (s.rows.hidden === rows) s.rows.hidden = !rows;
+  const expanded = String(show);
+  if (s.node.getAttribute('aria-expanded') !== expanded) s.node.setAttribute('aria-expanded', expanded);
+  setText(s.act, t(show ? 'day.hide' : 'day.show'));
+  return remembered;
+}
+
+/** A click on a strip's bar. Folding it over the open mail closes the mail first;
+ *  a fold under a search is not remembered. */
+function flipStrip(day) {
+  const g = dayGroups.find((x) => x.key === day);
+  if (!g || !g.strip) return;
+  const key = g.strip.key;
+  if (stripShown(g)) {
+    if (open && g.quiet.some((c) => c.card.dataset.id === open.id)) close({ keepDay: false });
+    if (list.q) {
+      foldedNow.add(key);
+    } else {
+      openedDays.delete(key);
+    }
+  } else if (list.q) {
     foldedNow.delete(key);
   } else {
     openedDays.add(key);
@@ -876,6 +1022,18 @@ function entryRowState(e) {
   return mostUrgent(states);
 }
 
+/** Who a mail is from, as its row says it (and the «Χωρίς βίντεο» strip). */
+function senderName(e) {
+  if (e.kind === 'manual') return t('mail.manual_by', { name: e.added_by_name || 'MCR' });
+  return e.from_name || e.from_address || t('mail.unknown_sender');
+}
+
+/** The row shows «Χωρίς δημοσιογράφο»: a mail (not a manual link, not an
+ *  unreadable one) filed under no journalist of the roster. */
+function noJournalist(e) {
+  return e.kind !== 'manual' && e.state !== 'failed' && (!e.journalist || e.journalist === 'MCR');
+}
+
 /** Paint a mail's row. `frozen`: a refresh while the operator is in the list
  *  (P19.10); every other caller (open, close, an action) draws at once. */
 function paintHead(c, { frozen = false } = {}) {
@@ -908,7 +1066,7 @@ function paintHead(c, { frozen = false } = {}) {
   c.head.setAttribute('aria-expanded', String(isOpen));
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
     e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule,
-    compact, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested]);
+    compact, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested, e.open_links, e.other_links]);
   if (sig === c.sig) return;
   c.sig = sig;
   // The quick buttons are rebuilt only when the set of them changes, never on
@@ -919,14 +1077,12 @@ function paintHead(c, { frozen = false } = {}) {
     keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));
   }
 
-  const who = e.kind === 'manual'
-    ? t('mail.manual_by', { name: e.added_by_name || 'MCR' })
-    : (e.from_name || e.from_address || t('mail.unknown_sender'));
+  const who = senderName(e);
   let journalist = null;
   if (e.kind === 'manual') {
     journalist = e.journalist && e.journalist !== 'MCR' ? el('span', { class: 'badge info' }, e.journalist) : null;
   } else if (e.state !== 'failed') {
-    journalist = !e.journalist || e.journalist === 'MCR'
+    journalist = noJournalist(e)
       ? el('span', { class: 'badge warn', title: t('mail.no_journalist.title') }, t('mail.no_journalist'))
       : el('span', { class: 'badge info', title: t('mail.journalist.title', { how: e.how || '' }) }, e.journalist);
   }
@@ -1013,6 +1169,9 @@ function toggle(id) {
   c.sig = '';
   paintHead(c);
   updateUnreadBadge();
+  // Its strip's «Νέο» goes at once: the operator's act (P19.2).
+  const strip = dayGroups.find((g) => g.strip && g.quiet.includes(c));
+  if (strip) paintStrip(strip);
   render(c.inner, el('div', { class: 'md-loading' }, t('loading')));
   loadDetail(c, open);
 }
@@ -1037,10 +1196,18 @@ function close({ keepDay = true } = {}) {
   const c = open && cards.get(open.id);
   const day = c ? dayGroups.find((g) => g.cards.includes(c)) : null;
   const dayWasShown = !!day && !day.day.today && dayShown(day);
+  // Its «Χωρίς βίντεο» strip (P19.2) likewise.
+  const strip = day && day.strip && day.quiet.includes(c) ? day : null;
+  const stripWasShown = !!strip && stripShown(strip);
   open = null;
   // The day showed only for this mail: it stays, remembered, so the next poll does not fold it.
   if (keepDay && dayWasShown && !dayShown(day)) {
     openedDays.add(day.key);
+    saveDays();
+    applyFolds();
+  }
+  if (keepDay && stripWasShown && !stripShown(strip)) {
+    openedDays.add(strip.strip.key);
     saveDays();
     applyFolds();
   }
@@ -2176,6 +2343,12 @@ export async function openMail(kind, key) {
   if (g && !g.day.today) {
     foldedNow.delete(g.key);
     openedDays.add(g.key);
+    saveDays();
+  }
+  // Likewise a mail in a folded «Χωρίς βίντεο» strip (P19.2).
+  if (g && g.strip && g.quiet.includes(c)) {
+    foldedNow.delete(g.strip.key);
+    openedDays.add(g.strip.key);
     saveDays();
   }
   if (!open || open.id !== id) toggle(id);
