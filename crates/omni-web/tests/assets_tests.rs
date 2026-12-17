@@ -379,10 +379,10 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
         ("desk.js", 40),
-        ("inbox.js", 48),
+        ("inbox.js", 49),
         ("approval.js", 35),
         ("notify.js", 35),
-        ("mcr.js", 78),
+        ("mcr.js", 79),
         ("status.js", 23),
         ("status.css", 13),
         ("worklist.js", 22),
@@ -391,7 +391,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("keys.js", 21),
         ("sound.js", 20),
         ("board.js", 18),
-        ("user.js", 34),
+        ("user.js", 35),
         ("toast.js", 23),
         ("text.js", 21),
         ("text.el.js", 21),
@@ -1745,8 +1745,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=34"), "user.html does not import user.js?v=34");
-    assert!(!page.contains("/static/user.js?v=33"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=35"), "user.html does not import user.js?v=35");
+    assert!(!page.contains("/static/user.js?v=34"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1756,6 +1756,32 @@ fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     assert!(code.contains("/api/user/jobs"));
     assert!(code.contains("/api/user/prefs"));
     assert!(!code.contains("innerHTML"));
+}
+
+/// P18.29b: our own `#omni-item=K` (the K-th video of one X post) stays in the stored URL, the
+/// link target and the «Άλλος σύνδεσμος» field, but the text a person reads does not show it.
+#[test]
+fn post_item_fragment_is_not_shown_to_people() {
+    let assets = all_assets();
+    let get = |module: &str| assets.get(&format!("static/{module}")).unwrap_or_else(|| panic!("{module} shipped")).clone();
+    let (mcr, inbox, user) = (get("mcr.js"), get("inbox.js"), get("user.js"));
+    for (name, src) in [("mcr.js", &mcr), ("inbox.js", &inbox), ("user.js", &user)] {
+        assert!(src.contains(r"replace(/#omni-item=\d{1,2}$/, '')"), "{name} has no shownUrl helper");
+    }
+    for (name, body) in [
+        ("activeCard", function_body(&mcr, "activeCard")),
+        ("reviewCard", function_body(&mcr, "reviewCard")),
+        ("completedRow", function_body(&mcr, "completedRow")),
+        ("user jobCard", function_body(&user, "jobCard")),
+    ] {
+        assert!(body.contains("shownUrl(job.url))"), "{name} shows the link without shownUrl");
+        assert!(!body.contains("}, job.url)"), "{name} still shows the raw link with #omni-item");
+    }
+    assert!(function_body(&inbox, "shortUrl").contains("shownUrl(url)"), "inbox shortUrl keeps #omni-item");
+    assert!(!function_body(&inbox, "originLine").contains("title: j.url"), "originLine's hover shows #omni-item");
+    let review = function_body(&mcr, "reviewCard");
+    assert!(review.contains("value: job.url"), "the «Άλλος σύνδεσμος» field lost the stored URL");
+    assert!(review.contains("safeHref(job.url)"), "the review card's link target lost the stored URL");
 }
 
 /// P17.64: /user has «Αποσύνδεση από όλες τις συσκευές»: the dictionary's words, asked first in

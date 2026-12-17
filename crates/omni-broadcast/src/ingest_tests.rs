@@ -561,8 +561,9 @@ async fn an_ingested_file_in_place_of_the_folder_is_refused() {
 }
 
 /// F3 (i). `Ingested` is a junction (to a folder elsewhere): refused, nothing
-/// moves. Negative control: drop `!is_link(&dest_dir)` → the file moves
-/// through the junction.
+/// moves. Negative control: replace the `real_dir` check with
+/// `std::fs::metadata(&dest_dir).is_ok_and(|m| m.is_dir())` (follows the
+/// junction) → the file moves through the junction.
 #[cfg(windows)]
 #[tokio::test]
 async fn an_ingested_junction_is_refused() {
@@ -623,4 +624,375 @@ async fn archive_and_redownload_of_an_ingested_job_leave_the_file() {
     let row = r.row(id);
     assert!(row.ingested_at.is_none() && row.ingest_from.is_none() && row.ingested_by.is_none() && row.ingest_to.is_none());
     assert_eq!(r.press(id).await, IngestOutcome::NoFile, "a job running again was ingested");
+}
+
+/// P18.28b (B). A's file left `Ingested\` by hand and job B was delivered
+/// under A's freed old name: «Αναίρεση» on A takes the mark back as "gone"
+/// and never records B's file as A's, so a later press on A cannot move B's
+/// file away. Negative control: drop the `newer_job_owns` arm on
+/// `(Seen::Missing, Seen::File)` in the undo → the undo answers
+/// `MovedBack { to: a_old }` and A's `file_path == a_old`.
+#[tokio::test]
+async fn an_undo_never_takes_another_jobs_file_of_the_same_name() {
+    let r = rig();
+    let (a, a_old) = r.delivered(50, b"A_FILE");
+    assert!(matches!(r.press(a).await, IngestOutcome::Moved { .. }));
+    let a_now = r.day.join(INGESTED_DIR).join("50_ANNA_CLIP.mxf");
+    std::fs::remove_file(&a_now).unwrap();
+    let b = r.delivered_at(51, &a_old, b"B_FILE");
+
+    assert_eq!(r.undo(a).await, UningestOutcome::ClearedLeftInPlace { at: a_now.clone(), why: LeftWhy::Gone });
+
+    assert_eq!(std::fs::read(&a_old).unwrap(), b"B_FILE");
+    let row_a = r.row(a);
+    assert_eq!(row_a.file_path.as_deref(), Some(a_now.to_string_lossy().as_ref()));
+    assert!(row_a.ingested_at.is_none());
+    let row_b = r.row(b);
+    assert_eq!(row_b.file_path.as_deref(), Some(a_old.to_string_lossy().as_ref()));
+    assert!(row_b.ingested_at.is_none() && row_b.ingest_from.is_none());
+
+    let out = r.press(a).await;
+    assert!(!matches!(out, IngestOutcome::Moved { .. }), "{out:?}");
+    assert_eq!(out, IngestOutcome::OutsideRoot);
+    assert_eq!(std::fs::read(&a_old).unwrap(), b"B_FILE");
+    let again = r.row(b);
+    assert_eq!((again.file_path, again.ingested_at, again.ingest_from), (row_b.file_path, None, None));
+}
+
+/// P18.28b (B, T-B3). A's file left `Ingested\` by hand; job B was delivered
+/// under A's freed old name and pressed into the same `Ingested\` name. The
+/// undo on A never moves B's file back as A's; B keeps its file and mark,
+/// and B's own undo still moves it back (A's unmarked row naming the path
+/// does not count). Negative controls: drop the `newer_job_owns` arm on
+/// `(Seen::File, Seen::Missing)` → A answers `MovedBack`; list unmarked rows
+/// too for `Place::Ingested` (`ingested_only` false) → B's undo answers `Gone`.
+#[tokio::test]
+async fn an_undo_never_moves_back_another_jobs_ingested_file() {
+    let r = rig();
+    let (a, a_old) = r.delivered(56, b"A_FILE");
+    let a_now = r.day.join(INGESTED_DIR).join("56_ANNA_CLIP.mxf");
+    assert_eq!(r.press(a).await, IngestOutcome::Moved { from: a_old.clone(), to: a_now.clone(), suffixed: false });
+    std::fs::remove_file(&a_now).unwrap();
+    let b = r.delivered_at(57, &a_old, b"B_FILE");
+    assert_eq!(r.press(b).await, IngestOutcome::Moved { from: a_old.clone(), to: a_now.clone(), suffixed: false });
+    let b_before = r.row(b);
+
+    assert_eq!(r.undo(a).await, UningestOutcome::ClearedLeftInPlace { at: a_now.clone(), why: LeftWhy::Gone });
+
+    assert_eq!(std::fs::read(&a_now).unwrap(), b"B_FILE");
+    assert!(!a_old.exists(), "a file appeared in the watchfolder");
+    assert_eq!(names(&r.day), vec![INGESTED_DIR.to_string()]);
+    let row_a = r.row(a);
+    assert!(row_a.ingested_at.is_none());
+    assert_eq!(row_a.file_path.as_deref(), Some(a_now.to_string_lossy().as_ref()));
+    let row_b = r.row(b);
+    assert_eq!(
+        (row_b.file_path.clone(), row_b.ingest_from.clone(), row_b.ingested_at, row_b.ingested_by.clone()),
+        (b_before.file_path, b_before.ingest_from, b_before.ingested_at, b_before.ingested_by)
+    );
+    assert_eq!(row_b.file_path.as_deref(), Some(a_now.to_string_lossy().as_ref()));
+
+    // B's own undo is untouched by A's unmarked row naming the same path.
+    assert_eq!(r.undo(b).await, UningestOutcome::MovedBack { to: a_old.clone() });
+    assert_eq!(std::fs::read(&a_old).unwrap(), b"B_FILE");
+    assert!(!a_now.exists());
+    let row_b = r.row(b);
+    assert!(row_b.ingested_at.is_none());
+    assert_eq!(row_b.file_path.as_deref(), Some(a_old.to_string_lossy().as_ref()));
+}
+
+/// P18.28b (B). A press of A stopped after its intent and before its rename;
+/// A's file was deleted by hand, B was delivered under the same name and
+/// pressed into the `Ingested\` name A's intent names. The next press on A
+/// marks A's file missing and never records B's file as A's. Negative
+/// control: drop the `newer_job_owns` guard in the intent branch → A
+/// answers `Moved { from: old, to, .. }` and A's `file_path == to`.
+#[tokio::test]
+async fn a_press_after_a_crash_never_takes_another_jobs_file_from_ingested() {
+    let r = rig();
+    let (a, old) = r.delivered(52, b"A");
+    let to = r.day.join(INGESTED_DIR).join("52_ANNA_CLIP.mxf");
+    assert!(r.repo.set_ingest_intent(a, &old.to_string_lossy(), &to.to_string_lossy()).unwrap());
+    std::fs::remove_file(&old).unwrap();
+    let b = r.delivered_at(53, &old, b"B_FILE");
+    assert_eq!(r.press(b).await, IngestOutcome::Moved { from: old.clone(), to: to.clone(), suffixed: false });
+
+    assert_eq!(r.press(a).await, IngestOutcome::MarkedMissing { path: old.clone() });
+
+    assert_eq!(std::fs::read(&to).unwrap(), b"B_FILE");
+    let row_a = r.row(a);
+    assert_eq!(row_a.file_path.as_deref(), Some(old.to_string_lossy().as_ref()));
+    assert!(row_a.ingest_from.is_none() && row_a.ingest_to.is_none() && row_a.ingested_at.is_some());
+    let row_b = r.row(b);
+    assert_eq!(row_b.file_path.as_deref(), Some(to.to_string_lossy().as_ref()));
+    assert_eq!(row_b.ingest_from.as_deref(), Some(old.to_string_lossy().as_ref()));
+}
+
+/// P18.28b (T-B4). A and B both marked, both recording the same names (A's
+/// ingested file was deleted by hand, B took the freed names): the newer B
+/// undoes first and its file goes back; the undo on A then moves nothing.
+/// Negative control: make every other job newer in `newer_job_owns` (`_ =>
+/// true` for every pair of times) → B's undo answers `Gone`.
+#[tokio::test]
+async fn the_newer_job_undoes_first_and_the_older_one_moves_nothing() {
+    let r = rig();
+    let (a, a_old) = r.delivered(62, b"A_FILE");
+    let a_now = r.day.join(INGESTED_DIR).join("62_ANNA_CLIP.mxf");
+    assert!(matches!(r.press(a).await, IngestOutcome::Moved { .. }));
+    std::fs::remove_file(&a_now).unwrap();
+    let b = r.delivered_at(63, &a_old, b"B_FILE");
+    assert_eq!(r.press(b).await, IngestOutcome::Moved { from: a_old.clone(), to: a_now.clone(), suffixed: false });
+    assert!(r.row(a).ingested_at.is_some() && r.row(b).ingested_at.is_some());
+
+    assert_eq!(r.undo(b).await, UningestOutcome::MovedBack { to: a_old.clone() });
+    assert_eq!(std::fs::read(&a_old).unwrap(), b"B_FILE");
+
+    assert_eq!(r.undo(a).await, UningestOutcome::ClearedLeftInPlace { at: a_now.clone(), why: LeftWhy::Gone });
+    assert_eq!(std::fs::read(&a_old).unwrap(), b"B_FILE");
+    assert!(!a_now.exists());
+    let (row_a, row_b) = (r.row(a), r.row(b));
+    assert!(row_a.ingested_at.is_none() && row_b.ingested_at.is_none());
+    assert_eq!(row_a.file_path.as_deref(), Some(a_now.to_string_lossy().as_ref()));
+    assert_eq!(row_b.file_path.as_deref(), Some(a_old.to_string_lossy().as_ref()));
+}
+
+/// P18.28b (T-B5). A's file was deleted by hand and B, delivered later, took
+/// its name: a press on the stale A answers as for a missing file and never
+/// moves B's file; B's own press then moves it. Negative control: drop the
+/// `newer_job_owns` arm on `look(&old)` in the press → A answers `Moved`.
+#[tokio::test]
+async fn a_press_on_a_stale_older_job_never_moves_the_newer_jobs_file() {
+    let r = rig();
+    let (a, old) = r.delivered(64, b"A");
+    std::fs::remove_file(&old).unwrap();
+    let b = r.delivered_at(65, &old, b"B_FILE");
+
+    assert_eq!(r.press(a).await, IngestOutcome::MarkedMissing { path: old.clone() });
+    assert_eq!(std::fs::read(&old).unwrap(), b"B_FILE");
+    assert!(!r.day.join(INGESTED_DIR).exists());
+    let row_a = r.row(a);
+    assert!(row_a.ingested_at.is_some() && row_a.ingest_from.is_none());
+    assert_eq!(row_a.file_path.as_deref(), Some(old.to_string_lossy().as_ref()));
+    assert!(r.row(b).ingested_at.is_none());
+
+    let to = r.day.join(INGESTED_DIR).join("64_ANNA_CLIP.mxf");
+    assert_eq!(r.press(b).await, IngestOutcome::Moved { from: old.clone(), to: to.clone(), suffixed: false });
+    assert_eq!(std::fs::read(&to).unwrap(), b"B_FILE");
+}
+
+/// P18.28b (T-B6). The newest job's press moves its file although an older
+/// stale row names the same path. Negative control: make every other job
+/// newer in `newer_job_owns` → B answers `MarkedMissing`.
+#[tokio::test]
+async fn a_press_on_the_newest_job_moves_despite_an_older_stale_row() {
+    let r = rig();
+    let (a, old) = r.delivered(66, b"A");
+    std::fs::remove_file(&old).unwrap();
+    let b = r.delivered_at(67, &old, b"B_FILE");
+    let to = r.day.join(INGESTED_DIR).join("66_ANNA_CLIP.mxf");
+
+    assert_eq!(r.press(b).await, IngestOutcome::Moved { from: old.clone(), to: to.clone(), suffixed: false });
+
+    assert_eq!(std::fs::read(&to).unwrap(), b"B_FILE");
+    let row_a = r.row(a);
+    assert!(row_a.ingested_at.is_none());
+    assert_eq!(row_a.file_path.as_deref(), Some(old.to_string_lossy().as_ref()));
+}
+
+/// P18.28b (T-B7). On a tie the higher id is the newer job. A delivery time
+/// that cannot be read on either side: the higher id is the newer job. An
+/// ingest time that cannot be read: the other job counts as newer (the safe
+/// side), so nothing is moved. Negative controls: the id comparison reversed
+/// (`o.id < id`, for the tie and the `Delivered` fallback) → the press on A
+/// moves B's file; `Ingested` following the id too → B's undo moves back.
+#[tokio::test]
+async fn a_tie_or_an_unreadable_time_follows_the_id_or_the_safe_side() {
+    let r = rig();
+    let same = "2026-12-11T10:00:00.000Z";
+    // A tie on the delivery time: B (the higher id) owns the path.
+    let (a, a_old) = r.delivered(68, b"A");
+    std::fs::remove_file(&a_old).unwrap();
+    let b = r.delivered_at(69, &a_old, b"B_FILE");
+    r.repo.set_ingest_times_raw(a, Some(same), None).unwrap();
+    r.repo.set_ingest_times_raw(b, Some(same), None).unwrap();
+    assert_eq!(r.press(a).await, IngestOutcome::MarkedMissing { path: a_old.clone() });
+    assert_eq!(std::fs::read(&a_old).unwrap(), b"B_FILE");
+    assert!(matches!(r.press(b).await, IngestOutcome::Moved { .. }), "the higher id lost the tie");
+
+    // An unreadable delivery time (D's): the id decides. The lower id C moves
+    // nothing; the higher id D (its own time unreadable) moves its file.
+    let (c, c_old) = r.delivered(70, b"C");
+    std::fs::remove_file(&c_old).unwrap();
+    let d = r.delivered_at(71, &c_old, b"D_FILE");
+    r.repo.set_ingest_times_raw(d, Some("not a time"), None).unwrap();
+    assert_eq!(r.press(c).await, IngestOutcome::MarkedMissing { path: c_old.clone() });
+    assert_eq!(std::fs::read(&c_old).unwrap(), b"D_FILE");
+    let d_now = r.day.join(INGESTED_DIR).join("70_ANNA_CLIP.mxf");
+    assert_eq!(r.press(d).await, IngestOutcome::Moved { from: c_old.clone(), to: d_now.clone(), suffixed: false });
+    assert_eq!(std::fs::read(&d_now).unwrap(), b"D_FILE");
+
+    // An undo whose move back a crash left unrecorded, with a higher-id row of
+    // unreadable delivery time naming the old path: that job is the newer one,
+    // so nothing is adopted.
+    let (e, e_old) = r.delivered(72, b"E");
+    assert!(matches!(r.press(e).await, IngestOutcome::Moved { .. }));
+    let e_now = r.day.join(INGESTED_DIR).join("72_ANNA_CLIP.mxf");
+    let g = r.delivered_at(73, &e_old, b"G");
+    std::fs::remove_file(&e_old).unwrap();
+    r.repo.set_ingest_times_raw(g, Some("not a time"), None).unwrap();
+    rename_no_replace(&e_now, &e_old).unwrap();
+    assert_eq!(r.undo(e).await, UningestOutcome::ClearedLeftInPlace { at: e_now.clone(), why: LeftWhy::Gone });
+    assert_eq!(std::fs::read(&e_old).unwrap(), b"E");
+    assert_eq!(r.row(e).file_path.as_deref(), Some(e_now.to_string_lossy().as_ref()));
+
+    // An unreadable ingest time on the LOWER id H, both H and K marked on the
+    // same `Ingested\` name: the safe side, so K's undo moves nothing back.
+    let (h, h_old) = r.delivered(76, b"H");
+    let h_now = r.day.join(INGESTED_DIR).join("76_ANNA_CLIP.mxf");
+    assert!(matches!(r.press(h).await, IngestOutcome::Moved { .. }));
+    std::fs::remove_file(&h_now).unwrap();
+    let k = r.delivered_at(77, &h_old, b"K_FILE");
+    assert_eq!(r.press(k).await, IngestOutcome::Moved { from: h_old.clone(), to: h_now.clone(), suffixed: false });
+    r.repo.set_ingest_times_raw(h, None, Some("not a time")).unwrap();
+    assert_eq!(r.undo(k).await, UningestOutcome::ClearedLeftInPlace { at: h_now.clone(), why: LeftWhy::Gone });
+    assert_eq!(std::fs::read(&h_now).unwrap(), b"K_FILE");
+    assert!(!h_old.exists());
+}
+
+/// P18.28b. The common case: an OLD row (lower id, no delivery time, as rows
+/// from before delivery times were kept) names the same watchfolder path; the
+/// newest job's press and undo work as at HEAD. Negative control: count a
+/// missing delivery time as newer again (drop the `Delivered` id fallback) →
+/// the press answers `MarkedMissing`.
+#[tokio::test]
+async fn an_old_row_without_a_delivery_time_never_blocks_the_newest_job() {
+    let r = rig();
+    let path = r.day.join("78_ANNA_CLIP.mxf");
+    let old = r.queue(78);
+    assert!(r.repo.lease_job_by_id(old, OWNER, 120).unwrap());
+    assert!(r.repo.finish(old, OWNER, JobStatus::Failed, None, None, Some(&path.to_string_lossy())).unwrap());
+    let old_row = r.row(old);
+    assert!(old_row.delivered_at.is_none() && old_row.file_path.is_some());
+    let new = r.delivered_at(79, &path, b"NEW");
+    assert!(new > old);
+    let to = r.day.join(INGESTED_DIR).join("78_ANNA_CLIP.mxf");
+
+    assert_eq!(r.press(new).await, IngestOutcome::Moved { from: path.clone(), to: to.clone(), suffixed: false });
+    assert_eq!(std::fs::read(&to).unwrap(), b"NEW");
+    assert_eq!(r.undo(new).await, UningestOutcome::MovedBack { to: path.clone() });
+    assert_eq!(std::fs::read(&path).unwrap(), b"NEW");
+    assert!(r.row(new).ingested_at.is_none());
+}
+
+/// P18.28b. A re-download («Νέα λήψη») of an older job id counts with its new
+/// delivery time: the older id delivered again after a newer id's file was
+/// deleted by hand owns the name. Negative control: weigh by id alone in
+/// `newer_job_owns` (`o.id > id`) → A answers `MarkedMissing`.
+#[tokio::test]
+async fn a_redownloaded_older_job_owns_its_new_delivery() {
+    let r = rig();
+    let (a, _first) = r.delivered(74, b"A_FIRST");
+    assert!(r.repo.redownload_job(a).unwrap());
+    let x = r.day.join("75_ANNA_CLIP.mxf");
+    let b = r.delivered_at(75, &x, b"B_FILE");
+    assert!(b > a);
+    std::fs::remove_file(&x).unwrap();
+    // A's new run delivers under the freed name.
+    std::fs::write(&x, b"A_AGAIN").unwrap();
+    assert!(r.repo.lease_job_by_id(a, OWNER, 120).unwrap());
+    assert!(r.repo.set_delivered_file(a, OWNER, &x.to_string_lossy(), 12.0).unwrap());
+    assert!(r.repo.finish(a, OWNER, JobStatus::Completed, None, None, Some(&x.to_string_lossy())).unwrap());
+
+    let to = r.day.join(INGESTED_DIR).join("75_ANNA_CLIP.mxf");
+    assert_eq!(r.press(a).await, IngestOutcome::Moved { from: x.clone(), to: to.clone(), suffixed: false });
+    assert_eq!(std::fs::read(&to).unwrap(), b"A_AGAIN");
+    assert!(r.row(b).ingested_at.is_none());
+}
+
+/// P18.28b. Another job's file of the same name in ANOTHER folder does not
+/// stop the two genuine crash recoveries (the undo whose move back was not
+/// recorded, the press whose move was not recorded). Negative control: make
+/// `newer_job_owns` match on the file name alone (drop its `same_folder`
+/// filter) → the undo answers `Gone` and the press `MarkedMissing`.
+#[tokio::test]
+async fn a_same_name_in_another_folder_keeps_the_crash_recoveries() {
+    let r = rig();
+    let other_day = r.wf.join("BOB_2026-12-11");
+    // The undo: moved back, then the service stopped before the row write.
+    let (d, d_old) = r.delivered(60, b"D");
+    r.delivered_at(160, &other_day.join("60_ANNA_CLIP.mxf"), b"OTHER");
+    assert!(matches!(r.press(d).await, IngestOutcome::Moved { .. }));
+    rename_no_replace(&r.day.join(INGESTED_DIR).join("60_ANNA_CLIP.mxf"), &d_old).unwrap();
+    assert_eq!(r.undo(d).await, UningestOutcome::MovedBack { to: d_old.clone() });
+    assert_eq!(r.row(d).file_path.as_deref(), Some(d_old.to_string_lossy().as_ref()));
+
+    // The press: renamed, then the service stopped before the row write.
+    let (f, f_old) = r.delivered(61, b"F");
+    let other_ingested = other_day.join(INGESTED_DIR).join("61_ANNA_CLIP.mxf");
+    let other = r.delivered_at(161, &other_ingested, b"OTHER");
+    // Marked, so it counts for a path in `Ingested\`.
+    assert!(r.repo.finish_ingest(other, ACTOR, &other_ingested.to_string_lossy(), None, "marked").unwrap());
+    let to = r.day.join(INGESTED_DIR).join("61_ANNA_CLIP.mxf");
+    let err = mark_ingested_with(&r.repo, f, ACTOR, &r.wf, INGEST_TIMEOUT, |step, _| match step {
+        Step::AfterRename => Err(anyhow::anyhow!("the service stopped")),
+        Step::BeforeRename => Ok(()),
+    }, |_| {})
+    .await;
+    assert!(err.is_err());
+    assert_eq!(r.press(f).await, IngestOutcome::Moved { from: f_old, to: to.clone(), suffixed: false });
+    assert_eq!(std::fs::read(&to).unwrap(), b"F");
+}
+
+/// P18.28b (E). A folder in place of the delivered file is "not a file"
+/// (UNREACHABLE at the route) and is never moved into `Ingested\`. Negative
+/// control: drop the `Seen::Other` arm (`Ok(Seen::File) | Ok(Seen::Other) => {}`)
+/// → the folder is moved into `Ingested\`.
+#[tokio::test]
+async fn a_folder_in_place_of_the_file_is_unreachable_and_not_moved() {
+    let r = rig();
+    let (id, old) = r.delivered(54, b"X");
+    std::fs::remove_file(&old).unwrap();
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("inside.txt"), b"INSIDE").unwrap();
+
+    let out = r.press(id).await;
+
+    assert!(matches!(&out, IngestOutcome::Unreachable(msg) if msg.contains("is not a file")), "{out:?}");
+    assert!(old.is_dir() && old.join("inside.txt").exists());
+    assert!(!r.day.join(INGESTED_DIR).exists());
+    let row = r.row(id);
+    assert!(row.ingested_at.is_none() && row.ingest_to.is_none());
+    assert_eq!(row.file_path.as_deref(), Some(old.to_string_lossy().as_ref()));
+}
+
+/// P18.28b. A junction in place of the delivered file is refused before
+/// anything is looked at (`movable` checks the entry itself), and nothing
+/// moves. Negative control: drop `!is_link(path)` in `movable` → the answer
+/// is not `OutsideRoot`.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_junction_in_place_of_the_file_is_not_moved() {
+    let r = rig();
+    let (id, old) = r.delivered(55, b"X");
+    std::fs::remove_file(&old).unwrap();
+    let elsewhere = r.dir.path().join("elsewhere55");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("inside.txt"), b"INSIDE").unwrap();
+    let cmd = omni_core::paths::system_tool("cmd.exe").unwrap();
+    let made = std::process::Command::new(cmd)
+        .args(["/c", "mklink", "/J"])
+        .arg(&old)
+        .arg(&elsewhere)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("WARNING: a_junction_in_place_of_the_file_is_not_moved skipped: mklink /J failed here");
+        return;
+    }
+    assert_eq!(r.press(id).await, IngestOutcome::OutsideRoot);
+    assert!(is_link(&old) && elsewhere.join("inside.txt").exists());
+    assert!(!r.day.join(INGESTED_DIR).exists());
+    assert!(r.row(id).ingested_at.is_none());
+    std::fs::remove_dir(&old).unwrap();
 }

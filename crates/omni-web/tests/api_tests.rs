@@ -3032,6 +3032,27 @@ async fn a_refused_undo_keeps_the_mark_and_an_unusable_folder_says_so() -> Resul
     Ok(())
 }
 
+/// P18.28b (E). A folder in place of the delivered file: the press answers
+/// UNREACHABLE, the folder stays where it is and the job is not marked.
+/// Negative control: drop the `Seen::Other` arm in `ingest::mark_blocking`
+/// → the folder is moved into `Ingested\` and the press answers 200.
+#[tokio::test]
+async fn a_folder_in_place_of_the_file_is_unreachable() -> Result<()> {
+    let (app, _wf_dir, wf) = ingest_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    std::fs::remove_file(&file)?;
+    std::fs::create_dir(&file)?;
+    std::fs::write(file.join("inside.txt"), b"INSIDE")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("UNREACHABLE")), "{json}");
+    assert!(file.is_dir() && file.join("inside.txt").exists());
+    assert!(!file.parent().unwrap().join("Ingested").exists());
+    let row = app.repo.get_job(id)?.unwrap();
+    assert!(row.ingested_at.is_none() && row.ingest_to.is_none());
+    assert_eq!(row.file_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+    Ok(())
+}
+
 /// A2. «Έγινε ingest (n)» of a mail marks each shown delivered video not yet
 /// marked, one by one, and leaves a running one alone.
 #[tokio::test]
@@ -3074,6 +3095,43 @@ async fn mail_ingest_reports_each_job() -> Result<()> {
     assert_eq!((status, json["jobs"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{json}");
     let (status, _) = app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": "<none@example.gr>" }))).await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// P18.28c. A watchfolder set with `/` gives mixed recorded paths (delivery
+/// joins with `\`); the undo answers show them with one kind of separator.
+/// Negative control: return `s.into_owned()` unconditionally in `shown_path`
+/// → both assertions on `/` fail.
+#[cfg(windows)]
+#[tokio::test]
+async fn undo_answers_show_a_path_with_one_kind_of_separator() -> Result<()> {
+    let wf_dir = TempDir::new()?;
+    let wf = wf_dir.path().join("watch");
+    std::fs::create_dir_all(&wf)?;
+    let forward = wf.to_string_lossy().replace('\\', "/");
+    let app = App::with_config(|c| c.watchfolder_path = forward.clone())?;
+    let base = std::path::PathBuf::from(&forward);
+
+    let (id, file) = delivered_job(&app, &base, 1, None, None)?;
+    assert!(file.to_string_lossy().contains('/') && file.to_string_lossy().contains('\\'), "not a mixed path: {file:?}");
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    std::fs::write(&file, b"A PERSON'S FILE")?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("KEPT")), "{json}");
+    let message = json["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("\\Ingested\\1_ANNA_INGEST.mxf"), "{message}");
+    assert!(!message.contains('/'), "{message}");
+
+    let (other, other_file) = delivered_job(&app, &base, 2, None, None)?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{other}/ingested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    std::fs::remove_file(other_file.parent().unwrap().join("Ingested").join("2_ANNA_INGEST.mxf"))?;
+    assert!(!other_file.exists());
+    let (status, json) = app.send("POST", &format!("/api/jobs/{other}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["kind"].as_str()), (StatusCode::OK, Some("left")), "{json}");
+    let at = json["at"].as_str().unwrap_or("/");
+    assert!(at.ends_with("\\Ingested\\2_ANNA_INGEST.mxf") && !at.contains('/'), "{at}");
     Ok(())
 }
 

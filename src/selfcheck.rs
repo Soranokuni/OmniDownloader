@@ -877,7 +877,7 @@ mod route_tests {
             let snapshot = PageSnapshot::new(url);
             if self.busy {
                 let busy = omni_browser::browser::BrowsersBusy { waited_secs: 180, limit: 4 };
-                return Sniffed { media: Err(anyhow::Error::new(busy)), snapshot };
+                return Sniffed::new(Err(anyhow::Error::new(busy)), snapshot);
             }
             let media = match &self.sees {
                 Some((primary, all)) => Ok(DiscoveredMedia {
@@ -890,7 +890,7 @@ mod route_tests {
                 }),
                 None => Err(anyhow::anyhow!("nothing")),
             };
-            Sniffed { media, snapshot }
+            Sniffed::new(media, snapshot)
         }
     }
 
@@ -1114,7 +1114,7 @@ mod rate_limit_tests {
             }
         }
         async fn sniff(&self, url: &str) -> Sniffed {
-            Sniffed { media: Err(anyhow::anyhow!("nothing")), snapshot: omni_browser::PageSnapshot::new(url) }
+            Sniffed::new(Err(anyhow::anyhow!("nothing")), omni_browser::PageSnapshot::new(url))
         }
         async fn probe_candidate(&self, _url: &str, _referer: &str, _user_agent: &str, _cookies: Option<&str>) -> Probe {
             Probe::Unknown

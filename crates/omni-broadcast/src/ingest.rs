@@ -19,6 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use omni_core::fsutil::{is_link, rename_no_replace};
 use omni_core::repository::Repository;
 use tracing::{info, warn};
@@ -305,6 +306,42 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Where a path lies, which says by which time its owner is weighed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The watchfolder or a day folder: the time the file was delivered.
+    Delivered,
+    /// `Ingested\`: the time the job was marked; only a job still marked counts.
+    Ingested,
+}
+
+/// Whether a job newer than job `id` records `path` as its file (P18.28b).
+/// Delivery never overwrites and a move into `Ingested\` never replaces, so a
+/// name is reused only after the earlier file is gone: the file at a path is
+/// the newest job's. `mine`: job `id`'s time for `place`. Newer: a later
+/// time, or on a tie the higher id. A time missing or unreadable on either
+/// side: for `Delivered`, the higher id (old rows have no delivery time, and
+/// a reused name must not stop the newest job); for `Ingested`, the other job
+/// counts as newer (a marked row always has its time; none means damage, so
+/// nothing is moved or adopted).
+fn newer_job_owns(repo: &Repository, id: i64, mine: Option<DateTime<Utc>>, path: &Path, place: Place) -> Result<bool> {
+    let others = repo.other_jobs_files_named(id, &file_name(path), place == Place::Ingested)?;
+    Ok(others.iter().filter(|o| same_folder(Path::new(&o.file_path), path)).any(|o| {
+        let theirs = match place {
+            Place::Delivered => o.delivered_at,
+            Place::Ingested => o.ingested_at,
+        };
+        match (mine, theirs) {
+            (Some(m), Some(t)) => t > m || (t == m && o.id > id),
+            // Accepted: a job between `set_delivered_file` and `finish` has a
+            // path and no time yet; a stale higher-id job with the same name,
+            // pressed in those milliseconds, could move that job's file.
+            _ if place == Place::Delivered => o.id > id,
+            _ => true,
+        }
+    }))
+}
+
 /// A delivered file the press may move: a plain, absolute-or-not path with
 /// no `..` or `.`, not a staging or probe name, in the watchfolder itself or
 /// one day folder of it, with no link on the way. Asks the share (links).
@@ -359,7 +396,10 @@ where
         let old_seen = look(&old).ok();
         let to_seen = if ours { look(&to).ok() } else { Some(Seen::Missing) };
         match (old_seen, to_seen) {
-            (Some(Seen::Missing), Some(Seen::File)) => {
+            // Only when no newer job records the file there: a name the press
+            // never took may hold another job's file (P18.28b). This job is
+            // not marked, so it has no ingest time: any marked job counts.
+            (Some(Seen::Missing), Some(Seen::File)) if !newer_job_owns(repo, id, None, &to, Place::Ingested)? => {
                 let suffixed = file_name(&to) != name;
                 return finish_moved(repo, id, actor, &old, &to, suffixed);
             }
@@ -373,7 +413,13 @@ where
         }
     }
 
-    match look(&old) {
+    let seen = match look(&old) {
+        // A newer job's file took the name after this job's file was gone
+        // (P18.28b): this job's file is missing; the other one is never moved.
+        Ok(Seen::File) if newer_job_owns(repo, id, row.delivered_at, &old, Place::Delivered)? => Ok(Seen::Missing),
+        seen => seen,
+    };
+    match seen {
         Ok(Seen::File) => {}
         Ok(Seen::Missing) if is_folder(&parent) => {
             // Moved or deleted by hand: marked, nothing touched.
@@ -533,6 +579,13 @@ where
         (Err(e), _) | (_, Err(e)) => return Ok(UningestOutcome::Unreachable(e)),
     };
     match (cur_seen, back_seen) {
+        // The file in `Ingested\` is a newer job's that took the same name
+        // there after this job's file left it by hand: never moved back as
+        // this one's; this job's file is in neither place (P18.28b).
+        (Seen::File, Seen::Missing) if newer_job_owns(repo, id, row.ingested_at, &at, Place::Ingested)? => leave(
+            LeftWhy::Gone,
+            format!("mark taken back; {name} is in neither folder; {name} in {INGESTED_DIR} is another job's file"),
+        ),
         (Seen::File, Seen::Missing) => {
             hook(Step::BeforeRename, &back)?;
             match rename_no_replace(&at, &back) {
@@ -541,6 +594,19 @@ where
                 Err(e) if in_use(&e) => Ok(UningestOutcome::InUse(e.to_string())),
                 Err(e) => Ok(UningestOutcome::Unreachable(e.to_string())),
             }
+        }
+        // A newer job's file took the old name after this job's file left
+        // `Ingested\` by hand: this job's file is in neither place, and the
+        // other job's file is never taken as this one's (P18.28b).
+        (Seen::Missing, Seen::File) if newer_job_owns(repo, id, row.delivered_at, &back, Place::Delivered)? => {
+            let folder = at.parent().map(Path::to_path_buf).unwrap_or_default();
+            if !is_folder(&folder) {
+                return Ok(UningestOutcome::Unreachable(format!("{INGESTED_DIR} cannot be read")));
+            }
+            leave(
+                LeftWhy::Gone,
+                format!("mark taken back; {name} is in neither folder; {back_name} in its folder is another job's file"),
+            )
         }
         // Moved back before a crash cut the write short.
         (Seen::Missing, Seen::File) => moved_back(&from, false, format!("{back_name} is back in its folder")),

@@ -27,7 +27,7 @@ import { deferAction, visible } from '/static/undo.js?v=24';
 import { infoDialog } from '/static/dialog.js?v=23';
 import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=23';
 import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=22';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=48';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=49';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO,
@@ -41,6 +41,9 @@ import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=21';
 applyText();
 
 let journalists = [];
+
+/** A job's link as a person reads it: without our own `#omni-item=K` (P18.29b). */
+const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
 
 /* ------------------------------------------------------------------ *
  * Tabs
@@ -580,7 +583,7 @@ function activeCard(job) {
         el('span', { class: 'job-id' }, String(job.id)),
         el('div', {},
           el('h3', { class: 'job-name' }, fileName(job)),
-          el('p', { class: 'job-url', title: job.url }, job.url),
+          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
           mailLink(job),
           sameVideoNode(job),
         ),
@@ -1122,7 +1125,7 @@ function reviewCard(job) {
         el('span', { class: 'job-id' }, String(job.id)),
         el('div', {},
           el('h3', { class: 'job-name' }, fileName(job)),
-          el('p', { class: 'job-url', title: job.url }, job.url),
+          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
           el('p', { class: 'job-meta under-name' },
             t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
           mailLink(job),
@@ -1252,7 +1255,7 @@ function completedRow(job) {
         job.status === 'COMPLETED_MANUAL'
           ? el('span', { class: 'badge gap-left', title: t('completed.manual.title') }, t('completed.manual'))
           : null),
-      el('div', { class: 'note mono url-cell', title: job.url }, job.url),
+      el('div', { class: 'note mono url-cell', title: shownUrl(job.url) }, shownUrl(job.url)),
       mailLink(job),
       autoDeliveredNode(job, refresh),
     ),

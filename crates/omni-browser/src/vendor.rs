@@ -45,11 +45,7 @@ impl VendorPass {
             return false;
         }
         let Some(host) = u.host_str().map(str::to_ascii_lowercase) else { return false };
-        let on_vendor_host = CONNATIX
-            .media_domains
-            .iter()
-            .any(|d| host == *d || host.strip_suffix(d).is_some_and(|rest| rest.ends_with('.')));
-        if !on_vendor_host {
+        if !is_vendor_host(&host) {
             return false;
         }
         let path = u.path().to_ascii_lowercase();
@@ -59,6 +55,13 @@ impl VendorPass {
         let media = [".m3u8", ".mp4", ".mpd"].iter().any(|ext| last.ends_with(ext));
         has_id && media
     }
+}
+
+/// Whether a lowercase `host` is a vendor media host or a subdomain of one
+/// (`vid.connatix.com`, never `evilconnatix.com`). Shared by
+/// [`VendorPass::allows`] and the sniffer's vendor signal (P18.20c).
+pub fn is_vendor_host(host: &str) -> bool {
+    CONNATIX.media_domains.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|rest| rest.ends_with('.')))
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -201,6 +204,16 @@ mod tests {
         }
         // A pass without ids allows nothing.
         assert!(!VendorPass { media_ids: vec![] }.allows(&format!("https://vid.connatix.com/{ID}/a.m3u8")));
+    }
+
+    #[test]
+    fn a_vendor_host_is_the_domain_or_a_subdomain_of_it() {
+        for ok in ["connatix.com", "vid.connatix.com", "assets.connatix.com", "a.b.thecontentserver.com", "thecontentserver.com"] {
+            assert!(is_vendor_host(ok), "{ok}");
+        }
+        for bad in ["evilconnatix.com", "connatix.com.example.gr", "connatix.co", "xthecontentserver.com", "", "com"] {
+            assert!(!is_vendor_host(bad), "{bad}");
+        }
     }
 
     #[test]

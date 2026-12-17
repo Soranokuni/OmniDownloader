@@ -17,6 +17,9 @@ applyText();
 /** Where a working video is, in words a journalist knows (`user.stage.<STAGE>`). */
 const stageText = (stage) => (stage ? t(`user.stage.${stage}`) : '—');
 
+/** A job's link as a person reads it: without our own `#omni-item=K` (P18.29b). */
+const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
+
 /* ------------------------------------------------------------------ *
  * Identity
  * ------------------------------------------------------------------ */
@@ -69,7 +72,7 @@ function jobCard(job) {
         el('span', { class: 'job-id' }, String(job.id)),
         el('div', {},
           el('h3', { class: 'job-name' }, `${job.slug}.mxf`),
-          el('p', { class: 'job-url', title: job.url }, job.url),
+          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
         ),
       ),
       statusBadge(job, 'user'),

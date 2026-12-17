@@ -192,3 +192,51 @@ fn archive_and_finished_mail_leave_the_mark() {
         (before.status, before.file_path, before.ingested_at, before.ingested_by, before.ingest_from)
     );
 }
+
+/// P18.28b. The files other jobs record under a file name: the asking job's
+/// own row and a row with no file are left out; the name compares ASCII
+/// case-insensitively, the folder is the caller's to compare. Negative
+/// control: drop `id <> ?1` → job 1's own path is listed.
+#[test]
+fn other_jobs_files_named_lists_only_other_jobs() {
+    let (_d, repo) = repo();
+    let first = job(&repo, 1, None);
+    assert!(repo.lease_job_by_id(first, OWNER, 120).unwrap());
+    assert!(repo.finish(first, OWNER, JobStatus::Completed, None, None, Some("W:\\watch\\D\\X.mxf")).unwrap());
+    let second = job(&repo, 2, None);
+    assert!(repo.lease_job_by_id(second, OWNER, 120).unwrap());
+    assert!(repo.finish(second, OWNER, JobStatus::Completed, None, None, Some("W:\\watch\\D\\Ingested\\x.MXF")).unwrap());
+    let third = job(&repo, 3, None);
+    assert!(repo.get_job(third).unwrap().unwrap().file_path.is_none());
+
+    let paths = |asking: i64, name: &str, ingested_only: bool| -> Vec<String> {
+        let mut v: Vec<String> =
+            repo.other_jobs_files_named(asking, name, ingested_only).unwrap().into_iter().map(|o| o.file_path).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(paths(first, "X.mxf", false), vec!["W:\\watch\\D\\Ingested\\x.MXF".to_string()]);
+    assert_eq!(paths(third, "X.mxf", false), vec!["W:\\watch\\D\\Ingested\\x.MXF".to_string(), "W:\\watch\\D\\X.mxf".to_string()]);
+    // `_` is no wildcard: a name with `_` in its place is not listed.
+    assert!(paths(third, "X_mxf", false).is_empty());
+    assert!(paths(third, "Y.mxf", false).is_empty());
+    // `ingested_only`: an unmarked row is left out until its job is marked.
+    // Negative control: drop the `?3` line from the query → the first lookup
+    // below lists both unmarked rows.
+    assert!(paths(third, "X.mxf", true).is_empty());
+    assert!(repo.finish_ingest(second, "desk@example.gr", "W:\\watch\\D\\Ingested\\x.MXF", None, "marked").unwrap());
+    assert_eq!(paths(third, "X.mxf", true), vec!["W:\\watch\\D\\Ingested\\x.MXF".to_string()]);
+
+    // Each row comes with its id and both times, parsed; an unreadable time is `None`.
+    let listed = repo.other_jobs_files_named(third, "X.mxf", true).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, second);
+    assert!(listed[0].delivered_at.is_some() && listed[0].ingested_at.is_some());
+    repo.set_ingest_times_raw(second, Some("not a time"), None).unwrap();
+    let listed = repo.other_jobs_files_named(third, "X.mxf", true).unwrap();
+    assert!(listed[0].delivered_at.is_none() && listed[0].ingested_at.is_some());
+    // The asking job's own times, the same way.
+    let row = repo.ingest_candidate(second).unwrap().unwrap();
+    assert!(row.delivered_at.is_none() && row.ingested_at.is_some());
+    assert!(repo.ingest_candidate(first).unwrap().unwrap().delivered_at.is_some());
+}

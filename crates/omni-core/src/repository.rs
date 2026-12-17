@@ -731,6 +731,21 @@ pub struct IngestRow {
     pub ingest_from: Option<String>,
     /// A move under way, or one a crash cut short after the rename.
     pub ingest_to: Option<String>,
+    /// When the current file was delivered (a re-download sets it anew);
+    /// `None` when unset or unreadable.
+    pub delivered_at: Option<DateTime<Utc>>,
+    /// When the job was marked ingested; `None` when not marked or unreadable.
+    pub ingested_at: Option<DateTime<Utc>>,
+}
+
+/// Another job's recorded file, as «Έγινε ingest» weighs which job owns a
+/// path (P18.28b): the newer one. Times are `None` when unset or unreadable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherJobFile {
+    pub id: i64,
+    pub file_path: String,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub ingested_at: Option<DateTime<Utc>>,
 }
 
 /// What MCR's «Αρχειοθέτηση» of one job ([`Repository::archive_job`], P18.17) did.
@@ -4956,7 +4971,7 @@ impl Repository {
         Ok(conn
             .query_row(
                 "SELECT status, file_path, delivered_at IS NOT NULL, COALESCE(delivery_wait, 0) <> 0,
-                        ingested_at IS NOT NULL, ingest_from, ingest_to
+                        ingested_at IS NOT NULL, ingest_from, ingest_to, delivered_at, ingested_at
                  FROM queue WHERE id = ?",
                 params![id],
                 |r| {
@@ -4968,6 +4983,8 @@ impl Repository {
                         ingested: r.get(4)?,
                         ingest_from: r.get(5)?,
                         ingest_to: r.get(6)?,
+                        delivered_at: timestamps::parse_opt(r.get(7)?),
+                        ingested_at: timestamps::parse_opt(r.get(8)?),
                     })
                 },
             )
@@ -5068,6 +5085,47 @@ impl Repository {
         };
         self.log_audit("INFO", "QUEUE", &audit)?;
         Ok(true)
+    }
+
+    /// The recorded files of every job but `id` whose file name is `name`
+    /// (ASCII case-insensitive), for «Έγινε ingest» to tell its own file from
+    /// another job's that took the same name (P18.28b). Any status, archived
+    /// or removed rows too. A longer name ending in `name` may be listed: the
+    /// caller compares full paths. Not `LIKE`: `_` is a wildcard there.
+    /// `ingested_only`: only jobs marked ingested (a file in `Ingested\` is
+    /// owned by its marked job; an unmarked row naming it took its mark back
+    /// when its own file was gone). Each with its delivery and ingest times,
+    /// parsed here (legacy formats too), for the caller to tell the newer job.
+    pub fn other_jobs_files_named(&self, id: i64, name: &str, ingested_only: bool) -> Result<Vec<OtherJobFile>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path, delivered_at, ingested_at FROM queue
+             WHERE id <> ?1 AND file_path IS NOT NULL AND length(file_path) >= length(?2)
+               AND lower(substr(file_path, -length(?2))) = lower(?2)
+               AND (?3 = 0 OR ingested_at IS NOT NULL)",
+        )?;
+        let rows = stmt.query_map(params![id, name, ingested_only], |r| {
+            Ok(OtherJobFile {
+                id: r.get(0)?,
+                file_path: r.get(1)?,
+                delivered_at: timestamps::parse_opt(r.get(2)?),
+                ingested_at: timestamps::parse_opt(r.get(3)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Tests: write `delivered_at` and `ingested_at` of job `id` raw (a tie, an
+    /// unreadable value), for «Έγινε ingest»'s newer-job rule; `None` keeps it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_ingest_times_raw(&self, id: i64, delivered_at: Option<&str>, ingested_at: Option<&str>) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "UPDATE queue SET delivered_at = COALESCE(?1, delivered_at), ingested_at = COALESCE(?2, ingested_at)
+             WHERE id = ?3",
+            params![delivered_at, ingested_at, id],
+        )?;
+        Ok(())
     }
 
     /// The videos of the mail `key` that «Έγινε ingest (n)» marks: shown
