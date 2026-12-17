@@ -1,12 +1,61 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.1.4 (2026-12-11)  
+**Latest version:** 1.1.5 (2026-12-17)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.1.5
+
+**Date:** 2026-12-17
+
+The on-air output format did not change. To upgrade, run the new Setup on the
+server ([Administrator Guide](ADMIN_GUIDE.md) §2.2).
+
+This version does not change the database. The upgrade keeps your settings,
+users and history.
+
+### 1. Articles with a Connatix player (for example Gazzetta)
+
+- On some articles, the video of the story is in a Connatix player. The
+  system reads the video of that player in a second look at the page.
+- Before, when that second look failed, the system could deliver a different
+  video from the page (for example a promotion). The log file showed no
+  message.
+- Now the system tries each step two times. If it still cannot read the video
+  of the story, the job goes to «Χρειάζονται έλεγχο» (Need checking). The
+  system delivers nothing.
+- The card then shows: «Το βίντεο του άρθρου είναι σε player που δεν
+  διαβάστηκε αυτόματα· δεν παραδόθηκε τίποτα, για να μην πάει λάθος βίντεο.
+  Ανοίξτε τον σύνδεσμο και ελέγξτε το βίντεο. Το «Δοκιμή ξανά» ξαναδιαβάζει
+  τη σελίδα.»
+- Open the link and check the video. Push «Δοκιμή ξανά» (Try again) to read
+  the page again.
+- The log file shows a warning.
+- Pages without such a player did not change.
+
+### 2. «Έγινε ingest» (Ingest done): «Αναίρεση» (Undo)
+
+- A file in `Ingested` can have the same name as the file of a different job.
+  This can occur when a person deleted the first file manually.
+- «Αναίρεση» no longer takes the file of a different job as the file of
+  this job. The message then tells you that the file is gone.
+- This also applies when you push «Έγινε ingest» again after a crash of the
+  service.
+- The messages of «Αναίρεση» show the file path with one type of separator.
+
+### 3. X (Twitter) posts with more than one video
+
+- The links on the desk no longer show the internal mark `#omni-item=N`. The
+  file name tells the videos apart (1A, 1B, …).
+- This removes the known limit of version 1.1.4 (§6).
+
+Refer to the User Guide §5.
 
 ---
 
