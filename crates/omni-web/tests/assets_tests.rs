@@ -2075,7 +2075,7 @@ fn earlier_days_start_folded() {
     ] {
         assert!(shown.contains(needle), "dayShown lacks {needle}:\n{shown}");
     }
-    let last = shown.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap();
+    let last = shown.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap();
     assert_eq!(last, "return openedDays.has(g.key) || wasToday.has(g.key);", "an earlier day does not start folded:\n{shown}");
 
     // A bar's click: the open mail of that day is closed first; a fold under a filter or a search is
@@ -2373,7 +2373,7 @@ fn mail_without_video_is_folded_at_the_end_of_its_day() {
     for needle in ["if (holdsOpenMail(quiet) || holdsFocus(quiet)) return true;", "if (foldedNow.has(key)) return false;", "if (list.q) return true;"] {
         assert!(shown.contains(needle), "stripShown lacks {needle}:\n{shown}");
     }
-    let last = shown.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap();
+    let last = shown.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap();
     assert_eq!(last, "return openedDays.has(key);", "the strip does not start folded:\n{shown}");
 
     // (b) The guard of the days: a refresh never folds a showing strip; it is remembered instead.
