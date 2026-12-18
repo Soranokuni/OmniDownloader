@@ -132,14 +132,51 @@ export function healthProblems(checks) {
   return Object.entries(checks || {}).filter(([name, c]) => c && c.state !== 'ok' && name !== 'llm');
 }
 
-/** The header's pill (P12.5): «Όλα καλά», or how many problems, in the
- *  colour of the worst. */
+/** A check that stops videos: any `down` but the mailbox's (today's rule
+ *  for the red headline «Η λήψη βίντεο έχει σταματήσει»). */
+export function stopsVideos(name, check) {
+  return !!check && check.state === 'down' && name !== 'mail';
+}
+
+/** Administrator checks whose DEGRADED state already means videos are being
+ *  missed now, so MCR sees them too (the who-badge still says who acts):
+ *  `mail`, mail that does not arrive brings no video; `browser`, a page's
+ *  video is not found. */
+export const MISSES_VIDEOS = ['mail', 'browser'];
+
+/** A problem for MCR (P19.11): anything `down`, whoever fixes it (never
+ *  hidden from MCR); MCR's own (`CHECK_WHO`); a check the desk does not know;
+ *  one of `MISSES_VIDEOS`. Only the administrator's other degraded checks are
+ *  left to the pill's muted «· Διαχ. N» and its panel. */
+export function forMcr(name, check) {
+  if (check && check.state === 'down') return true;
+  const who = CHECK_WHO[name];
+  return !who || who === 'mcr' || MISSES_VIDEOS.includes(name);
+}
+
+/** The header's pill (P12.5, P19.11): MCR's problems in its words and its
+ *  colour («Όλα καλά», «1 πρόβλημα»; red when anything is down); the
+ *  administrator's as a muted «· Διαχ. N» beside it. `all` / `allTone` count
+ *  every problem, as before P19.11: the panel's title and the wall board. */
 export function healthSummary(checks) {
   const problems = healthProblems(checks);
-  const count = problems.length;
-  if (!count) return { count, tone: 'ok', text: t('health.pill.ok') };
-  const tone = problems.some(([, c]) => c.state === 'down') ? 'bad' : 'warn';
-  return { count, tone, text: tn('health.pill.problems', count) };
+  const mine = problems.filter(([name, c]) => forMcr(name, c));
+  const count = mine.length;
+  const admin = problems.length - count;
+  const total = problems.length;
+  const out = {
+    count,
+    admin,
+    total,
+    all: total ? tn('health.pill.problems', total) : t('health.pill.ok'),
+    allTone: !total ? 'ok' : (problems.some(([, c]) => c.state === 'down') ? 'bad' : 'warn'),
+    adminText: admin ? t('health.pill.admin', { n: admin }) : '',
+    adminShort: admin ? t('health.pill.admin.short', { n: admin }) : '',
+    adminTitle: admin ? tn('health.pill.admin.title', admin) : '',
+  };
+  if (!count) return { ...out, tone: 'ok', text: t('health.pill.ok') };
+  const tone = mine.some(([, c]) => c.state === 'down') ? 'bad' : 'warn';
+  return { ...out, tone, text: tn('health.pill.problems', count) };
 }
 
 const SEVERITY = { ok: 0, degraded: 1, down: 2 };

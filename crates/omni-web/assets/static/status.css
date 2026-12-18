@@ -173,6 +173,89 @@ body { font-size: 15px; }
 .tab { font-size: 15px; }
 .tab-end { margin-left: auto; }
 
+/* The top of the screen (P19.11), on the desk's 4/8 px steps: 12 px under the header, 8 px under
+ * each strip above the tabs, 12 px under the tabs. The tab strip sticks under the header (mcr.js
+ * measures --header-h and --sticky-top), opaque and as wide as the page's padding, so nothing of
+ * the list shows through or beside it. Its layer: above the list (a row with an open menu is 30;
+ * desk.js turns or shuts a menu before it reaches the strip), under the header (40, with its
+ * panel), the side panel (55), the dialogs (60) and the messages (80); «Βοήθεια»'s menu is in it. */
+.desk-page main { padding-top: 12px; }
+#offline-banner, #health-banner, #selfheal-lines { margin-bottom: 8px; }
+.desk-page .tabs {
+  position: sticky; top: var(--header-h); z-index: 35;
+  margin: 0 -24px 12px; padding: 0 24px 2px;
+  background: var(--bg);
+}
+.desk-page .tabs.stuck { box-shadow: 0 1px 0 var(--line-soft), 0 10px 16px -12px rgba(0, 0, 0, 0.8); }
+
+/* The pill's administrator part («· Διαχ. 2»): muted beside MCR's words, whatever their colour. */
+.pill-admin { font-weight: 600; color: var(--text-dim); }
+
+/* One row for the header and for the tab strip down to 900 px: under 1100 px the review tab's
+ * «+14 παλαιότερα» and the pill's «· Διαχ. 2» show their short form («+14», «· +2») from
+ * `data-short` (mcr.js); the words stay in the text for a screen reader and in the title. Under
+ * 1000 px «Βοήθεια» is «?» (its name stays its words). Under 900 px the strip may wrap. */
+@media (max-width: 1100px) {
+  #review-older[data-short]:not([data-short=""]), #health-admin[data-short]:not([data-short=""]) { font-size: 0; }
+  #review-older[data-short]:not([data-short=""])::before { content: attr(data-short) / ""; font-size: 12px; }
+  #health-admin[data-short]:not([data-short=""])::before { content: attr(data-short) / ""; font-size: 14px; }
+}
+@media (max-width: 1000px) {
+  #help-btn { font-size: 0; min-width: 36px; justify-content: center; }
+  #help-btn::before { content: "?" / ""; font-size: 15px; font-weight: 700; }
+}
+
+/* «Προσοχή» (P19.11): one line per problem for MCR, as the mock-up's 5.1; the red edge and
+ * headline when one stops videos. «Τι κάνετε ▸» opens a line's two sentences under it. */
+.attn {
+  display: flex; align-items: flex-start; gap: 4px 12px;
+  padding: 4px 8px 4px 12px;
+  border: 1px solid rgba(251, 191, 36, 0.28); border-left: 4px solid var(--warn); border-radius: var(--radius);
+  background: rgba(251, 191, 36, 0.07);
+  font-size: 14px;
+}
+.attn.stopped { border-color: rgba(251, 113, 133, 0.45); border-left-color: var(--bad); background: rgba(251, 113, 133, 0.07); }
+.attn-body { flex: 1 1 auto; min-width: 0; }
+.attn-stop { display: block; margin: 6px 0 2px; font-size: 15px; color: var(--bad); }
+.attn-lines { list-style: none; margin: 0; padding: 0; }
+.attn-line + .attn-line { border-top: 1px solid var(--line-soft); }
+.attn-row { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; min-height: 36px; padding: 2px 0; }
+.attn-row .dot { flex: none; }
+.attn-mark { min-width: 1em; font-weight: 700; text-align: center; color: var(--warn); }
+.attn-line.bad .attn-mark { color: var(--bad); }
+.attn-text { flex: 1 1 320px; min-width: 0; line-height: 1.45; }
+.attn-text .hl-name { display: inline; font-size: 14px; }
+.attn-text .hl-name::after { content: ":"; margin-right: 6px; }
+.attn-text .hl-happened { display: inline; margin: 0; font-size: 14px; }
+.attn-text .badge.who { margin-left: 8px; vertical-align: 1px; }
+.attn .btn { min-height: 28px; padding: 3px 10px; font-size: 13px; }
+.attn-chev { margin-left: 2px; }
+.attn-more { padding: 0 0 8px 34px; }
+.attn-more .hl-means { margin-top: 0; }
+.attn-fold { flex: none; margin: 4px 0; }
+.attn.folded { align-items: center; }
+.attn.folded .attn-body { display: none; }
+.attn.folded .attn-fold { margin: 2px 0 2px -4px; color: var(--warn); }
+
+/* «?» in every tab's toolbar (P19.11): the tab's sentence in a small box under the button. It
+ * floats (a press outside shuts it without moving the list), under the sticky strip when the
+ * page scrolls; mcr.js moves it (`--pop-shift`) so it stays 16 px inside the window. */
+.help-wrap { position: relative; display: inline-flex; }
+.help-pop {
+  position: absolute; top: calc(100% + 6px); left: var(--pop-shift, 0px); z-index: 30;
+  width: max-content; max-width: min(420px, calc(100vw - 32px));
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  padding: 10px 12px;
+  background: #0b0e17; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  font-size: 14px; font-weight: 400; line-height: 1.5; color: var(--text-dim);
+  white-space: normal; text-align: left;
+}
+.help-pop p { margin: 0; }
+.help-pop .help-keys { min-height: 28px; padding: 3px 10px; margin-left: -10px; color: var(--accent); }
+/* A box in a card (review, completed) is over the cards after it. */
+.card:has(.help-pop:not([hidden])) { position: relative; z-index: 30; }
+
 /* The lists use the width: two columns of cards on a wide monitor. A group
  * heading spans the row. The approval cards (with their video) stay one per row. */
 @media (min-width: 1400px) {

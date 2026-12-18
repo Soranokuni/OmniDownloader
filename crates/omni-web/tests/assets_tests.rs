@@ -1281,7 +1281,7 @@ fn css_var(css: &str, name: &str) -> String {
 /// P12.5: the desk laid out for the control room. One page width on every tab (fluid to 1760 px);
 /// a header with the product, one health pill, sound and account, on one line; nothing under
 /// 12 px on the desk's pages and the dim text readable at 4.5:1; no static inline styles left in
-/// the desk's JS and pages.
+/// the desk's JS and pages. P19.11: the pill counts MCR's problems; the administrator's are «· Διαχ. N».
 #[test]
 fn the_desk_is_laid_out_for_the_control_room() {
     let assets = all_assets();
@@ -1334,17 +1334,60 @@ fn the_desk_is_laid_out_for_the_control_room() {
     let notify = assets.get("static/notify.js").expect("notify.js shipped");
     let summary = function_body(notify, "healthSummary");
     let words = desk_dictionary(&assets);
+    // P19.11: the pill's words and colour count MCR's problems only (`forMcr`); the administrator's
+    // are a muted «· Διαχ. N» beside them, with a tooltip in words. Nothing: «Όλα καλά», calm; MCR
+    // only: «N πρόβλημα(τα)» amber or red; administrator only: «Όλα καλά · Διαχ. N», calm; both:
+    // «N προβλήματα · Διαχ. M», MCR's colour. The panel's title counts them all.
+    for needle in [
+        "const mine = problems.filter(([name, c]) => forMcr(name, c));",
+        "const count = mine.length;",
+        "const admin = problems.length - count;",
+        "all: total ? tn('health.pill.problems', total) : t('health.pill.ok'),",
+        "adminText: admin ? t('health.pill.admin', { n: admin }) : '',",
+        "adminTitle: admin ? tn('health.pill.admin.title', admin) : '',",
+        "if (!count) return { ...out, tone: 'ok', text: t('health.pill.ok') };",
+        "const tone = mine.some(([, c]) => c.state === 'down') ? 'bad' : 'warn';",
+        "return { ...out, tone, text: tn('health.pill.problems', count) };",
+    ] {
+        assert!(summary.contains(needle), "the pill does not count MCR's problems apart: {needle}\n{summary}");
+    }
+    for (key, text) in [
+        ("health.pill.ok", "Όλα καλά"),
+        ("health.pill.problems.one", "1 πρόβλημα"),
+        ("health.pill.problems.other", "{n} προβλήματα"),
+        ("health.pill.admin", "· Διαχ. {n}"),
+        ("health.pill.admin.short", "· +{n}"),
+        ("health.pill.admin.title.one", "1 πρόβλημα που λύνει ο διαχειριστής"),
+        ("health.pill.admin.title.other", "{n} προβλήματα που λύνει ο διαχειριστής"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    // Who is MCR's (the whole table: `every_check_has_its_place_on_the_desk`); the red follows any `down`.
+    assert!(function_body(notify, "stopsVideos").contains("return !!check && check.state === 'down' && name !== 'mail';"), "«this stops videos» is not today's rule");
+    // The wall board counts and colours every problem, as before P19.11 (`all`, `allTone`).
+    assert!(summary.contains("allTone: !total ? 'ok' : (problems.some(([, c]) => c.state === 'down') ? 'bad' : 'warn'),"), "no colour of every problem");
+    let board = &assets["static/board.js"];
+    let board_status = function_body(board, "paintStatus");
     assert!(
-        summary.contains("t('health.pill.ok')") && summary.contains("tn('health.pill.problems', count)")
-            && words["health.pill.ok"] == "Όλα καλά" && words["health.pill.problems.other"] == "{n} προβλήματα",
-        "the pill does not say «Όλα καλά» / «N προβλήματα»"
+        board_status.contains("document.getElementById('board-health-text').textContent = summary.all;")
+            && board_status.contains("document.getElementById('board-health-dot').className = `dot ${summary.allTone}`;")
+            && board_status.contains("document.getElementById('board-health').className = `board-health ${summary.allTone}`;")
+            && !board_status.contains("summary.text") && !board_status.contains("summary.tone"),
+        "the wall board counts MCR's problems only:\n{board_status}"
     );
+    assert!(header.contains("<span id=\"health-text\" data-t=\"health.pill.checking\"></span><span id=\"health-admin\" class=\"pill-admin\" hidden></span>"), "the pill has no administrator part");
+    let paint = function_body(mcr, "paintHealth");
+    for needle in ["const adminText = s.adminText || '';", "admin.title = s.adminTitle || '';", "admin.hidden = !adminText;", "el('h2', { class: 'hp-title' }, s.all)", "const lines = Object.entries(checks).map("] {
+        assert!(paint.contains(needle), "the pill or its panel lost {needle}");
+    }
+    assert!(desk_css.contains(".pill-admin { font-weight: 600; color: var(--text-dim); }"), "the administrator part is not muted");
     assert!(
         mcr.contains("paintHealth(data)") && mcr.contains("t('health.fact.watchfolder')") && words["health.fact.watchfolder"] == "Φάκελος παράδοσης (Dalet)",
         "the panel has no free space"
     );
 
-    // No static inline styles: only a progress width, a CSS variable and a computed scroll margin.
+    // No static inline styles: only a progress width, a CSS variable (a progress, the measured
+    // sticky heights of P19.11) and a computed scroll margin.
     for module in [
         "desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "status.js", "worklist.js", "undo.js", "dialog.js",
         "toast.js", "keys.js", "sound.js", "board.js",
@@ -1357,7 +1400,11 @@ fn the_desk_is_laid_out_for_the_control_room() {
         for (i, _) in src.match_indices(".style.") {
             let value = &src[i + ".style.".len()..];
             assert!(
-                value.starts_with("setProperty('--p'") || value.starts_with("scrollMarginTop"),
+                value.starts_with("setProperty('--p'")
+                    || value.starts_with("setProperty('--header-h'")
+                    || value.starts_with("setProperty('--sticky-top'")
+                    || value.starts_with("setProperty('--pop-shift'")
+                    || value.starts_with("scrollMarginTop"),
                 "{module} sets a style property: {}",
                 &value[..value.len().min(60)]
             );
@@ -1448,13 +1495,86 @@ fn health_is_told_in_plain_greek() {
     }
     assert_eq!((words["health.label.means"].as_str(), words["health.label.todo"].as_str()), ("Για τα βίντεο: ", "Τι κάνετε: "));
     assert!(!texts.contains(".detail"), "a health line shows the tool's own detail");
-    let banner = mcr
-        .split("const problems = healthProblems(checks);")
-        .nth(1)
-        .and_then(|s| s.split("render(banner,").nth(1))
-        .and_then(|s| s.split(";\n").next())
-        .expect("the health banner");
-    assert!(banner.contains("healthTextNodes(") && !banner.contains("detail"), "the banner shows the tool's detail:\n{banner}");
+    // P19.11: «Προσοχή» is one line per problem for MCR, its words from healthTextNodes (the
+    // panel's one source), never the tool's detail.
+    assert!(mcr.contains("  paintHealth(data);\n  // A problem for MCR also gets «Προσοχή» above the tabs, so it is not one\n  // click away while it stops videos (P19.11: one line each).\n  paintAttention(data);"), "«Προσοχή» is not drawn from the status poll");
+    let attention = function_body(mcr, "paintAttention");
+    let line = function_body(mcr, "attnLine");
+    let uncommented = |s: &str| s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    assert!(
+        line.contains("const [nameNode, happened, means, todo] = healthTextNodes(name, c, data);")
+            && !uncommented(line).contains("detail")
+            && !uncommented(attention).contains("detail"),
+        "«Προσοχή» has words of its own, or the tool's detail:\n{line}"
+    );
+    // Only MCR's problems: an administrator's is in the pill's panel only (negative control: drop
+    // this filter and an administrator-only check is in «Προσοχή» again).
+    assert!(attention.contains("const listed = healthProblems(data.checks || {}).filter(([name, c]) => forMcr(name, c));"), "«Προσοχή» lists the administrator's problems:\n{attention}");
+    // One line: a dot and a mark, the name and what happened with who acts, «Τι κάνετε ▸» for the two sentences under it.
+    for needle in [
+        "el('span', { class: `dot ${down ? 'bad' : 'warn'}`, 'aria-hidden': 'true' }),",
+        "el('span', { class: 'attn-mark', 'aria-hidden': 'true' }, down ? '✕' : '!'),",
+        "el('span', { class: 'visually-hidden' }, stateWord(c.state)),",
+        "el('div', { class: 'attn-text' }, nameNode, happened, who),",
+        "const more = el('div', { class: 'attn-more', id: `attn-more-${name}`, hidden: !open }, means, todo);",
+        "'aria-expanded': String(open), 'aria-controls': more.id,",
+        "}, t('health.attn.todo'), chev);",
+    ] {
+        assert!(line.contains(needle), "a line of «Προσοχή» lost {needle}:\n{line}");
+    }
+    // Folded by MCR and remembered: the key, a signature of names and states sorted (the same on
+    // every poll: no text, no time), opened again when a problem is new or worse; storage in try.
+    assert!(mcr.contains("const ATTN_KEY = 'omni.mcr.attention.fold';"), "no remembered fold");
+    let signature = function_body(mcr, "attnSignature");
+    assert!(
+        signature.contains("const parts = listed.map(([name, c]) => `${name}:${c.state}`);")
+            && signature.contains("return [...new Set(parts)].sort().join(',');"),
+        "the fold's signature is not names and states, sorted:\n{signature}"
+    );
+    // A site that breaks besides another is new: each failing site's name and state, nothing else.
+    assert!(
+        signature.contains("if (listed.some(([name]) => name === 'sites') && Array.isArray(sites)) {")
+            && signature.contains("parts.push(`site/${site.domain}:${site.state === 'broken' ? 'down' : 'degraded'}`);"),
+        "a new failing site leaves «Προσοχή» folded:\n{signature}"
+    );
+    assert!(attention.contains("const sig = attnSignature(listed, data.sites);"), "the signature does not see the sites");
+    for changing in ["detail", "since", "consecutive_fail", "last_code", "Texts", "happened", "Date"] {
+        assert!(!signature.contains(changing), "the fold's signature changes with {changing}: «Προσοχή» would open on every poll");
+    }
+    let covers = function_body(mcr, "foldCovers");
+    assert!(covers.contains("return was.has(name) && attnSeverity(p.slice(at + 1)) <= attnSeverity(was.get(name));"), "a new or worse problem stays folded:\n{covers}");
+    assert!(mcr.contains("const attnSeverity = (state) => (state === 'down' ? 2 : 1);"));
+    for needle in ["if (foldCovers(saved, sig)) {", "writeFold(null); // new or worse: open again", "if (readFold() !== null) writeFold(null);"] {
+        assert!(attention.contains(needle), "the fold is not opened again: {needle}");
+    }
+    assert!(function_body(mcr, "readFold").contains("return localStorage.getItem(ATTN_KEY);\n  } catch {\n    return attnMemory;"), "the fold's storage is not in try/catch with a fallback");
+    assert!(function_body(mcr, "writeFold").contains("attnMemory = sig;\n  try {"), "the fold's storage is not in try/catch with a fallback");
+    // A problem that stops videos is never folded by memory: the red headline, every line open, no
+    // fold button (negative control: drop `&& !stopping` and a remembered fold hides an outage).
+    for needle in [
+        "const stopping = listed.some(([name, c]) => stopsVideos(name, c));",
+        "if (saved !== null && !stopping) {",
+        "stopping ? el('strong', { class: 'attn-stop' }, t('health.banner.stopped')) : null",
+        "const fold = stopping ? null : el('button', {",
+        "const lines = el('ul', { class: 'attn-lines', id: 'attn-lines', hidden: folded },",
+    ] {
+        assert!(attention.contains(needle), "an outage can be folded away: {needle}");
+    }
+    assert!(line.contains("const open = stop || attnTodoOpen.has(name);") && line.contains("if (!stop) {"), "a line that stops videos is folded");
+    // The fold toggle at the banner's end: «Προσοχή · N ▾», folded «Προσοχή · N προβλήματα για το MCR ▸».
+    assert!(attention.contains("'aria-expanded': String(!folded), 'aria-controls': lines.id,") && attention.contains("folded ? tn('health.attn.folded', n) : t('health.attn.open', { n }),"), "no fold toggle");
+    // Nothing for MCR: no «Προσοχή» at all.
+    assert!(attention.contains("if (!listed.length) {\n    if (!banner.hidden) banner.hidden = true;"), "an empty «Προσοχή» is shown");
+    for (key, text) in [
+        ("health.banner.stopped", "Η λήψη βίντεο έχει σταματήσει"),
+        ("health.banner.attention", "Προσοχή"),
+        ("health.attn.open", "Προσοχή · {n}"),
+        ("health.attn.folded.one", "Προσοχή · 1 πρόβλημα για το MCR"),
+        ("health.attn.folded.other", "Προσοχή · {n} προβλήματα για το MCR"),
+        ("health.attn.todo", "Τι κάνετε"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
     assert!(mcr.contains("el('summary', {}, t('card.tech'))"), "the panel has no place for the tool's detail");
     // A site is a sentence, from the payload's `sites` rows.
     assert!(texts.contains("name === 'sites'") && texts.contains("map(siteSentence)"), "the sites line is not told per site");
@@ -1709,13 +1829,18 @@ fn the_desk_works_from_the_keyboard() {
     ] {
         assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
     }
-    // «?» at the end of the filter chips opens the same sheet.
+    // «?» at the end of the filter chips opens the same sheet: since P19.11 from the box it opens,
+    // with the tab's sentence (one button for both); the sheet gives the focus back to «?».
     let page = &assets["mcr.html"];
     assert!(
-        page.contains("<button class=\"btn btn-icon btn-more\" type=\"button\" id=\"inbox-keys\" data-act=\"keys\" data-t-aria-label=\"keys.title\" data-t-title=\"keys.title\">?</button>"),
+        page.contains("<button class=\"btn btn-icon btn-more help-q\" type=\"button\" id=\"help-q-email\" data-act=\"help-email\" aria-expanded=\"false\" aria-controls=\"help-pop-email\" data-t-aria-label=\"help.tab\" data-t-title=\"help.tab\">?</button>"),
         "the Email tab has no «?» button"
     );
-    assert!(mcr.contains("document.getElementById('inbox-keys').addEventListener('click', () => showShortcuts());"), "«?» opens nothing");
+    assert!(
+        page.contains("<button class=\"btn btn-quiet help-keys\" type=\"button\" id=\"inbox-keys\" data-act=\"keys\" data-t=\"keys.title\"></button>"),
+        "«?» has no way to the keyboard's shortcuts"
+    );
+    assert!(mcr.contains("box.querySelector('#inbox-keys')?.addEventListener('click', () => { shut(true); showShortcuts(); });"), "«?» opens nothing");
     // P19.1: the arrows on a mail's head skip the rows of a folded day (they are `hidden`, so
     // they have no offsetParent), as J/K in keys.js `cards()` already did, and stop on a day's bar.
     let arrows = function_body(&code("inbox.js"), "moveFocus").to_string();
@@ -3222,9 +3347,9 @@ fn the_desk_skips_unchanged_redraws() {
     assert!(c.iter().any(|&i| i < r[0]), "paintHealth's down branch redraws every poll:\n{health}");
     assert!(c.iter().any(|&i| i > r[0] && i < r[r.len() - 1]), "paintHealth redraws the panel every poll:\n{health}");
 
-    // The banner in loadStatusOnce.
-    let status = code(function_body(mcr, "loadStatusOnce"));
-    let at = status.find("render(banner,").expect("loadStatusOnce renders the banner");
+    // The banner, «Προσοχή» (in paintAttention since P19.11), with the focus kept across a redraw.
+    let status = code(function_body(mcr, "paintAttention"));
+    let at = status.find("keepFocus(banner, () => render(banner,").expect("paintAttention renders the banner");
     assert!(compares(&status).iter().any(|&i| i < at), "the health banner redraws every poll:\n{status}");
 
     // P19.10: the filter chips are built once; a poll changes a count or the pressed chip in place,
@@ -3430,7 +3555,12 @@ fn clearing_the_mail_list_is_wired_and_worded() {
     let assets = all_assets();
     let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
     let init = function_body(inbox, "initInbox");
-    assert!(init.contains("search.after(") && init.contains("onClick: (ev) => cleanList(ev.currentTarget)"), "no «Καθαρισμός λίστας» button");
+    // P19.11: a quiet button at the end of the chips, after «?» (it was beside the search).
+    assert!(
+        init.contains("document.getElementById('inbox-tail').append(el('button', {\n    class: 'btn btn-quiet', type: 'button',")
+            && init.contains("onClick: (ev) => cleanList(ev.currentTarget)"),
+        "no «Καθαρισμός λίστας» button"
+    );
     assert!(init.contains("t('mail.clean.button')") && init.contains("title: t('mail.clean.title')"));
     let clean = function_body(inbox, "cleanList");
     let preview = clean.find("body: { preview: true }").expect("no count first");
@@ -4640,4 +4770,256 @@ fn the_desk_is_readable() {
     let guard = opening.find("wrap.append(menu);\n  if (!menuLines(menu).length) {\n    menu.remove();\n    return;\n  }").expect("an empty menu opens");
     assert!(guard < opening.find("shownMenu = {").expect("openMenu keeps the open menu"), "the empty-menu check comes after the menu is kept");
     assert!(desk.contains("filter((n) => !n.disabled && n.offsetParent !== null)"), "the arrows walk onto a hidden line");
+}
+
+/// P19.11: the list starts near the top. The tab strip sticks under the header (its height and the
+/// header's measured into `--header-h` / `--sticky-top`, which P19.9's scroll padding uses), opaque,
+/// in the right layer; the Email toolbar is one flex line that wraps without scrolling sideways,
+/// «?» never alone; every tab's helper sentence is behind its «?» (aria-expanded, aria-controls,
+/// Escape, a press outside), no longer a standing paragraph; a menu never goes under the strip.
+/// Negative control: `.ib-filters { display: flex; … }` put back (the «?» wraps alone) → fails.
+#[test]
+fn the_list_starts_near_the_top() {
+    let assets = all_assets();
+    let page = assets["mcr.html"].as_str();
+    let code = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let sheet = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped")).replace("\r\n", "\n");
+        let mut out = String::new();
+        let mut rest = src.as_str();
+        while let Some(at) = rest.find("/*") {
+            out.push_str(&rest[..at]);
+            rest = rest[at..].split_once("*/").map_or("", |(_, after)| after);
+        }
+        out.push_str(rest);
+        out
+    };
+    let css = format!("{}\n{}", sheet("static/app.css"), sheet("static/status.css"));
+    let rules = |sel: &str| -> Vec<String> {
+        css.split('}')
+            .filter_map(|block| block.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let head = head.rsplit_once('{').map_or(*head, |(_, h)| h);
+                head.split(',').any(|s| s.trim() == sel)
+            })
+            .map(|(_, body)| body.to_string())
+            .collect()
+    };
+    let has = |sel: &str, decl: &str| rules(sel).iter().any(|b| b.contains(decl));
+    let z = |sel: &str| -> i32 {
+        rules(sel)
+            .iter()
+            .find_map(|b| b.split("z-index:").nth(1).and_then(|v| v.split(';').next()).map(|v| v.trim().parse().unwrap()))
+            .unwrap_or_else(|| panic!("{sel} has no z-index"))
+    };
+
+    // 1. The strip sticks under the header, opaque, as wide as the page's padding, with a shadow when stuck.
+    assert!(has(".desk-page .tabs", "position: sticky; top: var(--header-h); z-index: 35;"), "the tab strip does not stick under the header");
+    assert!(has(".desk-page .tabs", "background: var(--bg);") && has(".desk-page .tabs", "margin: 0 -24px 12px; padding: 0 24px 2px;"), "the list shows through or beside the stuck strip");
+    assert!(has(".desk-page .tabs.stuck", "box-shadow:"), "a stuck strip has no edge");
+    // Its layer: above a row with an open menu, under the header (and its panel), the side panel, the dialogs.
+    let strip = z(".desk-page .tabs");
+    assert!(z(".mail.menu-open") < strip && z(".help-pop") < strip, "a row or a «?» box is drawn over the stuck strip");
+    for over in [".topbar", ".side-panel", ".modal", ".toast-host"] {
+        assert!(z(over) > strip, "{over} opens under the tab strip");
+    }
+    let header = page.split("<header").nth(1).and_then(|s| s.split("</header>").next()).unwrap();
+    assert!(header.contains("id=\"health-panel\""), "the pill's panel left the header (its layer is the header's, over the strip)");
+    let strip_html = page.split("<div class=\"tabs\">").nth(1).and_then(|s| s.split("<!-- Every mail").next()).expect("the tab strip");
+    assert!(strip_html.contains("id=\"help-menu\"") && strip_html.contains("id=\"add-btn\""), "«Βοήθεια» or «+ Προσθήκη συνδέσμου» left the strip");
+    // The late strip, the self-heal lines and the offline banner stay above it and scroll away.
+    let main = page.split("<main>").nth(1).unwrap();
+    let tabs_at = main.find("<div class=\"tabs\">").unwrap();
+    for id in ["id=\"offline-banner\"", "id=\"health-banner\"", "id=\"selfheal-lines\"", "id=\"late-strip\""] {
+        assert!(main.find(id).expect(id) < tabs_at, "{id} is not above the tabs");
+    }
+    for sel in ["#offline-banner", "#health-banner", "#selfheal-lines", ".late-strip", ".attn"] {
+        for body in rules(sel) {
+            assert!(!body.contains("sticky"), "{sel} sticks");
+        }
+    }
+    // The heights, measured: at the start, on a resize and when the header or the strip wraps.
+    assert!(has(":root", "--header-h: 61px;") && has("html", "scroll-padding-top: calc(var(--sticky-top) + 12px);"), "no --header-h, or the scroll padding is not --sticky-top's");
+    let mcr = code("static/mcr.js");
+    let measure = function_body(&mcr, "measureSticky");
+    for needle in [
+        "const header = Math.ceil(topbar ? topbar.getBoundingClientRect().height : 61);",
+        "const strip = Math.ceil(tabStrip ? tabStrip.getBoundingClientRect().height : 0);",
+        "document.documentElement.style.setProperty('--header-h', `${header}px`);",
+        "document.documentElement.style.setProperty('--sticky-top', `${header + strip}px`);",
+    ] {
+        assert!(measure.contains(needle), "--header-h / --sticky-top lost {needle}");
+    }
+    for needle in [
+        "const watch = new ResizeObserver(() => { measureSticky(); markStuck(); });",
+        "for (const node of [topbar, tabStrip]) if (node) watch.observe(node);",
+        "window.addEventListener('resize', measureSticky);",
+        "window.addEventListener('scroll', markStuck, { passive: true });",
+    ] {
+        assert!(mcr.contains(needle), "the sticky heights are not kept right: {needle}");
+    }
+    // A row's menu turns or shuts before it reaches the strip.
+    let place = function_body(&assets["static/desk.js"], "placeMenu").to_string();
+    assert!(place.contains("const strip = document.querySelector('.tabs');") && place.contains("strip ? strip.getBoundingClientRect().bottom : 0"), "a menu goes under the sticky tab strip:\n{place}");
+
+    // 2. The Email toolbar: one flex line, chips → «?» + «Καθαρισμός λίστας» → search, wrapping, never sideways.
+    let toolbar = page.split("<div class=\"ib-toolbar\">").nth(1).and_then(|s| s.split("<div id=\"inbox-list\"").next()).expect("the toolbar");
+    let at = |needle: &str| toolbar.find(needle).unwrap_or_else(|| panic!("the toolbar has no {needle}"));
+    assert!(at("id=\"inbox-filters\"") < at("id=\"inbox-tail\"") && at("id=\"inbox-tail\"") < at("id=\"help-q-email\"") && at("id=\"help-q-email\"") < at("id=\"inbox-search\""), "the toolbar's order is not chips, «?», search");
+    assert!(code("static/inbox.js").contains("document.getElementById('inbox-tail').append(el('button', {"), "«Καθαρισμός λίστας» is not at the end of the chips");
+    assert!(has(".ib-toolbar", "display: flex;") && has(".ib-toolbar", "flex-wrap: wrap;"), "the toolbar is not one wrapping line");
+    assert!(has(".ib-filters", "display: contents;"), "the chips are a box of their own: «?» wraps alone after them");
+    assert!(has(".ib-chips", "flex-wrap: wrap;") && has(".ib-chips", "min-width: 0;"), "the chips do not wrap in a narrow window");
+    assert!(has(".ib-tail", "display: inline-flex;") && has(".ib-tail", "flex: none;"), "«?» and «Καθαρισμός λίστας» can part");
+    // The search shrinks to 200 px before it takes a line of its own; its placeholder is cut with an ellipsis.
+    assert!(has(".ib-toolbar input[type=\"search\"]", "flex: 1 1 200px; width: auto; min-width: 0; max-width: 420px;") && has(".ib-toolbar input[type=\"search\"]", "text-overflow: ellipsis;"), "the search keeps a fixed width that pushes the line sideways");
+    // One row for the strip and the header down to 900 px: the short forms under 1100 px, «?» for «Βοήθεια» under 1000 px.
+    let narrow = css.split("@media (max-width: 1100px) {").nth(1).and_then(|s| s.split("\n}").next()).expect("the 1100 px block");
+    assert!(narrow.contains("#review-older[data-short]:not([data-short=\"\"])::before { content: attr(data-short) / \"\"; font-size: 12px; }") && narrow.contains("#health-admin[data-short]:not([data-short=\"\"])::before { content: attr(data-short) / \"\"; font-size: 14px; }"), "the strip or the header wraps at 960 px");
+    let narrower = css.split("@media (max-width: 1000px) {").nth(1).and_then(|s| s.split("\n}").next()).expect("the 1000 px block");
+    assert!(narrower.contains("#help-btn::before { content: \"?\" / \"\";"), "«Βοήθεια» keeps the strip on two rows at 960 px");
+    assert!(mcr.contains("const olderShort = split && counts.review_older > 0 ? t('counts.older.short', { n: counts.review_older }) : '';") && mcr.contains("if (admin.dataset.short !== (s.adminShort || '')) admin.dataset.short = s.adminShort || '';"), "no short form is given");
+    assert_eq!(desk_dictionary(&assets).get("counts.older.short").map(String::as_str), Some("+{n}"));
+    for sel in [".ib-toolbar", ".ib-chips", ".ib-filters"] {
+        for body in rules(sel) {
+            assert!(!body.contains("overflow-x") && !body.contains("nowrap"), "{sel} scrolls sideways or cannot wrap");
+        }
+    }
+
+    // 3. Every tab's sentence behind its «?»: no standing paragraph, the same words.
+    let words = desk_dictionary(&assets);
+    for (tab, key) in [("email", "inbox.intro"), ("queue", "queue.intro"), ("review", "review.intro"), ("completed", "completed.intro")] {
+        let button = format!("<button class=\"btn btn-icon btn-more help-q\" type=\"button\" id=\"help-q-{tab}\" data-act=\"help-{tab}\" aria-expanded=\"false\" aria-controls=\"help-pop-{tab}\" data-t-aria-label=\"help.tab\" data-t-title=\"help.tab\">?</button>");
+        assert!(page.contains(&button), "the {tab} tab has no «?»");
+        let pop = page.split(&format!("<div class=\"help-pop\" id=\"help-pop-{tab}\" hidden>")).nth(1).and_then(|s| s.split("</div>").next()).unwrap_or_else(|| panic!("no box for the {tab} tab"));
+        assert!(pop.contains(&format!("<p data-t=\"{key}\"></p>")), "the {tab} tab's sentence is not in its box");
+        assert_eq!(page.matches(&format!("data-t=\"{key}\"")).count(), 1, "the {tab} tab's sentence still stands on the page");
+        let section = page.split(&format!("id=\"tab-{tab}\"")).nth(1).and_then(|s| s.split("</section>").next()).unwrap();
+        assert!(section.contains(&button), "the {tab} tab's «?» is not in its tab");
+        assert!(words.get(key).is_some_and(|w| !w.is_empty()), "`{key}` has no words");
+    }
+    assert_eq!(words.get("help.tab").map(String::as_str), Some("Τι δείχνει αυτή η καρτέλα"));
+    // The other tabs keep their controls.
+    for id in ["clear-finished", "review-journalist", "review-search", "hide-old-review", "journalist-filter", "group-filter", "completed-search"] {
+        assert!(page.contains(&format!("id=\"{id}\"")), "a tab lost #{id}");
+    }
+    let help = function_body(&mcr, "helpBox");
+    for needle in [
+        "button.setAttribute('aria-expanded', 'true');",
+        "button.setAttribute('aria-expanded', 'false');",
+        // Escape anywhere on the page shuts it; the focus goes back to «?» only from inside the box.
+        "document.addEventListener('keydown', (ev) => {\n    if (ev.key !== 'Escape' || box.hidden) return;",
+        "shut(box.contains(document.activeElement));",
+        "if (!box.hidden && !box.contains(ev.target) && !button.contains(ev.target)) shut(false);",
+        // Inside the window, 16 px from both edges, at every width.
+        "box.style.setProperty('--pop-shift', '0px');",
+        "const left = Math.max(HELP_EDGE, Math.min(r.left, width - HELP_EDGE - r.width));",
+        "box.style.setProperty('--pop-shift', `${Math.round(left - r.left)}px`);",
+    ] {
+        assert!(help.contains(needle), "«?» lacks {needle}:\n{help}");
+    }
+    assert!(mcr.contains("const HELP_EDGE = 16;"), "the «?» box has no edge");
+    assert!(mcr.contains("for (const button of document.querySelectorAll('.help-q')) helpBox(button);"), "a «?» opens nothing");
+    // It floats (a box in the flow would move the list under the press that shuts it), and it fits the window.
+    assert!(has(".help-pop", "position: absolute;") && has(".help-pop", "left: var(--pop-shift, 0px);") && has(".help-pop", "max-width: min(420px, calc(100vw - 32px));"), "the «?» box moves the list or leaves the window");
+    assert!(has(".card:has(.help-pop:not([hidden]))", "z-index: 30;"), "a «?» box in a card is under the next card");
+
+    // 4. The rhythm: 12 px under the header and under the strip, 8 px under a strip above the tabs, 8 px under the toolbar.
+    assert!(has(".desk-page main", "padding-top: 12px;") && has("#health-banner", "margin-bottom: 8px;") && has("#tab-email.stack > * + *", "margin-top: 8px;"), "the top is not on the 4/8 px steps");
+    assert!(has(".attn-row", "min-height: 36px;") && has(".attn .btn", "min-height: 28px;"), "a line of «Προσοχή» is not one line, or its buttons are under 24 px");
+}
+
+/// P19.11: where every health check shows on the desk, by state. Nothing `down` is hidden from MCR,
+/// whoever fixes it: it is in «Προσοχή» and in the pill's own (coloured) number. A degraded check is
+/// there too when it is MCR's, unknown to the desk, or one whose degraded state already misses videos
+/// (`mail`, `browser`); only the administrator's other degraded checks are the muted «· Διαχ. N».
+/// The LLM is in the panel only, as before (`healthProblems`). The table below is the pin; it is
+/// computed from notify.js's own table and rule, so a change to either fails here.
+/// Negative controls: `mail` down hidden (the `down` line of `forMcr` removed) → fails; an
+/// administrator-only degraded check listed (`tools` added to MISSES_VIDEOS) → fails.
+#[test]
+fn every_check_has_its_place_on_the_desk() {
+    let assets = all_assets();
+    let notify = assets["static/notify.js"].as_str();
+    // The rule, as written.
+    let rule = function_body(notify, "forMcr");
+    assert!(
+        rule.contains("  if (check && check.state === 'down') return true;\n  const who = CHECK_WHO[name];\n  return !who || who === 'mcr' || MISSES_VIDEOS.includes(name);"),
+        "forMcr is not «anything down; MCR's, unknown or missing videos when degraded»:\n{rule}"
+    );
+    assert!(function_body(notify, "healthProblems").contains("c.state !== 'ok' && name !== 'llm'"), "the LLM's place changed");
+    let misses: Vec<&str> = notify
+        .split("export const MISSES_VIDEOS = [")
+        .nth(1)
+        .and_then(|s| s.split("];").next())
+        .expect("MISSES_VIDEOS")
+        .split(',')
+        .map(|s| s.trim().trim_matches('\''))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let table = notify.split("export const CHECK_WHO = {").nth(1).and_then(|s| s.split("\n};").next()).expect("CHECK_WHO");
+    let who = |name: &str| -> Option<String> {
+        table.lines().find_map(|l| l.strip_prefix(&format!("  {name}: '")).and_then(|s| s.split('\'').next()).map(str::to_string))
+    };
+    // Where a check shows: "banner" (in «Προσοχή» and the pill's number), "admin" (the muted
+    // «· Διαχ. N» and the panel), "panel" (the panel only).
+    let place = |name: &str, state: &str| -> &'static str {
+        if name == "llm" {
+            return "panel";
+        }
+        if state == "down" {
+            return "banner";
+        }
+        match who(name) {
+            None => "banner",
+            Some(w) if w == "mcr" || misses.contains(&name) => "banner",
+            Some(_) => "admin",
+        }
+    };
+    let health_rs = include_str!("../../omni-core/src/health.rs");
+    let module = health_rs.split("pub mod checks {").nth(1).and_then(|s| s.split("\n}").next()).expect("checks module");
+    let names: Vec<&str> = module.lines().filter_map(|l| l.trim().strip_prefix("pub const ")).filter_map(|l| l.split('"').nth(1)).collect();
+    // The pin: one row per check of the server, `degraded / down`.
+    let expected: BTreeMap<&str, (&str, &str)> = [
+        ("mail", ("banner", "banner")),
+        ("llm", ("panel", "panel")),
+        ("tools", ("admin", "banner")),
+        ("pinned_tools", ("admin", "banner")),
+        ("encoder", ("admin", "banner")),
+        ("watchfolder", ("banner", "banner")),
+        ("browser", ("banner", "banner")),
+        ("disk", ("admin", "banner")),
+        ("queue", ("banner", "banner")),
+        ("selfcheck", ("admin", "banner")),
+        ("deno", ("admin", "banner")),
+        ("accounts", ("admin", "banner")),
+        ("sites", ("banner", "banner")),
+        ("cookies", ("admin", "banner")),
+        ("lockdown", ("admin", "banner")),
+        ("archive", ("admin", "banner")),
+        ("workers", ("admin", "banner")),
+        ("config", ("admin", "banner")),
+        ("maintenance", ("admin", "banner")),
+        ("database", ("admin", "banner")),
+        ("tasks", ("admin", "banner")),
+        ("secrets", ("admin", "banner")),
+        ("egress", ("admin", "banner")),
+        ("adblock", ("admin", "banner")),
+    ]
+    .into_iter()
+    .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        let want = expected.get(name).unwrap_or_else(|| panic!("the server's `{name}` check has no row in this table"));
+        assert_eq!((place(name, "degraded"), place(name, "down")), *want, "`{name}` (degraded, down) shows elsewhere");
+        seen.insert(name);
+    }
+    assert_eq!(seen.len(), expected.len(), "the table names a check the server does not have");
+    // A check the desk does not know (a newer server): in «Προσοχή», never hidden.
+    assert_eq!((place("a_new_check", "degraded"), place("a_new_check", "down")), ("banner", "banner"));
+    // Only a `down` that stops videos is never folded: the mailbox's `down` may fold with the rest.
+    assert!(function_body(notify, "stopsVideos").contains("return !!check && check.state === 'down' && name !== 'mail';"));
 }

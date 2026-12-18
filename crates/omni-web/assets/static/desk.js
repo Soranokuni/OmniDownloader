@@ -482,7 +482,7 @@ function outsideMenu(ev) {
 }
 
 /** Under the button, or above it when there is no room below and room above; never under the
- *  sticky header. A button that left the screen (scrolled under the header or away, folded,
+ *  sticky header or the sticky tab strip. A button that left the screen (scrolled under the header or away, folded,
  *  redrawn) shuts its menu. */
 function placeMenu() {
   if (!shownMenu) return;
@@ -493,7 +493,9 @@ function placeMenu() {
   }
   const box = button.closest('.menu-wrap').getBoundingClientRect();
   const header = document.querySelector('.topbar');
-  const top = header ? Math.max(0, header.getBoundingClientRect().bottom) : 0;
+  // The desk's tab strip sticks under the header (P19.11): a menu never goes under either.
+  const strip = document.querySelector('.tabs');
+  const top = Math.max(0, header ? header.getBoundingClientRect().bottom : 0, strip ? strip.getBoundingClientRect().bottom : 0);
   const bottom = window.innerHeight;
   if (box.top < top || box.top >= bottom) {
     closeMenu(menu.contains(document.activeElement));

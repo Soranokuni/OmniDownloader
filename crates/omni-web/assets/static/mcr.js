@@ -30,7 +30,7 @@ import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/w
 import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=49';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
-  checkTexts, siteSentence, WHO,
+  checkTexts, siteSentence, WHO, forMcr, stopsVideos,
 } from '/static/notify.js?v=35';
 import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=35';
 import { t, tn, applyText } from '/static/text.js?v=21';
@@ -108,6 +108,36 @@ for (const button of document.querySelectorAll('.tab[data-tab]')) {
     document.getElementById(`tabbtn-${TABS[to]}`)?.focus();
   });
 }
+
+/* The tab strip sticks under the header (P19.11). Their heights are measured
+ * here, at the start and whenever either changes size (a wrapped header or
+ * strip, a resized window): `--header-h` is where the strip sticks,
+ * `--sticky-top` (header + strip) where a focused card or the opened mail's
+ * rail stops (P19.9). A strip that is stuck gets a faint shadow under it. */
+const topbar = document.querySelector('.topbar');
+const tabStrip = document.querySelector('.tabs');
+let stickyNow = '';
+function measureSticky() {
+  const header = Math.ceil(topbar ? topbar.getBoundingClientRect().height : 61);
+  const strip = Math.ceil(tabStrip ? tabStrip.getBoundingClientRect().height : 0);
+  const now = `${header}/${strip}`;
+  if (now === stickyNow) return;
+  stickyNow = now;
+  document.documentElement.style.setProperty('--header-h', `${header}px`);
+  document.documentElement.style.setProperty('--sticky-top', `${header + strip}px`);
+}
+function markStuck() {
+  if (!tabStrip || !topbar) return;
+  const stuck = window.scrollY > 0 && tabStrip.getBoundingClientRect().top <= topbar.getBoundingClientRect().bottom + 1;
+  if (tabStrip.classList.contains('stuck') !== stuck) tabStrip.classList.toggle('stuck', stuck);
+}
+measureSticky();
+if (typeof ResizeObserver === 'function') {
+  const watch = new ResizeObserver(() => { measureSticky(); markStuck(); });
+  for (const node of [topbar, tabStrip]) if (node) watch.observe(node);
+}
+window.addEventListener('resize', measureSticky);
+window.addEventListener('scroll', markStuck, { passive: true });
 
 // The Email tab's «Για έγκριση» chip: open the review tab at that card.
 window.addEventListener('desk:approval', (ev) => {
@@ -214,31 +244,170 @@ async function loadStatusOnce() {
   }
   noteStatusSuccess();
 
-  const checks = data.checks || {};
   paintHealth(data);
-
-  // Anything that is not OK also gets the banner above the tabs, so it is
-  // not one click away while it stops videos.
-  const problems = healthProblems(checks);
-  const banner = document.getElementById('health-banner');
-  if (problems.length === 0) {
-    banner.hidden = true;
-    banner.dataset.sig = '';
-  } else {
-    banner.hidden = false;
-    const headline = problems.some(([name, c]) => name !== 'mail' && c.state === 'down') ? 'health.banner.stopped' : 'health.banner.attention';
-    // Redrawn only on a change (P17.35b): a selection in it survives the 5 s poll.
-    const sig = JSON.stringify([headline, problems, data.sites || null]);
-    if (banner.dataset.sig !== sig) {
-      banner.dataset.sig = sig;
-      // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
-      render(banner, el('div', { class: 'card attention' },
-        el('strong', {}, t(headline)),
-        ...problems.map(([name, c]) => el('div', { class: 'banner-line' }, healthTextNodes(name, c, data)))));
-    }
-  }
+  // A problem for MCR also gets «Προσοχή» above the tabs, so it is not one
+  // click away while it stops videos (P19.11: one line each).
+  paintAttention(data);
   renderSelfheal(data.selfheal);
   watchStatus(data);
+}
+
+/* ------------------------------------------------------------------ *
+ * «Προσοχή» (P19.11): one line per problem for MCR (notify.js `forMcr`:
+ * MCR's own, any that stops videos, a check the desk does not know); an
+ * administrator's problem is only in the pill's panel. Each line: a dot and
+ * a mark, the check's name, what happened, who acts, and «Τι κάνετε ▸» for
+ * the two lines under it, all from `healthTextNodes` (one source with the
+ * panel). MCR may fold the whole of it to one thin line; the fold is
+ * remembered in this browser by the signature of the listed problems (their
+ * names and states, sorted: never a text or a time, so a poll does not
+ * change it), and it opens again by itself when a problem is new or worse.
+ * A problem that stops videos is never folded: it shows in full under the
+ * red headline, whatever was remembered.
+ * ------------------------------------------------------------------ */
+
+const ATTN_KEY = 'omni.mcr.attention.fold';
+/** The fold when storage is blocked: this page's memory only. */
+let attnMemory = null;
+/** The lines whose «Τι κάνετε» MCR opened: open across the redraws. */
+const attnTodoOpen = new Set();
+/** The last status payload drawn, for a fold clicked between two polls. */
+let attnData = null;
+
+/** The listed problems as `name:state`, sorted by name: the same list gives the same text on every
+ *  poll. The sites check adds each failing site as `site/<domain>:<state>` (the payload's `sites`:
+ *  names and states only, never a count or a time), so a site that breaks besides another is new. */
+function attnSignature(listed, sites) {
+  const parts = listed.map(([name, c]) => `${name}:${c.state}`);
+  if (listed.some(([name]) => name === 'sites') && Array.isArray(sites)) {
+    for (const site of sites) {
+      if (site && site.domain) parts.push(`site/${site.domain}:${site.state === 'broken' ? 'down' : 'degraded'}`);
+    }
+  }
+  return [...new Set(parts)].sort().join(',');
+}
+
+const attnSeverity = (state) => (state === 'down' ? 2 : 1);
+
+/**
+ * Pure: whether the fold remembered as `saved` still covers the problems of `sig` (both from
+ * `attnSignature`): every problem now was there when MCR folded, and none is worse. A new
+ * problem or a worse state opens «Προσοχή» again; one that went away or got better does not.
+ */
+function foldCovers(saved, sig) {
+  if (typeof saved !== 'string' || !saved || !sig) return false;
+  const was = new Map(saved.split(',').map((p) => {
+    const at = p.lastIndexOf(':');
+    return [p.slice(0, at), p.slice(at + 1)];
+  }));
+  return sig.split(',').every((p) => {
+    const at = p.lastIndexOf(':');
+    const name = p.slice(0, at);
+    return was.has(name) && attnSeverity(p.slice(at + 1)) <= attnSeverity(was.get(name));
+  });
+}
+
+function readFold() {
+  try {
+    return localStorage.getItem(ATTN_KEY);
+  } catch {
+    return attnMemory; // storage blocked
+  }
+}
+
+function writeFold(sig) {
+  attnMemory = sig;
+  try {
+    if (sig === null) localStorage.removeItem(ATTN_KEY);
+    else localStorage.setItem(ATTN_KEY, sig);
+  } catch { /* ignore: the page's memory keeps it */ }
+}
+
+/** One problem's line: its words from `healthTextNodes`, «Τι κάνετε ▸» for the two under it. */
+function attnLine(name, c, data) {
+  const [nameNode, happened, means, todo] = healthTextNodes(name, c, data);
+  // The who-badge is the line's (the same node, moved out of «Τι κάνετε: …»).
+  const who = todo.querySelector('.badge.who');
+  const stop = stopsVideos(name, c);
+  const open = stop || attnTodoOpen.has(name);
+  const more = el('div', { class: 'attn-more', id: `attn-more-${name}`, hidden: !open }, means, todo);
+  let toggle = null;
+  if (!stop) {
+    const chev = el('span', { class: 'attn-chev', 'aria-hidden': 'true' }, open ? '▾' : '▸');
+    toggle = el('button', {
+      class: 'btn attn-todo', type: 'button', 'aria-expanded': String(open), 'aria-controls': more.id,
+      'data-act': `attn-todo-${name}`,
+      onClick: (ev) => {
+        const show = more.hidden;
+        more.hidden = !show;
+        ev.currentTarget.setAttribute('aria-expanded', String(show));
+        chev.textContent = show ? '▾' : '▸';
+        if (show) attnTodoOpen.add(name); else attnTodoOpen.delete(name);
+      },
+    }, t('health.attn.todo'), chev);
+  }
+  const down = c.state === 'down';
+  return el('li', { class: `attn-line ${down ? 'bad' : 'warn'}`, 'data-key': `attn-${name}` },
+    el('div', { class: 'attn-row' },
+      el('span', { class: `dot ${down ? 'bad' : 'warn'}`, 'aria-hidden': 'true' }),
+      el('span', { class: 'attn-mark', 'aria-hidden': 'true' }, down ? '✕' : '!'),
+      el('span', { class: 'visually-hidden' }, stateWord(c.state)),
+      el('div', { class: 'attn-text' }, nameNode, happened, who),
+      toggle),
+    more);
+}
+
+/** «Προσοχή» from a status payload. */
+function paintAttention(data) {
+  attnData = data;
+  const banner = document.getElementById('health-banner');
+  const listed = healthProblems(data.checks || {}).filter(([name, c]) => forMcr(name, c));
+  if (!listed.length) {
+    if (!banner.hidden) banner.hidden = true;
+    banner.dataset.sig = '';
+    // Nothing left to fold: a problem that comes back is new.
+    if (readFold() !== null) writeFold(null);
+    return;
+  }
+  const sig = attnSignature(listed, data.sites);
+  const stopping = listed.some(([name, c]) => stopsVideos(name, c));
+  let folded = false;
+  const saved = readFold();
+  if (saved !== null && !stopping) {
+    if (foldCovers(saved, sig)) {
+      folded = true;
+      // What went away or got better is forgotten: if it comes back, it is new. Not while the
+      // server could not list the sites (`sites: null`): they would all look new on the next poll.
+      if (saved !== sig && (Array.isArray(data.sites) || !listed.some(([name]) => name === 'sites'))) writeFold(sig);
+    } else {
+      writeFold(null); // new or worse: open again
+    }
+  }
+  if (banner.hidden) banner.hidden = false;
+  // Redrawn only on a change (P17.35b): a selection in it survives the 5 s poll; the focus too (P19.10).
+  const draw = JSON.stringify([folded, stopping, listed, data.sites || null]);
+  if (banner.dataset.sig === draw) return;
+  banner.dataset.sig = draw;
+  const n = listed.length;
+  const lines = el('ul', { class: 'attn-lines', id: 'attn-lines', hidden: folded },
+    listed.map(([name, c]) => attnLine(name, c, data)));
+  // A problem that stops videos cannot be folded: no fold button then.
+  const fold = stopping ? null : el('button', {
+    class: 'btn attn-fold', type: 'button', 'aria-expanded': String(!folded), 'aria-controls': lines.id,
+    'data-act': 'attn-fold', title: t(folded ? 'health.attn.unfold.title' : 'health.attn.fold.title'),
+    onClick: () => {
+      writeFold(folded ? null : sig);
+      // Drawn again at once; the focus stays on this button (the same `data-act`).
+      paintAttention(attnData);
+    },
+  }, folded ? tn('health.attn.folded', n) : t('health.attn.open', { n }),
+  el('span', { class: 'attn-chev', 'aria-hidden': 'true' }, folded ? '▸' : '▾'));
+  // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
+  keepFocus(banner, () => render(banner, el('div', {
+    class: `attn${stopping ? ' stopped' : ''}${folded ? ' folded' : ''}`, role: 'region', 'aria-label': t('health.banner.attention'),
+  },
+  el('div', { class: 'attn-body' }, stopping ? el('strong', { class: 'attn-stop' }, t('health.banner.stopped')) : null, lines),
+  fold)));
 }
 
 /* ------------------------------------------------------------------ *
@@ -287,6 +456,14 @@ function paintHealth(data) {
   const s = data ? healthSummary(data.checks || {}) : { tone: 'bad', text: t('health.pill.down') };
   document.getElementById('health-dot').className = `dot ${s.tone}`;
   document.getElementById('health-text').textContent = s.text;
+  // The administrator's problems (P19.11): a muted «· Διαχ. N» beside MCR's, its tooltip in words.
+  const admin = document.getElementById('health-admin');
+  const adminText = s.adminText || '';
+  if (admin.textContent !== adminText) admin.textContent = adminText;
+  if (admin.title !== (s.adminTitle || '')) admin.title = s.adminTitle || '';
+  // A narrow window shows «· +N» (status.css): the header stays one line; the words stay in the title.
+  if (admin.dataset.short !== (s.adminShort || '')) admin.dataset.short = s.adminShort || '';
+  if (admin.hidden !== !adminText) admin.hidden = !adminText;
   healthPill.dataset.tone = s.tone;
   if (!data) {
     if (healthPanel.dataset.sig === 'down') return;
@@ -297,7 +474,7 @@ function paintHealth(data) {
   const checks = data.checks || {};
   const q = data.queue;
   // Redrawn only on a change (P17.35b): focus and a selection in the panel survive the 5 s poll.
-  const sig = JSON.stringify([s.text, s.count, checks, data.sites || null, data.disk?.watchfolder?.free_gb ?? null,
+  const sig = JSON.stringify([s.all, s.total, checks, data.sites || null, data.disk?.watchfolder?.free_gb ?? null,
     data.disk?.temp?.free_gb ?? null, q ? [q.pending, q.running, q.approval] : null]);
   if (healthPanel.dataset.sig === sig) return;
   healthPanel.dataset.sig = sig;
@@ -318,8 +495,9 @@ function paintHealth(data) {
       bad ? el('div', { class: 'hp-texts' }, healthTextNodes(name, c, data, false)) : null,
       tech);
   });
+  // The panel still lists every check, the administrator's too: its title counts them all.
   render(healthPanel,
-    el('h2', { class: 'hp-title' }, s.text),
+    el('h2', { class: 'hp-title' }, s.all),
     el('ul', { class: 'hp-checks' }, lines),
     el('dl', { class: 'hp-facts' },
       el('dt', {}, t('health.fact.watchfolder')), el('dd', {}, gb(data.disk?.watchfolder?.free_gb)),
@@ -328,7 +506,7 @@ function paintHealth(data) {
         ? `${q.pending} ${STATUS.PENDING.phrase} · ${q.running} ${STATUS.RUNNING.phrase}${q.approval > 0 ? ` · ${q.approval} ${STATUS.AWAITING_APPROVAL.phrase}` : ''}`
         : '—')),
     el('p', { class: 'note hp-note' },
-      t(s.count ? 'health.panel.note_problems' : 'health.panel.note_ok')));
+      t(s.total ? 'health.panel.note_problems' : 'health.panel.note_ok')));
 }
 
 function setHealthOpen(open) {
@@ -398,6 +576,10 @@ function showCounts(counts) {
   const split = typeof counts.review_today === 'number';
   set('review-count', split ? counts.review_today : (counts.review || 0) + (counts.approval || 0));
   showOlder(document.getElementById('review-older'), split ? counts.review_older : 0, 'counts.older.title.videos');
+  // A narrow window shows «+N» only (status.css), so the strip stays one row; the words stay in it for a reader.
+  const older = document.getElementById('review-older');
+  const olderShort = split && counts.review_older > 0 ? t('counts.older.short', { n: counts.review_older }) : '';
+  if (older.dataset.short !== olderShort) older.dataset.short = olderShort;
   // The Completed badge is today's deliveries; the total is in the tooltip.
   set('completed-count', counts.completed_today);
   document.getElementById('completed-count').title = t('counts.completed.title', { n: counts.completed || 0 });
@@ -1445,8 +1627,47 @@ function showSpecs() {
 
 document.getElementById('help-specs').addEventListener('click', () => { closeHelp(true); showSpecs(); });
 document.getElementById('help-keys').addEventListener('click', () => { closeHelp(true); showShortcuts(); });
-// «?» at the end of the Email tab's filters (P19.8): the same window.
-document.getElementById('inbox-keys').addEventListener('click', () => showShortcuts());
+/* «?» in every tab's toolbar (P19.11): the tab's sentence, once always on
+ * screen, in a small box under the button; on the Email tab with the
+ * keyboard's shortcuts (P19.8: the same window as «Βοήθεια»). A click on «?»,
+ * Escape anywhere on the page, or a press elsewhere shuts it; the focus goes
+ * back to «?» only from inside the box. It floats (a box in the flow would
+ * move the list under a press) and stays 16 px inside the window. */
+const HELP_EDGE = 16;
+function helpBox(button) {
+  const box = document.getElementById(button.getAttribute('aria-controls'));
+  if (!box) return;
+  const shut = (refocus) => {
+    if (box.hidden) return;
+    box.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    if (refocus) button.focus();
+  };
+  button.addEventListener('click', () => {
+    if (!box.hidden) { shut(false); return; }
+    box.style.setProperty('--pop-shift', '0px');
+    box.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    // Under the button, from its left edge, moved left or right as far as it takes to stay inside.
+    const r = box.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const left = Math.max(HELP_EDGE, Math.min(r.left, width - HELP_EDGE - r.width));
+    box.style.setProperty('--pop-shift', `${Math.round(left - r.left)}px`);
+  });
+  // Escape anywhere (Escape is not also the open mail's or the list's then).
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || box.hidden) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    shut(box.contains(document.activeElement));
+  });
+  document.addEventListener('pointerdown', (ev) => {
+    if (!box.hidden && !box.contains(ev.target) && !button.contains(ev.target)) shut(false);
+  }, true);
+  // Its shortcuts' button (the Email tab's): the box shuts, the sheet gives the focus back to «?».
+  box.querySelector('#inbox-keys')?.addEventListener('click', () => { shut(true); showShortcuts(); });
+}
+for (const button of document.querySelectorAll('.help-q')) helpBox(button);
 // The board opens in a tab of its own; the menu closes behind it.
 document.getElementById('help-board').addEventListener('click', () => closeHelp(false));
 

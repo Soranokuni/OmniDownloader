@@ -51,10 +51,12 @@ function paintStatus(data) {
   setNumber('board-late', q && typeof q.late === 'number' ? q.late : null);
   document.getElementById('board-pending').textContent = q ? tn('board.pending', q.pending || 0) : '';
 
+  // The wall counts every problem in the colour of the worst (`all`, `allTone`): the desk's pill
+  // splits MCR's from the administrator's since P19.11, the wall does not.
   const summary = healthSummary(data.checks);
-  document.getElementById('board-health-text').textContent = summary.text;
-  document.getElementById('board-health-dot').className = `dot ${summary.tone}`;
-  document.getElementById('board-health').className = `board-health ${summary.tone}`;
+  document.getElementById('board-health-text').textContent = summary.all;
+  document.getElementById('board-health-dot').className = `dot ${summary.allTone}`;
+  document.getElementById('board-health').className = `board-health ${summary.allTone}`;
   const problems = healthProblems(data.checks);
   render('board-problems', problems.length
     ? problems.map(([name, check]) => {

@@ -223,6 +223,11 @@ export default {
   'health.pill.ok': 'Όλα καλά',
   'health.pill.problems.one': '1 πρόβλημα',
   'health.pill.problems.other': '{n} προβλήματα',
+  // The administrator's problems beside the pill's own (P19.11).
+  'health.pill.admin': '· Διαχ. {n}',
+  'health.pill.admin.short': '· +{n}',
+  'health.pill.admin.title.one': '1 πρόβλημα που λύνει ο διαχειριστής',
+  'health.pill.admin.title.other': '{n} προβλήματα που λύνει ο διαχειριστής',
   'who.mcr': 'MCR',
   'who.admin': 'Διαχειριστής',
   'site.sentence': 'Ο ιστότοπος {domain} {what}{since}{fails}.',
@@ -721,6 +726,13 @@ export default {
   'outage.back': 'Η υπηρεσία λήψης απαντά ξανά.',
   'health.banner.stopped': 'Η λήψη βίντεο έχει σταματήσει',
   'health.banner.attention': 'Προσοχή',
+  // «Προσοχή» in one line per problem, folded by MCR (P19.11).
+  'health.attn.open': 'Προσοχή · {n}',
+  'health.attn.folded.one': 'Προσοχή · 1 πρόβλημα για το MCR',
+  'health.attn.folded.other': 'Προσοχή · {n} προβλήματα για το MCR',
+  'health.attn.fold.title': 'Διπλώνει την «Προσοχή» σε μία γραμμή. Ανοίγει ξανά μόνη της όταν έρθει νέο πρόβλημα ή όταν κάποιο χειροτερέψει.',
+  'health.attn.unfold.title': 'Ανοίγει την «Προσοχή» με όλα τα προβλήματα.',
+  'health.attn.todo': 'Τι κάνετε',
   'health.state.ok': 'εντάξει',
   'health.state.degraded': 'με πρόβλημα',
   'health.state.down': 'εκτός λειτουργίας',
@@ -742,6 +754,7 @@ export default {
   'counts.completed.title': 'Σήμερα · σύνολο {n}',
   // The older ones beside a number that counts today's only (P19.7).
   'counts.older': '+{n} παλαιότερα',
+  'counts.older.short': '+{n}',
   'counts.older.title.videos.one': '{n} βίντεο από προηγούμενες ημέρες περιμένει ακόμη. Δεν χτυπά.',
   'counts.older.title.videos.other': '{n} βίντεο από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν.',
   'counts.older.title.mails.one': '{n} email από προηγούμενες ημέρες περιμένει ακόμη. Δεν χτυπά.',
@@ -802,6 +815,8 @@ export default {
   'tab.specs': 'Προδιαγραφές εκπομπής',
   'page.health_panel': 'Κατάσταση του συστήματος',
   'help.button': 'Βοήθεια',
+  // «?» on every tab (P19.11): the tab's sentence, shown when asked for.
+  'help.tab': 'Τι δείχνει αυτή η καρτέλα',
   'search.label': 'Αναζήτηση',
   'search.files': 'Αναζήτηση ονόματος αρχείου, λέξης ή συνδέσμου…',
   'filter.journalist': 'Δημοσιογράφος',

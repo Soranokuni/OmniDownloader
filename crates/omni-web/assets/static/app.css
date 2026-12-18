@@ -25,6 +25,8 @@
   /* What sticks to the top of the window: the 60 px header and its 1 px line (P19.9). A sticky
    * tab strip adds its own height here, so a focused card never hides under either. */
   --sticky-top: 61px;
+  /* The header's own height, where the desk's tab strip sticks (P19.11); mcr.js measures both. */
+  --header-h: 61px;
   --accent: #22d3ee;
   --accent-ink: #061016;
   --ok: #34d399;
@@ -545,19 +547,23 @@ td.right, th.right { text-align: right; }
 body.desk-wide .topbar-inner,
 body.desk-wide main { max-width: 1480px; }
 
+/* One line (P19.11): the chips with «?» and «Καθαρισμός λίστας» at their end, then the search.
+ * In a narrow window the search goes to a line of its own first, then the chips wrap; nothing
+ * scrolls sideways. */
 .ib-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   flex-wrap: wrap;
-  margin-bottom: 4px;
 }
-.ib-toolbar input[type="search"] { width: 380px; }
+.ib-toolbar input[type="search"] { flex: 1 1 200px; width: auto; min-width: 0; max-width: 420px; margin-left: auto; text-overflow: ellipsis; }
 
-.ib-filters { display: flex; gap: 6px; flex-wrap: wrap; }
-/* The filter chips and, at their end, «?» (the keyboard's shortcuts, P19.8). */
-.ib-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* The chips are the line's own items (the group keeps its name for a screen reader), so the
+ * tail wraps with them and «?» is never on a line alone (P19.8 left it alone at 960 px). */
+.ib-filters { display: contents; }
+.ib-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1 1 auto; min-width: 0; }
+.ib-tail { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+#tab-email.stack > * + * { margin-top: 8px; }
 
 .fchip {
   appearance: none;
@@ -1316,7 +1322,7 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
   .mail-head { grid-template-columns: 32px minmax(0, 1fr) 44px; gap: 10px; padding: 10px 12px 10px 14px; }
   .mail-head .chev { display: none; }
   .avatar { width: 32px; height: 32px; font-size: 11px; }
-  .ib-toolbar input[type="search"] { width: 100%; }
+  .ib-toolbar input[type="search"] { flex-basis: 100%; max-width: none; }
   .md-meta { grid-template-columns: 1fr; }
   .md-meta dt { margin-top: 6px; }
 }

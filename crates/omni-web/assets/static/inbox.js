@@ -451,8 +451,9 @@ function holdClock() {
 export function initInbox(h) {
   hooks = { ...hooks, ...h };
   const search = document.getElementById('inbox-search');
-  search.after(el('button', {
-    class: 'btn', type: 'button', title: t('mail.clean.title'),
+  // «Καθαρισμός λίστας»: quiet, at the end of the chips, after «?» (P19.11); the same act.
+  document.getElementById('inbox-tail').append(el('button', {
+    class: 'btn btn-quiet', type: 'button', title: t('mail.clean.title'), 'data-act': 'clean-list',
     onClick: (ev) => cleanList(ev.currentTarget),
   }, t('mail.clean.button')));
   let timer = null;
