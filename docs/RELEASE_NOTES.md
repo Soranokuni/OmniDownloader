@@ -1,12 +1,170 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.1.5 (2026-12-17)  
+**Latest version:** 1.2.0 (2026-12-18)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.2.0
+
+**Date:** 2026-12-18
+
+The on-air output format did not change. Delivery to the watchfolder did not
+change. To upgrade, run the new Setup on the server
+([Administrator Guide](ADMIN_GUIDE.md) §2.2).
+
+This version does not change the database. The upgrade keeps your settings,
+users and history.
+
+This version changes the MCR desk (`/mcr`). All the functions of the desk
+stay.
+
+### 1. The «Εισερχόμενα» (Inbox) tab opens on today
+
+- When the desk opens, only the mails of today show.
+- Each earlier day is one line. The line shows the date, the number of mails
+  («N email») and the number that still need MCR («N θέλουν προσοχή»).
+- Click the line to open the day in place. Click it again to close the day.
+- A filter other than «Όλα» (All), or a search, shows the matching days open.
+- The day changes at 00:00.
+
+### 2. Sounds and numbers count today's videos
+
+- The alert sound and the reminder (10 minutes by default) count only the
+  videos that the system made today, or that MCR tried again today.
+- Between 00:00 and 02:00, a video made in the last two hours also counts.
+- The number of «Χρειάζονται έλεγχο» (Need checking) and of the filter
+  «Θέλουν προσοχή» (Need attention) counts only today's items. The older
+  items that wait show beside it as a grey «+N παλαιότερα» (+N older). They
+  make no sound.
+- The older videos stay in the lists and in the line of their day.
+- A video that you hid, removed or archived never makes a sound.
+
+### 3. «Χωρίς βίντεο» (No video)
+
+- A mail goes into one line «Χωρίς βίντεο» at the end of its day when all
+  these conditions are true:
+  - the system made no video from it;
+  - no journalist of the roster sent it;
+  - the open mail offers no link to download.
+- The line shows the senders and «δεν χρειάζονται ενέργεια» (no action
+  necessary). Click the line to see the mails.
+
+### 4. «Απόρριψη» (Discard) has a menu
+
+- «Απόρριψη» is now a neutral button, not red. A click on it discards the
+  mail immediately, as before.
+- The arrow «▾» beside it opens a menu:
+  - «Απόρριψη αυτού του email» (discard this mail);
+  - «Απόρριψη και αγνόηση του …» (discard and ignore this address) and
+    «Απόρριψη και αγνόηση όλου του …» (discard and ignore the full domain);
+  - «Κανόνας για τα επόμενα…» (a rule for the next ones): the rule window.
+- The two «Απόρριψη και αγνόηση» lines show only on a mail with «Χωρίς
+  δημοσιογράφο» (No journalist). One click makes the ignore rule and discards
+  the mail.
+- The system does not make this rule for a journalist of the roster or for an
+  address of the station. For these senders, use the rule window.
+- «Αναίρεση» (Undo) takes back the discard and the rule together.
+- When you discard mail from the same sender a second time in one day, the
+  answer offers «Αγνόηση και των επόμενων» (Ignore the next ones too).
+
+### 5. The answer shows where you click
+
+- After an action, the row or the card becomes one line: ✓, what occurred and
+  «Αναίρεση». The line stays for 8 seconds. A bar shows the time.
+- The time stops while the pointer or the focus is on the line.
+- If the row is not on the screen, the answer shows at the bottom centre.
+- While the pointer or the focus is in the list of mails, no row moves. New
+  mail waits in the line «↑ N νέα email» (N new mails). Click it to show the
+  new mail. After 30 seconds the new mail comes in by itself. Urgent mail does
+  not wait.
+
+### 6. The buttons of a video are the same on each tab
+
+- A video has the same buttons on «Εισερχόμενα», «Σε εξέλιξη»,
+  «Χρειάζονται έλεγχο» and «Ολοκληρωμένα».
+- First is the next step, in the colour of the state of the video (for
+  example «Δοκιμή ξανά» or «Έγινε ingest»). Then «Άλλος σύνδεσμος…» and
+  «Άνοιγμα συνδέσμου». At the right are «Ολοκληρώθηκε» and
+  «Περισσότερα ▾» (More).
+- «Περισσότερα ▾» holds the other actions, always in the same order. Each
+  line has one line of explanation. «Ακύρωση» (Cancel) and «Αφαίρεση»
+  (Remove) are red and last.
+- Each tab offers the same actions as before.
+- Only «+ Προσθήκη συνδέσμου» (Add link) is a filled cyan button. Red is only
+  for an action that throws work away.
+
+### 7. Keys
+
+- **E** discards the mail that has the focus. The answer and its «Αναίρεση»
+  show on the row.
+- **Z** does the «Αναίρεση» of the last action. Push **Z** again for the
+  action before it, while its «Αναίρεση» shows.
+- The letter keys now also work when the keyboard is set to Greek.
+- There is no key for «Έγινε ingest». It moves files, thus it stays a click.
+
+### 8. The top of the screen
+
+- «Προσοχή» (Attention) shows one line for each problem. «Τι κάνετε ▸» (What
+  to do) shows the action.
+- You can fold «Προσοχή» into one line. It opens again by itself when a new
+  problem comes, or when a problem becomes worse.
+- A check that is down always shows in «Προσοχή», for all persons. A problem
+  that stops the videos cannot be folded.
+- The number on the health pill counts the problems in «Προσοχή»: each check
+  that is down, the problems of MCR, and the problems of the mail and of the
+  browser.
+- «Διαχ. N» (Admin N) beside it counts the other problems of the
+  administrator, while the check is degraded. When the check is down, it goes
+  to «Προσοχή». Their lines are in the panel of the pill.
+- The tabs stay at the top when you scroll. A «?» button on each tab tells
+  what the tab shows.
+- The list starts higher on the screen.
+
+### 9. Messages
+
+- The messages of the desk show at the top right, below the tabs. They no
+  longer cover the buttons of the rows.
+- News about videos is an amber line: a video that needs you, a health
+  problem, a mail with failures, the reminder. It has «Προβολή» (View) to go
+  to the item. It goes away by itself after 15 seconds. A maximum of two show.
+- A red message is only for an action of yours that failed. It stays until
+  you close it with «✕».
+- The reminder tells how many videos wait for you, and for how long.
+- The sounds did not change.
+
+### 10. Easier to read
+
+- Grey rows keep the contrast of their text.
+- Fields, and the videos that wait, are easier to see.
+- Small buttons are larger.
+- «Υπόμνημα» (Key) opens the list of the status marks.
+
+### 11. For the administrator
+
+- There is no change to the database, to the delivered format or to the
+  watchfolder.
+- MCR can take back, with «Αναίρεση», an ignore rule that it made a short
+  time before. The audit log records this as «Mail rule #N '…' taken back».
+  Refer to the Administrator Guide §6.4.
+
+### 12. Known limits
+
+- A video from the day before does not ring or remind if its automatic
+  retries end more than two hours after the system made it. It counts in
+  «+N παλαιότερα» and shows in the line of its day.
+- Between 00:00 and 02:00, a video from the evening before can leave the
+  two-hour margin in the same 5 seconds in which a new video fails. The
+  sound for the new video then does not play. The reminder (10 minutes by
+  default) tells you about it.
+- There is no key for «Έγινε ingest» on purpose: it moves files.
+
+Refer to the User Guide §4.
 
 ---
 

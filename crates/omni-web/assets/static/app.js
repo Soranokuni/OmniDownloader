@@ -135,7 +135,8 @@ export async function api(path, options = {}) {
 
   if (!response.ok) {
     const err = payload && payload.error ? payload.error : {};
-    let message = err.message || 'Το αίτημα απέτυχε.';
+    // The same words as text.el.js `api.failed` (P19.12): what to do, not only that it failed.
+    let message = err.message || 'Δεν έγινε. Δοκιμάστε ξανά· αν επαναλαμβάνεται, ενημερώστε τον διαχειριστή.';
     // The server's internal errors are English; on a Greek page say it in Greek.
     if (document.documentElement.lang === 'el') {
       if (err.code === 'INTERNAL') {

@@ -55,6 +55,12 @@ pub struct MailParseSummary {
     /// made a job for (P18.18): not queued again, and not in `jobs_json`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub same_as_earlier: Vec<SameAsEarlier>,
+    /// Links the mail view offers («Λήψη και αυτού») that `ignored_urls` and
+    /// `over_limit` do not list (P19.2): a quoted reply's, a forwarded header's,
+    /// any other the parser did not read. Counted at ingest by the view's own
+    /// walk ([`text_offers`]). `None` on a summary stored before: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_offers: Option<u32>,
 }
 
 /// A link (or attached video) of a mail that an earlier copy of the same mail
@@ -116,7 +122,16 @@ impl MailParseSummary {
                 .collect(),
             origin: None,
             same_as_earlier: Vec::new(),
+            unread_offers: None,
         }
+    }
+
+    /// This summary with [`Self::unread_offers`] counted over the text the mail
+    /// is stored with (`body`, as [`stored_text`] keeps it) and what was queued
+    /// from it. Every path that stores a summary calls it last (P19.2).
+    pub fn with_offers(mut self, body: &str, subject: &str, outcome: &str, queued: &[QueuedFromMail], cfg: &ParserConfig) -> Self {
+        self.unread_offers = Some(text_offers(body, subject, &self, outcome, queued, cfg));
+        self
     }
 
     /// The summary stored with `mail`, if any (none before plan P7.6).
@@ -251,12 +266,8 @@ pub fn how_el(how: Resolution) -> &'static str {
 pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView {
     let subject = mail.subject.as_deref().unwrap_or("");
     let summary = MailParseSummary::stored(mail);
-    let warned = |code: &str| summary.as_ref().is_some_and(|s| s.warnings.iter().any(|w| w.code == code));
-    let notice = warned(warnings::LOCKER_NOTICE);
-    let outsider = warned(warnings::OUTSIDER_UNKNOWN_SITES);
-    // An ignore rule matched it (P18.13): its links can be queued by hand.
-    let ignored = mail.outcome == crate::watcher::IGNORED_OUTCOME;
-    let flags = MailFlags { notice, outsider, ignored };
+    // Why a link became no job: the same reasons the ingest count uses (P19.2).
+    let reasons = Reasons::new(summary.as_ref(), &mail.outcome, cfg);
     let queued: Vec<QueuedFromMail> = serde_json::from_str(&mail.jobs_json).unwrap_or_default();
     let by_id: HashMap<i64, &Job> = jobs.iter().map(|j| (j.id, j)).collect();
 
@@ -278,26 +289,8 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
         out
     };
 
-    // What the watcher (and MCR, from the mail) queued for each link.
-    // Compared without a "-ΒΙΝΤΕΟ" glued on (P3.12): mail handled before
-    // the parser cut those off recorded "…-ΒΙΝΤΕΟ", the text now yields
-    // "…", and the delivered videos showed as links nobody downloaded.
-    let link_key = |u: &str| urlnorm::normalize(parser::without_annotation(u));
-    // Links past the per-mail limit (P17.67).
-    let over: HashSet<String> = summary.iter().flat_map(|s| s.over_limit.iter()).map(|u| link_key(u)).collect();
-    // Links an earlier copy of the same mail already queued (P18.18).
-    let same: HashMap<String, i64> = summary
-        .iter()
-        .flat_map(|s| s.same_as_earlier.iter())
-        .filter_map(|e| e.url.as_deref().map(|u| (link_key(u), e.job_id)))
-        .collect();
-    let why = |url: &str, key: &str, role: LineRole, removed: bool, over_limit: bool| match same.get(key) {
-        Some(id) if !removed => Skip {
-            reason: format!("Ίδιο με προηγούμενο email: υπάρχει ήδη η εργασία #{id}. Δεν μπήκε ξανά στην ουρά."),
-            can_queue: true,
-        },
-        _ => skip_for(url, role, removed, over_limit, flags, cfg),
-    };
+    // What the watcher (and MCR, from the mail) queued for each link, by [`link_key`].
+    let why = |url: &str, key: &str, role: LineRole, removed: bool| reasons.skip(url, key, role, removed);
     let mut recorded: Vec<(String, i64)> = Vec::new();
     let mut by_attachment: HashMap<String, Vec<i64>> = HashMap::new();
     for q in &queued {
@@ -342,8 +335,7 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
                 let id = format!("l{}", links.len() + 1);
                 let key = link_key(url);
                 let (ids, removed) = filed_under(&key);
-                let over_limit = over.contains(&key);
-                let skip = ids.is_empty().then(|| why(url, &key, line.role, removed, over_limit));
+                let skip = ids.is_empty().then(|| why(url, &key, line.role, removed));
                 links.push(LinkView { id: id.clone(), url: url.clone(), role: line.role, jobs: ids, skip });
                 segs.push(Segment::Link { l: id, t: line.text[range.clone()].to_string() });
                 at = range.end;
@@ -372,7 +364,7 @@ pub fn build(mail: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> MailView
                 continue;
             }
             let (ids, removed) = filed_under(&key);
-            let skip = ids.is_empty().then(|| why(url, &key, LineRole::Read, removed, over.contains(&key)));
+            let skip = ids.is_empty().then(|| why(url, &key, LineRole::Read, removed));
             links.push(LinkView { id: format!("l{}", links.len() + 1), url: url.clone(), role: LineRole::Read, jobs: ids, skip });
         }
     }
@@ -492,59 +484,323 @@ fn next_index<'a>(queued: &[QueuedFromMail], own: impl Iterator<Item = &'a Job>)
 /// the link came after the first [`parser::MAX_AUTO_JOBS_PER_MAIL`] (P17.67).
 /// `ignored`: an ignore rule matched the mail (P18.13).
 fn skip_for(url: &str, role: LineRole, removed: bool, over_limit: bool, mail: MailFlags, cfg: &ParserConfig) -> Skip {
-    let MailFlags { notice, outsider, ignored } = mail;
+    let kind = skip_kind(url, removed, over_limit, mail, cfg);
+    // What is told by the link itself comes first; then where in the text it sat
+    // (only the full text knows); then the read text's own reasons.
+    if kind.is_about_the_link() || role == LineRole::Read {
+        return kind.skip();
+    }
     let skip = |reason: &str, can_queue: bool| Skip { reason: reason.to_string(), can_queue };
-    if removed {
-        return skip("Αφαιρέθηκε από το MCR.", true);
-    }
-    if over_limit {
-        let max = parser::MAX_AUTO_JOBS_PER_MAIL;
-        return skip(
-            &format!("Το email είχε πάνω από {max} συνδέσμους: αυτός ήταν μετά τον {max}ό και δεν μπήκε αυτόματα στην ουρά."),
-            true,
-        );
-    }
-    if crate::decontaminate::is_mail_client_link(url) {
-        return skip("Σύνδεσμος του προγράμματος email, όχι του αποστολέα.", false);
-    }
-    if parser::is_action_link(url) {
-        return skip("Σύνδεσμος ενέργειας (διαγραφή, απεγγραφή, λογαριασμός): δεν ανοίγει ποτέ.", false);
-    }
-    if parser::is_transfer_service_page(url) {
-        return skip("Σελίδα της υπηρεσίας μεταφοράς, όχι αρχείο.", true);
-    }
-    let tier = parser::classify(url, cfg);
-    if tier == Tier::Image {
-        // A photo by its server only (P15.5) may be a misread video: MCR can still queue it.
-        return skip("Φωτογραφία: κατεβαίνουν μόνο βίντεο.", !parser::has_image_extension(url));
-    }
-    if parser::is_document_link(url) {
-        return skip("Έγγραφο, όχι σελίδα με βίντεο.", false);
-    }
     match role {
         LineRole::Signature => skip("Στην υπογραφή, που το σύστημα δεν διαβάζει.", false),
         LineRole::Quoted => skip("Σε παλιότερο μήνυμα από κάτω, που το σύστημα δεν διαβάζει.", true),
         LineRole::Forwarded => skip("Στις κεφαλίδες του προωθημένου μηνύματος.", true),
-        LineRole::Read if ignored => skip("Το email αγνοήθηκε από κανόνα: δεν μπήκε αυτόματα στην ουρά.", true),
-        LineRole::Read if notice => {
-            skip("Ειδοποίηση της υπηρεσίας μεταφοράς για αρχεία που στείλαμε εμείς ή μήνυμα της υπηρεσίας.", true)
-        }
-        LineRole::Read if tier == Tier::Other && !parser::could_be_a_story(url) => {
-            skip("Δεν μοιάζει με σελίδα είδησης: αρχική σελίδα, προφίλ, χάρτης ή φόρμα.", true)
-        }
-        LineRole::Read if outsider && tier == Tier::Other => {
-            skip("Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης: δεν ανοίγει αυτόματα.", true)
-        }
-        LineRole::Read => skip("Δεν επιλέχθηκε, π.χ. επειδή το «ΓΙΑ ΠΛΑΝΑ» έδειξε άλλους συνδέσμους.", true),
+        LineRole::Read => kind.skip(),
     }
 }
 
-/// What [`skip_for`] needs to know about the whole mail.
-#[derive(Debug, Clone, Copy)]
-struct MailFlags {
-    notice: bool,
-    outsider: bool,
-    ignored: bool,
+/// Why a link became no job, as far as it is known without the mail's text:
+/// from the link, the parser's settings and what is stored about the mail
+/// (P19.2). The mail view words it ([`SkipKind::skip`], with the line's role on
+/// top); the Email tab's list counts the links still worth a look
+/// ([`SkipKind::worth_a_look`]). Both take it from [`skip_kind`], so they
+/// cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipKind {
+    /// MCR removed the job it became.
+    Removed,
+    /// After the first [`parser::MAX_AUTO_JOBS_PER_MAIL`] links (P17.67).
+    OverLimit,
+    /// A link of the mail program, not of the sender.
+    MailClient,
+    /// Delete, unsubscribe, account.
+    Action,
+    /// A transfer service's own page, not a file.
+    TransferPage,
+    /// A photo for certain: an image extension.
+    Photo,
+    /// A photo by its server only (P15.5): may be a misread video.
+    PhotoByServer,
+    /// A document.
+    Document,
+    /// The mail matched an ignore rule (P18.13).
+    IgnoredByRule,
+    /// A transfer service's notice about our own files, or its own message.
+    TransferNotice,
+    /// A front page, profile, map or form.
+    NotAStory,
+    /// An outsider's link to an unknown site, held (P15.2).
+    UnknownSiteHeld,
+    /// Not chosen (e.g. «ΓΙΑ ΠΛΑΝΑ» pointed at other links).
+    NotChosen,
+}
+
+impl SkipKind {
+    /// Every kind, for the tests that walk them.
+    pub const ALL: [SkipKind; 13] = [
+        Self::Removed,
+        Self::OverLimit,
+        Self::MailClient,
+        Self::Action,
+        Self::TransferPage,
+        Self::Photo,
+        Self::PhotoByServer,
+        Self::Document,
+        Self::IgnoredByRule,
+        Self::TransferNotice,
+        Self::NotAStory,
+        Self::UnknownSiteHeld,
+        Self::NotChosen,
+    ];
+
+    /// MCR may well want it («Λήψη και αυτού»): the row says so. Only what is
+    /// certainly no video page is not; when in doubt, it is. An offered link
+    /// that is not still keeps its mail out of «Χωρίς βίντεο» ([`Self::counted`]).
+    /// No wildcard: a new kind does not compile until it is decided here.
+    pub fn worth_a_look(self) -> bool {
+        match self {
+            Self::MailClient | Self::Action | Self::Photo | Self::Document | Self::NotAStory => false,
+            Self::Removed
+            | Self::OverLimit
+            | Self::TransferPage
+            | Self::PhotoByServer
+            | Self::IgnoredByRule
+            | Self::TransferNotice
+            | Self::UnknownSiteHeld
+            | Self::NotChosen => true,
+        }
+    }
+
+    /// How the list counts a link of this kind (P19.2): `None` when the view does not
+    /// offer it (`can_queue: false`); otherwise `Some(worth_a_look)`: `open` or `other`.
+    /// Read from the view's own words, so whatever the view offers is counted.
+    pub fn counted(self) -> Option<bool> {
+        self.skip().can_queue.then(|| self.worth_a_look())
+    }
+
+    /// Told by the link itself, wherever it sits in the text (before the line's role).
+    fn is_about_the_link(self) -> bool {
+        match self {
+            Self::Removed
+            | Self::OverLimit
+            | Self::MailClient
+            | Self::Action
+            | Self::TransferPage
+            | Self::Photo
+            | Self::PhotoByServer
+            | Self::Document => true,
+            Self::IgnoredByRule | Self::TransferNotice | Self::NotAStory | Self::UnknownSiteHeld | Self::NotChosen => false,
+        }
+    }
+
+    /// The words the mail view shows for it.
+    pub fn skip(self) -> Skip {
+        let skip = |reason: &str, can_queue: bool| Skip { reason: reason.to_string(), can_queue };
+        match self {
+            Self::Removed => skip("Αφαιρέθηκε από το MCR.", true),
+            Self::OverLimit => {
+                let max = parser::MAX_AUTO_JOBS_PER_MAIL;
+                skip(
+                    &format!(
+                        "Το email είχε πάνω από {max} συνδέσμους: αυτός ήταν μετά τον {max}ό και δεν μπήκε αυτόματα στην ουρά."
+                    ),
+                    true,
+                )
+            }
+            Self::MailClient => skip("Σύνδεσμος του προγράμματος email, όχι του αποστολέα.", false),
+            Self::Action => skip("Σύνδεσμος ενέργειας (διαγραφή, απεγγραφή, λογαριασμός): δεν ανοίγει ποτέ.", false),
+            Self::TransferPage => skip("Σελίδα της υπηρεσίας μεταφοράς, όχι αρχείο.", true),
+            Self::Photo => skip("Φωτογραφία: κατεβαίνουν μόνο βίντεο.", false),
+            // A photo by its server only (P15.5) may be a misread video: MCR can still queue it.
+            Self::PhotoByServer => skip("Φωτογραφία: κατεβαίνουν μόνο βίντεο.", true),
+            Self::Document => skip("Έγγραφο, όχι σελίδα με βίντεο.", false),
+            Self::IgnoredByRule => skip("Το email αγνοήθηκε από κανόνα: δεν μπήκε αυτόματα στην ουρά.", true),
+            Self::TransferNotice => {
+                skip("Ειδοποίηση της υπηρεσίας μεταφοράς για αρχεία που στείλαμε εμείς ή μήνυμα της υπηρεσίας.", true)
+            }
+            Self::NotAStory => skip("Δεν μοιάζει με σελίδα είδησης: αρχική σελίδα, προφίλ, χάρτης ή φόρμα.", true),
+            Self::UnknownSiteHeld => {
+                skip("Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης: δεν ανοίγει αυτόματα.", true)
+            }
+            Self::NotChosen => skip("Δεν επιλέχθηκε, π.χ. επειδή το «ΓΙΑ ΠΛΑΝΑ» έδειξε άλλους συνδέσμους.", true),
+        }
+    }
+}
+
+/// The kind of a skipped link `url`, as if it sat in the text the parser read.
+/// `removed`: MCR removed the job it became; `over_limit`: it came after the
+/// first [`parser::MAX_AUTO_JOBS_PER_MAIL`].
+pub fn skip_kind(url: &str, removed: bool, over_limit: bool, mail: MailFlags, cfg: &ParserConfig) -> SkipKind {
+    let MailFlags { notice, outsider, ignored } = mail;
+    if removed {
+        return SkipKind::Removed;
+    }
+    if over_limit {
+        return SkipKind::OverLimit;
+    }
+    if crate::decontaminate::is_mail_client_link(url) {
+        return SkipKind::MailClient;
+    }
+    if parser::is_action_link(url) {
+        return SkipKind::Action;
+    }
+    if parser::is_transfer_service_page(url) {
+        return SkipKind::TransferPage;
+    }
+    let tier = parser::classify(url, cfg);
+    if tier == Tier::Image {
+        return if parser::has_image_extension(url) { SkipKind::Photo } else { SkipKind::PhotoByServer };
+    }
+    if parser::is_document_link(url) {
+        return SkipKind::Document;
+    }
+    if ignored {
+        SkipKind::IgnoredByRule
+    } else if notice {
+        SkipKind::TransferNotice
+    } else if tier == Tier::Other && !parser::could_be_a_story(url) {
+        SkipKind::NotAStory
+    } else if outsider && tier == Tier::Other {
+        SkipKind::UnknownSiteHeld
+    } else {
+        SkipKind::NotChosen
+    }
+}
+
+/// A link as the view files it: without a "-ΒΙΝΤΕΟ" glued on (P3.12; mail
+/// handled before the parser cut those off recorded "…-ΒΙΝΤΕΟ"), normalised.
+fn link_key(u: &str) -> String {
+    urlnorm::normalize(parser::without_annotation(u))
+}
+
+/// Why a link of one mail became no job, from what is stored about the mail:
+/// the view's reasons ([`build`]) and the ingest count's ([`text_offers`]), one code.
+struct Reasons<'a> {
+    flags: MailFlags,
+    /// Links past the per-mail limit (P17.67).
+    over: HashSet<String>,
+    /// Links an earlier copy of the same mail already queued (P18.18).
+    same: HashMap<String, i64>,
+    cfg: &'a ParserConfig,
+}
+
+impl<'a> Reasons<'a> {
+    fn new(summary: Option<&MailParseSummary>, outcome: &str, cfg: &'a ParserConfig) -> Self {
+        Self {
+            flags: MailFlags::of(summary, outcome),
+            over: summary.iter().flat_map(|s| s.over_limit.iter()).map(|u| link_key(u)).collect(),
+            same: summary
+                .iter()
+                .flat_map(|s| s.same_as_earlier.iter())
+                .filter_map(|e| e.url.as_deref().map(|u| (link_key(u), e.job_id)))
+                .collect(),
+            cfg,
+        }
+    }
+
+    /// `removed`: the job it became is gone (MCR removed it).
+    fn skip(&self, url: &str, key: &str, role: LineRole, removed: bool) -> Skip {
+        match self.same.get(key) {
+            Some(id) if !removed => Skip {
+                reason: format!("Ίδιο με προηγούμενο email: υπάρχει ήδη η εργασία #{id}. Δεν μπήκε ξανά στην ουρά."),
+                can_queue: true,
+            },
+            _ => skip_for(url, role, removed, self.over.contains(key), self.flags, self.cfg),
+        }
+    }
+}
+
+/// How many links the view of a just-handled mail offers («Λήψη και αυτού»:
+/// no job, `can_queue`) that `summary` does not list in `ignored_urls` or
+/// `over_limit` ([`MailParseSummary::unread_offers`]). The view's own walk:
+/// the stored text's lines ([`parser::view_lines`]), then the listed links the
+/// text does not show, each with the view's [`Reasons`]. Once each.
+pub fn text_offers(body: &str, subject: &str, summary: &MailParseSummary, outcome: &str, queued: &[QueuedFromMail], cfg: &ParserConfig) -> u32 {
+    let reasons = Reasons::new(Some(summary), outcome, cfg);
+    let listed: HashSet<String> = summary.ignored_urls.iter().chain(summary.over_limit.iter()).map(|u| link_key(u)).collect();
+    // A link with a job (all of them still there, at ingest) is offered nowhere.
+    let mut seen: HashSet<String> = queued.iter().filter(|q| q.attachment_id.is_none()).map(|q| link_key(&q.url)).collect();
+    let in_text = parser::view_lines(body, subject).into_iter().flat_map(|line| {
+        let role = line.role;
+        line.links.into_iter().map(move |(_, url)| (url, role))
+    });
+    let after = summary.over_limit.iter().chain(summary.same_as_earlier.iter().filter_map(|e| e.url.as_ref()));
+    let mut n = 0;
+    for (url, role) in in_text.chain(after.map(|u| (u.clone(), LineRole::Read))) {
+        let key = link_key(&url);
+        if !seen.insert(key.clone()) || listed.contains(&key) {
+            continue;
+        }
+        if reasons.skip(&url, &key, role, false).can_queue {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The links of a mail that became no job and that its view offers (P19.2),
+/// counted from what the list has: `open`, those MCR may well want; `other`,
+/// those offered but unlikely (a front page, a profile). What the view does
+/// not offer counts in neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkCounts {
+    pub open: usize,
+    pub other: usize,
+}
+
+/// [`LinkCounts`] of a mail: its stored `ignored_urls` and `over_limit` links,
+/// once each, without those that have a job (here, or with an earlier copy of
+/// the mail, P18.18), by [`skip_kind`]; plus [`MailParseSummary::unread_offers`]
+/// in `open`; when it was not counted, 1 in `other` (unknown is never "nothing
+/// to see", but the row claims nothing).
+pub fn link_counts(summary: &MailParseSummary, outcome: &str, queued: &[QueuedFromMail], cfg: &ParserConfig) -> LinkCounts {
+    let flags = MailFlags::of(Some(summary), outcome);
+    let over: HashSet<String> = summary.over_limit.iter().map(|u| link_key(u)).collect();
+    let mut had: HashSet<String> = queued.iter().filter(|q| q.attachment_id.is_none()).map(|q| link_key(&q.url)).collect();
+    had.extend(summary.same_as_earlier.iter().filter_map(|e| e.url.as_deref()).map(link_key));
+    // Not counted (a summary stored before): unknown, so the mail never folds, but
+    // nothing is claimed about it: the 1 goes to the quiet count, not to `open`.
+    let mut counts = match summary.unread_offers {
+        Some(n) => LinkCounts { open: n as usize, other: 0 },
+        None => LinkCounts { open: 0, other: 1 },
+    };
+    for u in summary.ignored_urls.iter().chain(summary.over_limit.iter()) {
+        let k = link_key(u);
+        if !had.insert(k.clone()) {
+            continue;
+        }
+        match skip_kind(u, false, over.contains(&k), flags, cfg).counted() {
+            Some(true) => counts.open += 1,
+            Some(false) => counts.other += 1,
+            None => {}
+        }
+    }
+    counts
+}
+
+/// What [`skip_kind`] needs to know about the whole mail, from what is stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailFlags {
+    /// A transfer service's notice (P15.1).
+    pub notice: bool,
+    /// From outside the newsroom, its links to unknown sites held (P15.2).
+    pub outsider: bool,
+    /// An ignore rule matched it (P18.13).
+    pub ignored: bool,
+}
+
+impl MailFlags {
+    /// The flags of a mail with the stored `summary` and `outcome`: the mail
+    /// view and the Email tab's list read them the same way.
+    pub fn of(summary: Option<&MailParseSummary>, outcome: &str) -> Self {
+        let warned = |code: &str| summary.is_some_and(|s| s.warnings.iter().any(|w| w.code == code));
+        Self {
+            notice: warned(warnings::LOCKER_NOTICE),
+            outsider: warned(warnings::OUTSIDER_UNKNOWN_SITES),
+            ignored: outcome == crate::watcher::IGNORED_OUTCOME,
+        }
+    }
 }
 
 /// What the parser noticed, for a person. `has_jobs`: the mail's record

@@ -375,9 +375,17 @@ fn the_counts_match_their_definitions_for_every_status() {
     let hidden_late = add(JobStatus::Pending);
     set(hidden_late, "created_at = ?1", ts(now - Duration::minutes(30)).into());
     set(hidden_late, "cleared_at = ?1", ts(now).into());
+    // The desk's today split (P19.7a): older rows, one of them retried by MCR since.
+    let old_failed = add(JobStatus::Failed);
+    set(old_failed, "created_at = ?1", ts(boundary - Duration::hours(1)).into());
+    let retried = add(JobStatus::RequiresReview);
+    set(retried, "created_at = ?1", ts(boundary - Duration::hours(1)).into());
+    set(retried, "retry_from = ?1", ts(boundary + Duration::hours(1)).into());
+    let old_held = add(JobStatus::AwaitingApproval);
+    set(old_held, "created_at = ?1", ts(boundary - Duration::hours(1)).into());
 
     let late = LateAfter::default();
-    let c = repo.job_counts_since(boundary, late).unwrap();
+    let c = repo.job_counts_at(boundary, boundary, late).unwrap();
 
     let jobs = repo.get_all_jobs().unwrap();
     let is = |j: &omni_core::models::Job, s: &[JobStatus]| s.contains(&j.status);
@@ -397,7 +405,156 @@ fn the_counts_match_their_definitions_for_every_status() {
     let got = (c.active, c.finished, c.review, c.completed, c.review_hidden, c.completed_today, c.approval, c.late);
     assert_eq!(got, oracle);
     // The fixture reaches every branch: five late rows count, two near-misses do not.
-    assert_eq!(oracle, (19, 7, 10, 13, 9, 5, 6, 5));
+    assert_eq!(oracle, (19, 7, 12, 13, 9, 5, 7, 5));
+
+    // P19.7a: review + approval, neither hidden nor removed, split at the boundary
+    // by when it was made or MCR last retried it.
+    let waits = |j: &omni_core::models::Job| {
+        (is(j, &review) || is(j, &[JobStatus::AwaitingApproval])) && j.cleared_at.is_none() && j.removed_at.is_none()
+    };
+    let today = |j: &omni_core::models::Job| j.retry_from.or(j.created_at).is_some_and(|t| t >= boundary);
+    let split_oracle = (count(&|j| waits(j) && today(j)), count(&|j| waits(j) && !today(j)));
+    assert_eq!((c.review_today, c.review_older), split_oracle);
+    // 12 visible review rows and 4 visible held ones; the retried row is today's,
+    // the old failure and the old held video are not.
+    assert_eq!(split_oracle, (14, 2));
+}
+
+// ---- P19.7a: the desk's "today" for the sound, the reminder and the tab number ----
+
+/// Write one column of a job directly (the fixture's clock).
+fn set_col(d: &tempfile::TempDir, id: i64, col: &str, at: Option<chrono::DateTime<chrono::Utc>>) {
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    // `col` is a constant of the test, never input.
+    conn.execute(
+        &format!("UPDATE queue SET {col} = ? WHERE id = ?"),
+        rusqlite::params![at.map(omni_core::timestamps::format), id],
+    )
+    .unwrap();
+}
+
+/// A waiting video is today's only when it was made, or MCR retried it, since
+/// the desk's day began; an automatic retry keeps it older; hidden, removed
+/// and archived videos (one by one or with their mail) count nowhere.
+/// Negative controls: `COALESCE(retry_from, created_at, '')` reduced to
+/// `created_at` fails on (c); dropping `cleared_at IS NULL` fails on (e).
+#[test]
+fn a_waiting_video_is_today_s_only_when_made_or_retried_by_mcr_since_the_day_began() {
+    use chrono::{Duration, Utc};
+    let (d, repo) = repo();
+    let since = Utc::now() - Duration::hours(5);
+    let late = LateAfter::default();
+    let before = Some(since - Duration::hours(1));
+    let after = Some(since + Duration::hours(1));
+
+    // (a) made before the day began: older.
+    let a = job(&repo, 1, JobStatus::RequiresReview);
+    set_col(&d, a, "created_at", before);
+    // (b) made since: today.
+    let b = job(&repo, 2, JobStatus::RequiresReview);
+    set_col(&d, b, "created_at", after);
+    // (c) made before, failed, then MCR's «Δοκιμή ξανά» and it failed again: today.
+    let c = job(&repo, 3, JobStatus::Failed);
+    set_col(&d, c, "created_at", before);
+    assert!(repo.retry_job(c, None).unwrap());
+    assert_eq!(repo.lease_job("host:1:0", 120).unwrap().map(|j| j.id), Some(c));
+    assert!(repo.finish(c, "host:1:0", JobStatus::Failed, None, None, None).unwrap());
+    // (d) made before, the worker's own retry, then failed: still older.
+    let dd = job(&repo, 4, JobStatus::Pending);
+    set_col(&d, dd, "created_at", before);
+    assert_eq!(repo.lease_job("host:1:0", 120).unwrap().map(|j| j.id), Some(dd));
+    assert!(repo.requeue_retry(dd, "host:1:0", Duration::seconds(-1), "NETWORK", "test", 5).unwrap());
+    assert_eq!(repo.lease_job("host:1:0", 120).unwrap().map(|j| j.id), Some(dd));
+    assert!(repo.finish(dd, "host:1:0", JobStatus::Failed, None, None, None).unwrap());
+    assert_eq!(repo.get_job(dd).unwrap().unwrap().retry_from, None, "an automatic retry is not MCR's");
+    // (e) made since, failed, and then out of sight: removed, archived, hidden,
+    // and one whose mail MCR archived.
+    let removed = job(&repo, 5, JobStatus::Failed);
+    assert!(matches!(repo.remove_job(removed).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }));
+    let archived = job(&repo, 6, JobStatus::Failed);
+    assert!(matches!(repo.archive_job(archived).unwrap(), omni_core::repository::JobArchiveOutcome::Archived { .. }));
+    let hidden = job(&repo, 7, JobStatus::Failed);
+    set_col(&d, hidden, "cleared_at", Some(Utc::now()));
+    let mut from_mail = NewJob::new("https://example.gr/v/8", "8_PAPADAKI_STORY", "PAPADAKI");
+    from_mail.email_message_id = Some("<arch@example.gr>".into());
+    let mailed = repo.enqueue(&from_mail, DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    assert_eq!(repo.lease_job("host:1:0", 120).unwrap().map(|j| j.id), Some(mailed));
+    assert!(repo.finish(mailed, "host:1:0", JobStatus::Failed, None, None, None).unwrap());
+    repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: "<arch@example.gr>".into(),
+        outcome: "JOBS".into(),
+        received_at: after,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        repo.archive_mail("<arch@example.gr>", "mcr-test").unwrap(),
+        omni_core::repository::ArchiveOutcome::Archived(_)
+    ));
+    for id in [removed, archived, hidden, mailed] {
+        set_col(&d, id, "created_at", after);
+    }
+    // (f) held for MCR's approval, made since: in the tab number, not in the sound.
+    let f = job(&repo, 9, JobStatus::Pending);
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    conn.execute("UPDATE queue SET status = 'AWAITING_APPROVAL' WHERE id = ?", [f]).unwrap();
+    set_col(&d, f, "created_at", after);
+
+    let s = repo.queue_summary_at(late, since).unwrap();
+    assert_eq!((s.waiting_today, s.waiting_older), (2, 2), "{s:?}");
+    let updated = |id: i64| repo.get_job(id).unwrap().unwrap().updated_at.expect("updated_at");
+    assert_eq!(s.oldest_today_at, Some(updated(b).min(updated(c))));
+    // The field echoes the start it was given, not one of its own.
+    let other = since - Duration::hours(3);
+    let s2 = repo.queue_summary_at(late, other).unwrap();
+    assert_eq!((s.today_since, s2.today_since), (Some(since), Some(other)));
+    assert_eq!((s2.waiting_today, s2.waiting_older), (4, 0), "{s2:?}");
+
+    let counts = repo.job_counts_at(since, since, late).unwrap();
+    assert_eq!((counts.review_today, counts.review_older), (3, 2), "{counts:?}");
+}
+
+/// The two hours after midnight still count yesterday's late evening as today's.
+#[test]
+fn the_two_hour_margin_after_midnight_counts_late_evening_jobs_as_today() {
+    use chrono::{Local, TimeZone, Utc};
+    use omni_core::timestamps::desk_today_since;
+    let (d, repo) = repo();
+    let local = |day: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 12, day, h, m, 0).single().unwrap().with_timezone(&Utc);
+    let evening = job(&repo, 1, JobStatus::RequiresReview);
+    set_col(&d, evening, "created_at", Some(local(16, 23, 50)));
+    let earlier = job(&repo, 2, JobStatus::RequiresReview);
+    set_col(&d, earlier, "created_at", Some(local(16, 21, 0)));
+
+    let since = desk_today_since(local(17, 0, 5));
+    assert_eq!(since, local(16, 22, 5));
+    let s = repo.queue_summary_at(LateAfter::default(), since).unwrap();
+    assert_eq!((s.waiting_today, s.waiting_older), (1, 1), "00:05: 23:50 is today's, 21:00 is not");
+
+    let since = desk_today_since(local(17, 3, 0));
+    assert_eq!(since, local(17, 0, 0));
+    let s = repo.queue_summary_at(LateAfter::default(), since).unwrap();
+    assert_eq!((s.waiting_today, s.waiting_older), (0, 2), "03:00: the margin is over");
+}
+
+/// Nothing waits today: no time is invented for it.
+#[test]
+fn oldest_today_at_is_none_when_nothing_waits_today() {
+    use chrono::{Duration, Utc};
+    let (d, repo) = repo();
+    let since = Utc::now() - Duration::hours(5);
+    let s = repo.queue_summary_at(LateAfter::default(), since).unwrap();
+    assert_eq!((s.waiting_today, s.waiting_older, s.oldest_today_at, s.today_since), (0, 0, None, Some(since)));
+
+    let old = job(&repo, 1, JobStatus::Failed);
+    set_col(&d, old, "created_at", Some(since - Duration::hours(1)));
+    let s = repo.queue_summary_at(LateAfter::default(), since).unwrap();
+    assert_eq!((s.waiting_today, s.waiting_older, s.oldest_today_at, s.today_since), (0, 1, None, Some(since)));
+    // The summary the status panel reads carries the desk's start for the moment it was asked.
+    let first = omni_core::timestamps::desk_today_since(Utc::now());
+    let s = repo.queue_summary(LateAfter::default()).unwrap();
+    let last = omni_core::timestamps::desk_today_since(Utc::now());
+    assert!(s.today_since.is_some_and(|t| first <= t && t <= last), "{s:?} not in [{first}, {last}]");
 }
 
 /// P17.33 fixture: 48 jobs, six per status, with deliberate ties. Every

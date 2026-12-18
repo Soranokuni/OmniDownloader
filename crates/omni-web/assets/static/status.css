@@ -13,7 +13,10 @@
 /* A photo link (P15.5): calm, neither a waiting grey nor the running blue. */
 :root { --photo: #7fa7bf; }
 
-.badge .mark { margin-right: 5px; font-weight: 700; }
+/* A tone's mark (status.js markNode), wherever it stands: a box one letter wide with the glyph in
+ * its middle, then 4 px, so a narrow «!» never touches the number after it («! 1 θέλει έλεγχο»)
+ * and the words after a mark start at the same place on every row (P19.9). */
+.mark { display: inline-block; min-width: 1em; margin-right: 4px; text-align: center; font-weight: 700; }
 
 .badge.wait     { color: var(--text-dim); }
 .badge.run      { color: var(--info); background: rgba(96, 165, 250, 0.1);  border-color: rgba(96, 165, 250, 0.22); }
@@ -23,12 +26,12 @@
 /* «Έγινε ingest» (P18.28): the existing info blue, a solid border to tell it from running. */
 .badge.ingested { color: var(--info); background: rgba(96, 165, 250, 0.14); border-color: rgba(96, 165, 250, 0.5); font-size: 12px; }
 
-.tag .mark { margin-right: 3px; }
 .tag.off  { background: transparent; color: var(--text-dim); border: 1px dashed #3a4762; }
 .tag.photo { background: var(--photo); color: #0a1a24; }
 .tag.ingested { background: var(--info); color: #061631; }
 
-.seg.off { background: repeating-linear-gradient(135deg, #2a3346 0 2px, transparent 2px 5px); }
+/* Cancelled: stripes in the field border's grey, 3.3:1 on the row (P19.9; they were 1.5:1). */
+.seg.off { background: repeating-linear-gradient(135deg, var(--field-border) 0 2px, transparent 2px 5px); }
 .seg.photo { background: var(--photo); }
 .dot.photo { background: var(--photo); }
 .seg.ingested { background: var(--info); }
@@ -42,11 +45,11 @@
 }
 .legend i.ok   { color: #03281a; }
 .legend i.run  { color: #061631; }
-.legend i.wait { color: var(--text-dim); }
+.legend i.wait { color: var(--text); }
 .legend i.warn { color: #241800; }
 .legend i.bad  { color: #2e0812; }
 .legend i.approval { background: var(--busy); color: #1a0f3a; }
-.legend i.off  { border: 1px dashed #3a4762; color: var(--text-dim); }
+.legend i.off  { border: 1px dashed var(--field-border); color: var(--text-dim); }
 .legend i.photo { background: var(--photo); color: #0a1a24; }
 .legend i.ingested { background: var(--info); color: #061631; }
 .legend i.skip { min-width: 14px; }
@@ -63,26 +66,30 @@
 .wl-why { margin: 0; font-size: 14px; font-weight: 600; color: var(--warn); line-height: 1.45; }
 .wl-override label { margin-bottom: 6px; }
 .wl-more > summary,
-.card .tech > summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }
-.wl-more > .row,
+.card .tech > summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }.wl-more > .row,
 .wl-more > .wl-override { margin-top: 10px; }
 .card .tech p { margin: 6px 0 0; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
 
-/* No native dialogs (plan P12.4): «Αναίρεση» at the bottom left (the
- * other messages are at the bottom right), the in-page dialog, the inline
- * rename field. */
+/* No native dialogs (plan P12.4): «Αναίρεση» in a strip at the bottom
+ * centre (P19.3: only when the row is not on screen, or for a batch; one at
+ * a time; the other messages are at the bottom right), the in-page dialog,
+ * the inline rename field. */
 .undo-host {
   position: fixed;
-  left: 16px;
+  left: 50%;
   bottom: 16px;
+  transform: translateX(-50%);
   z-index: 80;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-width: min(460px, calc(100vw - 32px));
+  gap: 6px;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
 }
-.toast.undo { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.toast.undo { position: relative; overflow: hidden; display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.toast.undo .rc-text { flex: 1 1 auto; min-width: 0; }
 .toast.undo .btn { flex: 0 0 auto; }
+.toast.undo[hidden] { display: none; }
 .dlg { max-width: 480px; }
 .dlg-title { margin: 0 0 10px; font-size: 17px; font-weight: 700; color: var(--text); }
 .dlg-text { margin: 0 0 10px; font-size: 14px; line-height: 1.5; color: var(--text-dim); }
@@ -166,6 +173,89 @@ body { font-size: 15px; }
 .tab { font-size: 15px; }
 .tab-end { margin-left: auto; }
 
+/* The top of the screen (P19.11), on the desk's 4/8 px steps: 12 px under the header, 8 px under
+ * each strip above the tabs, 12 px under the tabs. The tab strip sticks under the header (mcr.js
+ * measures --header-h and --sticky-top), opaque and as wide as the page's padding, so nothing of
+ * the list shows through or beside it. Its layer: above the list (a row with an open menu is 30;
+ * desk.js turns or shuts a menu before it reaches the strip), under the header (40, with its
+ * panel), the side panel (55), the dialogs (60) and the messages (80); «Βοήθεια»'s menu is in it. */
+.desk-page main { padding-top: 12px; }
+#offline-banner, #health-banner, #selfheal-lines { margin-bottom: 8px; }
+.desk-page .tabs {
+  position: sticky; top: var(--header-h); z-index: 35;
+  margin: 0 -24px 12px; padding: 0 24px 2px;
+  background: var(--bg);
+}
+.desk-page .tabs.stuck { box-shadow: 0 1px 0 var(--line-soft), 0 10px 16px -12px rgba(0, 0, 0, 0.8); }
+
+/* The pill's administrator part («· Διαχ. 2»): muted beside MCR's words, whatever their colour. */
+.pill-admin { font-weight: 600; color: var(--text-dim); }
+
+/* One row for the header and for the tab strip down to 900 px: under 1100 px the review tab's
+ * «+14 παλαιότερα» and the pill's «· Διαχ. 2» show their short form («+14», «· +2») from
+ * `data-short` (mcr.js); the words stay in the text for a screen reader and in the title. Under
+ * 1000 px «Βοήθεια» is «?» (its name stays its words). Under 900 px the strip may wrap. */
+@media (max-width: 1100px) {
+  #review-older[data-short]:not([data-short=""]), #health-admin[data-short]:not([data-short=""]) { font-size: 0; }
+  #review-older[data-short]:not([data-short=""])::before { content: attr(data-short) / ""; font-size: 12px; }
+  #health-admin[data-short]:not([data-short=""])::before { content: attr(data-short) / ""; font-size: 14px; }
+}
+@media (max-width: 1000px) {
+  #help-btn { font-size: 0; min-width: 36px; justify-content: center; }
+  #help-btn::before { content: "?" / ""; font-size: 15px; font-weight: 700; }
+}
+
+/* «Προσοχή» (P19.11): one line per problem for MCR, as the mock-up's 5.1; the red edge and
+ * headline when one stops videos. «Τι κάνετε ▸» opens a line's two sentences under it. */
+.attn {
+  display: flex; align-items: flex-start; gap: 4px 12px;
+  padding: 4px 8px 4px 12px;
+  border: 1px solid rgba(251, 191, 36, 0.28); border-left: 4px solid var(--warn); border-radius: var(--radius);
+  background: rgba(251, 191, 36, 0.07);
+  font-size: 14px;
+}
+.attn.stopped { border-color: rgba(251, 113, 133, 0.45); border-left-color: var(--bad); background: rgba(251, 113, 133, 0.07); }
+.attn-body { flex: 1 1 auto; min-width: 0; }
+.attn-stop { display: block; margin: 6px 0 2px; font-size: 15px; color: var(--bad); }
+.attn-lines { list-style: none; margin: 0; padding: 0; }
+.attn-line + .attn-line { border-top: 1px solid var(--line-soft); }
+.attn-row { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; min-height: 36px; padding: 2px 0; }
+.attn-row .dot { flex: none; }
+.attn-mark { min-width: 1em; font-weight: 700; text-align: center; color: var(--warn); }
+.attn-line.bad .attn-mark { color: var(--bad); }
+.attn-text { flex: 1 1 320px; min-width: 0; line-height: 1.45; }
+.attn-text .hl-name { display: inline; font-size: 14px; }
+.attn-text .hl-name::after { content: ":"; margin-right: 6px; }
+.attn-text .hl-happened { display: inline; margin: 0; font-size: 14px; }
+.attn-text .badge.who { margin-left: 8px; vertical-align: 1px; }
+.attn .btn { min-height: 28px; padding: 3px 10px; font-size: 13px; }
+.attn-chev { margin-left: 2px; }
+.attn-more { padding: 0 0 8px 34px; }
+.attn-more .hl-means { margin-top: 0; }
+.attn-fold { flex: none; margin: 4px 0; }
+.attn.folded { align-items: center; }
+.attn.folded .attn-body { display: none; }
+.attn.folded .attn-fold { margin: 2px 0 2px -4px; color: var(--warn); }
+
+/* «?» in every tab's toolbar (P19.11): the tab's sentence in a small box under the button. It
+ * floats (a press outside shuts it without moving the list), under the sticky strip when the
+ * page scrolls; mcr.js moves it (`--pop-shift`) so it stays 16 px inside the window. */
+.help-wrap { position: relative; display: inline-flex; }
+.help-pop {
+  position: absolute; top: calc(100% + 6px); left: var(--pop-shift, 0px); z-index: 30;
+  width: max-content; max-width: min(420px, calc(100vw - 32px));
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  padding: 10px 12px;
+  background: #0b0e17; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  font-size: 14px; font-weight: 400; line-height: 1.5; color: var(--text-dim);
+  white-space: normal; text-align: left;
+}
+.help-pop p { margin: 0; }
+.help-pop .help-keys { min-height: 28px; padding: 3px 10px; margin-left: -10px; color: var(--accent); }
+/* A box in a card (review, completed) is over the cards after it. */
+.card:has(.help-pop:not([hidden])) { position: relative; z-index: 30; }
+
 /* The lists use the width: two columns of cards on a wide monitor. A group
  * heading spans the row. The approval cards (with their video) stay one per row. */
 @media (min-width: 1400px) {
@@ -225,13 +315,47 @@ strong.block { display: block; }
 /* Messages: an error stays, with its «✕», until closed; at most three. */
 .desk-toasts { gap: 8px; }
 .toast-stack { display: flex; flex-direction: column; gap: 8px; }
+.toast-stack:empty { display: none; }
 .toast.sticky { display: flex; align-items: flex-start; gap: 10px; }
 .toast.sticky .toast-text { flex: 1; }
+
+/* News (P19.12): the amber edge, its words, one small action, «✕». */
+.toast.news { display: flex; align-items: center; gap: 10px; border-left-color: var(--warn); }
+.toast.news .toast-text { flex: 1 1 auto; min-width: 0; }
+.toast.with-act { display: flex; align-items: center; gap: 10px; }
+.toast.with-act .toast-text { flex: 1 1 auto; min-width: 0; }
+.toast .toast-act { flex: none; min-height: 28px; padding: 3px 10px; font-size: 13px; }
+
+/* On the desk the messages sit at the top right, under the header and the sticky tab strip, so
+ * they never cover the rows' buttons at the bottom nor the pager; nothing is bottom right any
+ * more (P19.3's «Αναίρεση» strip stays bottom centre). An empty host takes no place and no press.
+ * The top follows the tab strip's bottom edge as it is now (mcr.js `--msg-top`); they step aside for
+ * the add-link side panel, and only the errors stay over the pill's open panel. A narrow
+ * window: across, under the header. /user and the admin pages keep theirs bottom right. */
+.desk-page .desk-toasts {
+  top: var(--msg-top, calc(var(--sticky-top, 61px) + 8px)); bottom: auto; right: 16px;
+  width: min(420px, calc(100vw - 32px)); pointer-events: none;
+}
+.desk-page .desk-toasts .toast { pointer-events: auto; }
+/* Unseen until mcr.js has measured its place (`data-msg-placed`): never over the strip's buttons. */
+.desk-page .desk-toasts { visibility: hidden; }
+html[data-msg-placed] .desk-page .desk-toasts { visibility: visible; }
+/* The pill's panel open: the errors of MCR's own clicks stay over it (never hidden); news and notes
+ * do not cover it (their facts are in the panel and on the desk). */
+body.desk-page:has(#health-panel:not([hidden])) .desk-toasts > .toast-stack:not([role="alert"]) { display: none; }
+body.desk-page:has(#add-panel:not([hidden])) .desk-toasts { right: calc(min(480px, 100vw) + 16px); width: min(420px, calc(100vw - min(480px, 100vw) - 32px)); }
+@media (max-width: 700px) {
+  .desk-page .desk-toasts { left: 8px; right: 8px; width: auto; max-width: none; }
+  body.desk-page:has(#add-panel:not([hidden])) .desk-toasts { right: 8px; width: auto; }
+}
 .toast-close {
   appearance: none; flex: 0 0 auto;
   background: none; border: 1px solid var(--line); border-radius: 6px;
   color: var(--text-dim); font: inherit; font-size: 13px; line-height: 1;
   padding: 4px 7px; cursor: pointer;
+  /* At least 24 × 24 px (P19.9; it was about 23 × 22). */
+  min-width: 24px; min-height: 24px;
+  display: inline-flex; align-items: center; justify-content: center;
 }
 .toast-close:hover { color: var(--text); border-color: var(--text-dim); }
 
@@ -251,7 +375,10 @@ button.lnk {
   margin: 0;
 }
 button.jc-name {
-  appearance: none; background: none; border: 0; padding: 0; margin: 0;
+  appearance: none; background: none; border: 0;
+  /* 25 px to press (P19.9; it was 19): the padding is given back by the margin, so its line and
+   * the text's place do not move. */
+  padding: 3px 0; margin: -3px 0;
   font-family: inherit; text-align: left; cursor: pointer;
 }
 .ap-pic, .ap-sheet-btn {

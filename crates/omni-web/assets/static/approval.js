@@ -9,13 +9,13 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, fmtDuration, safeHref } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=23';
-import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=40';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=23';
-import { navCard } from '/static/keys.js?v=21';
-import { statusBadge } from '/static/status.js?v=23';
-import { t, tn } from '/static/text.js?v=21';
+import { api, el, fmtDuration, safeHref } from '/static/app.js?v=9';
+import { toast } from '/static/toast.js?v=24';
+import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=41';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=24';
+import { navCard } from '/static/keys.js?v=22';
+import { statusBadge } from '/static/status.js?v=24';
+import { t, tn } from '/static/text.js?v=22';
 
 const cards = new Map(); // job id -> { node, job, expiry }
 let wantedFocus = null;
@@ -60,7 +60,7 @@ export function expiryText(iso, now = Date.now()) {
   const mins = Math.floor((until - now) / 60000);
   if (mins < 0) return t('approval.expired');
   const at = clock(iso);
-  if (mins < 60) return t('approval.expires_mins', { n: Math.max(mins, 1), at });
+  if (mins < 60) return tn('approval.expires_mins', Math.max(mins, 1), { at });
   return tn('approval.expires_hours', Math.round(mins / 60), { at });
 }
 

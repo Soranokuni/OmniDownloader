@@ -115,6 +115,7 @@ impl WebServer {
             .route("/api/mails/remember-sender", post(api_mail_remember_sender))
             .route("/api/mails/ignore-rule", post(api_mail_ignore_rule))
             .route("/api/mails/ignore-rule/preview", post(api_mail_ignore_rule_preview))
+            .route("/api/mails/ignore-rule/undo", post(api_mail_ignore_rule_undo))
             // ---- Admin ----
             .route("/admin", get(view_admin))
             .route(

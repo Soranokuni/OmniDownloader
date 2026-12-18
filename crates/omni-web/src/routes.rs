@@ -3175,9 +3175,13 @@ async fn mail_window(state: &AppState) -> (i64, i64) {
 /// Read from the Email tab's shared build (P17.32).
 pub async fn api_get_mail_settlements(RequireMcr(_): RequireMcr, State(state): State<AppState>) -> JsonResult {
     let (_, window) = mail_window(&state).await;
-    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
-    let since = chrono::Utc::now() - chrono::Duration::days(2);
-    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&all, since) })))
+    let parser = state.config.read().await.parser.clone();
+    let all = state.inbox.get(&state.repo, window, &parser).await.map_err(internal_error("Could not read the mail list."))?;
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::days(2);
+    // Each entry says whether it is the desk's today's (P19.7a), by the Attention chip's rule.
+    let today = omni_core::timestamps::desk_today_since(now);
+    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements_at(&all, since, today) })))
 }
 
 /// One page of the mail view's list: handled mail and links added by hand,
@@ -3188,8 +3192,13 @@ pub async fn api_get_mails(
     State(state): State<AppState>,
 ) -> JsonResult {
     let (days, window) = mail_window(&state).await;
-    let all = state.inbox.get(&state.repo, window).await.map_err(internal_error("Could not read the mail list."))?;
-    let since = chrono::Utc::now() - chrono::Duration::days(days);
+    // The parser's settings now: the list counts each mail's links still worth a look (P19.2).
+    let parser = state.config.read().await.parser.clone();
+    let all = state.inbox.get(&state.repo, window, &parser).await.map_err(internal_error("Could not read the mail list."))?;
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::days(days);
+    // The Attention chip's today split (P19.7a): one start for the whole page.
+    let today = omni_core::timestamps::desk_today_since(now);
     let entries = crate::inbox_cache::received_since(&all, since);
     let page = omni_email::inbox::page_with_focus(
         entries,
@@ -3198,6 +3207,7 @@ pub async fn api_get_mails(
         query.page.unwrap_or(1),
         query.per_page.unwrap_or(20),
         query.focus.as_deref(),
+        today,
     );
 
     // Who added a link by hand, by name.
@@ -3855,9 +3865,15 @@ pub struct IgnoreRulePayload {
     body_phrase: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    /// The desk's one-click «Απόρριψη και αγνόηση…» (P19.5b): the only thing it
+    /// adds is a refusal of a protected sender (the roster, the station's own
+    /// addresses and domains), which the dialog, with its preview, still allows.
+    #[serde(default)]
+    quick: bool,
 }
 
-/// The stored mail `key`, and its sender address.
+/// A one-click rule for a protected sender (P19.5b): refused, before anything is saved.
+const E_PROTECTED: &str = "E_PROTECTED";
 fn rule_mail(state: &AppState, key: &str) -> Result<(omni_core::models::ProcessedMail, String), ApiError> {
     let mail = state
         .repo
@@ -3935,6 +3951,17 @@ pub async fn api_mail_ignore_rule(
         return Err(ApiError::bad_request("Ο κανόνας γίνεται από ένα email: ανοίξτε το email και πατήστε «Αγνόηση και των επόμενων»."));
     };
     let (mail, address) = rule_mail(&state, key)?;
+    // The watcher's own G1 test, on the roster as it is now (ignore_rules::is_protected).
+    if payload.quick {
+        let roster = state.repo.list_journalists().map_err(internal_error("Could not read the roster."))?;
+        if omni_email::ignore_rules::is_protected(&address, &roster) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                E_PROTECTED,
+                "Ο αποστολέας είναι του σταθμού ή δημοσιογράφος της λίστας. Για τέτοιον αποστολέα ο κανόνας γίνεται μόνο από το «Κανόνας για τα επόμενα…», όπου φαίνεται τι θα αγνοηθεί.",
+            ));
+        }
+    }
     let rule = validated_rule(
         &state,
         &omni_core::models::NewMailIgnoreRule {
@@ -3952,6 +3979,48 @@ pub async fn api_mail_ignore_rule(
     audit_action(&state, &principal, &format!("Mail rule #{id} created from the email '{}'", mail.subject.unwrap_or_default()));
     let saved = state.repo.get_mail_ignore_rule(id).map_err(internal_error("Could not read the rule."))?;
     Ok(Json(serde_json::json!({ "status": "ok", "rule": saved })))
+}
+
+#[derive(Deserialize)]
+pub struct RuleUndoPayload {
+    id: i64,
+}
+
+/// «Αναίρεση» of the ignore rule this desk has just made (P19.5a): only its
+/// maker, only while nobody changed it, only in its first minutes; older
+/// rules are deleted in /admin. Mail it ignored meanwhile stays ignored
+/// (`matched` says how many); nothing is read again.
+pub async fn api_mail_ignore_rule_undo(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(p): Json<RuleUndoPayload>,
+) -> JsonResult {
+    use omni_core::repository::RuleUndo;
+    let id = p.id;
+    let outcome = state
+        .repo
+        .undo_mail_ignore_rule(id, &principal.audit_label(), chrono::Utc::now())
+        .map_err(internal_error("Could not take the rule back."))?;
+    let refuse = |code: &'static str, msg: &str| Err(ApiError::new(StatusCode::CONFLICT, code, msg));
+    match outcome {
+        RuleUndo::Done { name, matched } => {
+            audit_action(&state, &principal, &format!("Mail rule #{id} '{name}' taken back"));
+            Ok(Json(serde_json::json!({ "status": "ok", "id": id, "name": name, "matched": matched })))
+        }
+        RuleUndo::Missing => Err(ApiError::not_found()),
+        RuleUndo::BuiltIn => refuse("BUILT_IN", "Ένας ενσωματωμένος κανόνας δεν διαγράφεται."),
+        RuleUndo::NotYours => {
+            refuse("NOT_YOURS", "Αυτόν τον κανόνα τον έφτιαξε άλλος χρήστης. Μόνο ο διαχειριστής μπορεί να τον διαγράψει.")
+        }
+        RuleUndo::Changed => refuse(
+            "CHANGED",
+            "Ο διαχειριστής άλλαξε τον κανόνα μετά τη δημιουργία του. Μόνο ο διαχειριστής μπορεί να τον διαγράψει τώρα.",
+        ),
+        RuleUndo::TooOld => refuse(
+            "TOO_LATE",
+            "Η αναίρεση γίνεται μόνο στα πρώτα 10 λεπτά. Ο διαχειριστής μπορεί να διαγράψει τον κανόνα στη σελίδα διαχείρισης.",
+        ),
+    }
 }
 
 // ==========================================

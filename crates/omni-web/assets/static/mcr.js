@@ -14,27 +14,28 @@
 
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
-} from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=23';
+} from '/static/app.js?v=9';
+import { toast } from '/static/toast.js?v=24';
+import { clearNews } from '/static/toast.js?v=24';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
-  retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
-  redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
+  retryJob as deskRetry, overrideJob as deskOverride,
+  applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-  canFinish, canArchive, sameVideoNode,
-} from '/static/desk.js?v=40';
-import { deferAction, visible } from '/static/undo.js?v=24';
-import { infoDialog } from '/static/dialog.js?v=23';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=23';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=22';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=49';
+  sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
+} from '/static/desk.js?v=41';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=25';
+import { infoDialog } from '/static/dialog.js?v=24';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=24';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=23';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=50';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
-  checkTexts, siteSentence, WHO,
-} from '/static/notify.js?v=35';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=35';
-import { t, tn, applyText } from '/static/text.js?v=21';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=21';
+  checkTexts, siteSentence, WHO, forMcr, stopsVideos,
+} from '/static/notify.js?v=36';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=36';
+import { t, tn, applyText } from '/static/text.js?v=22';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=22';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -64,6 +65,8 @@ function tabFromHash() {
 let currentTab = tabFromHash();
 
 function switchTab(name) {
+  // A row's menu (P19.4) does not stay open in a tab put out of view, by click or by keyboard.
+  closeMenu(false);
   currentTab = name;
   for (const tab of TABS) {
     const button = document.querySelector(`.tab[data-tab="${tab}"]`);
@@ -106,6 +109,65 @@ for (const button of document.querySelectorAll('.tab[data-tab]')) {
     document.getElementById(`tabbtn-${TABS[to]}`)?.focus();
   });
 }
+
+/* The tab strip sticks under the header (P19.11). Their heights are measured
+ * here, at the start and whenever either changes size (a wrapped header or
+ * strip, a resized window): `--header-h` is where the strip sticks,
+ * `--sticky-top` (header + strip) where a focused card or the opened mail's
+ * rail stops (P19.9). A strip that is stuck gets a faint shadow under it. */
+const topbar = document.querySelector('.topbar');
+const tabStrip = document.querySelector('.tabs');
+let stickyNow = '';
+function measureSticky() {
+  const header = Math.ceil(topbar ? topbar.getBoundingClientRect().height : 61);
+  const strip = Math.ceil(tabStrip ? tabStrip.getBoundingClientRect().height : 0);
+  const now = `${header}/${strip}`;
+  if (now === stickyNow) return;
+  stickyNow = now;
+  document.documentElement.style.setProperty('--header-h', `${header}px`);
+  document.documentElement.style.setProperty('--sticky-top', `${header + strip}px`);
+}
+function markStuck() {
+  if (!tabStrip || !topbar) return;
+  const stuck = window.scrollY > 0 && tabStrip.getBoundingClientRect().top <= topbar.getBoundingClientRect().bottom + 1;
+  if (tabStrip.classList.contains('stuck') !== stuck) tabStrip.classList.toggle('stuck', stuck);
+}
+/* The messages sit under the tab strip's bottom edge as it is now (P19.12):
+ * stuck, that is header + strip; at the top of the page, under the strips
+ * above it («Προσοχή», the late videos) it is lower. `--msg-top`, once a
+ * frame at most, on a scroll, a resize, and when anything above the strip
+ * changes height. */
+let msgFrame = 0;
+let msgTop = '';
+function placeMessages() {
+  if (msgFrame) return;
+  msgFrame = requestAnimationFrame(() => {
+    msgFrame = 0;
+    const header = topbar ? topbar.getBoundingClientRect().bottom : 61;
+    const strip = tabStrip ? tabStrip.getBoundingClientRect() : null;
+    const top = `${Math.ceil(Math.max(header + (strip ? strip.height : 0), strip ? strip.bottom : 0)) + 8}px`;
+    if (top === msgTop) return;
+    msgTop = top;
+    document.documentElement.style.setProperty('--msg-top', top);
+    // The messages show only once their place is measured (status.css).
+    document.documentElement.dataset.msgPlaced = '1';
+  });
+}
+measureSticky();
+placeMessages();
+// Again after the first paint and once everything has loaded (fonts, the first answers), and before
+// every new message line is drawn (toast.js says so with `toast:line`).
+requestAnimationFrame(() => requestAnimationFrame(placeMessages));
+window.addEventListener('load', placeMessages);
+window.addEventListener('toast:line', placeMessages);
+if (typeof ResizeObserver === 'function') {
+  const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });
+  for (const node of [topbar, tabStrip, ...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))]) {
+    if (node) watch.observe(node);
+  }
+}
+window.addEventListener('resize', () => { measureSticky(); placeMessages(); });
+window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });
 
 // The Email tab's «Για έγκριση» chip: open the review tab at that card.
 window.addEventListener('desk:approval', (ev) => {
@@ -212,31 +274,173 @@ async function loadStatusOnce() {
   }
   noteStatusSuccess();
 
-  const checks = data.checks || {};
   paintHealth(data);
-
-  // Anything that is not OK also gets the banner above the tabs, so it is
-  // not one click away while it stops videos.
-  const problems = healthProblems(checks);
-  const banner = document.getElementById('health-banner');
-  if (problems.length === 0) {
-    banner.hidden = true;
-    banner.dataset.sig = '';
-  } else {
-    banner.hidden = false;
-    const headline = problems.some(([name, c]) => name !== 'mail' && c.state === 'down') ? 'health.banner.stopped' : 'health.banner.attention';
-    // Redrawn only on a change (P17.35b): a selection in it survives the 5 s poll.
-    const sig = JSON.stringify([headline, problems, data.sites || null]);
-    if (banner.dataset.sig !== sig) {
-      banner.dataset.sig = sig;
-      // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
-      render(banner, el('div', { class: 'card attention' },
-        el('strong', {}, t(headline)),
-        ...problems.map(([name, c]) => el('div', { class: 'banner-line' }, healthTextNodes(name, c, data)))));
-    }
-  }
+  // A problem for MCR also gets «Προσοχή» above the tabs, so it is not one
+  // click away while it stops videos (P19.11: one line each).
+  paintAttention(data);
   renderSelfheal(data.selfheal);
   watchStatus(data);
+}
+
+/* ------------------------------------------------------------------ *
+ * «Προσοχή» (P19.11): one line per problem for MCR (notify.js `forMcr`:
+ * MCR's own, any that stops videos, a check the desk does not know); an
+ * administrator's problem is only in the pill's panel. Each line: a dot and
+ * a mark, the check's name, what happened, who acts, and «Τι κάνετε ▸» for
+ * the two lines under it, all from `healthTextNodes` (one source with the
+ * panel). MCR may fold the whole of it to one thin line; the fold is
+ * remembered in this browser by the signature of the listed problems (their
+ * names and states, sorted: never a text or a time, so a poll does not
+ * change it), and it opens again by itself when a problem is new or worse.
+ * A problem that stops videos is never folded: it shows in full under the
+ * red headline, whatever was remembered.
+ * ------------------------------------------------------------------ */
+
+const ATTN_KEY = 'omni.mcr.attention.fold';
+/** The fold when storage is blocked: this page's memory only. */
+let attnMemory = null;
+/** The lines whose «Τι κάνετε» MCR opened: open across the redraws. */
+const attnTodoOpen = new Set();
+/** The last status payload drawn, for a fold clicked between two polls. */
+let attnData = null;
+
+/** The listed problems as `name:state`, sorted by name: the same list gives the same text on every
+ *  poll. The sites check adds each failing site as `site/<domain>:<state>` (the payload's `sites`:
+ *  names and states only, never a count or a time), so a site that breaks besides another is new. */
+function attnSignature(listed, sites) {
+  const parts = listed.map(([name, c]) => `${name}:${c.state}`);
+  if (listed.some(([name]) => name === 'sites') && Array.isArray(sites)) {
+    for (const site of sites) {
+      if (site && site.domain) parts.push(`site/${site.domain}:${site.state === 'broken' ? 'down' : 'degraded'}`);
+    }
+  }
+  return [...new Set(parts)].sort().join(',');
+}
+
+const attnSeverity = (state) => (state === 'down' ? 2 : 1);
+
+/**
+ * Pure: whether the fold remembered as `saved` still covers the problems of `sig` (both from
+ * `attnSignature`): every problem now was there when MCR folded, and none is worse. A new
+ * problem or a worse state opens «Προσοχή» again; one that went away or got better does not.
+ */
+function foldCovers(saved, sig) {
+  if (typeof saved !== 'string' || !saved || !sig) return false;
+  const was = new Map(saved.split(',').map((p) => {
+    const at = p.lastIndexOf(':');
+    return [p.slice(0, at), p.slice(at + 1)];
+  }));
+  return sig.split(',').every((p) => {
+    const at = p.lastIndexOf(':');
+    const name = p.slice(0, at);
+    return was.has(name) && attnSeverity(p.slice(at + 1)) <= attnSeverity(was.get(name));
+  });
+}
+
+function readFold() {
+  try {
+    return localStorage.getItem(ATTN_KEY);
+  } catch {
+    return attnMemory; // storage blocked
+  }
+}
+
+function writeFold(sig) {
+  attnMemory = sig;
+  try {
+    if (sig === null) localStorage.removeItem(ATTN_KEY);
+    else localStorage.setItem(ATTN_KEY, sig);
+  } catch { /* ignore: the page's memory keeps it */ }
+}
+
+/** One problem's line: its words from `healthTextNodes`, «Τι κάνετε ▸» for the two under it. */
+function attnLine(name, c, data) {
+  const [nameNode, happened, means, todo] = healthTextNodes(name, c, data);
+  // The who-badge is the line's (the same node, moved out of «Τι κάνετε: …»).
+  const who = todo.querySelector('.badge.who');
+  const stop = stopsVideos(name, c);
+  const open = stop || attnTodoOpen.has(name);
+  const more = el('div', { class: 'attn-more', id: `attn-more-${name}`, hidden: !open }, means, todo);
+  let toggle = null;
+  if (!stop) {
+    const chev = el('span', { class: 'attn-chev', 'aria-hidden': 'true' }, open ? '▾' : '▸');
+    toggle = el('button', {
+      class: 'btn attn-todo', type: 'button', 'aria-expanded': String(open), 'aria-controls': more.id,
+      'data-act': `attn-todo-${name}`,
+      onClick: (ev) => {
+        const show = more.hidden;
+        more.hidden = !show;
+        ev.currentTarget.setAttribute('aria-expanded', String(show));
+        chev.textContent = show ? '▾' : '▸';
+        if (show) attnTodoOpen.add(name); else attnTodoOpen.delete(name);
+      },
+    }, t('health.attn.todo'), chev);
+  }
+  const down = c.state === 'down';
+  return el('li', { class: `attn-line ${down ? 'bad' : 'warn'}`, 'data-key': `attn-${name}` },
+    el('div', { class: 'attn-row' },
+      el('span', { class: `dot ${down ? 'bad' : 'warn'}`, 'aria-hidden': 'true' }),
+      el('span', { class: 'attn-mark', 'aria-hidden': 'true' }, down ? '✕' : '!'),
+      el('span', { class: 'visually-hidden' }, stateWord(c.state)),
+      el('div', { class: 'attn-text' }, nameNode, happened, who),
+      toggle),
+    more);
+}
+
+/** «Προσοχή» from a status payload. */
+function paintAttention(data) {
+  attnData = data;
+  const banner = document.getElementById('health-banner');
+  const listed = healthProblems(data.checks || {}).filter(([name, c]) => forMcr(name, c));
+  if (!listed.length) {
+    if (!banner.hidden) banner.hidden = true;
+    banner.dataset.sig = '';
+    // Nothing left to fold: a problem that comes back is new.
+    if (readFold() !== null) writeFold(null);
+    placeMessages();
+    return;
+  }
+  const sig = attnSignature(listed, data.sites);
+  const stopping = listed.some(([name, c]) => stopsVideos(name, c));
+  let folded = false;
+  const saved = readFold();
+  if (saved !== null && !stopping) {
+    if (foldCovers(saved, sig)) {
+      folded = true;
+      // What went away or got better is forgotten: if it comes back, it is new. Not while the
+      // server could not list the sites (`sites: null`): they would all look new on the next poll.
+      if (saved !== sig && (Array.isArray(data.sites) || !listed.some(([name]) => name === 'sites'))) writeFold(sig);
+    } else {
+      writeFold(null); // new or worse: open again
+    }
+  }
+  if (banner.hidden) banner.hidden = false;
+  // Redrawn only on a change (P17.35b): a selection in it survives the 5 s poll; the focus too (P19.10).
+  const draw = JSON.stringify([folded, stopping, listed, data.sites || null]);
+  if (banner.dataset.sig === draw) return;
+  banner.dataset.sig = draw;
+  const n = listed.length;
+  const lines = el('ul', { class: 'attn-lines', id: 'attn-lines', hidden: folded },
+    listed.map(([name, c]) => attnLine(name, c, data)));
+  // A problem that stops videos cannot be folded: no fold button then.
+  const fold = stopping ? null : el('button', {
+    class: 'btn attn-fold', type: 'button', 'aria-expanded': String(!folded), 'aria-controls': lines.id,
+    'data-act': 'attn-fold', title: t(folded ? 'health.attn.unfold.title' : 'health.attn.fold.title'),
+    onClick: () => {
+      writeFold(folded ? null : sig);
+      // Drawn again at once; the focus stays on this button (the same `data-act`).
+      paintAttention(attnData);
+    },
+  }, folded ? tn('health.attn.folded', n) : t('health.attn.open', { n }),
+  el('span', { class: 'attn-chev', 'aria-hidden': 'true' }, folded ? '▸' : '▾'));
+  // In plain Greek only (P12.6): the tool's own detail is in the header's panel.
+  keepFocus(banner, () => render(banner, el('div', {
+    class: `attn${stopping ? ' stopped' : ''}${folded ? ' folded' : ''}`, role: 'region', 'aria-label': t('health.banner.attention'),
+  },
+  el('div', { class: 'attn-body' }, stopping ? el('strong', { class: 'attn-stop' }, t('health.banner.stopped')) : null, lines),
+  fold)));
+  // The strip moved: the messages under it move too (P19.12).
+  placeMessages();
 }
 
 /* ------------------------------------------------------------------ *
@@ -285,6 +489,14 @@ function paintHealth(data) {
   const s = data ? healthSummary(data.checks || {}) : { tone: 'bad', text: t('health.pill.down') };
   document.getElementById('health-dot').className = `dot ${s.tone}`;
   document.getElementById('health-text').textContent = s.text;
+  // The administrator's problems (P19.11): a muted «· Διαχ. N» beside MCR's, its tooltip in words.
+  const admin = document.getElementById('health-admin');
+  const adminText = s.adminText || '';
+  if (admin.textContent !== adminText) admin.textContent = adminText;
+  if (admin.title !== (s.adminTitle || '')) admin.title = s.adminTitle || '';
+  // A narrow window shows «· +N» (status.css): the header stays one line; the words stay in the title.
+  if (admin.dataset.short !== (s.adminShort || '')) admin.dataset.short = s.adminShort || '';
+  if (admin.hidden !== !adminText) admin.hidden = !adminText;
   healthPill.dataset.tone = s.tone;
   if (!data) {
     if (healthPanel.dataset.sig === 'down') return;
@@ -295,7 +507,7 @@ function paintHealth(data) {
   const checks = data.checks || {};
   const q = data.queue;
   // Redrawn only on a change (P17.35b): focus and a selection in the panel survive the 5 s poll.
-  const sig = JSON.stringify([s.text, s.count, checks, data.sites || null, data.disk?.watchfolder?.free_gb ?? null,
+  const sig = JSON.stringify([s.all, s.total, checks, data.sites || null, data.disk?.watchfolder?.free_gb ?? null,
     data.disk?.temp?.free_gb ?? null, q ? [q.pending, q.running, q.approval] : null]);
   if (healthPanel.dataset.sig === sig) return;
   healthPanel.dataset.sig = sig;
@@ -316,8 +528,9 @@ function paintHealth(data) {
       bad ? el('div', { class: 'hp-texts' }, healthTextNodes(name, c, data, false)) : null,
       tech);
   });
+  // The panel still lists every check, the administrator's too: its title counts them all.
   render(healthPanel,
-    el('h2', { class: 'hp-title' }, s.text),
+    el('h2', { class: 'hp-title' }, s.all),
     el('ul', { class: 'hp-checks' }, lines),
     el('dl', { class: 'hp-facts' },
       el('dt', {}, t('health.fact.watchfolder')), el('dd', {}, gb(data.disk?.watchfolder?.free_gb)),
@@ -326,7 +539,7 @@ function paintHealth(data) {
         ? `${q.pending} ${STATUS.PENDING.phrase} · ${q.running} ${STATUS.RUNNING.phrase}${q.approval > 0 ? ` · ${q.approval} ${STATUS.AWAITING_APPROVAL.phrase}` : ''}`
         : '—')),
     el('p', { class: 'note hp-note' },
-      t(s.count ? 'health.panel.note_problems' : 'health.panel.note_ok')));
+      t(s.total ? 'health.panel.note_problems' : 'health.panel.note_ok')));
 }
 
 function setHealthOpen(open) {
@@ -391,8 +604,15 @@ function showCounts(counts) {
     b.textContent = String(n || 0);
   };
   set('queue-count', counts.active);
-  // Held videos wait for a person too, so they count on the same tab.
-  set('review-count', (counts.review || 0) + (counts.approval || 0));
+  // Held videos wait for a person too, so they count on the same tab. The big number is today's
+  // (P19.7); the older ones beside it, muted. An older server: every day, as before.
+  const split = typeof counts.review_today === 'number';
+  set('review-count', split ? counts.review_today : (counts.review || 0) + (counts.approval || 0));
+  showOlder(document.getElementById('review-older'), split ? counts.review_older : 0, 'counts.older.title.videos');
+  // A narrow window shows «+N» only (status.css), so the strip stays one row; the words stay in it for a reader.
+  const older = document.getElementById('review-older');
+  const olderShort = split && counts.review_older > 0 ? t('counts.older.short', { n: counts.review_older }) : '';
+  if (older.dataset.short !== olderShort) older.dataset.short = olderShort;
   // The Completed badge is today's deliveries; the total is in the tooltip.
   set('completed-count', counts.completed_today);
   document.getElementById('completed-count').title = t('counts.completed.title', { n: counts.completed || 0 });
@@ -421,24 +641,44 @@ async function refresh() {
   try {
     do {
       refreshAgain = false;
+      const failures = listFailures;
       if (currentTab === 'email') await loadInbox();
       else if (currentTab === 'review') await loadReview();
       else if (currentTab === 'completed') await loadCompleted();
       // The live queue keeps the tab counts current.
       else await loadQueue();
+      if (listFailures === failures) pollAnswered('list');
     } while (refreshAgain);
   } finally {
     refreshing = false;
   }
 }
 
-function failed(e) {
+/* A list that did not load (P19.12) is not an error of MCR's: one news line,
+ * «Η λίστα δεν ανανεώθηκε· γίνεται νέα προσπάθεια.», raised by the first
+ * failure after a success, the same line (same words: not announced again)
+ * while failures go on, taken away when every list that failed loads again.
+ * An unreachable service is the outage banner's to say (within ~10 s), and
+ * the actions MCR clicks report their own errors. */
+let listFailures = 0;
+const pollFailing = new Set();
+let pollRaised = false;
+
+function failed(e, source = 'list') {
   if (e.code === 'UNAUTHENTICATED') return;
-  // The lists reload every 5 s: an unreachable service is the outage
-  // banner's to say (within ~10 s), not a toast per list per poll. Actions
-  // MCR clicks report their own errors.
   if (e.code === 'NETWORK') return;
-  toast(e.message, 'bad');
+  if (source === 'list') listFailures += 1;
+  pollFailing.add(source);
+  if (pollRaised) return;
+  pollRaised = true;
+  toast(t('poll.failed'), 'news', { topic: 'poll', stay: true });
+}
+
+/** `source` ('list', 'late') loaded: the line goes when no list fails any more. */
+function pollAnswered(source) {
+  if (!pollFailing.delete(source) || pollFailing.size) return;
+  pollRaised = false;
+  clearNews('poll');
 }
 
 /* «Email: …»: from a video to the mail it came from, opened in the Email
@@ -537,6 +777,7 @@ async function loadQueue() {
   showCounts(data.counts);
   // What waits for its «Αναίρεση» to run out is already gone from the list.
   const jobs = visible('live', data.jobs || []);
+  jobsNow.live = new Map(jobs.map((j) => [j.id, j]));
   renderOffers('article-offers', jobs);
   if (jobs.length === 0) {
     liveCards.clear();
@@ -573,39 +814,39 @@ function queueSig(job) {
   return JSON.stringify([job, wait, step ? step.className : '', step ? step.textContent : '', groupGen, renameOpen.has(job.id)]);
 }
 
+/** The job's number, muted at the end of its card's first line: operators quote it to the
+ *  administrator, but it is never the first thing read (P19.6). */
+function jobNumber(job) {
+  return el('span', { class: 'job-num', title: t('card.id.title') }, `#${job.id}`);
+}
+
+/** «Επείγον», as on the late strip: only for a job whose priority says so. */
+function urgentBadge(job) {
+  return Number(job.priority) >= URGENT_PRIORITY ? el('span', { class: 'badge warn' }, t('mail.urgent')) : null;
+}
+
+/** The jobs each list drew last, by id: a card's action reads its job from here at the click (P19.6). */
+const jobsNow = { live: new Map(), review: new Map(), completed: new Map() };
+const liveJob = (view, id) => () => jobsNow[view].get(id) || null;
+
 function activeCard(job) {
   const progress = Number(job.progress) || 0;
   const running = job.status === 'RUNNING';
-  // J/K reach it (P12.8); its actions are its own buttons. The tint of its state (P18.17).
-  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}` },
+  // J/K reach it (P12.8); its actions are desk.js's, as on every tab (P19.6): «Άνοιγμα συνδέσμου»,
+  // «Ολοκληρώθηκε» (P18.17: closed, the system sends no file), and «Περισσότερα ▾» with
+  // «Μετονομασία…», «Ακύρωση» and «Αφαίρεση» (P18.12: cancel and hide). The tint of its state (P18.17).
+  // `data-job`: its address for the focus kept across redraws (P19.10).
+  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
-      el('div', { class: 'row head-row' },
-        el('span', { class: 'job-id' }, String(job.id)),
-        el('div', {},
-          el('h3', { class: 'job-name' }, fileName(job)),
-          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
-          mailLink(job),
-          sameVideoNode(job),
-        ),
+      el('div', { class: 'head-main' },
+        el('h3', { class: 'job-name' }, fileName(job), jobNumber(job)),
+        el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
+        mailLink(job),
+        sameVideoNode(job),
       ),
       el('div', { class: 'row tight' },
+        urgentBadge(job),
         statusBadge(job),
-        canRename(job) ? el('button', {
-          class: 'btn',
-          type: 'button',
-          title: t('queue.rename.title'),
-          onClick: () => renameJob(job),
-        }, t('action.rename')) : null,
-        el('button', {
-          class: 'btn btn-danger',
-          type: 'button',
-          title: t('queue.cancel.title'),
-          onClick: () => cancelJob(job),
-        }, t('action.cancel')),
-        // P18.17: closed, the system sends no file; it stays on the desk with «Αναίρεση».
-        canFinish(job) ? finishButton(job, refresh) : null,
-        // P18.12: cancel and hide; it stays in its mail behind «Εμφάνιση αφαιρεμένων».
-        el('button', { class: 'btn', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
       ),
     ),
     canRename(job) ? renameFormFor(job) : null,
@@ -628,29 +869,29 @@ function activeCard(job) {
         el('span', {}, running && job.eta && job.eta !== '--:--' ? t('queue.eta', { eta: job.eta }) : ''),
       ),
     ),
+    jobActions(job, { ctx: 'queue', after: refresh, live: liveJob('live', job.id), rename: renameJob }),
   ));
 }
 
+/** A delivered video still on «Σε εξέλιξη»: «Έγινε ingest» its next step, «Νέα λήψη…» and
+ *  «Αρχειοθέτηση» under «Περισσότερα ▾» (P19.6). */
 function deliveredCard(job) {
-  return navCard(el('div', { class: `card ${rowClass(rowState(job))}` },
+  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
-      el('div', { class: 'row head-row' },
-        el('span', { class: 'job-id' }, String(job.id)),
-        el('div', {},
-          el('h3', { class: 'job-name' }, deliveredName(job)),
-          el('p', { class: 'job-meta under-name' },
-            t('queue.delivered_line', { at: fmtTime(job.completed_at || job.updated_at), length: fmtDuration(job.duration_secs), name: job.journalist }),
-            limitNote(job)),
-          mailLink(job),
-          sameVideoNode(job),
-        ),
+      el('div', { class: 'head-main' },
+        el('h3', { class: 'job-name' }, deliveredName(job), jobNumber(job)),
+        el('p', { class: 'job-meta under-name' },
+          t('queue.delivered_line', { at: fmtTime(job.completed_at || job.updated_at), length: fmtDuration(job.duration_secs), name: job.journalist }),
+          limitNote(job)),
+        mailLink(job),
+        sameVideoNode(job),
       ),
       el('div', { class: 'row tight' },
         statusBadge(job),
-        el('button', { class: 'btn', type: 'button', onClick: () => redownload(job) }, t('desk.redownload.button')),
       ),
     ),
     autoDeliveredNode(job, refresh),
+    jobActions(job, { ctx: 'queue', after: refresh, live: liveJob('live', job.id) }),
   ));
 }
 
@@ -729,6 +970,19 @@ const completedList = { cards: new Map(), days: new Map() };
 
 const CONTROLS = 'input, textarea, select';
 
+/* A press (pointerdown … pointerup) on a card that is replaced in between is
+ * lost: the click never fires. So a card under a pressed pointer is not
+ * rebuilt; the next refresh draws it (P19.10). */
+let pressed = null;
+let pressedAt = 0;
+document.addEventListener('pointerdown', (ev) => { pressed = ev.target; pressedAt = Date.now(); }, true);
+const unpress = () => setTimeout(() => { pressed = null; }, 0);
+document.addEventListener('pointerup', unpress, true);
+document.addEventListener('pointercancel', unpress, true);
+window.addEventListener('blur', unpress);
+// A press released outside the window sends no pointerup: it counts for 10 s at most.
+const underPress = (node) => !!pressed && Date.now() - pressedAt < 10000 && node.contains(pressed);
+
 /** True when the operator changed the control after it was built. */
 function controlEdited(c) {
   if (c.tagName === 'SELECT') return [...c.options].some((o) => o.selected !== o.defaultSelected);
@@ -797,6 +1051,9 @@ function reconcileChildren(host, wanted) {
  *  `headingText(label, n)` words it, with `n` the jobs under it. */
 function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingText = (label) => label, afterHeading = null }) {
   if (!host) return;
+  // A focused button keeps the focus across the rebuild; a card that left
+  // (after the operator's action) hands it to the next card (P19.10).
+  const focused = focusAddress(host);
   const wanted = [];
   const restores = [];
   const seen = new Set();
@@ -839,7 +1096,9 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
     const s = sig(job);
     const prev = list.cards.get(job.id);
     let node;
-    if (prev && prev.sig === s && prev.node.parentNode === host) {
+    if (prev && prev.node.parentNode === host && ((prev.sig === s || underPress(prev.node)) || menuOpenIn(prev.node))) {
+      // Unchanged, under a pressed pointer, or holding its open «Περισσότερα ▾» (P19.6): its old
+      // signature stays, so the next refresh redraws it. A line of that menu reads the job anew.
       node = prev.node;
     } else {
       node = build(job);
@@ -851,8 +1110,12 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
   }
   list.days = days;
   for (const id of [...list.cards.keys()]) if (!seen.has(id)) list.cards.delete(id);
-  reconcileChildren(host, wanted);
+  // A card answering an action in its place (P19.3) keeps its receipt, though the job left the list.
+  reconcileChildren(host, withReceipts(wanted, host));
   for (const restore of restores) restore();
+  restoreFocus(host, focused);
+  // A card that left the list took its open menu with it: no menu is left behind (P19.6).
+  reapMenu();
   if (focusAfterSync) {
     const target = document.getElementById(focusAfterSync);
     if (target && host.contains(target)) {
@@ -889,12 +1152,13 @@ async function loadReview() {
   // Grouped by what the operator has to do (P12.2); a job that will retry by
   // itself is not in this list.
   const jobs = inGroupOrder(visible('review', data.jobs || []));
+  jobsNow.review = new Map(jobs.map((j) => [j.id, j]));
   // Forget the history and the open panels of jobs that left the page; keep the rest.
   const here = new Set([...jobs.map((j) => j.id), ...approvalIds()]);
-  for (const id of [...historyState.keys(), ...historyBox.keys(), ...historyOpen, ...historyTech, ...moreOpen, ...techOpen]) {
+  for (const id of [...historyState.keys(), ...historyBox.keys(), ...historyOpen, ...historyTech, ...overrideShown, ...techOpen]) {
     if (here.has(id)) continue;
     historyState.delete(id); historyBox.delete(id); historyOpen.delete(id); historyTech.delete(id);
-    moreOpen.delete(id); techOpen.delete(id);
+    overrideShown.delete(id); techOpen.delete(id);
   }
   if (jobs.length === 0) {
     const filtered = reviewSearch.value.trim() || reviewJournalist.value;
@@ -906,7 +1170,7 @@ async function loadReview() {
     await loadCookieWaits();
     syncKeyedList(reviewList, document.getElementById('review-cards'), jobs, {
       build: reviewCard,
-      sig: (job) => JSON.stringify([job, renameOpen.has(job.id)]),
+      sig: (job) => JSON.stringify([job, renameOpen.has(job.id), overrideShown.has(job.id)]),
       heading: (job) => groupLabel(groupOf(job)) || null,
       headingText: (label, n) => `${label} · ${n}`,
       afterHeading: (label) => (label === groupLabel('cookies') && cookieWaits.childElementCount ? cookieWaits : null),
@@ -1020,32 +1284,40 @@ async function loadHistory(id, at) {
   paintHistory(id);
 }
 
-function historyPanel(job) {
+/** A job's history panel and what shows or hides it (`toggle(button)`: the button, if any, says so). */
+function historyParts(job) {
   const box = el('div', { class: 'jc-history-panel' });
   box.hidden = !historyOpen.has(job.id);
   historyBox.set(job.id, box);
-  const toggle = el('button', {
-    class: 'btn', type: 'button', 'aria-expanded': String(historyOpen.has(job.id)),
-    onClick: () => {
-      const open = !historyOpen.has(job.id);
-      if (open) historyOpen.add(job.id); else historyOpen.delete(job.id);
-      toggle.setAttribute('aria-expanded', String(open));
-      box.hidden = !open;
-      const st = historyState.get(job.id);
-      if (open && (!st || (st.at !== job.updated_at && !st.loading))) loadHistory(job.id, job.updated_at);
-    },
-  }, t('action.history'));
+  const toggle = (button = null) => {
+    const open = !historyOpen.has(job.id);
+    if (open) historyOpen.add(job.id); else historyOpen.delete(job.id);
+    if (button) button.setAttribute('aria-expanded', String(open));
+    box.hidden = !open;
+    const st = historyState.get(job.id);
+    if (open && (!st || (st.at !== job.updated_at && !st.loading))) loadHistory(job.id, job.updated_at);
+  };
   if (historyOpen.has(job.id)) {
     const st = historyState.get(job.id);
     if (!st || (st.at !== job.updated_at && !st.loading)) loadHistory(job.id, job.updated_at);
     else paintHistory(job.id);
   }
-  return [toggle, box];
+  return { box, toggle };
 }
 
-/* The «Περισσότερα» and «Τεχνικές λεπτομέρειες» panels a person opened, by
- * job id: a card rebuilt by the 5 s refresh opens them again (P12.3). */
-const moreOpen = new Set();
+/** «Ιστορικό» as a button and its panel: the held video's card (approval.js). */
+function historyPanel(job) {
+  const { box, toggle } = historyParts(job);
+  const button = el('button', {
+    class: 'btn', type: 'button', 'aria-expanded': String(historyOpen.has(job.id)),
+    onClick: () => toggle(button),
+  }, t('action.history'));
+  return [button, box];
+}
+
+/* The «Άλλος σύνδεσμος…» fields and «Τεχνικές λεπτομέρειες» panels a person
+ * opened, by job id: a card rebuilt by the 5 s refresh opens them again (P12.3). */
+const overrideShown = new Set();
 const techOpen = new Set();
 
 /** A `<details>` whose open state lives in `set` under the job's id. */
@@ -1057,18 +1329,19 @@ function keptDetails(set, id, cls, summary, ...body) {
 }
 
 /**
- * A card of the work list (P12.2): why it waits, in one sentence; one
- * primary action; everything else under «Περισσότερα»; the code and the
+ * A card of the work list (P12.2): why it waits, in one sentence; its
+ * actions as on every tab (P19.6, desk.js jobActions): the primary of its
+ * group is the next step, the rest under «Περισσότερα ▾»; the code and the
  * tool's own (English) words under «Τεχνικές λεπτομέρειες».
  */
 function reviewCard(job) {
-  const href = safeHref(job.url);
   const locker = job.status === 'MANUAL_DOWNLOAD';
   const primary = primaryOf(job);
-  const history = historyPanel(job);
+  const history = historyParts(job);
 
   // Another link for the same video: the primary action of the cookies and
-  // no-video groups, otherwise under «Περισσότερα». A file-locker link has none.
+  // no-video groups (its field on the card), otherwise «Άλλος σύνδεσμος…»
+  // opens it. A file-locker link has none.
   const overrideForm = () => {
     const input = el('input', { type: 'url', class: 'mono', id: `override-${job.id}`, value: job.url });
     // Enter in the field does what the button beside it does.
@@ -1083,33 +1356,26 @@ function reviewCard(job) {
       el('div', { class: 'row' },
         el('div', { class: 'grow' }, input),
         el('button', {
-          class: primary === 'override' ? 'btn btn-primary' : 'btn btn-warn',
+          // An outline in the card's amber, never filled (filled cyan is only «+ Προσθήκη
+          // συνδέσμου»), the same as the opened mail's «Χρήση» for the same act (P19.9).
+          class: 'btn btn-state warn',
           type: 'button',
           onClick: () => overrideJob(job, input.value),
         }, t('review.override.use'))));
   };
-  const retry = (cls) => el('button', { class: cls, type: 'button', onClick: () => retryJob(job) }, t('action.retry'));
-  // «Ολοκληρώθηκε» (P18.17): for a job waiting for a person, put into Dalet by hand.
-  const markDone = (cls) => finishButton(job, refresh, cls);
-
-  let main;
-  if (primary === 'override' && !locker) main = overrideForm();
-  else if (primary === 'markdone' || locker) main = el('div', { class: 'row' }, markDone('btn btn-primary'));
-  else main = el('div', { class: 'row' }, retry('btn btn-primary'));
-
-  const more = keptDetails(moreOpen, job.id, 'wl-more', t('review.more'),
-    el('div', { class: 'row' },
-      href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer' }, t('action.open_link')) : null,
-      !locker && primary !== 'retry' ? retry('btn') : null,
-      primary !== 'markdone' && !locker ? markDone('btn') : null,
-      canRename(job) ? el('button', { class: 'btn', type: 'button', onClick: () => renameJob(job) }, t('action.rename')) : null,
-      canArchive(job) ? archiveButton(job, refresh) : null,
-      job.removed_at
-        ? el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(job) }, t('action.restore'))
-        : el('button', { class: 'btn btn-danger', type: 'button', onClick: () => removeJob(job) }, t('action.remove')),
-      history[0]),
-    history[1],
-    !locker && primary !== 'override' ? overrideForm() : null);
+  const fieldFirst = primary === 'override' && !locker;
+  // The next step is its group's primary (worklist.js): «Δοκιμή ξανά», or «Ολοκληρώθηκε» (a file to
+  // put into Dalet by hand, an unconfirmed delivery: never a retry first). «Ολοκληρώθηκε» puts a
+  // video into Dalet by hand: it asks first (P18.17).
+  const actions = jobActions(job, {
+    ctx: 'review',
+    after: refresh,
+    live: liveJob('review', job.id),
+    primary,
+    rename: renameJob,
+    otherLink: fieldFirst ? null : { open: overrideShown.has(job.id), toggle: () => toggleOverride(job) },
+    history: () => history.toggle(),
+  });
 
   const tech = job.error_code || (job.error_message && job.error_message !== job.error_code)
     ? keptDetails(techOpen, job.id, 'tech', t('card.tech'),
@@ -1121,16 +1387,13 @@ function reviewCard(job) {
 
   const card = el('div', { class: `card attention stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
-      el('div', { class: 'row head-row' },
-        el('span', { class: 'job-id' }, String(job.id)),
-        el('div', {},
-          el('h3', { class: 'job-name' }, fileName(job)),
-          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
-          el('p', { class: 'job-meta under-name' },
-            t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
-          mailLink(job),
-          sameVideoNode(job),
-        ),
+      el('div', { class: 'head-main' },
+        el('h3', { class: 'job-name' }, fileName(job), jobNumber(job)),
+        el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
+        el('p', { class: 'job-meta under-name' },
+          t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
+        mailLink(job),
+        sameVideoNode(job),
       ),
       el('div', { class: 'row tight' },
         job.cleared_at ? el('span', { class: 'badge', title: t('card.hidden.title') }, t('card.hidden')) : null,
@@ -1138,23 +1401,33 @@ function reviewCard(job) {
       ),
     ),
     el('p', { class: 'wl-why' }, whyText(job)),
-    main,
+    fieldFirst ? overrideForm() : null,
+    actions,
     canRename(job) ? renameFormFor(job) : null,
-    more,
+    !fieldFirst && !locker && overrideShown.has(job.id) ? overrideForm() : null,
+    history.box,
     tech,
   );
-  // J/K reach the card; Enter opens «Περισσότερα»; R retries (not a file-locker link) (P12.8).
+  // J/K reach the card; Enter opens «Περισσότερα ▾»; R retries (not a file-locker link) (P12.8).
   return navCard(card, {
-    open: () => { more.open = !more.open; },
+    open: () => card.querySelector('[data-act="more"]')?.click(),
     retry: locker ? null : () => retryJob(job),
   });
 }
 
+/** «Άλλος σύνδεσμος…» of a review card: its field opens (focused) or shuts; the refresh redraws the card. */
+function toggleOverride(job) {
+  if (overrideShown.has(job.id)) {
+    overrideShown.delete(job.id);
+  } else {
+    overrideShown.add(job.id);
+    focusAfterSync = `override-${job.id}`;
+  }
+  refresh();
+}
+
 const retryJob = (job) => deskRetry(job, refresh);
 const overrideJob = (job, url) => deskOverride(job, url, refresh);
-const removeJob = (job) => deskRemove(job, refresh);
-const restoreJob = (job) => deskRestore(job, refresh);
-const cancelJob = (job) => deskCancel(job, refresh);
 /** «Μετονομασία…»: open (or close) the card's own field (P12.4); the
  *  refresh redraws the card with it, and the field takes the focus. */
 let focusAfterSync = null;
@@ -1231,6 +1504,7 @@ async function loadCompleted() {
   } catch (e) { failed(e); return; }
   showCounts(data.counts);
   const jobs = visible('completed', data.jobs || []);
+  jobsNow.completed = new Map(jobs.map((j) => [j.id, j]));
   renderOffers('completed-offers', jobs);
   if (jobs.length === 0) {
     const filtered = searchInput.value.trim() || filterSelect.value || groupSelect.value;
@@ -1246,9 +1520,10 @@ async function loadCompleted() {
   pager('completed-pager', pages.completed, data.total || 0, loadCompleted);
 }
 
+/** A delivered video's row: its actions as on every tab (P19.6): «Έγινε ingest» its next step,
+ *  «Άνοιγμα συνδέσμου», and «Νέα λήψη…» (asked first) and «Αρχειοθέτηση» under «Περισσότερα ▾». */
 function completedRow(job) {
-  const href = safeHref(job.url);
-  return el('tr', {},
+  return el('tr', { 'data-job': String(job.id) },
     el('td', {},
       el('div', { class: 'strong' }, deliveredName(job), limitNote(job),
         // No file was made here: the name is the slug, not a file in the watchfolder (P7.16).
@@ -1266,15 +1541,10 @@ function completedRow(job) {
     el('td', { class: 'num' }, fmtTime(job.completed_at || job.delivered_at)),
     el('td', {}, fmtDuration(job.duration_secs)),
     el('td', { class: 'right' },
-      el('div', { class: 'row tight row-end' },
-        href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: t('completed.open.title') }, t('mail.open')) : null,
-        el('button', { class: 'btn btn-primary', type: 'button', onClick: () => redownload(job) }, t('desk.redownload.button')),
-      ),
+      jobActions(job, { ctx: 'completed', after: refresh, live: liveJob('completed', job.id) }),
     ),
   );
 }
-
-const redownload = (job) => deskRedownload(job, refresh);
 
 /* ------------------------------------------------------------------ *
  * Add a link: a side panel opened by «+ Προσθήκη συνδέσμου» (P12.10).
@@ -1410,6 +1680,47 @@ function showSpecs() {
 
 document.getElementById('help-specs').addEventListener('click', () => { closeHelp(true); showSpecs(); });
 document.getElementById('help-keys').addEventListener('click', () => { closeHelp(true); showShortcuts(); });
+/* «?» in every tab's toolbar (P19.11): the tab's sentence, once always on
+ * screen, in a small box under the button; on the Email tab with the
+ * keyboard's shortcuts (P19.8: the same window as «Βοήθεια»). A click on «?»,
+ * Escape anywhere on the page, or a press elsewhere shuts it; the focus goes
+ * back to «?» only from inside the box. It floats (a box in the flow would
+ * move the list under a press) and stays 16 px inside the window. */
+const HELP_EDGE = 16;
+function helpBox(button) {
+  const box = document.getElementById(button.getAttribute('aria-controls'));
+  if (!box) return;
+  const shut = (refocus) => {
+    if (box.hidden) return;
+    box.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    if (refocus) button.focus();
+  };
+  button.addEventListener('click', () => {
+    if (!box.hidden) { shut(false); return; }
+    box.style.setProperty('--pop-shift', '0px');
+    box.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    // Under the button, from its left edge, moved left or right as far as it takes to stay inside.
+    const r = box.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const left = Math.max(HELP_EDGE, Math.min(r.left, width - HELP_EDGE - r.width));
+    box.style.setProperty('--pop-shift', `${Math.round(left - r.left)}px`);
+  });
+  // Escape anywhere (Escape is not also the open mail's or the list's then).
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || box.hidden) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    shut(box.contains(document.activeElement));
+  });
+  document.addEventListener('pointerdown', (ev) => {
+    if (!box.hidden && !box.contains(ev.target) && !button.contains(ev.target)) shut(false);
+  }, true);
+  // Its shortcuts' button (the Email tab's): the box shuts, the sheet gives the focus back to «?».
+  box.querySelector('#inbox-keys')?.addEventListener('click', () => { shut(true); showShortcuts(); });
+}
+for (const button of document.querySelectorAll('.help-q')) helpBox(button);
 // The board opens in a tab of its own; the menu closes behind it.
 document.getElementById('help-board').addEventListener('click', () => closeHelp(false));
 
@@ -1417,11 +1728,20 @@ document.getElementById('logout-btn').addEventListener('click', logout);
 
 initInbox({ onCounts: showCounts, refresh: () => refresh(), groupName, onLoadError: failed });
 // Jingle and notification when every video of an email has finished (P5.4).
-initNotify(document.getElementById('sound-slot'), (id) => {
+// «Προβολή» on a message (P19.12) and a click on a browser notification: the mail (its folded day
+// opens, P19.1), the review tab, the pill's panel; the focus goes there with it.
+initNotify(document.getElementById('sound-slot'), async (id) => {
   const cut = id.indexOf(':');
   switchTab('email');
-  openMail(id.slice(0, cut), id.slice(cut + 1));
-}, () => switchTab('review'));
+  await openMail(id.slice(0, cut), id.slice(cut + 1));
+  document.querySelector(`#inbox-list .mail[data-key="${CSS.escape(id)}"] .mail-head`)?.focus({ preventScroll: true });
+}, () => {
+  switchTab('review');
+  document.getElementById('tabbtn-review')?.focus();
+}, () => {
+  setHealthOpen(true);
+  healthPill.focus();
+});
 loadFilters();
 switchTab(currentTab);
 
@@ -1455,7 +1775,8 @@ async function runNow(job, button) {
 }
 
 function lateRow(job) {
-  return el('div', { class: 'late-row', 'data-id': String(job.id) },
+  // `data-job`: the row's focus address, so a refresh never hands its focus to another late row (P19.10).
+  return el('div', { class: 'late-row', 'data-id': String(job.id), 'data-job': String(job.id) },
     el('span', { class: 'late-name' }, fileName(job)),
     Number(job.priority) >= URGENT_PRIORITY ? el('span', { class: 'badge warn' }, t('mail.urgent')) : null,
     el('span', { class: 'late-reason' }, lateReason(job)),
@@ -1484,7 +1805,8 @@ async function loadLate() {
     try {
       // Twice the strip, so a row hidden by a pending «Αναίρεση» leaves no gap; no badges (P17.31).
       data = await api(`/api/jobs?view=late&per_page=${LATE_ROWS * 2}&counts=0`);
-    } catch (e) { failed(e); return; }
+    } catch (e) { failed(e, 'late'); return; }
+    pollAnswered('late');
     const jobs = visible('late', data.jobs || []);
     const shown = jobs.slice(0, LATE_ROWS);
     const extra = Math.max(0, (Number(data.total) || jobs.length) - shown.length);
@@ -1495,7 +1817,7 @@ async function loadLate() {
     if (focused && !lateStrip.contains(document.activeElement)) {
       lateRows.querySelector(`.late-row[data-id="${CSS.escape(focused)}"] button`)?.focus({ preventScroll: true });
     }
-    const more = extra > 0 ? t('late.more', { n: extra }) : '';
+    const more = extra > 0 ? tn('late.more', extra) : '';
     if (lateMore.textContent !== more) lateMore.textContent = more;
     if (lateMore.hidden !== (extra === 0)) lateMore.hidden = extra === 0;
     if (lateStrip.hidden !== (shown.length === 0)) lateStrip.hidden = shown.length === 0;
@@ -1524,8 +1846,13 @@ function onLiveMessage(message) {
   if (typeof ev.stage === 'string' && ev.status === 'RUNNING') seenStage.set(ev.id, ev.stage);
   else seenStage.delete(ev.id);
   if (entry && entry.node.isConnected && applyJobEvent(entry.job, ev)) {
+    // Not under a pressed pointer (the click would be lost); the poll draws it next.
+    if (underPress(entry.node)) return;
+    // Nor under its open «Περισσότερα ▾» (P19.6): a progress tick would shut it.
+    if (menuOpenIn(entry.node)) return;
     const node = activeCard(entry.job);
-    entry.node.replaceWith(node);
+    // A focused button of the card keeps the focus (P19.10).
+    keepFocus(entry.node.parentNode, () => entry.node.replaceWith(node));
     entry.node = node;
     // Keep the reconciler's record of this card in step with what is on screen.
     queueList.cards.set(entry.job.id, { node, sig: queueSig(entry.job) });

@@ -1238,6 +1238,45 @@ async fn mcr_can_hide_old_review_videos_and_show_them_again() -> Result<()> {
     Ok(())
 }
 
+/// P19.7a: the status, the job list and the mail list carry the desk's
+/// today split; `oldest_today_at` is null while nothing waits today.
+#[tokio::test]
+async fn the_status_and_the_lists_carry_the_today_split() -> Result<()> {
+    let app = App::new()?;
+    let (_, st) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    let q = &st["queue"];
+    assert_eq!((&q["waiting_today"], &q["waiting_older"]), (&json!(0), &json!(0)), "{q}");
+    assert!(q["oldest_today_at"].is_null(), "nothing waits, yet a time: {q}");
+    let since = chrono::DateTime::parse_from_rfc3339(q["today_since"].as_str().expect("today_since"))?;
+    // min(local midnight, now - 2 h), within the request's second.
+    let now = chrono::Utc::now();
+    let want = omni_core::timestamps::local_midnight(now).min(now - chrono::Duration::hours(2));
+    assert!((since.with_timezone(&chrono::Utc) - want).num_seconds().abs() <= 1, "{since} vs {want}");
+
+    let id = app
+        .repo
+        .enqueue(
+            &omni_core::models::NewJob::new("https://example.gr/today", "1_NIKOLAOU_TODAY", "NIKOLAOU"),
+            omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
+        )?
+        .job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    app.repo.finish(id, "test-worker", JobStatus::RequiresReview, Some("E_TEST"), Some("why"), None)?;
+
+    let (_, st) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    let q = &st["queue"];
+    assert_eq!((&q["waiting_today"], &q["waiting_older"]), (&json!(1), &json!(0)), "{q}");
+    assert!(q["oldest_today_at"].is_string(), "{q}");
+    let (_, page) = app.send("GET", "/api/jobs?view=review", &app.mcr_token, None).await?;
+    assert_eq!((&page["counts"]["review_today"], &page["counts"]["review_older"]), (&json!(1), &json!(0)), "{page}");
+    let (_, mails) = app.send("GET", "/api/mails", &app.mcr_token, None).await?;
+    assert_eq!(mails["counts"]["attention_today"], 1, "{}", mails["counts"]);
+    assert_eq!(mails["counts"]["attention_older"], 0, "{}", mails["counts"]);
+    assert_eq!(mails["job_counts"]["review_older"], 0, "{}", mails["job_counts"]);
+    assert_eq!(mails["job_counts"]["review_today"], 1, "{}", mails["job_counts"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_self_check_panel_lists_thirty_days_of_self_heal() -> Result<()> {
     let app = App::new()?;
@@ -2622,6 +2661,122 @@ async fn mcr_makes_an_ignore_rule_from_a_mail_with_its_own_sender() -> Result<()
     assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains("created from the email 'TV Ad Ingest Ok'")));
     // No job changed: a rule is for mail still to come.
     assert!(app.repo.get_all_jobs()?.is_empty());
+    Ok(())
+}
+
+/// P19.5b: the desk's one-click rule (`quick: true`) is refused, before anything is saved, for a
+/// protected sender as the watcher sees it (`ignore_rules::is_protected`): a roster journalist's
+/// address, the station's own MCR mailbox (a mail filed under MCR, no journalist resolved), and the
+/// station's own domain. An outsider is saved. Without `quick` (the dialog) the same roster address
+/// is accepted as before. Negative control: skip the check → the three 400s fail.
+#[tokio::test]
+async fn a_one_click_rule_is_refused_for_a_protected_sender() -> Result<()> {
+    let app = App::new()?;
+    app.repo.save_journalist("GEORGIOU", "Eleni Georgiou", &["e.georgiou@station.example".into()], 0)?;
+    app.repo.save_journalist("MCR", "MCR", &["mcr.desk@station.example".into()], 0)?;
+    stored_mail(&app, "<j1@example.gr>", "E.Georgiou@station.example", "Πλάνα", "NO_LINKS", "[]", "Πλάνα.")?;
+    stored_mail(&app, "<m1@example.gr>", "mcr.desk@station.example", "FW: δελτίο", "NO_LINKS", "[]", "Προώθηση.")?;
+    stored_mail(&app, "<o1@example.gr>", "promo@letter.example", "Προσφορές", "NO_LINKS", "[]", "Προσφορές.")?;
+    let before = app.repo.list_mail_ignore_rules()?.len();
+
+    for (key, whole_domain) in [("<j1@example.gr>", false), ("<m1@example.gr>", false), ("<j1@example.gr>", true)] {
+        let (status, body) = app
+            .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": key, "whole_domain": whole_domain, "quick": true })))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key} {whole_domain}: {body}");
+        // Also for the own domain: E_PROTECTED comes first, not validate's own-domain refusal.
+        assert_eq!(body["error"]["code"], "E_PROTECTED", "{key} {whole_domain}: {body}");
+        assert!(body["error"]["message"].as_str().unwrap().contains("«Κανόνας για τα επόμενα…»"), "{body}");
+    }
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), before, "a refused one-click rule was saved");
+
+    let (status, body) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<o1@example.gr>", "whole_domain": false, "quick": true })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["rule"]["id"].as_i64().is_some(), "{body}");
+    assert_eq!(body["rule"]["sender"], "promo@letter.example");
+
+    // The dialog (no `quick`): the exact roster address is accepted, as at HEAD.
+    let (status, body) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<j1@example.gr>", "whole_domain": false })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rule"]["sender"], "e.georgiou@station.example");
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), before + 2);
+    Ok(())
+}
+
+/// P19.5a: «Αναίρεση» of the rule the desk has just made. Only its maker
+/// (not another MCR user, not the administrator, who uses /admin), never a
+/// built-in, only in the first minutes; a journalist and a cross-site post
+/// are refused and the rule stays.
+#[tokio::test]
+async fn mcr_takes_back_the_ignore_rule_it_just_made() -> Result<()> {
+    let app = App::new()?;
+    stored_mail(&app, "<u1@example.gr>", "promo@letter.example", "Προσφορές", "NO_LINKS", "[]", "Προσφορές.")?;
+    stored_mail(&app, "<u2@example.gr>", "bulletin@other.example", "Δελτίο", "NO_LINKS", "[]", "Δελτίο.")?;
+    let make = |key: &'static str| {
+        let app = &app;
+        async move {
+            let (status, body) =
+                app.send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": key, "whole_domain": false }))).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            anyhow::Ok(body["rule"]["id"].as_i64().expect("rule id"))
+        }
+    };
+    let undo = |token: String, id: i64| {
+        let app = &app;
+        async move { app.send("POST", "/api/mails/ignore-rule/undo", &token, Some(json!({ "id": id }))).await }
+    };
+
+    // Taken back by its maker.
+    let id = make("<u1@example.gr>").await?;
+    let (status, body) = undo(app.mcr_token.clone(), id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["id"].as_i64(), body["name"].as_str(), body["matched"].as_i64()), (Some(id), Some("promo@letter.example"), Some(0)), "{body}");
+    assert!(app.repo.get_mail_ignore_rule(id)?.is_none());
+    assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains("taken back")));
+    let (status, _) = undo(app.mcr_token.clone(), id).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a second undo finds nothing");
+
+    // Another MCR account and the administrator may not.
+    let id = make("<u2@example.gr>").await?;
+    let other = app.repo.create_user("desk2@example.gr", "correct-horse-battery", UserRole::OpenMcr, "MCR Desk 2", None)?;
+    let other_token = omni_core::auth::generate_session_token();
+    app.repo.create_session(other, &other_token, 1)?;
+    for token in [other_token, app.admin_token.clone()] {
+        let (status, body) = undo(token, id).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "NOT_YOURS", "{body}");
+    }
+    // Never a built-in.
+    let (status, body) = undo(app.mcr_token.clone(), 2).await?;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("BUILT_IN")), "{body}");
+    // A journalist: refused by role.
+    let (status, _) = undo(app.user_token.clone(), id).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Without the panel's marker (a cross-site form post): refused by the CSRF guard.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/mails/ignore-rule/undo")
+        .header("cookie", format!("omni_session={}", app.mcr_token))
+        .header("host", "mcr.local")
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "id": id }).to_string()))?;
+    let res = app.router.clone().layer(MockConnectInfo(PEER.parse::<SocketAddr>().unwrap())).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(app.repo.get_mail_ignore_rule(id)?.is_some(), "a refused undo deleted the rule");
+
+    // Past the first minutes: the administrator's page, not the desk.
+    let conn = rusqlite::Connection::open(app._dir.path().join("omni.db"))?;
+    let old = omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::minutes(11));
+    conn.execute("UPDATE mail_ignore_rules SET created_at = ? WHERE id = ?", rusqlite::params![old, id])?;
+    let (status, body) = undo(app.mcr_token.clone(), id).await?;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("TOO_LATE")), "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("10 λεπτά"), "{body}");
+    assert!(app.repo.get_mail_ignore_rule(id)?.is_some());
     Ok(())
 }
 

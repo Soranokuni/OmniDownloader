@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 40),
-        ("inbox.js", 49),
-        ("approval.js", 35),
-        ("notify.js", 35),
-        ("mcr.js", 79),
-        ("status.js", 23),
-        ("status.css", 13),
-        ("worklist.js", 22),
-        ("undo.js", 24),
-        ("dialog.js", 23),
-        ("keys.js", 21),
-        ("sound.js", 20),
-        ("board.js", 18),
-        ("user.js", 35),
-        ("toast.js", 23),
-        ("text.js", 21),
-        ("text.el.js", 21),
+        ("desk.js", 41),
+        ("inbox.js", 50),
+        ("approval.js", 36),
+        ("notify.js", 36),
+        ("mcr.js", 80),
+        ("status.js", 24),
+        ("status.css", 14),
+        ("worklist.js", 23),
+        ("undo.js", 25),
+        ("dialog.js", 24),
+        ("keys.js", 22),
+        ("sound.js", 21),
+        ("board.js", 19),
+        ("user.js", 36),
+        ("toast.js", 24),
+        ("text.js", 22),
+        ("text.el.js", 22),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -441,6 +441,67 @@ fn every_page_links_the_same_app_css_version() {
     assert_eq!(versions.len(), 1, "pages link different app.css versions: {versions:?}");
 }
 
+/// P19.13: static files are cached for a day, so a changed module needs a new `?v=`, and so
+/// does every module that imports it, up to the pages. Git is not here at test time, so this
+/// pins the rules that make a forgotten bump visible: every import, `<script src>` and
+/// `<link href>` to `/static/` carries a `?v=`, and each module has exactly one URL across all
+/// its importers and pages (an importer left behind loads a second, stale copy).
+#[test]
+fn a_changed_asset_never_keeps_its_old_url() {
+    let assets = all_assets();
+    let mut urls: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut unversioned = Vec::new();
+    for (path, body) in &assets {
+        if !(path.ends_with(".js") || path.ends_with(".html")) {
+            continue;
+        }
+        for (i, _) in body.match_indices("/static/") {
+            let rest = &body[i..];
+            let end = rest.find(['\'', '"', '`', ' ', '\r', '\n', ')']).unwrap_or(rest.len());
+            let url = &rest[..end];
+            let (file, version) = match url.split_once("?v=") {
+                Some((file, version)) => (file, Some(version)),
+                None => (url, None),
+            };
+            if !(file.ends_with(".js") || file.ends_with(".css")) {
+                continue;
+            }
+            let before = body[..i].trim_end_matches(['\'', '"']);
+            let reference = ["from ", "import(", "src=", "href="].iter().any(|p| before.ends_with(p));
+            match version {
+                Some(v) => {
+                    assert!(!v.is_empty() && v.chars().all(|c| c.is_ascii_digit()), "{path}: {url} has no plain ?v=N");
+                    urls.entry(file.to_string()).or_default().insert(v.to_string());
+                }
+                None if reference => unversioned.push(format!("{path}: {url}")),
+                None => {}
+            }
+        }
+    }
+    assert!(unversioned.is_empty(), "a /static/ reference without ?v= is cached for a day:\n  {}", unversioned.join("\n  "));
+    // The scan saw the module graph, not nothing.
+    for module in ["/static/app.js", "/static/text.el.js", "/static/toast.js", "/static/mcr.js", "/static/app.css"] {
+        assert!(urls.contains_key(module), "{module} is never referenced with a ?v=");
+    }
+    let split: Vec<String> = urls
+        .iter()
+        .filter(|(_, versions)| versions.len() != 1)
+        .map(|(file, versions)| format!("{file} as ?v={versions:?}"))
+        .collect();
+    assert!(split.is_empty(), "a module has two URLs (an importer was not bumped):\n  {}", split.join("\n  "));
+    // The stylesheets: every page links app.css, the three list pages status.css, all at one version.
+    for (sheet, pages) in [
+        ("app.css", &["mcr.html", "user.html", "board.html", "admin.html", "login.html"][..]),
+        ("status.css", &["mcr.html", "user.html", "board.html"][..]),
+    ] {
+        let v = urls[&format!("/static/{sheet}")].iter().next().expect("one version");
+        for page in pages {
+            let html = assets.get(*page).unwrap_or_else(|| panic!("{page} shipped"));
+            assert!(html.contains(&format!("href=\"/static/{sheet}?v={v}\"")), "{page} does not link {sheet}?v={v}");
+        }
+    }
+}
+
 /// P11.3b: the late strip is loaded on every refresh and reconciled by job id, the chime reads
 /// `queue.late` (and is not part of the needs-a-person count), and a video that waits for the
 /// watchfolder says so.
@@ -468,7 +529,11 @@ fn the_late_strip_is_loaded_every_cycle_and_reconciled_in_place() {
     assert!(row.contains("runNow(job, ev.currentTarget)"), "the late row's button does not run the job now");
     // P12.7: the words are in the dictionary (text.el.js), the code reads them by key.
     let words = desk_dictionary(&assets);
-    assert!(mcr.contains("t('late.more'") && words["late.more"].contains("και άλλα"), "the strip does not cap its rows");
+    // P19.9: «και άλλο 1», «και άλλα 3» (one form per number).
+    assert!(
+        mcr.contains("tn('late.more', extra)") && words["late.more.other"] == "και άλλα {n}" && words["late.more.one"] == "και άλλο 1",
+        "the strip does not cap its rows"
+    );
     let page = assets.get("mcr.html").expect("mcr.html shipped");
     let strip = page.find("id=\"late-strip\"").expect("the strip is in mcr.html");
     assert!(strip < page.find("class=\"tabs\"").unwrap(), "the strip is not above the tab bar");
@@ -541,6 +606,66 @@ fn mcr_lists_are_reconciled_not_rebuilt_every_refresh() {
         "carryControls(",
     ] {
         assert!(mcr.contains(new), "mcr.js no longer reconciles its lists: {new}");
+    }
+
+    // P19.10: focus survives a redraw. One helper in desk.js, by a stable address (row key, then
+    // the control's name), that never takes the focus back from where the operator put it.
+    let desk = assets.get("static/desk.js").expect("desk.js shipped");
+    for export in ["export function focusAddress(container)", "export function restoreFocus(container, addr)", "export function keepFocus(container, redraw)"] {
+        assert!(desk.contains(export), "desk.js lacks {export}");
+    }
+    let restore = function_body(desk, "restoreFocus");
+    for needle in [
+        "if (now && now !== document.body && now.isConnected) return;",
+        "const next = rowIn(row || container, key);",
+        "target = named(row, (c) => c.closest(ROWS) === row) || headOf(row);",
+        "const next = addr.keys.slice(at + 1).find((k) => rows.has(k)) ?? addr.keys.slice(0, Math.max(0, at)).reverse().find((k) => rows.has(k));",
+    ] {
+        assert!(restore.contains(needle), "restoreFocus lacks {needle}:\n{restore}");
+    }
+    assert!(desk.contains("const ROWS = '[data-key], [data-job]';") && desk.contains("const controlName = (c) => c.dataset.act ||"), "no stable focus address");
+    // Never "the first match": a name that two controls share is refused (focus to the head, or nowhere).
+    assert!(
+        restore.contains("const hits = [...scope.querySelectorAll(CONTROLS)].filter((c) => own(c) && controlName(c) === addr.act);")
+            && restore.contains("return hits.length === 1 && usable(hits[0]) ? hits[0] : null;"),
+        "restoreFocus can put the focus on another row's control with the same words:\n{restore}"
+    );
+    // Every row a redraw can rebuild carries its key: late rows, offers and skipped links in the
+    // rail; the list line's and the open mail's «Απόρριψη» have names of their own.
+    assert!(function_body(mcr, "lateRow").contains("'data-job': String(job.id)"), "a late row has no focus address");
+    let inbox_src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    assert!(function_body(inbox_src, "offerCard").contains("'data-key': `offer:${j.id}:${o.url}`"), "an offer card has no focus address");
+    assert!(function_body(inbox_src, "skipCard").contains("'data-key': `skip:${l.url}`"), "a skipped link has no focus address");
+    // P19.4: the slot is the one place of «Απόρριψη» (the open mail's body has none), so each of
+    // its controls has one name: the word, its «▾», «Επαναφορά», and every line of a menu.
+    let buttons = function_body(inbox_src, "mailButtons");
+    for name in ["'data-act': 'reject'", "'data-act': 'reject-menu'", "'data-act': 'restore'"] {
+        assert!(buttons.contains(name), "a control of the slot has no name of its own: {name}");
+    }
+    assert!(!inbox_src.contains("archiveNode("), "the open mail's body has a second «Απόρριψη»");
+    assert!(function_body(desk, "openMenu").contains("'data-act': `menu-${line.act}`"), "a menu line has no focus address");
+    // Its places: the pager, the quick buttons, a video card, the rail, the keyed lists of the
+    // other tabs (queue, review after an action, completed) and the queue's live replace.
+    assert!(function_body(desk, "pager").contains("keepFocus(host, () => render(targetId,"), "the pager drops the focus");
+    let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let head = function_body(inbox, "paintHead");
+    assert!(head.contains("keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));"), "the quick buttons drop the focus");
+    let quick_sig = head.split("const quickSig = ").nth(1).and_then(|s| s.split(";\n").next()).expect("a quick-button signature");
+    assert!(!quick_sig.contains("e.jobs"), "the quick buttons are rebuilt on a video's progress: {quick_sig}");
+    let job = function_body(inbox, "paintJob");
+    assert!(job.contains("keepFocus(card, () => card.replaceChildren(...parts));") && !job.contains("hadFocus"), "a video card keeps only its name's focus");
+    // P19.3: a card's live receipt is drawn in its place, under the same focus keeper.
+    assert!(function_body(inbox, "paintRail").contains("keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));"), "the rail drops the focus");
+    let sync = function_body(mcr, "syncKeyedList");
+    assert!(sync.contains("const focused = focusAddress(host);") && sync.contains("restoreFocus(host, focused);"), "the keyed lists drop a focused button");
+    assert!(sync.contains("(prev.sig === s || underPress(prev.node))"), "a card is rebuilt under a pressed pointer");
+    let live = function_body(mcr, "onLiveMessage");
+    assert!(
+        live.contains("if (underPress(entry.node)) return;") && live.contains("keepFocus(entry.node.parentNode, () => entry.node.replaceWith(node));"),
+        "the live replace loses a press or the focus:\n{live}"
+    );
+    for card in ["activeCard", "deliveredCard"] {
+        assert!(function_body(mcr, card).contains("'data-job': String(job.id)"), "{card} has no focus address");
     }
 }
 
@@ -753,10 +878,13 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
     let card = mcr.split("function reviewCard(job)").nth(1).and_then(|s| s.split("\n}\n").next()).expect("reviewCard");
     assert!(card.contains("whyText(job)") && !card.contains("job.hint"), "the card does not use the one why-sentence");
     assert!(card.contains("primaryOf(job)"), "the card has no primary action");
+    // P19.6: the card's actions are the one builder's (its primary is the next step), and
+    // «Περισσότερα» is the shared «Περισσότερα ▾» menu, no longer a `<details>` of its own.
     assert!(
-        card.contains("keptDetails(moreOpen, job.id, 'wl-more', t('review.more')") && words["review.more"] == "Περισσότερα",
-        "no «Περισσότερα» that stays open"
+        card.contains("const actions = jobActions(job, {") && card.contains("ctx: 'review',") && card.contains("    primary,\n"),
+        "the review card does not draw its actions with jobActions and its primary:\n{card}"
     );
+    assert!(!card.contains("t('review.more')") && !card.contains("'wl-more'") && words["action.more"] == "Περισσότερα", "the review card keeps a «Περισσότερα» of its own");
     assert_eq!(words["card.tech"], "Τεχνικές λεπτομέρειες");
     let tech = card
         .split("keptDetails(techOpen, job.id, 'tech', t('card.tech'),")
@@ -768,21 +896,39 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
         assert_eq!(card.matches(shown).count(), 1, "{shown} is shown outside «Τεχνικές λεπτομέρειες»");
     }
 
-    // Every button a hint names by «…» is on the card (or its history panel).
+    // Every button a hint names by «…» is on the review card or in its «Περισσότερα ▾» (P19.6): the
+    // words of the card and its history panel, plus the label of every action GATES offers on the
+    // review tab (`review:` other than `never`), whatever removed_at says (the hidden ones shown).
     let history = mcr.split("function historyPanel(job)").nth(1).and_then(|s| s.split("\n}\n").next()).expect("historyPanel");
-    let panel = format!("{history}\n{card}");
-    // The words the card and its history panel show: the texts of the keys they look up.
-    let mut shown: Vec<&str> = panel
+    let desk = &assets["static/desk.js"];
+    let menu_words = desk.split("const ACT_WORDS = {").nth(1).and_then(|s| s.split("\n};").next()).expect("ACT_WORDS");
+    let label_key = |act: &str| -> String {
+        match act {
+            "finish" => "action.done".into(),
+            "restore" => "action.restore".into(),
+            "other-link" => "mail.other_link".into(),
+            _ => {
+                let key = if act.contains('-') { format!("'{act}': ") } else { format!("{act}: ") };
+                let line = menu_words.lines().find(|l| l.trim_start().starts_with(&key)).unwrap_or_else(|| panic!("no words for {act}"));
+                line.split("t('").nth(1).and_then(|s| s.split('\'').next()).unwrap().to_string()
+            }
+        }
+    };
+    let mut panel = format!("{history}\n{card}");
+    for act in ["retry", "finish", "other-link", "rename", "redownload", "undo-done", "undo-ingest", "history", "archive", "cancel", "remove", "restore"] {
+        if gate(desk, act, "review") != "never" {
+            panel.push_str(&format!("\nt('{}')", label_key(act)));
+        }
+    }
+    // The review card passes the hooks its gates need.
+    assert!(card.contains("history: () => history.toggle(),") && card.contains("rename: renameJob,"), "the review card's menu has no «Ιστορικό» / «Μετονομασία…»");
+    // The words the card, its history panel and its actions show: the texts of the keys they look up.
+    let shown: Vec<&str> = panel
         .split("t('")
         .skip(1)
         .filter_map(|s| s.split('\'').next())
         .filter_map(|key| words.get(key).map(String::as_str))
         .collect();
-    // P18.17: «Ολοκληρώθηκε» is desk.js's one button, drawn by the card.
-    if card.contains("finishButton(job, refresh, cls)") {
-        assert!(function_body(&assets["static/desk.js"], "finishButton").contains("t('action.done')"));
-        shown.push(words["action.done"].as_str());
-    }
     let quoted = |text: &str| -> Vec<String> {
         text.split('«').skip(1).filter_map(|s| s.split('»').next()).map(str::to_string).collect()
     };
@@ -798,6 +944,18 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
             assert!(shown.iter().any(|w| w.contains(name.as_str())), "a hint names «{name}», which the review card does not have:\n{hint}");
         }
     }
+}
+
+/// P19.6: the predicate desk.js's `GATES` gives action `act` on tab `ctx` (`mail`, `queue`, `review`,
+/// `completed`), as its source text: `GATES[act][ctx]`.
+fn gate(desk: &str, act: &str, ctx: &str) -> String {
+    let table = desk.split("const GATES = {").nth(1).and_then(|s| s.split("\n};").next()).expect("GATES");
+    let key = if act.contains('-') { format!("\n  '{act}': {{\n") } else { format!("\n  {act}: {{\n") };
+    let block = table.split(key.as_str()).nth(1).and_then(|s| s.split("\n  },").next()).unwrap_or_else(|| panic!("GATES has no {act}"));
+    block
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(&format!("{ctx}: ")).map(|p| p.trim_end_matches(',').to_string()))
+        .unwrap_or_else(|| panic!("GATES.{act} has no {ctx}"))
 }
 
 /// The body of `function name(` in `src`, up to the next top-level `}`.
@@ -867,6 +1025,66 @@ fn the_desk_uses_no_native_dialogs() {
     }
     assert!(function_body(&desk, "finishJob").contains("finishKind(job) === 'manual_delivery' && !(await confirmDialog({"));
     assert!(function_body(&desk, "finishJob").contains("undoToast("), "closing a job has no «Αναίρεση»");
+
+    // P19.3: every desk action with a row or card answers in its place. The anchor goes from the
+    // pressed control's row through every caller to undoToast; a batch passes none (the strip).
+    assert!(desk.contains("export function rowOf(node) {") && function_body(&desk, "rowOf").contains("return node && node.closest ? node.closest(ROWS) : null;"), "no anchor for an action");
+    for name in ["removeJob", "cancelJob", "finishJob", "archiveJob", "ingestJob"] {
+        assert!(desk.contains(&format!("export async function {name}(job, after, anchor = null) {{")), "{name} takes no anchor");
+        assert!(function_body(&desk, name).contains("{ anchor });"), "{name} does not answer in its card");
+    }
+    // P19.6: every card button and menu line of a video acts through the one builder, which takes the
+    // anchor from the pressed control (a menu line: its «Περισσότερα ▾», in the card).
+    let builder = function_body(&desk, "jobActions");
+    assert!(builder.contains("const anchor = rowOf(node);") && builder.contains("await fn(now, anchor);"), "the card's actions do not pass their card:\n{builder}");
+    assert!(builder.contains("onClick: (ev) => perform(act, ev.currentTarget, RUN[act]),") && builder.contains("run: (b) => perform(act, b, RUN[act])"), "a card button or menu line does not pass its control");
+    for call in ["finishJob(j, after, anchor)", "ingestJob(j, after, anchor)", "archiveJob(j, after, anchor)", "cancelJob(j, after, anchor)", "removeJob(j, after, anchor)"] {
+        assert!(builder.contains(call), "the card does not pass its card: {call}");
+    }
+    // «Ολοκληρώθηκε» of a video put into Dalet by hand keeps its question and has no «Αναίρεση».
+    let finish = function_body(&desk, "finishJob");
+    let manual = finish.find("if (r?.kind !== 'closed') {\n    toast(t('desk.markdone.done', { name }), 'ok');\n    return;\n  }").expect("the manual delivery has an undo");
+    assert!(manual < finish.find("undoToast(").unwrap(), "the manual delivery reaches the undo");
+    let inbox = code("inbox.js");
+    // P19.5b: «Απόρριψη» also carries the second-reject offer beside «Αναίρεση».
+    for (name, tail) in [("archiveMail", "}, { ...answerAt(row), extra: offer });"), ("archiveDoneMail", "}, answerAt(row));"), ("ingestMail", "}, answerAt(row));")] {
+        assert!(function_body(&inbox, name).contains(tail), "{name} does not answer in its row");
+    }
+    let answer = function_body(&inbox, "answerAt");
+    assert!(answer.contains("anchor: c ? c.card : null") && answer.contains("c.entry.subject"), "a mail answers away from its row:\n{answer}");
+    assert!(!function_body(&inbox, "cleanList").contains("answerAt("), "«Καθαρισμός λίστας» is a batch: it answers in the strip");
+    // The four places draw a video's actions with the builder, never with their own buttons.
+    assert!(function_body(&inbox, "moreNode").contains("jobActions(j, {"), "the Email tab's card has buttons of its own");
+    for card in ["activeCard", "deliveredCard", "reviewCard", "completedRow"] {
+        assert!(function_body(&mcr, card).contains("jobActions(job, {"), "{card} has buttons of its own");
+    }
+    for own in ["deskRemove", "deskCancel", "rowOf(ev.currentTarget)"] {
+        assert!(!mcr.contains(own), "mcr.js acts on a job outside the builder: {own}");
+    }
+    // The receipt is a status line; the clock pauses on the pointer, the focus and a hidden tab;
+    // `undoLast()` is there for the Z key (P19.8).
+    let receipt = function_body(&undo, "toReceipt");
+    assert!(receipt.contains("el('div', { class: 'row-receipt', role: 'status',"), "the receipt is not a status line");
+    let holds = function_body(&undo, "watchHolds");
+    for needle in [
+        "node.addEventListener('pointerenter', () => pause(line, 'pointer'));",
+        "node.addEventListener('pointerleave', () => resume(line, 'pointer'));",
+        "node.addEventListener('focusin', () => pause(line, 'focus'));",
+        "node.addEventListener('focusout', (ev) => { if (!node.contains(ev.relatedTarget)) resume(line, 'focus'); });",
+    ] {
+        assert!(holds.contains(needle), "the 8 s do not pause: {needle}");
+    }
+    assert!(receipt.contains("watchHolds(line, node);") && function_body(&undo, "toStrip").contains("watchHolds(line, node);"), "an answer does not pause");
+    assert!(
+        undo.contains("document.addEventListener('visibilitychange', () => {")
+            && undo.contains("if (document.hidden) pause(line, 'hidden');\n    else resume(line, 'hidden');"),
+        "a hidden tab does not stop the clock"
+    );
+    let start = function_body(&undo, "start");
+    assert!(start.contains("if (!line.settled && !line.timer && !line.holds.size) {") && start.contains("setTimeout(() => expire(line), line.left);"), "the clock runs while held:\n{start}");
+    let pause = function_body(&undo, "pause");
+    assert!(pause.contains("line.left = remaining(line);\n  clearTimeout(line.timer);"), "a pause does not keep what is left:\n{pause}");
+    assert!(undo.contains("export function undoLast() {") && function_body(&undo, "undoLast").contains("const line = lines[lines.length - 1];\n  return line ? undo(line) : false;"), "no undoLast() for the newest answer");
     assert!(function_body(&desk, "wrongVideoJob").contains("await confirmWrongVideo("), "«Λάθος βίντεο» (delivered) does not ask");
     let approval = code("approval.js");
     assert!(
@@ -891,11 +1109,188 @@ fn the_desk_uses_no_native_dialogs() {
     assert!(rename.contains("slugPreview({ index: job.index_str, journalist: job.journalist, keyword: input.value, for: 'rename' })"), "the rename field has no live preview");
     assert!(rename.contains("ev.key === 'Escape'") && rename.contains("ev.key === 'Enter'"), "the rename field lacks Enter/Escape");
 
-    // Every action of an Email-tab card shows without selecting it first.
+    // Owner decision 7 (P19.6, replaces "every action always visible on the card"): the next step and
+    // «Ολοκληρώθηκε» are on an Email-tab card without selecting it, and «Περισσότερα ▾» is a real
+    // button (the menu helper) that opens on an unselected card: a press in it never selects the card.
     let more = function_body(&code("inbox.js"), "moreNode").to_string();
+    let actions = more.split("const actions = jobActions(j, {").nth(1).and_then(|s| s.split("});").next()).expect("moreNode draws the builder's actions");
+    assert!(!actions.contains("sel") && !more.contains("if (sel) box.append(actions)") && more.contains("if (actions) box.append(actions);"), "an Email-tab card hides its actions until selected:\n{more}");
     for gate in ["sel ||", "sel &&", "else if (sel)"] {
         assert!(!more.contains(gate), "an Email-tab card still hides actions until selected: {gate}");
     }
+    assert!(builder.contains("let first = null;\n  if (next === 'retry') first = button('retry',") && builder.contains("end.push(button('finish', 'btn', t('action.done'), finishTitle(job)))"), "the next step or «Ολοκληρώθηκε» is not on the card:\n{builder}");
+    // P19.9: a wrap with only the rail's helpers in its menu is there only while the rail is narrow.
+    assert!(
+        builder.contains("end.push(el('div', { class: moreActs(job, opts).length ? 'menu-wrap' : 'menu-wrap narrow-only' }, menuButton("),
+        "«Περισσότερα ▾» is not the menu helper's button"
+    );
+    assert!(function_body(&code("inbox.js"), "jobCard").contains("if (ev.target.closest('button, input, a, summary, details, .menu')) return;"), "a press in a card's menu selects the card");
+}
+
+/// P19.3: the answer where the click was. The acted row becomes a one-line receipt (`.row-receipt`,
+/// a status line with ✓, the words, «Αναίρεση» and a bar that shrinks over the 8 s; with less
+/// motion no bar, no fold, the seconds in words hidden from screen readers). The lists keep it in
+/// the row's place across their refreshes, even once the server no longer lists the row; another
+/// filter, search, page or tab, a folded day or a closed mail sends its «Αναίρεση» on to the strip
+/// (bottom centre, right after the tab strip; it stacks the newest three lines, older ones keep
+/// their own time hidden). Nothing but its own time or its «Αναίρεση» ends an answer (a deferred
+/// request also goes after 30 s of pause). The timer and «Αναίρεση» never both run; «Αναίρεση» puts
+/// the row back with the focus on its head, or, when it failed, the receipt without its button; the
+/// focus goes to «Αναίρεση» only from the keyboard. An opened mail closes before its row answers.
+/// Negative controls: drop the pointer pause in `watchHolds` → fails; drop `{ anchor }` from
+/// removeJob → fails (the_desk_uses_no_native_dialogs); a move to the strip that expires the line
+/// there → fails.
+#[test]
+fn an_action_answers_where_the_click_was() {
+    let assets = all_assets();
+    let code = |module: &str| -> String {
+        let src = assets.get(&format!("static/{module}")).unwrap_or_else(|| panic!("{module} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let undo = code("undo.js");
+    let inbox = code("inbox.js");
+    let mcr = code("mcr.js");
+    let words = desk_dictionary(&assets);
+
+    // The look, from the approved mock-up, and less motion.
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    for rule in [".row-receipt {", ".row-receipt::before {", ".row-receipt .rc-text {", ".row-receipt.rc-fold {", ".rc-bar {", ".rc-secs {"] {
+        assert!(css.contains(rule), "app.css lacks {rule}");
+    }
+    let receipt_rule = css.split(".row-receipt {").nth(1).and_then(|s| s.split('}').next()).unwrap();
+    assert!(receipt_rule.contains("min-height: 38px;") && receipt_rule.contains("background: var(--panel);"), "the receipt is not a compact row:\n{receipt_rule}");
+    // The bar's 8 s are UNDO_MS's.
+    assert!(undo.contains("export const UNDO_MS = 8000;") && css.contains(".rc-bar.rc-run i { transform: scaleX(0); transition: transform calc(var(--p, 1) * 8s) linear; }"), "the bar does not shrink over the 8 s");
+    let reduced = css.split("@media (prefers-reduced-motion: reduce) {\n  .row-receipt").nth(1).and_then(|s| s.split("\n}").next()).expect("no reduced-motion rule for the receipt");
+    assert!(reduced.contains("{ transition: none; }") && reduced.contains(".rc-bar { display: none; }") && reduced.contains(".rc-secs { display: inline; }"), "less motion still animates the receipt:\n{reduced}");
+    let expire = function_body(&undo, "expire");
+    let fold = function_body(&undo, "foldAway");
+    assert!(expire.contains("foldAway(line);") && fold.contains("if (line.mode === 'receipt' && node.isConnected && !lessMotion.matches) {"), "the fold ignores less motion:\n{fold}");
+    // No announcement loop: the countdown and the bar are hidden from screen readers; one polite region.
+    assert!(undo.contains("secs: el('span', { class: 'rc-secs', 'aria-hidden': 'true' }),") && undo.contains("el('span', { class: 'rc-bar', 'aria-hidden': 'true' }, line.fill)"), "the countdown is announced");
+    assert!(function_body(&undo, "strip").contains("el('div', { class: 'undo-host', role: 'status', 'aria-live': 'polite' })"));
+    assert_eq!(words.get("undo.seconds").map(String::as_str), Some("{n}″"));
+    assert_eq!(words.get("undo.named").map(String::as_str), Some("«{name}» · {text}"));
+    assert!(undo.contains("const words = name ? t('undo.named', { name: shorten(name), text }) : text;"), "the subject is not shown");
+
+    // In place when the row is on screen, the strip otherwise; the strip is one at a time, early in
+    // the Tab order, bottom centre.
+    let line = function_body(&undo, "undoLine");
+    assert!(line.contains("const row = findRow(anchor);\n  if (row && onScreen(row)) toReceipt(line, row);\n  else toStrip(line);"), "no strip without an anchor:\n{line}");
+    // Review round 1: nothing ends an answer before its own time but its «Αναίρεση». The strip shows
+    // the newest line; the older ones keep running behind it and show again when it ends.
+    // Negative control: a move to the strip (or a new answer) that expires the line there → fails.
+    let to_strip = function_body(&undo, "toStrip");
+    assert!(!to_strip.contains("expire(") && to_strip.contains("showNewest();"), "a new strip line ends the one there:\n{to_strip}");
+    assert_eq!(
+        undo.matches("expire(").count(),
+        3,
+        "something other than the clock (and the 30 s cap of a deferred request) ends an answer"
+    );
+    assert!(undo.contains("line.timer = setTimeout(() => expire(line), line.left);"));
+    let newest = function_body(&undo, "showNewest");
+    // Review round 2: up to three live lines stacked (newest nearest the bottom), a fourth runs on hidden
+    // and takes a place when one ends. Negative control: show only the newest → fails.
+    assert!(undo.contains("export const STRIP_LINES = 3;"), "the strip does not stack three lines");
+    assert!(
+        newest.contains("const shown = lines.filter((l) => l.mode === 'strip');")
+            && newest.contains("const hide = i < shown.length - STRIP_LINES;")
+            && newest.contains("if (at && at.nextElementSibling !== l.node) at.after(l.node);")
+            && newest.contains("if (!hide) paint(l);"),
+        "the strip does not show the newest three lines in order:\n{newest}"
+    );
+    assert!(assets["static/status.css"].split(".undo-host {").nth(1).unwrap().split('}').next().unwrap().contains("gap: 6px;"));
+    assert!(function_body(&undo, "settle").contains("if (i >= 0) lines.splice(i, 1);\n  showNewest();"), "an ended strip line does not hand over to the next");
+    assert!(assets["static/status.css"].contains(".toast.undo[hidden] { display: none; }"), "an older strip line still shows");
+
+    // Follow-up 2: a deferred request (not sent yet) is held by a pause 30 s at most in all; an
+    // answer whose request was sent may stay while pointed at or focused.
+    assert!(undo.contains("export const HOLD_MAX_MS = 30000;"));
+    let tick_body = function_body(&undo, "tick");
+    assert!(tick_body.contains("if (line.deferred && !line.timer && heldFor(line) >= HOLD_MAX_MS) {\n      expire(line);"), "a deferred request can be held for ever:\n{tick_body}");
+    assert!(function_body(&undo, "deferAction").contains("deferred: true,") && !function_body(&undo, "undoToast").contains("deferred"), "the cap is not for the deferred requests only");
+    assert!(function_body(&undo, "pause").contains("if (line.heldAt === null) line.heldAt = Date.now();") && function_body(&undo, "start").contains("if (line.heldAt !== null) line.heldMs += Date.now() - line.heldAt;"), "the paused time is not summed");
+
+    // Follow-up 3: a failed «Αναίρεση» (the undo answers `false`, its error shown as usual) does not
+    // show the row as restored: the receipt comes back without its button, then the real state.
+    let back_fn = function_body(&undo, "undo");
+    assert!(back_fn.contains("if (ok === false) {\n        undoFailed(line);\n        return;\n      }"), "a failed undo shows the row restored:\n{back_fn}");
+    let failed = function_body(&undo, "undoFailed");
+    for needle in ["restoring.delete(key);", "line.button.remove();", "failedLines.add(line);", "anchor.replaceWith(node);", "failedLines.delete(line);\n    foldAway(line);"] {
+        assert!(failed.contains(needle), "undoFailed lacks {needle}:\n{failed}");
+    }
+    assert!(function_body(&undo, "receiptLine").contains("[...failedLines].find((l) => l.key === k)"), "the lists drop a failed receipt");
+    let desk = code("desk.js");
+    for name in ["removeJob", "cancelJob", "finishJob", "archiveJob"] {
+        assert!(function_body(&desk, name).contains("toast(e.message, 'bad');\n      after();\n      return false;"), "{name}'s undo does not say it failed");
+    }
+    assert!(function_body(&desk, "uningestJob").contains("catch (e) { toast(e.message, 'bad'); after(); return false; }"));
+    for name in ["archiveMail", "archiveDoneMail"] {
+        assert!(function_body(&inbox, name).contains("afterAction();\n      return false;"), "{name}'s undo does not say it failed");
+    }
+    assert!(function_body(&inbox, "ingestMail").contains("return back + cleared > 0;"), "the mail's ingest undo does not say it failed");
+    let host = function_body(&undo, "strip");
+    assert!(host.contains("const tabs = document.querySelector('.tabs');") && host.contains("if (tabs) tabs.after(host);"), "the strip is not early in the Tab order");
+    let status = assets.get("static/status.css").expect("status.css shipped");
+    let strip_rule = status.split(".undo-host {").nth(1).and_then(|s| s.split('}').next()).unwrap();
+    assert!(strip_rule.contains("left: 50%;") && strip_rule.contains("transform: translateX(-50%);"), "the strip is not at the bottom centre");
+    for (what, batch) in [("clear-finished", "text: tn('queue.cleared', n),"), ("hide-old", "text: hidden === null ?")] {
+        let at = mcr.find(batch).unwrap_or_else(|| panic!("{what}"));
+        let call: String = mcr[at..].chars().take(300).collect();
+        assert!(call.contains("after: refresh,") && !call.contains("anchor"), "the batch {what} answers in a row:\n{call}");
+    }
+
+    // (a) The timer and «Αναίρεση» at the same moment: one of the two, once.
+    assert!(function_body(&undo, "settle").contains("if (line.settled) return false;\n  line.settled = true;"));
+    assert!(expire.starts_with("line) {\n  if (!settle(line)) return;") && function_body(&undo, "undo").starts_with("line) {\n  if (!settle(line)) return false;"), "the timer and «Αναίρεση» can both run");
+    // (c) A deferred request is sent by the same clock (so it waits while paused); leaving the page sends it.
+    let defer = function_body(&undo, "deferAction");
+    assert!(defer.contains("onExpire: send,") && expire.contains("if (line.onExpire) line.onExpire();"), "a deferred request does not wait for the clock");
+    assert!(defer.contains("if (!settle(line)) return;") && undo.contains("window.addEventListener('pagehide', () => {\n  for (const w of [...waiting.values()]) w.send();"), "leaving the page drops a waiting request");
+
+    // (d) Kept across refreshes: the lists draw the receipt for the row, and keep a row the server no
+    // longer lists while it answers; a receipt that cannot be seen goes on in the strip.
+    let with = function_body(&undo, "withReceipts");
+    assert!(with.contains("if (!line || line.node === n || line.kind !== kindOf(n)) return n;") && with.contains("return line.node;"), "a list rebuilds or drops the receipt:\n{with}");
+    assert!(with.contains("const keptHere = (n, key) => receiptLine(key)?.node === n || restoringNow(key)?.kind === kindOf(n);"), "another list's row is kept for a receipt:\n{with}");
+    assert!(mcr.contains("reconcileChildren(host, withReceipts(wanted, host));"), "the queue and review lists drop the receipt");
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const sameList = !ctxChanged && list.page === drawnPage;",
+        "if (!e || !keptInPlace(id) || order.some((x) => entryId(x) === id)) continue;",
+        "placeByDate(order, e);",
+        "reconcile(host, withReceipts(wanted));",
+    ] {
+        assert!(list.contains(needle), "the Email list drops a receipt: {needle}");
+    }
+    let rail = function_body(&inbox, "paintRail");
+    assert!(rail.contains("const shown = d.jobs.filter((j) => !j.removed_at || kept(j));") && function_body(&inbox, "railShape").contains("keptInPlace(String(j.id))"), "the rail drops a card's receipt");
+    let folds = function_body(&inbox, "applyFolds");
+    assert!(folds.contains("const receipt = receiptFor(c.card.dataset.id);\n      if (receipt && receipt.hidden === show) receipt.hidden = !show;"), "a folded day leaves its receipt showing");
+    let tick = function_body(&undo, "tick");
+    assert!(tick.contains("if (line.mode === 'receipt' && !document.hidden && (!line.node.isConnected || line.node.offsetParent === null)) move(line);"), "a receipt that cannot be seen loses its «Αναίρεση»");
+    // Its end is the operator's own act on that row: drawn at once, also while the list holds still.
+    assert!(function_body(&undo, "tellLists").contains("window.dispatchEvent(new CustomEvent('undo:place', { detail: { key, how } }));"));
+    assert!(function_body(&inbox, "initInbox").contains("window.addEventListener('undo:place', receiptEnded);"));
+    assert!(function_body(&inbox, "receiptEnded").contains("markActed(id, shownSeq - 1);\n    renderList();"), "the fold waits for the operator to leave the list");
+
+    // (e) «Αναίρεση»: the row back in place at once (kept until the list lists it again), focus on its head.
+    let back = function_body(&undo, "undo");
+    let kept = back.find("restoring.set(key, { until: Infinity, kind });").expect("the row is not kept while it comes back");
+    assert!(kept < back.find("running = line.onUndo();").unwrap(), "the row is kept only after the undo started");
+    assert!(back.contains("node.replaceWith(line.anchor);") && back.contains("const head = headOf(line.anchor);") && back.contains("head.focus({ preventScroll: true });"), "«Αναίρεση» does not put the row back with the focus on its head");
+    // An opened mail closes first, then its row answers.
+    let archive = function_body(&inbox, "archiveMail");
+    let closed = archive.find("if (open && open.id === row) close();").expect("«Απόρριψη» leaves the mail open");
+    assert!(archive.find("markActed(row);").unwrap() < closed && closed < archive.find("undoToast(").unwrap(), "the mail closes after its receipt:\n{archive}");
+
+    // (g) The focus moves to «Αναίρεση» only when the action came from the keyboard; when the receipt
+    // goes with the focus in it, the focus goes to the row (or the next row's) head.
+    assert!(undo.contains("lastPress = { key: keyOf(row), keys: ev.detail === 0, at: Date.now() };"), "a click cannot be told from a key press");
+    let receipt = function_body(&undo, "toReceipt");
+    assert!(receipt.contains("const fromKeys = !!lastPress && lastPress.keys && lastPress.key === key") && receipt.contains("if (fromKeys) line.button.focus({ preventScroll: true });"), "the focus moves on a click:\n{receipt}");
+    assert_eq!(undo.matches("line.button.focus(").count(), 1, "the focus is moved to «Αναίρεση» elsewhere");
+    assert!(fold.contains("if (hadFocus) focusNear([line.row, ...near]);"), "a receipt leaves with the focus");
 }
 
 /// `(selector, font-size in px)` of every CSS rule that sets a px font size.
@@ -947,7 +1342,7 @@ fn css_var(css: &str, name: &str) -> String {
 /// P12.5: the desk laid out for the control room. One page width on every tab (fluid to 1760 px);
 /// a header with the product, one health pill, sound and account, on one line; nothing under
 /// 12 px on the desk's pages and the dim text readable at 4.5:1; no static inline styles left in
-/// the desk's JS and pages.
+/// the desk's JS and pages. P19.11: the pill counts MCR's problems; the administrator's are «· Διαχ. N».
 #[test]
 fn the_desk_is_laid_out_for_the_control_room() {
     let assets = all_assets();
@@ -1000,17 +1395,60 @@ fn the_desk_is_laid_out_for_the_control_room() {
     let notify = assets.get("static/notify.js").expect("notify.js shipped");
     let summary = function_body(notify, "healthSummary");
     let words = desk_dictionary(&assets);
+    // P19.11: the pill's words and colour count MCR's problems only (`forMcr`); the administrator's
+    // are a muted «· Διαχ. N» beside them, with a tooltip in words. Nothing: «Όλα καλά», calm; MCR
+    // only: «N πρόβλημα(τα)» amber or red; administrator only: «Όλα καλά · Διαχ. N», calm; both:
+    // «N προβλήματα · Διαχ. M», MCR's colour. The panel's title counts them all.
+    for needle in [
+        "const mine = problems.filter(([name, c]) => forMcr(name, c));",
+        "const count = mine.length;",
+        "const admin = problems.length - count;",
+        "all: total ? tn('health.pill.problems', total) : t('health.pill.ok'),",
+        "adminText: admin ? t('health.pill.admin', { n: admin }) : '',",
+        "adminTitle: admin ? tn('health.pill.admin.title', admin) : '',",
+        "if (!count) return { ...out, tone: 'ok', text: t('health.pill.ok') };",
+        "const tone = mine.some(([, c]) => c.state === 'down') ? 'bad' : 'warn';",
+        "return { ...out, tone, text: tn('health.pill.problems', count) };",
+    ] {
+        assert!(summary.contains(needle), "the pill does not count MCR's problems apart: {needle}\n{summary}");
+    }
+    for (key, text) in [
+        ("health.pill.ok", "Όλα καλά"),
+        ("health.pill.problems.one", "1 πρόβλημα"),
+        ("health.pill.problems.other", "{n} προβλήματα"),
+        ("health.pill.admin", "· Διαχ. {n}"),
+        ("health.pill.admin.short", "· +{n}"),
+        ("health.pill.admin.title.one", "1 πρόβλημα που λύνει ο διαχειριστής"),
+        ("health.pill.admin.title.other", "{n} προβλήματα που λύνει ο διαχειριστής"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    // Who is MCR's (the whole table: `every_check_has_its_place_on_the_desk`); the red follows any `down`.
+    assert!(function_body(notify, "stopsVideos").contains("return !!check && check.state === 'down' && name !== 'mail';"), "«this stops videos» is not today's rule");
+    // The wall board counts and colours every problem, as before P19.11 (`all`, `allTone`).
+    assert!(summary.contains("allTone: !total ? 'ok' : (problems.some(([, c]) => c.state === 'down') ? 'bad' : 'warn'),"), "no colour of every problem");
+    let board = &assets["static/board.js"];
+    let board_status = function_body(board, "paintStatus");
     assert!(
-        summary.contains("t('health.pill.ok')") && summary.contains("tn('health.pill.problems', count)")
-            && words["health.pill.ok"] == "Όλα καλά" && words["health.pill.problems.other"] == "{n} προβλήματα",
-        "the pill does not say «Όλα καλά» / «N προβλήματα»"
+        board_status.contains("document.getElementById('board-health-text').textContent = summary.all;")
+            && board_status.contains("document.getElementById('board-health-dot').className = `dot ${summary.allTone}`;")
+            && board_status.contains("document.getElementById('board-health').className = `board-health ${summary.allTone}`;")
+            && !board_status.contains("summary.text") && !board_status.contains("summary.tone"),
+        "the wall board counts MCR's problems only:\n{board_status}"
     );
+    assert!(header.contains("<span id=\"health-text\" data-t=\"health.pill.checking\"></span><span id=\"health-admin\" class=\"pill-admin\" hidden></span>"), "the pill has no administrator part");
+    let paint = function_body(mcr, "paintHealth");
+    for needle in ["const adminText = s.adminText || '';", "admin.title = s.adminTitle || '';", "admin.hidden = !adminText;", "el('h2', { class: 'hp-title' }, s.all)", "const lines = Object.entries(checks).map("] {
+        assert!(paint.contains(needle), "the pill or its panel lost {needle}");
+    }
+    assert!(desk_css.contains(".pill-admin { font-weight: 600; color: var(--text-dim); }"), "the administrator part is not muted");
     assert!(
         mcr.contains("paintHealth(data)") && mcr.contains("t('health.fact.watchfolder')") && words["health.fact.watchfolder"] == "Φάκελος παράδοσης (Dalet)",
         "the panel has no free space"
     );
 
-    // No static inline styles: only a progress width, a CSS variable and a computed scroll margin.
+    // No static inline styles: only a progress width, a CSS variable (a progress, the measured
+    // sticky heights of P19.11) and a computed scroll margin.
     for module in [
         "desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "status.js", "worklist.js", "undo.js", "dialog.js",
         "toast.js", "keys.js", "sound.js", "board.js",
@@ -1023,7 +1461,12 @@ fn the_desk_is_laid_out_for_the_control_room() {
         for (i, _) in src.match_indices(".style.") {
             let value = &src[i + ".style.".len()..];
             assert!(
-                value.starts_with("setProperty('--p'") || value.starts_with("scrollMarginTop"),
+                value.starts_with("setProperty('--p'")
+                    || value.starts_with("setProperty('--header-h'")
+                    || value.starts_with("setProperty('--sticky-top'")
+                    || value.starts_with("setProperty('--pop-shift'")
+                    || value.starts_with("setProperty('--msg-top'")
+                    || value.starts_with("scrollMarginTop"),
                 "{module} sets a style property: {}",
                 &value[..value.len().min(60)]
             );
@@ -1061,10 +1504,10 @@ fn a_refused_secret_save_is_told_in_greek_on_a_greek_page() {
     );
     // The server sends that code.
     assert!(include_str!("../src/routes.rs").contains("\"SECRET_STORE_UNREADABLE\""), "the server never sends the code");
-    // app.js changed in P17.50: every page imports it at v=8.
+    // app.js changed in P17.50 and again in P19: every page imports it at v=9.
     for (name, src) in &assets {
         for (i, _) in src.match_indices("/static/app.js?v=") {
-            assert!(src[i..].starts_with("/static/app.js?v=8'"), "{name} imports an old app.js");
+            assert!(src[i..].starts_with("/static/app.js?v=9'"), "{name} imports an old app.js");
         }
     }
 }
@@ -1114,13 +1557,86 @@ fn health_is_told_in_plain_greek() {
     }
     assert_eq!((words["health.label.means"].as_str(), words["health.label.todo"].as_str()), ("Για τα βίντεο: ", "Τι κάνετε: "));
     assert!(!texts.contains(".detail"), "a health line shows the tool's own detail");
-    let banner = mcr
-        .split("const problems = healthProblems(checks);")
-        .nth(1)
-        .and_then(|s| s.split("render(banner,").nth(1))
-        .and_then(|s| s.split(";\n").next())
-        .expect("the health banner");
-    assert!(banner.contains("healthTextNodes(") && !banner.contains("detail"), "the banner shows the tool's detail:\n{banner}");
+    // P19.11: «Προσοχή» is one line per problem for MCR, its words from healthTextNodes (the
+    // panel's one source), never the tool's detail.
+    assert!(mcr.contains("  paintHealth(data);\n  // A problem for MCR also gets «Προσοχή» above the tabs, so it is not one\n  // click away while it stops videos (P19.11: one line each).\n  paintAttention(data);"), "«Προσοχή» is not drawn from the status poll");
+    let attention = function_body(mcr, "paintAttention");
+    let line = function_body(mcr, "attnLine");
+    let uncommented = |s: &str| s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+    assert!(
+        line.contains("const [nameNode, happened, means, todo] = healthTextNodes(name, c, data);")
+            && !uncommented(line).contains("detail")
+            && !uncommented(attention).contains("detail"),
+        "«Προσοχή» has words of its own, or the tool's detail:\n{line}"
+    );
+    // Only MCR's problems: an administrator's is in the pill's panel only (negative control: drop
+    // this filter and an administrator-only check is in «Προσοχή» again).
+    assert!(attention.contains("const listed = healthProblems(data.checks || {}).filter(([name, c]) => forMcr(name, c));"), "«Προσοχή» lists the administrator's problems:\n{attention}");
+    // One line: a dot and a mark, the name and what happened with who acts, «Τι κάνετε ▸» for the two sentences under it.
+    for needle in [
+        "el('span', { class: `dot ${down ? 'bad' : 'warn'}`, 'aria-hidden': 'true' }),",
+        "el('span', { class: 'attn-mark', 'aria-hidden': 'true' }, down ? '✕' : '!'),",
+        "el('span', { class: 'visually-hidden' }, stateWord(c.state)),",
+        "el('div', { class: 'attn-text' }, nameNode, happened, who),",
+        "const more = el('div', { class: 'attn-more', id: `attn-more-${name}`, hidden: !open }, means, todo);",
+        "'aria-expanded': String(open), 'aria-controls': more.id,",
+        "}, t('health.attn.todo'), chev);",
+    ] {
+        assert!(line.contains(needle), "a line of «Προσοχή» lost {needle}:\n{line}");
+    }
+    // Folded by MCR and remembered: the key, a signature of names and states sorted (the same on
+    // every poll: no text, no time), opened again when a problem is new or worse; storage in try.
+    assert!(mcr.contains("const ATTN_KEY = 'omni.mcr.attention.fold';"), "no remembered fold");
+    let signature = function_body(mcr, "attnSignature");
+    assert!(
+        signature.contains("const parts = listed.map(([name, c]) => `${name}:${c.state}`);")
+            && signature.contains("return [...new Set(parts)].sort().join(',');"),
+        "the fold's signature is not names and states, sorted:\n{signature}"
+    );
+    // A site that breaks besides another is new: each failing site's name and state, nothing else.
+    assert!(
+        signature.contains("if (listed.some(([name]) => name === 'sites') && Array.isArray(sites)) {")
+            && signature.contains("parts.push(`site/${site.domain}:${site.state === 'broken' ? 'down' : 'degraded'}`);"),
+        "a new failing site leaves «Προσοχή» folded:\n{signature}"
+    );
+    assert!(attention.contains("const sig = attnSignature(listed, data.sites);"), "the signature does not see the sites");
+    for changing in ["detail", "since", "consecutive_fail", "last_code", "Texts", "happened", "Date"] {
+        assert!(!signature.contains(changing), "the fold's signature changes with {changing}: «Προσοχή» would open on every poll");
+    }
+    let covers = function_body(mcr, "foldCovers");
+    assert!(covers.contains("return was.has(name) && attnSeverity(p.slice(at + 1)) <= attnSeverity(was.get(name));"), "a new or worse problem stays folded:\n{covers}");
+    assert!(mcr.contains("const attnSeverity = (state) => (state === 'down' ? 2 : 1);"));
+    for needle in ["if (foldCovers(saved, sig)) {", "writeFold(null); // new or worse: open again", "if (readFold() !== null) writeFold(null);"] {
+        assert!(attention.contains(needle), "the fold is not opened again: {needle}");
+    }
+    assert!(function_body(mcr, "readFold").contains("return localStorage.getItem(ATTN_KEY);\n  } catch {\n    return attnMemory;"), "the fold's storage is not in try/catch with a fallback");
+    assert!(function_body(mcr, "writeFold").contains("attnMemory = sig;\n  try {"), "the fold's storage is not in try/catch with a fallback");
+    // A problem that stops videos is never folded by memory: the red headline, every line open, no
+    // fold button (negative control: drop `&& !stopping` and a remembered fold hides an outage).
+    for needle in [
+        "const stopping = listed.some(([name, c]) => stopsVideos(name, c));",
+        "if (saved !== null && !stopping) {",
+        "stopping ? el('strong', { class: 'attn-stop' }, t('health.banner.stopped')) : null",
+        "const fold = stopping ? null : el('button', {",
+        "const lines = el('ul', { class: 'attn-lines', id: 'attn-lines', hidden: folded },",
+    ] {
+        assert!(attention.contains(needle), "an outage can be folded away: {needle}");
+    }
+    assert!(line.contains("const open = stop || attnTodoOpen.has(name);") && line.contains("if (!stop) {"), "a line that stops videos is folded");
+    // The fold toggle at the banner's end: «Προσοχή · N ▾», folded «Προσοχή · N προβλήματα για το MCR ▸».
+    assert!(attention.contains("'aria-expanded': String(!folded), 'aria-controls': lines.id,") && attention.contains("folded ? tn('health.attn.folded', n) : t('health.attn.open', { n }),"), "no fold toggle");
+    // Nothing for MCR: no «Προσοχή» at all.
+    assert!(attention.contains("if (!listed.length) {\n    if (!banner.hidden) banner.hidden = true;"), "an empty «Προσοχή» is shown");
+    for (key, text) in [
+        ("health.banner.stopped", "Η λήψη βίντεο έχει σταματήσει"),
+        ("health.banner.attention", "Προσοχή"),
+        ("health.attn.open", "Προσοχή · {n}"),
+        ("health.attn.folded.one", "Προσοχή · 1 πρόβλημα για το MCR"),
+        ("health.attn.folded.other", "Προσοχή · {n} προβλήματα για το MCR"),
+        ("health.attn.todo", "Τι κάνετε"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
     assert!(mcr.contains("el('summary', {}, t('card.tech'))"), "the panel has no place for the tool's detail");
     // A site is a sentence, from the payload's `sites` rows.
     assert!(texts.contains("name === 'sites'") && texts.contains("map(siteSentence)"), "the sites line is not told per site");
@@ -1142,7 +1658,37 @@ fn health_is_told_in_plain_greek() {
     assert!(toast.contains("role: 'alert', 'aria-live': 'assertive'"), "errors are not announced assertively");
     assert!(toast.contains("export const MAX_ERRORS = 3;") && toast.contains("errors.children.length > MAX_ERRORS"), "errors can pile up");
     let bad = toast.split("if (kind === 'bad') {").nth(1).and_then(|s| s.split("\n  }\n").next()).expect("the error branch");
-    assert!(bad.contains("toast-close") && !bad.contains("setTimeout"), "an error message goes away by itself");
+    assert!(bad.contains("toast-close") && !bad.contains("setTimeout") && !bad.contains("leaveAfter"), "an error message goes away by itself");
+    // P19.12: news, a kind of its own. It goes before the errors are touched (never counts toward
+    // their three, never takes one's place), leaves after 15 s paused while pointed at, focused or
+    // hidden, is changed in place by topic, two at most; errors stay first in the host.
+    let entry = function_body(toast, "toast");
+    let news_at = entry.find("if (kind === 'news') {\n    showNews(text, opts);\n    return;\n  }").expect("no news kind");
+    assert!(news_at < entry.find("if (kind === 'bad') {").unwrap(), "news goes through the errors' branch");
+    let show = function_body(toast, "showNews");
+    // Everything news does lives between `drop` and `toast`; the errors' list is named only where
+    // the host is made and in the errors' own branch.
+    let machinery = toast.split("function drop(").nth(1).and_then(|s| s.split("export function toast(").next()).expect("the news code");
+    assert!(!machinery.contains("errors"), "news touches the errors");
+    assert_eq!(toast.matches("errors.").count(), 4, "the errors' list is used somewhere new");
+    for needle in [
+        "const same = [...news.children].find((n) => n.dataset.topic === topic);",
+        "if (same.dataset.words === words) return;",
+        "if (same.leave) same.leave.restart();",
+        "if (news.children.length >= MAX_NEWS) {",
+        "now - Number(n.dataset.shown) >= NEWS_SEEN_MS);",
+        "if (!opts.stay) leaveAfter(node, NEWS_MS);",
+    ] {
+        assert!(show.contains(needle), "news lacks {needle}:\n{show}");
+    }
+    for needle in ["export const NEWS_MS = 15000;", "export const MAX_NEWS = 2;", "export const NEWS_SEEN_MS = 5000;", "host = el('div', { class: 'toast-host desk-toasts' }, errors, news, notes);", "news = el('div', { class: 'toast-stack', role: 'status', 'aria-live': 'polite' });"] {
+        assert!(toast.contains(needle), "toast.js lacks {needle}");
+    }
+    let leave = function_body(toast, "leaveAfter");
+    for needle in ["const held = () => document.hidden || node.matches(':hover') || node.contains(document.activeElement);", "node.addEventListener('pointerenter', hold);", "node.addEventListener('focusin', hold);"] {
+        assert!(leave.contains(needle), "a news line does not pause: {needle}");
+    }
+    assert!(toast.contains("if (document.hidden) node.leave.hold();\n    else node.leave.run();"), "a hidden page's news runs out unseen");
     for module in ["desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "undo.js"] {
         let src = assets.get(&format!("static/{module}")).unwrap();
         assert!(src.contains("import { toast } from '/static/toast.js?v="), "{module} does not use the desk's messages");
@@ -1299,10 +1845,101 @@ fn the_desk_works_from_the_keyboard() {
     let mcr = code("mcr.js");
     assert!(mcr.contains("initKeys({"), "the desk never listens to the keyboard");
     let card = function_body(&mcr, "reviewCard");
-    assert!(card.contains("return navCard(card, {") && card.contains("retry: locker ? null :"), "a review card is not on the keyboard");
+    assert!(card.contains("return navCard(card, {") && card.contains("retry: locker ? null : () => retryJob(job),"), "a review card is not on the keyboard");
+    // P19.6: Enter on a review card opens its «Περισσότερα ▾» (the menu helper: focus on its first line).
+    assert!(card.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"), "Enter does not open the review card's menu");
     let approval = code("approval.js");
     assert!(approval.contains("navCard(node, {") && approval.contains("approve: () => { if (!approve.disabled) approve.click(); }"), "A does not go through the approve button (and its dialog)");
-    assert!(code("inbox.js").contains("navCard(head)"), "J/K do not walk the mails");
+    assert!(code("inbox.js").contains("navCard(head, {"), "J/K do not walk the mails");
+
+    // P19.8: E «Απόρριψη» on the focused mail head, Z «Αναίρεση» on any tab.
+    // Every key after the guard (typing, Ctrl/Alt/⌘, a dialog): the guard is the handler's first line.
+    // Negative control: an E line put before the guard fails here.
+    let guard = "if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || dialogOpen() || typing(ev.target)) return;";
+    assert!(handler.starts_with(&format!("ev) {{\n  {guard}\n")), "a shortcut is bound before the guard:\n{handler}");
+    assert_eq!(handler.matches("key === 'e'").count(), 2, "E is bound more than at its two places:\n{handler}");
+    // One act per press: not the repeat of a held key, not with a menu open (it has the keys).
+    let ez = handler.find("if (key === 'e' || key === 'z') {\n    if (ev.repeat || menuOpen()) return;").expect("E/Z fire on a held key's repeat or past an open menu");
+    assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
+    // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
+    let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=25';"), "keys.js does not reach undoLast");
+    assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
+    // E: only on the focused card itself (not a button in its row), through the card's declared act.
+    let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
+    let e = handler.find("if (key === 'e' && here.acts.reject) { ev.preventDefault(); here.acts.reject(); }").expect("E is not the card's declared reject");
+    assert!(ez < z && z < own && own < e, "E acts past the focused-card check, or Z past the menu and repeat check:\n{handler}");
+    // No key for «Έγινε ingest»: it moves delivered files into Ingested\, so a stray key (a Greek
+    // word typed on a focused head) must never do it; it stays a deliberate click (P19.8 review).
+    // Negative control: bind `key === 'i'` to an ingest act again → fails here.
+    for bound in ["key === 'i'", "ingest"] {
+        assert!(!handler.contains(bound), "a key is bound to «Έγινε ingest» ({bound}):\n{handler}");
+    }
+    assert!(!keys.contains("'keys.ingest'") && !words.contains_key("keys.ingest"), "the sheet offers a key for «Έγινε ingest»");
+    assert!(!handler.contains("querySelector") && !handler.contains("getElementById"), "the handler looks for a button itself:\n{handler}");
+    // Letters by their place: a Greek layout gives «ε», «ι», «ζ», «ξ», «κ», «ρ», «α» as `event.key`.
+    assert!(handler.contains("const key = keyName(ev);") && !handler.contains("const key = ev.key;"), "the letters follow the layout");
+    let name = function_body(&keys, "keyName");
+    assert!(name.contains("/^Key([A-Z])$/.exec(ev.code || '')") && name.contains("return letter[1].toLowerCase();"), "a letter is not read by its place:\n{name}");
+    // The mail's head declares E only: the slot's own button (the same click, so the same receipt
+    // with «Αναίρεση», the focus on it), only when the slot shows it and it is not busy.
+    let inbox_code = code("inbox.js");
+    assert!(
+        function_body(&inbox_code, "createCard").contains("navCard(head, { reject: () => pressKeyed(quick, 'E') });"),
+        "the mail head does not declare E, or declares more"
+    );
+    let press = function_body(&inbox_code, "pressKeyed");
+    assert!(
+        press.contains("slot.querySelectorAll('button[aria-keyshortcuts]')")
+            && press.contains("if (button && !button.disabled && button.offsetParent !== null) button.click();"),
+        "E presses a busy, hidden or absent button:\n{press}"
+    );
+    let reject = function_body(&inbox_code, "mailButtons");
+    assert!(
+        reject.contains("title: keyTitle('mail.archive.button', 'E', 'mail.archive.title'), 'data-act': 'reject',\n      'aria-keyshortcuts': 'E',\n      onClick: (ev) => archiveMail(ev.currentTarget, key),"),
+        "E is not «Απόρριψη»'s own button, or its title does not name the key:\n{reject}"
+    );
+    assert_eq!(inbox_code.matches("'aria-keyshortcuts': 'E'").count(), 1, "E is on another button than «Απόρριψη»");
+    let ingest = function_body(&inbox_code, "ingestMailButton");
+    assert!(
+        ingest.contains("title: t('desk.ingest.title'), 'data-act': 'ingest',") && !ingest.contains("aria-keyshortcuts") && !ingest.contains("keyTitle("),
+        "«Έγινε ingest (n)» carries a key:\n{ingest}"
+    );
+    assert_eq!(inbox_code.matches("'aria-keyshortcuts':").count(), 1, "a slot button other than «Απόρριψη» carries a key");
+    assert!(function_body(&inbox_code, "keyTitle").contains("t('keys.button_title', { label: t(labelKey), key, note: t(noteKey) })"));
+    // The receipt takes the focus for a press with no pointer (a script's click is one: `detail` 0).
+    let undo_code = code("undo.js");
+    assert!(undo_code.contains("lastPress = { key: keyOf(row), keys: ev.detail === 0, at: Date.now() };") && undo_code.contains("if (fromKeys) line.button.focus({ preventScroll: true });"), "E's receipt does not take the focus");
+    // The sheet: move, open, act, undo, search, help.
+    let order: Vec<&str> = sheet.lines().filter_map(|l| l.trim().strip_prefix("['").and_then(|s| s.split('\'').next())).collect();
+    assert_eq!(order, ["J / ↓", "K / ↑", "Enter", "R", "A", "E", "Z", "/", "?", "Esc"], "the sheet's order");
+    for (key, text) in [
+        ("keys.reject", "Απόρριψη του email (στα Εισερχόμενα)"),
+        // Z is a stack (undo.js `settle` takes the undone line off): a second Z, the one before.
+        ("keys.undo", "Αναίρεση της πιο πρόσφατης ενέργειας (ξανά για την προηγούμενη, όσο φαίνεται το «Αναίρεση» της)"),
+        ("keys.button_title", "{label} ({key}): {note}"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    // «?» at the end of the filter chips opens the same sheet: since P19.11 from the box it opens,
+    // with the tab's sentence (one button for both); the sheet gives the focus back to «?».
+    let page = &assets["mcr.html"];
+    assert!(
+        page.contains("<button class=\"btn btn-icon btn-more help-q\" type=\"button\" id=\"help-q-email\" data-act=\"help-email\" aria-expanded=\"false\" aria-controls=\"help-pop-email\" data-t-aria-label=\"help.tab\" data-t-title=\"help.tab\">?</button>"),
+        "the Email tab has no «?» button"
+    );
+    assert!(
+        page.contains("<button class=\"btn btn-quiet help-keys\" type=\"button\" id=\"inbox-keys\" data-act=\"keys\" data-t=\"keys.title\"></button>"),
+        "«?» has no way to the keyboard's shortcuts"
+    );
+    assert!(mcr.contains("box.querySelector('#inbox-keys')?.addEventListener('click', () => { shut(true); showShortcuts(); });"), "«?» opens nothing");
+    // P19.1: the arrows on a mail's head skip the rows of a folded day (they are `hidden`, so
+    // they have no offsetParent), as J/K in keys.js `cards()` already did, and stop on a day's bar.
+    let arrows = function_body(&code("inbox.js"), "moveFocus").to_string();
+    assert!(
+        arrows.contains("'#inbox-list .mail-head, #inbox-list .day-bar'") && arrows.contains(".filter((n) => n.offsetParent !== null)"),
+        "the arrows on a mail land on the rows of a folded day, or skip the day's bar:\n{arrows}"
+    );
 
     // Real buttons only.
     let desk_modules = [
@@ -1332,6 +1969,469 @@ fn the_desk_works_from_the_keyboard() {
     let motion = css.split("@media (prefers-reduced-motion: reduce) {").nth(1).expect("no reduced-motion rule");
     assert!(motion.contains("animation-duration: 0.01ms !important") && motion.contains("transition-duration: 0.01ms !important"), "motion is not reduced");
     assert!(code("desk.js").contains("matchMedia('(prefers-reduced-motion: reduce)')"), "scrolling ignores the reduced-motion setting");
+}
+
+/// P19.1: in «Εισερχόμενα» only today is open; every earlier day is a bar (a real button with
+/// `aria-expanded`) that folds its rows in place. The session remembers what the operator opened
+/// (storage that may be denied), a filter, a search or the open/sought mail show a day open, a day
+/// that turned «Χθες» at midnight stays open, and the bars are kept across the 5 s refresh.
+#[test]
+fn earlier_days_start_folded() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let inbox = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+
+    // Headers: a bar for an earlier day, a heading (no button) for today; kept by day key.
+    let node = function_body(&inbox, "dayNode");
+    let (today, earlier) = node.split_once("} else {").expect("dayNode has a today branch and an earlier-day branch");
+    assert!(today.contains("if (isToday)") && today.contains("el('div', { class: 'ib-day ib-day-head' }"), "today is not a plain heading:\n{node}");
+    assert!(!today.contains("el('button'"), "today's heading can be folded:\n{node}");
+    assert!(
+        earlier.contains("el('button', {") && earlier.contains("class: 'ib-day day-bar', type: 'button', 'aria-expanded': 'false'")
+            && earlier.contains("onClick: () => flipDay(key)") && earlier.contains("navCard(node)"),
+        "an earlier day is not a button that folds, with aria-expanded, reachable by J/K:\n{node}"
+    );
+    assert!(node.contains("dayNodes.get(key)") && node.contains("dayNodes.set(key, d)"), "the day headers are not kept across refreshes");
+    let paint = function_body(&inbox, "paintDay");
+    for needle in ["t('day.count', { n: g.n })", "tn('day.attention', g.k)", "d.att.hidden = g.k === 0", "t('day.more_pages')", "'aria-controls'"] {
+        assert!(paint.contains(needle), "a day's header lacks {needle}:\n{paint}");
+    }
+    assert!(inbox.contains("const NEEDS_MCR = new Set(['attention', 'approval', 'failed']);"), "the bar counts the wrong mails");
+
+    // The list: groups by day, records today for the midnight rule, folds in place. Rows and bars
+    // are the same nodes from one refresh to the next (the caches are looked up first).
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const today = dayKey(new Date());", "wasToday.add(today);", "foldedNow.clear();", "dayGroups = groups;",
+        "g.day = dayNode(g.key, g.key === today);", "let c = cards.get(id);\n    if (!c) {\n      c = createCard(id);",
+    ] {
+        assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
+    }
+    assert!(node.contains("let d = dayNodes.get(key);\n  if (d && d.today === isToday) return d;"), "a day's bar is rebuilt on every refresh:\n{node}");
+    let folds = function_body(&inbox, "applyFolds");
+    assert!(folds.contains("c.card.hidden = !show") && folds.contains("'aria-expanded'") && folds.contains("t(show ? 'day.hide' : 'day.show')"), "folding does not hide the rows in place:\n{folds}");
+
+    // The one guard: a refresh never folds a day that is showing. Only the operator's variant
+    // may, and under it a day holding the focus or the open mail still stays (remembered).
+    assert!(inbox.contains("function applyFolds({ byOperator = false } = {}) {"), "applyFolds has no operator/refresh split");
+    for needle in [
+        "const wasShown = !g.day.today && g.day.node.isConnected && g.day.node.getAttribute('aria-expanded') === 'true';",
+        "const keep = wasShown && (byOperator ? (holdsFocus(g) || holdsOpenMail(g)) : !show);",
+        "openedDays.add(g.key);",
+        "show = true;",
+        "if (remembered) saveDays();",
+    ] {
+        assert!(folds.contains(needle), "a refresh can fold a showing day: applyFolds lacks {needle}:\n{folds}");
+    }
+    // Its callers: renderList is the operator's only when the filter or the search changed (or on
+    // the first load), or when its caller says so (P19.10: a page, «↑ N νέα email»); the bar's
+    // click is; every other call is the refresh variant.
+    assert!(
+        list.contains("const ctxChanged = ctx !== foldCtx;") && list.contains("const byOperator = asked || ctxChanged;")
+            && list.contains("applyFolds({ byOperator });"),
+        "renderList folds on a poll, not only after the operator's own filter or search:\n{list}"
+    );
+    let mut calls = 0;
+    for (i, _) in inbox.match_indices("applyFolds(") {
+        let rest = &inbox[i + "applyFolds(".len()..];
+        if rest.starts_with("{ byOperator = false }") {
+            continue; // the definition
+        }
+        calls += 1;
+        let owner = inbox[..i].rfind("function ").map(|f| inbox[f + 9..].split('(').next().unwrap().to_string()).unwrap_or_default();
+        let args = rest.split(')').next().unwrap();
+        match owner.as_str() {
+            "renderList" => assert_eq!(args, "{ byOperator }", "renderList's call"),
+            // P19.2: a «Χωρίς βίντεο» strip's bar is the operator's click too.
+            "flipDay" | "flipStrip" => assert_eq!(args, "{ byOperator: true }", "the bar's click"),
+            other => assert_eq!(args, "", "{other} folds as if it were the operator"),
+        }
+    }
+    assert!(calls >= 4, "applyFolds is called from renderList, flipDay, close and openMail ({calls} calls)");
+
+    // Closing a mail (Esc, its head) keeps its day: one that showed only for this mail is remembered
+    // at once, so the next poll does not fold the row just read. Folding by the bar closes without that.
+    let closing = function_body(&inbox, "close");
+    for needle in [
+        "function close({ keepDay = true } = {})",
+        "const dayWasShown = !!day && !day.day.today && dayShown(day);",
+        "if (keepDay && dayWasShown && !dayShown(day)) {\n    openedDays.add(day.key);\n    saveDays();\n    applyFolds();",
+    ] {
+        assert!(inbox.contains(needle) && (needle.starts_with("function") || closing.contains(needle)), "close() can let a poll fold the day: lacks {needle}:\n{closing}");
+    }
+    let escape = function_body(&inbox, "initInbox");
+    assert!(escape.contains("ev.key !== 'Escape'") && escape.contains("    close();\n    if (c) c.head.focus();"), "Esc does not close through the day-keeping close():\n{escape}");
+
+    // Which days show: today; the open or sought mail's day; a filter or a search (unless folded by
+    // hand meanwhile); otherwise only what was opened, or was today in this page load. The default
+    // is the last line: an earlier day nobody opened starts folded.
+    let shown = function_body(&inbox, "dayShown");
+    for needle in [
+        "if (g.day && g.day.today) return true;",
+        "if (holdsOpenMail(g)) return true;",
+        "if (foldedNow.has(g.key)) return false;",
+        "if (list.filter !== 'all' || list.q) return true;",
+    ] {
+        assert!(shown.contains(needle), "dayShown lacks {needle}:\n{shown}");
+    }
+    let last = shown.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap();
+    assert_eq!(last, "return openedDays.has(g.key) || wasToday.has(g.key);", "an earlier day does not start folded:\n{shown}");
+
+    // A bar's click: the open mail of that day is closed first; a fold under a filter or a search is
+    // not remembered; an opened day is.
+    assert!(
+        inbox.contains("const holdsOpenMail = (g) => g.cards.some((c) => c.entry && ((open && open.id === entryId(c.entry)) || focus === entryId(c.entry)));"),
+        "the open or sought mail does not keep its day open"
+    );
+    let flip = function_body(&inbox, "flipDay");
+    for needle in ["close({ keepDay: false });", "foldedNow.add(key);", "openedDays.add(key);", "openedDays.delete(key);", "wasToday.delete(key);", "saveDays();", "applyFolds({ byOperator: true });"] {
+        assert!(flip.contains(needle), "flipDay lacks {needle}:\n{flip}");
+    }
+    // A mail opened from a notification or a «→ email» link inside a folded day becomes visible.
+    let open_mail = inbox.split("export async function openMail(").nth(1).expect("openMail");
+    assert!(open_mail.contains("openedDays.add(g.key);") && open_mail.contains("applyFolds();"), "openMail leaves its mail in a folded day");
+
+    // Session memory: its key, and every storage access in the module inside a try block.
+    assert!(inbox.contains("const DAYS_KEY = 'omni.mcr.inbox.days';"), "no session key for the opened days");
+    assert!(function_body(&inbox, "loadDays").contains("sessionStorage.getItem(DAYS_KEY)"), "the opened days are not read back");
+    assert!(function_body(&inbox, "saveDays").contains("sessionStorage.setItem(DAYS_KEY"), "the opened days are not remembered");
+    assert!(inbox.matches("sessionStorage.").count() >= 2, "the opened days are not kept in sessionStorage");
+    for store in ["sessionStorage.", "localStorage."] {
+        for (i, _) in inbox.match_indices(store) {
+            let before = &inbox[..i];
+            let tried = before.rfind("try {");
+            let caught = before.rfind("} catch");
+            assert!(tried.is_some_and(|t| caught.is_none_or(|c| t > c)), "a {store} access in inbox.js is outside a try block: {}", inbox[i..].chars().take(40).collect::<String>());
+        }
+    }
+
+    // Words and look.
+    for (key, value) in [
+        ("day.show", "Εμφάνιση"),
+        ("day.hide", "Απόκρυψη"),
+        ("day.count", "{n} email"),
+        ("day.attention.one", "1 θέλει προσοχή"),
+        ("day.attention.other", "{n} θέλουν προσοχή"),
+        ("day.more_pages", "συνεχίζεται στην επόμενη σελίδα"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(value), "text.el.js `{key}`");
+    }
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    assert!(css.contains(".ib-day.day-bar {") && css.contains("min-height: 36px;"), "no day bar style");
+    assert!(css.contains(".day-bar:focus-visible {"), "a focused day bar is not shown");
+    assert!(css.contains(".day-bar[aria-expanded=\"true\"] .db-chev { transform: rotate(90deg); }"), "the chevron does not say open or folded");
+    assert!(css.contains("@media (prefers-reduced-motion: reduce) { .day-bar, .day-bar .db-chev { transition: none; } }"), "the chevron turns whatever the person asked for");
+}
+
+/// P19.10: while the pointer is over the Email list, the keyboard focus is in it or a finger is on
+/// it (and 3 s after), a refresh moves nothing. New mail waits in «↑ N νέα email» (never an urgent
+/// one, never for more than 30 s, and it goes in when the operator leaves), a mail that left stays
+/// in place, a finished row keeps its height; the operator's own acts are drawn at once, and the
+/// counts come from the data, held mail included.
+#[test]
+fn the_list_holds_still_while_the_operator_aims() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let inbox = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+
+    // In the list: pointer (not a finger's hover), keyboard focus, a finger and 3 s after it.
+    assert!(inbox.contains("const HOLD_NEW_MS = 30000;") && inbox.contains("const TOUCH_GRACE_MS = 3000;"));
+    let aim = function_body(&inbox, "inList");
+    assert!(
+        aim.contains("return mouseIn || touching || Date.now() < touchUntil || !!host.querySelector(':focus-visible');"),
+        "the list does not know when the operator is in it:\n{aim}"
+    );
+    let watch = function_body(&inbox, "watchList");
+    for needle in [
+        "host.addEventListener('pointerenter', (ev) => { if (ev.pointerType !== 'touch') mouseIn = true; });",
+        "host.addEventListener('pointerleave', (ev) => {",
+        "mouseIn = false;\n    leftSoon();",
+        "touchUntil = Date.now() + TOUCH_GRACE_MS;",
+        "touchTimer = setTimeout(leftSoon, TOUCH_GRACE_MS + 50);",
+        "host.addEventListener('focusout', (ev) => {",
+        "setTimeout(leftSoon, 0);",
+        "host.addEventListener('pointerout', releaseRow);",
+    ] {
+        assert!(watch.contains(needle), "watchList lacks {needle}:\n{watch}");
+    }
+    assert!(function_body(&inbox, "initInbox").contains("watchList(listHost());"), "nobody watches the list");
+    // No listener per row: every pointer listener of the module is the list's own.
+    let pointer = inbox.matches("addEventListener('pointer").count();
+    assert!(pointer >= 5 && watch.matches("addEventListener('pointer").count() == pointer, "pointer listeners outside watchList (one per row leaks)");
+    assert!(function_body(&inbox, "leftSoon").contains("if (renderedFrozen && !inList()) renderList();"), "leaving the list does not draw what waited");
+
+    // The frozen render: same rows, same places; new mail held unless urgent (or the operator's own).
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const frozen = !byOperator && !release && shownOrder.length > 0 && inList();",
+        "const e = data.get(id) || (applied.has(id) ? null : cards.get(id)?.entry);",
+        "if (e.urgent || applied.has(id)) {",
+        "waiting.push(id);",
+        "held = waiting;\n  holdClock();\n  paintNewBar();",
+        "paintHead(c, { frozen: frozen && !applied.has(id) });",
+        "shownOrder = [...(above ? [above] : []), ...order.map(entryId)];",
+    ] {
+        assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
+    }
+    // The 30 s cap: one clock from the first held mail, then the held mail goes in.
+    let clock = function_body(&inbox, "holdClock");
+    assert!(
+        clock.contains("if (!holdTimer) {") && clock.contains("renderList({ release: true });") && clock.contains("}, HOLD_NEW_MS);"),
+        "held mail can wait for ever:\n{clock}"
+    );
+    // The bar: words, a live wrapper, and its click draws the held mail with the focus on the first.
+    assert!(inbox.contains("const newWrap = el('div', { class: 'new-wrap', 'aria-live': 'polite' });"));
+    let bar = function_body(&inbox, "paintNewBar");
+    assert!(bar.contains("el('button', { class: 'new-bar', type: 'button', 'data-act': 'new-bar', onClick: showHeld })") && bar.contains("tn('inbox.new_bar', held.length)") && bar.contains("t('inbox.new_bar.show')"));
+    let show = function_body(&inbox, "showHeld");
+    assert!(show.contains("renderList({ byOperator: true });") && show.contains("c.head.focus();"), "the bar does not show the held mail:\n{show}");
+    assert_eq!(words.get("inbox.new_bar.one").map(String::as_str), Some("1 νέο email"));
+    assert_eq!(words.get("inbox.new_bar.other").map(String::as_str), Some("{n} νέα email"));
+    assert_eq!(words.get("inbox.new_bar.show").map(String::as_str), Some("Εμφάνιση"));
+
+    // Counts from the data: a held mail is counted on its day's bar and in the unread badge.
+    assert!(list.contains("for (const e of entries) {\n    const d = perDay.get(dayKey(e.at))") && list.contains("Object.assign(g, perDay.get(g.key)"), "a day's counts miss its held mail");
+    let load = function_body(&inbox, "loadOnce");
+    assert!(load.contains("renderList({ byOperator });") && load.find("renderList(").unwrap() < load.find("updateUnreadBadge();").unwrap());
+
+    // A row keeps its height under a refresh while the operator is in the list, until they leave it.
+    let head = function_body(&inbox, "paintHead");
+    assert!(inbox.contains("function paintHead(c, { frozen = false } = {})"), "paintHead cannot tell a refresh from the operator");
+    assert!(head.contains("if (frozen && c.card.isConnected && compact !== shownCompact) {\n    compact = shownCompact;\n    heightHeld.add(id);"), "a refresh folds a row under the operator:\n{head}");
+    assert!(function_body(&inbox, "releaseRow").contains("heightHeld.delete(id);\n    paintHead(c);"), "a held row never folds");
+
+    // The operator's acts are drawn at once: a filter, a search, a page, a mail opened from elsewhere,
+    // and an action on a row (with the focus handed to the next row when that row leaves).
+    assert!(function_body(&inbox, "loadOnce").contains("const byOperator = operatorNext;"));
+    assert!(function_body(&inbox, "renderFilters").contains("operatorLoad();"), "a filter waits for the operator to leave");
+    assert!(function_body(&inbox, "initInbox").contains("operatorLoad();"), "a search waits for the operator to leave");
+    assert!(load.contains("pager('inbox-pager', list, data.total || 0, operatorLoad);"), "a page waits for the operator to leave");
+    let open_mail = inbox.split("export async function openMail(").nth(1).unwrap();
+    assert!(open_mail.contains("await operatorLoad();"));
+    // The act is marked when the SERVER answered, not at the click: a poll already on its way
+    // returns old data and must not use the mark up. Only a load requested later (a higher request
+    // number) draws the row at once; a mark expires by itself; a failed act marks nothing.
+    for action in ["archiveMail", "archiveDoneMail", "unarchiveMail", "ingestMail"] {
+        let body = function_body(&inbox, action);
+        assert!(body.contains(") {\n  const row = actOn(button);\n  button.disabled = true;"), "{action} does not note where the focus was:\n{body}");
+        let mark = body.find("markActed(row);").unwrap_or_else(|| panic!("{action} never marks its row"));
+        let answer = body.find("await api(").expect("an API call");
+        let caught = body.find("} catch (").expect("a catch");
+        assert!(answer < mark && caught < mark || (action == "unarchiveMail" && answer < mark && mark < caught), "{action} marks its row before the server answered:\n{body}");
+        assert!(body.matches("markActed(").count() == 1, "{action} marks more than once");
+        let failed = &body[caught..];
+        assert!(failed.contains("button.disabled = false;"), "{action} leaves its button disabled after a failure");
+    }
+    let act = function_body(&inbox, "actOn");
+    assert!(act.contains("actedFocus = focusAddress(listHost());") && !act.contains("acted.set("), "actOn marks the row at the click:\n{act}");
+    // P19.3: a receipt's end passes a request number already drawn (its data is on screen).
+    assert!(inbox.contains("function markActed(id, seq = loadSeq) {") && function_body(&inbox, "markActed").contains("acted.set(id, { seq, at: Date.now() });"));
+    assert!(inbox.contains("const ACTED_MS = 15000;"), "an acted mark never expires");
+    assert!(
+        list.contains("for (const [id, a] of [...acted]) if (Date.now() - a.at > ACTED_MS) acted.delete(id);")
+            && list.contains("const applied = new Set([...acted].filter(([, a]) => shownSeq > a.seq).map(([id]) => id));"),
+        "the act is not compared by request number, or never expires:\n{list}"
+    );
+    assert!(load.contains("const seq = ++loadSeq;") && load.contains("shownSeq = seq;"), "the drawn data's request number is not kept");
+    assert!(
+        // P19.2: the no-video strips' rows are placed between the two, under the same address.
+        // P19.3: rows with a live receipt are drawn as it, under the same address.
+        list.contains("const addr = focusAddress(host) || (applied.size ? actedFocus : null);\n  for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));\n  reconcile(host, withReceipts(wanted));\n  restoreFocus(host, addr);"),
+        "the list drops the focus, or a removed row's focus goes nowhere:\n{list}"
+    );
+
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    // P19.9: its focus is the desk's one ring (status.css), no ring of its own.
+    assert!(css.contains(".new-bar {") && !css.contains(".new-bar:focus-visible {"), "no new-mail bar style, or a focus ring of its own");
+}
+
+/// P19.2: mail that needs no action is gathered at the end of its day under one folded «Χωρίς
+/// βίντεο» strip: no video (`state === 'empty'`), no journalist of the roster, and no link its view
+/// offers (`open_links === 0 && other_links === 0`; missing counts as links). A mail with likely
+/// links says so in its row instead. A mail that is no longer quiet never stays hidden there; the
+/// «Χωρίς βίντεο» filter shows the rows with no strip; a
+/// search, the open or sought mail and the keyboard focus show it open; a refresh never folds it;
+/// the bar is kept across refreshes, is a J/K stop, names three senders at most through `el()`,
+/// counts the rows it holds on screen and says «Νέο» while one of them is unread.
+#[test]
+fn mail_without_video_is_folded_at_the_end_of_its_day() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let inbox = src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n");
+
+    // (a) Only a quiet mail goes in: no video, no roster journalist (exactly the row's «Χωρίς
+    // δημοσιογράφο», one function for both), and no link its view offers, likely or not; a missing
+    // count (an older server) keeps it out. Strict `=== 0`: `undefined` is never zero.
+    assert!(
+        inbox.contains("const quietMail = (e) => e.state === 'empty' && noJournalist(e) && e.open_links === 0 && e.other_links === 0;"),
+        "the strip takes a mail whose view offers a download"
+    );
+    let nobody = function_body(&inbox, "noJournalist");
+    assert!(
+        nobody.contains("return e.kind !== 'manual' && e.state !== 'failed' && (!e.journalist || e.journalist === 'MCR');"),
+        "the strip's journalist rule is not the badge's:\n{nobody}"
+    );
+    assert!(
+        function_body(&inbox, "paintHead").contains("journalist = noJournalist(e)\n      ? el('span', { class: 'badge warn', title: t('mail.no_journalist.title') }, t('mail.no_journalist'))"),
+        "«Χωρίς δημοσιογράφο» is drawn by another rule than the strip's"
+    );
+    // While the list holds still a row keeps its side, but a row that is no longer quiet stays only
+    // in a strip that is showing; every return is one of these.
+    let goes_in = function_body(&inbox, "inStrip");
+    assert!(goes_in.contains("const quiet = quietMail(c.entry);") && !goes_in.contains("c.entry.state"), "the strip has a rule of its own:\n{goes_in}");
+    let returns: Vec<&str> = goes_in.lines().map(str::trim).filter(|l| l.contains("return ")).collect();
+    assert_eq!(
+        returns,
+        [
+            "if (!still || !c.card.isConnected) return quiet;",
+            "if (!box || !box.classList.contains('novideo-rows')) return false;",
+            "return quiet || !box.hidden;",
+        ],
+        "a mail that may need MCR can be hidden in the strip:\n{goes_in}"
+    );
+    // Kept out because of its links, the row says so (the ! mark, the text's own colour); the
+    // photos-only and «Δεν βρέθηκε βίντεο» words stay for the rest; a change of the count repaints.
+    let sum = function_body(&inbox, "summary");
+    let links_at = sum
+        .find("if (e.open_links > 0) {\n      return [el('span', { class: 'open-links' }, markNode('warn'), ' ', tn('mail.sum.open_links', e.open_links))];")
+        .expect("a mail kept out for its links does not say so");
+    assert!(links_at < sum.find("'mail.photos_only' : 'mail.no_video'").expect("the other words stay"), "{sum}");
+    // Only unlikely links (`other_links`): no own words; the row stays as at HEAD.
+    assert!(!sum.contains("other_links"), "a front page is announced as a missed download:\n{sum}");
+    assert!(function_body(&inbox, "paintHead").contains("e.to_ingest, e.ingested, e.open_links, e.other_links]);"), "a new count does not repaint the row");
+    assert_eq!(words.get("mail.sum.open_links.one").map(String::as_str), Some("1 σύνδεσμος δεν κατέβηκε · ανοίξτε για έλεγχο"));
+    assert_eq!(words.get("mail.sum.open_links.other").map(String::as_str), Some("{n} σύνδεσμοι δεν κατέβηκαν · ανοίξτε για έλεγχο"));
+
+    // The list: per day, the strip's rows after the others, in a box of their own; none under the
+    // «Χωρίς βίντεο» filter; frozen only for rows the operator did not act on (P19.10).
+    let list = function_body(&inbox, "renderList");
+    for needle in [
+        "const strips = list.filter !== 'empty';",
+        "g.quiet = strips ? g.cards.filter((c) => inStrip(c, frozen && !applied.has(c.card.dataset.id))) : [];",
+        "const loud = g.cards.filter((c) => !g.quiet.includes(c));\n    g.cards = [...loud, ...g.quiet];",
+        "g.strip = g.quiet.length ? stripNode(g.key) : null;",
+        "wanted.push(g.day.node, ...loud.map((c) => c.card));",
+        "if (g.strip) {\n      paintStrip(g);\n      wanted.push(g.strip.node, g.strip.rows);",
+        // P19.3: a row with a live receipt is drawn as its receipt.
+        "for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));",
+    ] {
+        assert!(list.contains(needle), "renderList lacks {needle}:\n{list}");
+    }
+    assert!(!list.contains("...g.cards.map((c) => c.card)"), "the strip's rows are drawn among the day's stories too:\n{list}");
+
+    // (b), (f) The bar: kept by day across refreshes, a real button with aria-expanded, a stop for
+    // J/K and the arrows (class `day-bar`), with a stable focus address; its rows in a hidden box.
+    let node = function_body(&inbox, "stripNode");
+    for needle in [
+        "let s = stripNodes.get(key);\n  if (s) return s;",
+        "stripNodes.set(key, s);",
+        "el('div', { class: 'novideo-rows', id: `nv-${key}`, hidden: true })",
+        "class: 'day-bar novideo-bar', type: 'button', 'aria-expanded': 'false', 'aria-controls': rows.id,",
+        "'data-act': `novideo-${key}`, onClick: () => flipStrip(key),",
+        "navCard(node);",
+        "t('inbox.novideo.title')",
+        "t('inbox.novideo.note')",
+        "el('span', { class: 'new-pill' }, t('mail.new'))",
+    ] {
+        assert!(node.contains(needle), "the strip's bar lacks {needle}:\n{node}");
+    }
+    assert!(inbox.contains("const stripKey = (day) => `${day}:novideo`;"), "the strip's fold is not kept with the days");
+
+    // (c), (e), (g) Its words, from the rows in the strip (what is on screen; a held new mail is
+    // counted in «↑ N νέα email»): the count, three names at most (each one a node of `el()`, an
+    // ellipsis node only when there are more), «Νέο» while one of them is unread by the row's rule.
+    let paint = function_body(&inbox, "paintStrip");
+    for needle in [
+        "const mails = g.quiet.map((c) => c.entry);",
+        "setText(s.count, t('day.count', { n: mails.length }));",
+        "const names = [...new Set(mails.map(senderName))];",
+        "const parts = names.slice(0, 3).map((n, i) => el('span', {}, i ? `, ${n}` : n));\n    if (names.length > 3) parts.push(el('span', {}, ', …'));\n    s.who.replaceChildren(...parts);",
+        "const unread = mails.some(isUnread);",
+        "if (s.pill.hidden === unread) s.pill.hidden = !unread;",
+    ] {
+        assert!(paint.contains(needle), "the strip's bar lacks {needle}:\n{paint}");
+    }
+    // `replaceChildren(…, null)` writes the text "null" (seen in the browser): only nodes go in.
+    let fill = paint.split("s.who.replaceChildren(").nth(1).and_then(|s| s.split(");").next()).expect("the names are filled");
+    assert_eq!(fill, "...parts", "the names' box gets something other than the name nodes:\n{paint}");
+    assert!(!paint.contains(": null") && !paint.contains("textContent") && !paint.contains("innerHTML"), "a sender's name is written as text or markup:\n{paint}");
+    // Opening a mail of the strip is the operator's act: its «Νέο» goes at once, not at the next poll.
+    let opening = function_body(&inbox, "toggle");
+    let seen_at = opening.find("markSeen(id);").expect("toggle marks the mail seen");
+    let strip_at = opening.find("if (strip) paintStrip(strip);").expect("opening a mail does not repaint its strip");
+    assert!(seen_at < strip_at, "the strip is repainted before the mail is seen:\n{opening}");
+    let sender = function_body(&inbox, "senderName");
+    assert!(sender.contains("return e.from_name || e.from_address || t('mail.unknown_sender');"), "the strip names a sender otherwise than the row:\n{sender}");
+    assert!(function_body(&inbox, "paintHead").contains("const who = senderName(e);"), "the row and the strip name senders differently");
+
+    // (d), (h) When it shows: the open or sought mail, the keyboard focus, a search (unless folded by
+    // hand meanwhile), else only what the operator opened. Folded by default (the last line).
+    let shown = function_body(&inbox, "stripShown");
+    for needle in ["if (holdsOpenMail(quiet) || holdsFocus(quiet)) return true;", "if (foldedNow.has(key)) return false;", "if (list.q) return true;"] {
+        assert!(shown.contains(needle), "stripShown lacks {needle}:\n{shown}");
+    }
+    let last = shown.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap();
+    assert_eq!(last, "return openedDays.has(key);", "the strip does not start folded:\n{shown}");
+
+    // (b) The guard of the days: a refresh never folds a showing strip; it is remembered instead.
+    let fold = function_body(&inbox, "foldStrip");
+    for needle in [
+        "const wasShown = s.node.isConnected && s.node.getAttribute('aria-expanded') === 'true';",
+        "if (wasShown && !show && !byOperator) {\n    foldedNow.delete(s.key);\n    openedDays.add(s.key);\n    remembered = true;\n    show = true;",
+        "if (s.node.hidden === dayShows) s.node.hidden = !dayShows;",
+        "const rows = dayShows && show;\n  if (s.rows.hidden === rows) s.rows.hidden = !rows;",
+        "t(show ? 'day.hide' : 'day.show')",
+    ] {
+        assert!(fold.contains(needle), "foldStrip lacks {needle}:\n{fold}");
+    }
+    let folds = function_body(&inbox, "applyFolds");
+    let strip_at = folds.find("if (foldStrip(g, show, byOperator)) remembered = true;").expect("applyFolds never folds the strips");
+    assert!(strip_at < folds.find("if (g.day.today) continue;").unwrap(), "today's strip is never folded or shown");
+    assert!(strip_at > folds.find("show = true;").unwrap(), "the strip follows its day before the day's guard");
+
+    // The bar's click; closing a mail of the strip keeps it open; a mail opened from elsewhere opens it.
+    let flip = function_body(&inbox, "flipStrip");
+    for needle in [
+        "if (open && g.quiet.some((c) => c.card.dataset.id === open.id)) close({ keepDay: false });",
+        "foldedNow.add(key);", "openedDays.delete(key);", "foldedNow.delete(key);", "openedDays.add(key);", "saveDays();",
+        "applyFolds({ byOperator: true });",
+    ] {
+        assert!(flip.contains(needle), "flipStrip lacks {needle}:\n{flip}");
+    }
+    let closing = function_body(&inbox, "close");
+    assert!(
+        closing.contains("const stripWasShown = !!strip && stripShown(strip);\n  open = null;")
+            && closing.contains("if (keepDay && stripWasShown && !stripShown(strip)) {\n    openedDays.add(strip.strip.key);"),
+        "closing a mail of the strip lets a poll fold it:\n{closing}"
+    );
+    let open_mail = inbox.split("export async function openMail(").nth(1).expect("openMail");
+    assert!(open_mail.contains("if (g && g.strip && g.quiet.includes(c)) {\n    foldedNow.delete(g.strip.key);\n    openedDays.add(g.strip.key);"), "openMail leaves its mail in a folded strip");
+
+    // Words and look.
+    for (key, value) in [
+        ("inbox.novideo.title", "Χωρίς βίντεο"),
+        ("inbox.novideo.note", "δεν χρειάζονται ενέργεια"),
+        ("day.count", "{n} email"),
+        ("day.show", "Εμφάνιση"),
+        ("day.hide", "Απόκρυψη"),
+        ("mail.new", "Νέο"),
+        ("mail.unknown_sender", "Άγνωστος αποστολέας"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(value), "text.el.js `{key}`");
+    }
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    let bar = css.split(".day-bar.novideo-bar {").nth(1).and_then(|s| s.split('}').next()).expect("no strip style");
+    for needle in ["min-height: 36px;", "flex-wrap: nowrap;", "dashed", "text-transform: none;"] {
+        assert!(bar.contains(needle), "the strip's bar lacks {needle}:\n{bar}");
+    }
+    assert!(
+        css.contains(".day-bar.novideo-bar > .nv-who {") && css.contains("text-overflow: ellipsis; }") && css.contains(".novideo-rows > .mail {"),
+        "the names do not take the ellipsis, or the strip's rows have no spacing"
+    );
+    assert!(css.contains(".mail-sum .open-links { color: var(--text); }"), "the open links are said in the muted colour");
 }
 
 /// P12.9: sound. One volume, a switch per event (delivered, needs a person, health, held video),
@@ -1399,13 +2499,14 @@ fn the_desk_sounds_are_chosen_per_browser() {
     assert!(due.contains("return now - oldestAt >= span && (!last || now - last >= span);"), "the reminder does not wait N minutes, or repeats faster");
     let remind = function_body(&notify, "remind");
     assert!(remind.contains("if (personCount(q) === 0) { lastRemind = 0; return; }"), "the reminder does not start afresh when nothing waits");
-    assert!(remind.contains("if (!p.on || !p.remind || reminding) return;"), "the reminder ignores its switch");
-    assert!(remind.contains("now - lastRemindCheck < REMIND_CHECK_MS"), "the lists are fetched on every status poll");
-    let oldest = function_body(&notify, "oldestWaitAt");
-    // P12.14: held videos have their own reminder (`checkHeld`), so this one reads the review list only.
-    assert!(oldest.contains("view=review") && !oldest.contains("view=approval"), "a held video is reminded twice");
-    assert!(oldest.contains("Number.isFinite(at) && (oldest === null || at < oldest)"), "a missing time is taken as some time");
-    assert!(words["notify.remind.other"].contains("{n} λεπτά"), "the reminder does not say how long");
+    assert!(remind.contains("if (!p.on || !p.remind) return;"), "the reminder ignores its switch");
+    // P19.7b (rewritten): no list is fetched any more; the wait is today's, from the status answer
+    // (`oldest_today_at`, which leaves out held videos: P12.14 gives them their own reminder).
+    assert!(remind.contains("oldestAt: oldestTodayAt(q)") && !remind.contains("api("), "the reminder fetches a list:\n{remind}");
+    let oldest = function_body(&notify, "oldestTodayAt");
+    assert!(oldest.contains("typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN") && oldest.contains("return Number.isFinite(at) ? at : null;"), "a missing time is taken as some time");
+    // P19.12 (rewritten): it says how many wait and how long the oldest has (`news_is_not_an_error`).
+    assert!(words["notify.remind.other"].contains("{n} βίντεο") && words["notify.remind.other"].ends_with("{age}"), "the reminder does not say how long");
 }
 
 /// P12.10: only desk work on the desk. Four tabs; adding a link is a side panel opened by a
@@ -1745,8 +2846,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=35"), "user.html does not import user.js?v=35");
-    assert!(!page.contains("/static/user.js?v=34"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=36"), "user.html does not import user.js?v=36");
+    assert!(!page.contains("/static/user.js?v=35"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -1781,7 +2882,12 @@ fn post_item_fragment_is_not_shown_to_people() {
     assert!(!function_body(&inbox, "originLine").contains("title: j.url"), "originLine's hover shows #omni-item");
     let review = function_body(&mcr, "reviewCard");
     assert!(review.contains("value: job.url"), "the «Άλλος σύνδεσμος» field lost the stored URL");
-    assert!(review.contains("safeHref(job.url)"), "the review card's link target lost the stored URL");
+    // P19.6: every card's «Άνοιγμα συνδέσμου» is the builder's: the stored URL as its target, the
+    // shown one as its hover.
+    let desk = get("desk.js");
+    let builder = function_body(&desk, "jobActions");
+    assert!(builder.contains("const href = safeHref(job.url);") && builder.contains("title: shownUrl(job.url),"), "the card's link target or hover lost the URL rule:\n{builder}");
+    assert!(desk.contains(r"const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');"), "desk.js has no shownUrl helper");
 }
 
 /// P17.64: /user has «Αποσύνδεση από όλες τις συσκευές»: the dictionary's words, asked first in
@@ -1818,11 +2924,11 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=62"), "admin.html does not import admin.js?v=62");
-    assert!(!admin.contains("/static/admin.js?v=61"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=63"), "admin.html does not import admin.js?v=63");
+    assert!(!admin.contains("/static/admin.js?v=62"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
-    assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
-    assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
+    assert!(login.contains("/static/login.js?v=10"), "login.html does not import login.js?v=10");
+    assert!(!login.contains("/static/login.js?v=9\""), "login.html still imports the old login.js");
 
     let js = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(js.contains("password_change_required"), "admin.js ignores the first-run flag");
@@ -1944,7 +3050,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["31".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["32".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -2269,9 +3375,21 @@ fn a_photo_card_takes_another_link() {
     let assets = all_assets();
     let inbox = &assets["static/inbox.js"];
     let more = function_body(inbox, "moreNode");
-    let photo = more.split("if (isPhoto(j)) {").nth(1).and_then(|s| s.split("} else if (needsAttention(j)) {").next()).expect("moreNode has a photo branch before the review branch");
-    assert!(photo.contains("otherLinkButton()") && photo.contains("otherLinkForm()"), "the photo card does not take another link");
-    assert!(photo.contains("retryJob(j, afterAction)"), "the photo card does not offer a retry");
+    // P19.6: the card's actions are desk.js's builder; its gates give a photo (CANCELLED + IS_PHOTO)
+    // «Άλλος σύνδεσμος…» and «Δοκιμή ξανά» as its next step, and the Email tab passes the field.
+    let desk = &assets["static/desk.js"];
+    assert_eq!(
+        gate(desk, "other-link", "mail"),
+        "(j, o) => !!o.otherLink && working(j) && (isPhoto(j) || j.status === 'REQUIRES_REVIEW' || j.status === 'FAILED')",
+        "the photo card does not take another link"
+    );
+    assert!(
+        desk.contains("const RETRYABLE = ['REQUIRES_REVIEW', 'FAILED', 'CANCELLED'];")
+            && gate(desk, "retry", "mail") == "(j) => working(j) && RETRYABLE.includes(j.status)"
+            && function_body(desk, "nextStep").ends_with("return offers('retry', job, opts) ? 'retry' : null;"),
+        "the photo card does not offer a retry"
+    );
+    assert!(more.contains("otherLink: { open: overrideOpen.has(j.id), toggle: () => toggleOtherLink(j.id) },") && more.contains("actions.querySelector('[data-act=\"other-link\"]')"), "the Email tab's card has no «Άλλος σύνδεσμος…» field");
     assert!(more.contains("overrideJob(j, input.value, afterAction)"), "the field does not override");
     let status = &assets["static/status.js"];
     assert_eq!(
@@ -2322,10 +3440,20 @@ fn the_desk_skips_unchanged_redraws() {
     assert!(c.iter().any(|&i| i < r[0]), "paintHealth's down branch redraws every poll:\n{health}");
     assert!(c.iter().any(|&i| i > r[0] && i < r[r.len() - 1]), "paintHealth redraws the panel every poll:\n{health}");
 
-    // The banner in loadStatusOnce.
-    let status = code(function_body(mcr, "loadStatusOnce"));
-    let at = status.find("render(banner,").expect("loadStatusOnce renders the banner");
+    // The banner, «Προσοχή» (in paintAttention since P19.11), with the focus kept across a redraw.
+    let status = code(function_body(mcr, "paintAttention"));
+    let at = status.find("keepFocus(banner, () => render(banner,").expect("paintAttention renders the banner");
     assert!(compares(&status).iter().any(|&i| i < at), "the health banner redraws every poll:\n{status}");
+
+    // P19.10: the filter chips are built once; a poll changes a count or the pressed chip in place,
+    // so a chip with the focus keeps it.
+    let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
+    let filters = code(function_body(inbox, "renderFilters"));
+    let build = filters.find("if (!chips.size || ![...chips.values()].every((x) => x.chip.isConnected)) {").expect("renderFilters builds the chips only once");
+    let render_at = filters.find("render('inbox-filters'").expect("renderFilters builds the chips");
+    assert!(build < render_at && filters.matches("render(").count() == 1, "renderFilters replaces the chips on a count change:\n{filters}");
+    assert!(filters.contains("setText(count, String(counts[key] ?? 0));") && filters.contains("chip.setAttribute('aria-pressed', pressed);"), "the counts are not changed in place:\n{filters}");
+    assert!(!inbox.contains("filtersSig"), "the old rebuild-on-signature is still there");
 }
 
 /// P18.12: «Αφαίρεση» on the desk is cancel and hide, never the hard delete; both lists use it,
@@ -2349,9 +3477,18 @@ fn the_desk_removes_jobs_without_deleting_them() {
     for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
         assert!(dictionary(&assets, dict).contains_key("admin.touch.remove"), "{dict} has no admin.touch.remove");
     }
+    // P19.6: both lists act through desk.js's card builder, whose «Αφαίρεση» is removeJob and whose
+    // «Επαναφορά» (a removed video's) is restoreJob.
+    let builder = function_body(desk, "jobActions");
+    assert!(builder.contains("remove: (j, anchor) => removeJob(j, after, anchor),") && builder.contains("restore: (j) => restoreJob(j, after),"), "the card's «Αφαίρεση» / «Επαναφορά» are not removeJob / restoreJob");
+    assert!(builder.contains("if (offers('restore', job, opts)) end.push(button('restore', 'btn', t('action.restore')));"), "a removed video has no «Επαναφορά»");
+    // Where each tab restored a removed video before: the opened mail and the review card.
+    assert_eq!(gate(desk, "restore", "mail"), "(j) => isGone(j)");
+    assert_eq!(gate(desk, "restore", "review"), "(j) => isGone(j)");
+    assert_eq!(gate(desk, "remove", "review"), "(j) => !isGone(j)");
     for module in ["static/inbox.js", "static/mcr.js"] {
         let src = assets.get(module).expect("shipped");
-        assert!(src.contains("removeJob") && src.contains("restoreJob"), "{module} does not use removeJob and restoreJob");
+        assert!(src.contains("jobActions("), "{module} does not use the card builder");
         assert!(!src.contains("discardJob"), "{module} still uses discardJob");
     }
     let words = desk_dictionary(&assets);
@@ -2377,6 +3514,24 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
     assert!(ignore.contains("api('/api/mails/ignore-rule/preview', { method: 'POST'"), "no preview count");
     assert!(ignore.contains("readonly: true"), "the sender can be typed");
     assert!(ignore.contains("await formDialog({"), "not the in-page dialog");
+    // P19.4: the mail's own view says which mail (the dialog also opens from a row that is not open).
+    assert!(ignore.contains("const key = d.key;") && !ignore.contains("open.key") && !ignore.contains("if (!open) return;"), "the rule needs the mail open:\n{ignore}");
+    // Reachable from the quiet «κανόνας…» beside the sender, where it is offered…
+    let meta = function_body(&inbox, "metaNode");
+    assert!(
+        meta.contains("ignoreOffered(d) ? el('button', {\n        class: 'rule-link', type: 'button', title: t('mail.ignore.button'), 'data-act': 'rule-link',\n        onClick: () => ignoreNext(d),\n      }, t('mail.rule.link')) : null"),
+        "the open mail has no «κανόνας…», or offers it where it did not:\n{meta}"
+    );
+    assert!(!meta.contains("remember-btn', type: 'button',\n        onClick: () => ignoreNext(d)"), "the lone «Αγνόηση και των επόμενων» button is still there");
+    // …and from «Απόρριψη ▾», only where the open mail would offer it.
+    let menu = function_body(&inbox, "rejectMenuItems");
+    assert!(
+        menu.contains("if (ruleOffered(e)) {\n    items.push('sep', { act: 'reject-rule', label: t('mail.reject.rule'), note: t('mail.ignore.title'), run: whenStill(id, ruleOffered, ruleFromRow) });"),
+        "the menu has no «Κανόνας για τα επόμενα…», or offers it everywhere:\n{menu}"
+    );
+    assert!(inbox.contains("const ruleOffered = (e) => e.state !== 'failed' && ignoreOffered(e);"), "the row's rule is offered on other terms than the open mail's");
+    let row = function_body(&inbox, "ruleFromRow");
+    assert!(row.contains("if (ignoreOffered(d)) await ignoreNext(d);"), "the row's line does not open the same dialog:\n{row}");
     assert!(function_body(&inbox, "ignoredNode").contains("'mail.ignored.reprocess.done'"), "«Επεξεργασία κανονικά» says nothing");
     let offered = function_body(&inbox, "ignoreOffered");
     assert!(offered.contains("d.kind !== 'manual'") && offered.contains("d.outcome !== 'FAILED'"), "offered for a link added by hand or a failed mail");
@@ -2401,6 +3556,8 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
     }
     assert_eq!(desk["filter.ignored"], "Αγνοημένα");
     assert_eq!(desk["mail.ignore.button"], "Αγνόηση και των επόμενων");
+    assert_eq!(desk["mail.reject.rule"], "Κανόνας για τα επόμενα…");
+    assert_eq!(desk["mail.rule.link"], "κανόνας…");
     for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
         let words = dictionary(&assets, dict);
         for key in [
@@ -2413,7 +3570,9 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
     }
 }
 
-/// P18.14: «Απόρριψη» on every mail row and in the open mail, «Επαναφορά» on an
+/// P18.14: «Απόρριψη» on every mail row (P19.4: once, in the row's slot, which the
+/// open mail shares; a neutral split button whose word is still one click with no
+/// question and whose menu's first line is the same archive), «Επαναφορά» on an
 /// archived one, the «Αρχειοθετημένα» filter, the undo that runs again only what
 /// the server said was live, and every word in the dictionary.
 #[test]
@@ -2427,12 +3586,22 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(function_body(inbox, "paintHead").contains("quickButtons(e)"), "the row has no quick button");
     // P18.17: «Απόρριψη» on a mail not finished, «Επαναφορά» on one MCR archived.
     let quick = function_body(inbox, "quickButtons");
-    // P18.28: «Έγινε ingest (n)» goes first, before them.
-    assert!(quick.contains("return [...ingest, ...mailButtons(e.kind, e.key, false)];") && quick.contains("mailButtons(e.kind, e.key, true)"), "the row has no «Απόρριψη»");
-    assert!(function_body(inbox, "detailNode").contains("archiveNode(d)"), "the open mail has no «Απόρριψη»");
+    assert!(quick.contains("return mailButtons(e.kind, e.key, false);") && quick.contains("if (e.state === 'archived') return e.mail_archived ? mailButtons(e.kind, e.key, true) : [];"), "the row has no «Απόρριψη» / «Επαναφορά»");
+    // P19.4: the open mail shows them once, in the slot at its top right (the same `.mail-quick`).
+    assert!(!function_body(inbox, "detailNode").contains("archiveNode(") && !inbox.contains("function archiveNode("), "the open mail shows «Απόρριψη» a second time");
     let buttons = function_body(inbox, "mailButtons");
     assert!(buttons.contains("t('mail.archive.button')") && buttons.contains("t('action.restore')"), "«Απόρριψη» / «Επαναφορά» missing");
-    assert!(buttons.contains("title: t('mail.archive.title')"), "«Απόρριψη» has no title");
+    // The left half of «Απόρριψη ▾» is today's «Απόρριψη»: one click, the same call, its title; neutral.
+    assert!(
+        // P19.8: its title also names its key («Απόρριψη (E): …»), with the same explanation.
+        buttons.contains("class: 'btn btn-split', type: 'button', title: keyTitle('mail.archive.button', 'E', 'mail.archive.title'), 'data-act': 'reject',\n      'aria-keyshortcuts': 'E',\n      onClick: (ev) => archiveMail(ev.currentTarget, key),\n    }, t('mail.archive.button')),"),
+        "the word of «Απόρριψη ▾» no longer archives in one click:\n{buttons}"
+    );
+    assert!(!buttons.contains("btn-danger"), "«Απόρριψη» is red again");
+    // The menu's first line goes through the same archive call (the same receipt, P19.3), on the row as it is then.
+    let menu = function_body(inbox, "rejectMenuItems");
+    let first = menu.find("{ act: 'reject-this', label: t('mail.reject.this'), note: t('mail.archive.title'), run: whenStill(id, rejectable, (b, now) => archiveMail(b, now.key)) },").expect("the menu's first line is not «Απόρριψη αυτού του email» through archiveMail");
+    assert!(menu.find("'sep'").is_some_and(|sep| first < sep), "«Απόρριψη αυτού του email» is not the first line:\n{menu}");
     let archive = function_body(inbox, "archiveMail");
     assert!(archive.contains("api('/api/mails/archive', { method: 'POST', body: { key } })"), "the mail is never archived");
     assert!(archive.contains("await unarchiveWhenStopped(key);"), "the undo does not unarchive");
@@ -2443,6 +3612,9 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(retry.contains("Date.now() + 10000") && retry.contains("setTimeout(resolve, 1000)"), "not every 1 s for 10 s");
     assert!(archive.contains("(r?.jobs || []).filter((j) => j.was === 'PENDING' || j.was === 'RUNNING')"), "the undo does not use the server's `was`");
     assert!(archive.contains("undoToast("), "no «Αναίρεση»");
+    // P19.3: it answers in the mail's row.
+    // P19.5b: with the second-reject offer beside «Αναίρεση».
+    assert!(archive.contains("}, { ...answerAt(row), extra: offer });"), "«Απόρριψη» answers away from its row");
     assert!(!archive.contains("confirmDialog") && !archive.contains("formDialog"), "«Απόρριψη» asks first");
     assert!(function_body(inbox, "unarchiveMail").contains("api('/api/mails/unarchive', { method: 'POST', body: { key } })"));
 
@@ -2456,6 +3628,9 @@ fn the_mail_archive_is_wired_and_worded() {
     }
     assert_eq!(words["filter.archived"], "Αρχειοθετημένα");
     assert_eq!(words["mail.archive.button"], "Απόρριψη");
+    assert_eq!(words["mail.reject.menu"], "Επιλογές απόρριψης");
+    assert_eq!(words["mail.reject.this"], "Απόρριψη αυτού του email");
+    assert_eq!(words["action.more"], "Περισσότερα");
     assert_eq!(
         words["mail.archive.title"],
         "Σταματά όλα τα βίντεο του email και το μεταφέρει στα Αρχειοθετημένα. Δεν διαγράφεται τίποτα."
@@ -2473,7 +3648,12 @@ fn clearing_the_mail_list_is_wired_and_worded() {
     let assets = all_assets();
     let inbox = assets.get("static/inbox.js").expect("inbox.js shipped");
     let init = function_body(inbox, "initInbox");
-    assert!(init.contains("search.after(") && init.contains("onClick: (ev) => cleanList(ev.currentTarget)"), "no «Καθαρισμός λίστας» button");
+    // P19.11: a quiet button at the end of the chips, after «?» (it was beside the search).
+    assert!(
+        init.contains("document.getElementById('inbox-tail').append(el('button', {\n    class: 'btn btn-quiet', type: 'button',")
+            && init.contains("onClick: (ev) => cleanList(ev.currentTarget)"),
+        "no «Καθαρισμός λίστας» button"
+    );
     assert!(init.contains("t('mail.clean.button')") && init.contains("title: t('mail.clean.title')"));
     let clean = function_body(inbox, "cleanList");
     let preview = clean.find("body: { preview: true }").expect("no count first");
@@ -2498,16 +3678,92 @@ fn clearing_the_mail_list_is_wired_and_worded() {
 /// P18.17: «Ολοκληρώθηκε» and «Αρχειοθέτηση» beside «Αφαίρεση» on the Email
 /// tab's cards; archive is never offered for a job in work; the polled
 /// signatures carry the new fields (P12.3); the one-line rules are in app.css;
-/// the admin report has words for the new touch reasons.
+/// the admin report has words for the new touch reasons. P19.6: the same gates
+/// in the one builder; «Αρχειοθέτηση» and «Αφαίρεση» in «Περισσότερα ▾», in its
+/// one order (MORE_ORDER), each with its line of explanation; one button size.
+/// Negative control: two lines of MORE_ORDER swapped → fails.
 #[test]
 fn job_cards_offer_done_and_archive_beside_remove() {
     let assets = all_assets();
     let inbox = &assets["static/inbox.js"];
     let desk = &assets["static/desk.js"];
     let more = function_body(inbox, "moreNode");
-    assert!(more.contains("finishButton(") && more.contains("archiveButton("), "the card has no «Ολοκληρώθηκε» / «Αρχειοθέτηση»");
-    assert!(function_body(desk, "finishButton").contains("finishJob(job, after)"));
-    assert!(function_body(desk, "archiveButton").contains("archiveJob(job, after)"));
+    assert!(more.contains("jobActions(j, {"), "the card does not draw the builder's actions");
+    // P19.6: «Ολοκληρώθηκε» and «Αρχειοθέτηση» are offered for the same states as before (the gates
+    // canFinish / canArchive); «Ολοκληρώθηκε» on the card, «Αρχειοθέτηση» and «Αφαίρεση» in
+    // «Περισσότερα ▾», in its one order, «Αφαίρεση» last after a separator, each with its line.
+    assert_eq!(gate(desk, "finish", "mail"), "(j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL'", "finish has another gate");
+    for ctx in ["mail", "queue", "review", "completed"] {
+        assert_eq!(gate(desk, "archive", ctx), "(j) => canArchive(j)", "archive has another gate on {ctx}");
+    }
+    let order = desk.split("export const MORE_ORDER = [").nth(1).and_then(|s| s.split("];").next()).expect("MORE_ORDER");
+    assert_eq!(
+        order,
+        "'retry', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'",
+        "the menu's lines are not in the agreed order"
+    );
+    assert!(desk.contains("const DANGER = ['cancel', 'remove'];"), "«Ακύρωση» / «Αφαίρεση» are not the red lines");
+    let builder = function_body(desk, "jobActions");
+    assert!(
+        builder.contains("if (danger && lines.length && !lines.some((l) => l !== 'sep' && l.danger)) lines.push('sep');")
+            && builder.contains("for (const act of moreActs(j, opts)) {"),
+        "the menu has no separator before what throws work away, or is not in MORE_ORDER:\n{builder}"
+    );
+    assert!(function_body(desk, "moreActs").contains("return MORE_ORDER.filter((act) => offers(act, job, opts) &&"), "the menu's lines are not taken in MORE_ORDER");
+    // P19.3: the pressed control's card is the anchor of the answer.
+    assert!(builder.contains("finish: (j, anchor) => finishJob(j, after, anchor),") && builder.contains("archive: (j, anchor) => archiveJob(j, after, anchor),"));
+    let words = desk_dictionary(&assets);
+    for (key, text) in [
+        ("card.note.archive", "Κρύβει το βίντεο. Δεν σταματά και δεν διαγράφει τίποτα."),
+        ("card.note.cancel", "Η λήψη σταματά και δεν ξαναρχίζει μόνη της. Το βίντεο μένει στη λίστα ως ακυρωμένο."),
+        ("card.note.remove_live", "Σταματά τη λήψη και κρύβει το βίντεο. Τα ημιτελή αρχεία του σβήνονται."),
+        ("card.note.remove", "Κρύβει το βίντεο. Τα ημιτελή αρχεία του σβήνονται."),
+        ("card.note.redownload", "Κατεβάζει ξανά το ίδιο βίντεο."),
+        ("action.redownload", "Νέα λήψη…"),
+        ("card.undo_done", "Αναίρεση ολοκλήρωσης"),
+        ("card.undo_ingest", "Αναίρεση ingest"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    let menu_words = desk.split("const ACT_WORDS = {").nth(1).and_then(|s| s.split("\n};").next()).expect("ACT_WORDS");
+    for act in ["retry", "rename", "redownload", "'undo-done'", "'undo-ingest'", "history", "archive"] {
+        let line = menu_words.lines().find(|l| l.trim_start().starts_with(&format!("{act}: () => ["))).unwrap_or_else(|| panic!("no words for {act}"));
+        assert!(line.matches("t('").count() == 2, "the line {act} has no explanation: {line}");
+    }
+    // «Αφαίρεση» says «Σταματά τη λήψη» only for a video that waits or runs (the gates' isLive).
+    assert!(
+        menu_words.contains("  remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],")
+            && function_body(desk, "jobActions").contains("const [label, note] = ACT_WORDS[act](j, opts);"),
+        "«Αφαίρεση»'s explanation does not follow the video's state:\n{menu_words}"
+    );
+    // P19.8 (from the P19.6 review): «Ακύρωση» says what is true on its tab, chosen by the context
+    // GATES uses. In the mail the cancelled video stays listed; the queue lists only what waits or
+    // runs (GATES.cancel.queue is isLive), and its mail in «Εισερχόμενα» still shows it.
+    assert!(
+        menu_words.contains("  cancel: (j, o) => [t('action.cancel'), t(o.ctx === 'queue' ? 'card.note.cancel_queue' : 'card.note.cancel')],"),
+        "«Ακύρωση» says the same on every tab:\n{menu_words}"
+    );
+    assert_eq!(gate(desk, "cancel", "queue"), "(j) => isLive(j)", "the queue offers «Ακύρωση» on another job");
+    assert_eq!(gate(desk, "cancel", "review"), "never");
+    assert_eq!(gate(desk, "cancel", "completed"), "never");
+    assert_eq!(
+        words.get("card.note.cancel_queue").map(String::as_str),
+        Some("Η λήψη σταματά και δεν ξαναρχίζει μόνη της. Το βίντεο φεύγει από το «Σε εξέλιξη»· το βρίσκετε στα «Εισερχόμενα»."),
+    );
+    assert_eq!(words.get("tab.queue").map(String::as_str), Some("Σε εξέλιξη"), "the note names a tab that is not there");
+    assert_eq!(words.get("tab.email").map(String::as_str), Some("Εισερχόμενα"), "the note names a tab that is not there");
+    // One small size on a card, 24 px on a one-line card; groups 16 px apart, 8 px inside.
+    let app = &assets["static/app.css"];
+    for rule in [
+        ".jc-actions { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }",
+        ".act-next, .act-help, .act-end { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }",
+        ".act-end { margin-left: auto; }",
+        ".jc-actions .btn { min-height: 28px; padding: 4px 10px; font-size: 12.5px;",
+        ".jcard.compact .jc-actions .btn { min-height: 24px; padding: 2px 8px; }",
+        ".menu .menu-item.danger { color: var(--bad); }",
+    ] {
+        assert!(app.contains(rule), "app.css lacks {rule}");
+    }
     assert!(function_body(desk, "finishJob").contains("`/api/jobs/${job.id}/done`"), "«Ολοκληρώθηκε» does not call /done");
     assert!(function_body(desk, "archiveJob").contains("`/api/jobs/${job.id}/archive`"));
     assert!(!desk.contains("/mark-done") && !inbox.contains("/mark-done") && !assets["static/mcr.js"].contains("/mark-done"), "the desk still calls /mark-done");
@@ -2625,8 +3881,8 @@ fn the_assist_journal_is_wired_and_worded() {
 
 /// P18.28 «Έγινε ingest»: the button on a delivered card and on a mail's
 /// line, its undo, the blue state (one line like done), the polled
-/// signatures, and the words. Negative control: drop `ingestButton(` from
-/// `moreNode` → the first assertion fails.
+/// signatures, and the words. Negative control: drop the `ingest` next step
+/// from `jobActions` → the first assertion fails.
 #[test]
 fn ingest_done_is_wired_coloured_and_worded() {
     let assets = all_assets();
@@ -2634,16 +3890,29 @@ fn ingest_done_is_wired_coloured_and_worded() {
     let desk = &assets["static/desk.js"];
     let status = &assets["static/status.js"];
     let more = function_body(inbox, "moreNode");
-    assert!(more.contains("ingestButton(") && more.contains("canIngest(j)"), "the delivered card has no «Έγινε ingest»");
-    assert!(more.contains("uningestJob(j, afterAction)") && more.contains("t('action.undo_ingest')"), "an ingested card has no «Αναίρεση»");
-    assert!(function_body(desk, "ingestButton").contains("ingestJob(job, after)"));
+    // P19.6: «Έγινε ingest» is a delivered card's next step on every tab, a state outline in its done
+    // colour; «Αναίρεση ingest» (the lasting undo) is in the Email tab card's «Περισσότερα ▾».
+    let builder = function_body(desk, "jobActions");
+    assert!(
+        function_body(desk, "nextStep").contains("if (isDelivered(job)) return offers('ingest', job, opts) ? 'ingest' : null;")
+            && ["mail", "queue", "completed"].iter().all(|ctx| gate(desk, "ingest", ctx) == "(j) => !isGone(j) && canIngest(j)")
+            && builder.contains("else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));"),
+        "the delivered card has no «Έγινε ingest» as its next step:\n{builder}"
+    );
+    assert!(more.contains("ctx: 'mail',") && gate(desk, "undo-ingest", "mail") == "(j) => !isGone(j) && !!j.ingested_at", "an ingested card has no «Αναίρεση ingest»");
+    assert!(builder.contains("'undo-ingest': (j) => uningestJob(j, after),"), "«Αναίρεση ingest» does not take the mark back");
+    // P19.3: the pressed control's card is the anchor of the answer.
+    assert!(builder.contains("ingest: (j, anchor) => ingestJob(j, after, anchor),"));
     assert!(function_body(desk, "ingestJob").contains("`/api/jobs/${job.id}/ingested`"));
     assert!(function_body(desk, "ingestJob").contains("undoToast(") && function_body(desk, "ingestJob").contains("uningestJob(job, after)"));
     assert!(function_body(desk, "uningestJob").contains("`/api/jobs/${job.id}/uningested`"));
     let can = desk.split("export const canIngest = (job) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("canIngest");
     assert!(can.contains("job.status === 'COMPLETED'") && can.contains("job.file_path") && can.contains("!job.ingested_at"), "{can}");
-    // The mail's line: one button for every delivered video not yet marked.
-    assert!(function_body(inbox, "quickButtons").contains("e.to_ingest > 0"));
+    // The mail's line: one button for every delivered video not yet marked. P19.4: the row's next
+    // step, an outline in its done colour, never the filled cyan of «+ Προσθήκη συνδέσμου».
+    assert!(function_body(inbox, "quickButtons").contains("if (e.to_ingest > 0) return [ingestMailButton(e),"));
+    let line = function_body(inbox, "ingestMailButton");
+    assert!(line.contains("class: 'btn btn-state', type: 'button'") && !line.contains("btn-primary"), "«Έγινε ingest (n)» is not a state outline:\n{line}");
     assert!(function_body(inbox, "ingestMail").contains("api('/api/mails/ingested', { method: 'POST', body: { key: e.key } })"));
     assert!(function_body(inbox, "ingestMail").contains("`/api/jobs/${id}/uningested`"), "the mail's undo does not take each mark back");
     // P18.28 F1: the mail's undo counts only a file moved back as back; a refusal
@@ -2688,4 +3957,1340 @@ fn ingest_done_is_wired_coloured_and_worded() {
     ] {
         assert!(words.get(key).is_some_and(|w| !w.is_empty()), "text.el.js has no `{key}`");
     }
+}
+
+/// P19.4: the mail row's action slot has one colour logic and one menu. Nothing in it is red or
+/// filled cyan; it holds one text button and one icon button at most, 12 px apart; «Απόρριψη ▾» is
+/// one control (a shared border); «Έγινε ingest (n)» is a state outline. The menu is one helper in
+/// desk.js: made when it opens, in the button's row (a redraw that drops the button drops it, the
+/// pointer on it is on the list), one at a time, from the keyboard, shut by Escape/Tab (focus back
+/// to its button) and by a press elsewhere, turned up near the window's bottom, never under the
+/// sticky header. The 5 s refresh leaves an open menu alone unless the slot is rebuilt (then it
+/// shuts first), a redraw that removes or hides the row shuts it, and an open menu keeps the list
+/// still. A line acts on the row as it is at the click. The status words carry their marks.
+/// Negative controls: `btn-danger` back on «Απόρριψη» → fails (colour); Escape dropped from
+/// `menuKeys` → fails (menu).
+#[test]
+fn the_row_slot_has_one_colour_logic() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let inbox = src("inbox.js");
+    let desk = src("desk.js");
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    let words = desk_dictionary(&assets);
+
+    // One colour logic: no red and no filled cyan anywhere in the slot or its menus.
+    for name in ["quickButtons", "mailButtons", "ingestMailButton", "moreButton", "secondItems", "rejectMenuItems"] {
+        let body = function_body(&inbox, name);
+        for class in ["btn-danger", "btn-primary"] {
+            assert!(!body.contains(class), "{name} puts {class} in the row's slot:\n{body}");
+        }
+    }
+    assert!(function_body(&inbox, "ingestMailButton").contains("class: 'btn btn-state'"), "«Έγινε ingest (n)» is not the state outline");
+    assert!(css.contains(".btn.btn-state { color: var(--ok); border-color: var(--ok); background: transparent; }"), "no state outline style");
+    // One text button and one icon button at most: beside «Έγινε ingest (n)» the second action is «⋯».
+    assert!(
+        function_body(&inbox, "quickButtons").contains("if (e.to_ingest > 0) return [ingestMailButton(e), secondItems(e).length ? moreButton(e) : null].filter(Boolean);"),
+        "the slot can hold two text buttons"
+    );
+    let more = function_body(&inbox, "moreButton");
+    assert!(more.contains("{ class: 'btn btn-icon btn-more', 'aria-label': t('action.more'), title: t('action.more'), 'data-act': 'more' }"), "«⋯» has no name:\n{more}");
+    assert!(css.contains(".mail .mail-quick .btn.btn-more, .btn.btn-more { min-width: 28px; width: 28px; height: 28px;"), "«⋯» is under 28 px");
+    // Never touching: a flex row with a 12 px gap; every target at least 28 px, every menu line 36 px.
+    assert!(css.contains(".mail-quick { display: flex; align-items: center; gap: 12px; }"), "the slot's buttons touch");
+    assert!(css.contains(".mail-quick .btn { min-height: 28px; }") && css.contains(".menu-item { min-height: 36px;"), "a target is too small");
+    // «Απόρριψη ▾» reads as one control: two halves, the second over the first's border.
+    let split = function_body(&inbox, "mailButtons");
+    assert!(split.contains("el('div', { class: 'split menu-wrap' },") && split.contains("{ class: 'btn btn-split btn-caret', 'aria-label': t('mail.reject.menu'), title: t('mail.reject.menu'), 'data-act': 'reject-menu' },"), "«Απόρριψη ▾» is not one split control:\n{split}");
+    assert!(css.contains(".btn.btn-split + .btn.btn-split { margin-left: -1px; border-radius: 0 9px 9px 0;"), "the two halves do not share a border");
+
+    // The menu helper: one, in desk.js, exported for the video cards (P19.6).
+    for export in [
+        "export function menuButton(attrs, content, items, { onClose = null } = {})",
+        "export function closeMenu(refocus = false)",
+        "export function menuOpenIn(container)",
+        "export function closeMenuIn(container)",
+        "export function reapMenu()",
+    ] {
+        assert!(desk.contains(export), "desk.js lacks {export}");
+    }
+    assert!(!inbox.contains("role: 'menu'") && !inbox.contains("role: 'menuitem'"), "inbox.js builds a menu of its own");
+    let button = function_body(&desk, "menuButton");
+    assert!(button.contains("'aria-haspopup': 'menu', 'aria-expanded': 'false'"), "the menu's button does not say it opens one");
+    assert!(button.contains("if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;"), "↓/↑ on the button do not open it");
+    assert!(button.contains("if (shownMenu && shownMenu.button === button) closeMenu(true);"), "a second press does not shut it");
+    let open = function_body(&desk, "openMenu");
+    assert!(open.starts_with("button, items, last, onClose) {\n  closeMenu(false);"), "two menus can be open at once:\n{open}");
+    for needle in [
+        "const lines = (items() || []).filter(Boolean);",
+        "class: 'menu menu-notes', role: 'menu',",
+        "class: 'menu-item', type: 'button', role: 'menuitem', tabindex: '-1', 'data-act': `menu-${line.act}`,",
+        "onClick: () => {\n        closeMenu(true);\n        line.run(button);\n      },",
+        "el('span', { class: 'mi-label' }, line.label), line.note ? el('span', { class: 'mi-note' }, line.note) : null",
+        "wrap.append(menu);",
+        "button.setAttribute('aria-expanded', 'true');",
+        "document.addEventListener('pointerdown', outsideMenu, true);",
+        "window.addEventListener('scroll', placeMenu, { capture: true, passive: true });",
+        "if (first) first.focus({ preventScroll: true });",
+    ] {
+        assert!(open.contains(needle), "openMenu lacks {needle}:\n{open}");
+    }
+    // The menu goes into its button's own `.menu-wrap` (in the row), never elsewhere: a redraw of the
+    // row takes it along.
+    assert!(open.contains("const wrap = button.closest('.menu-wrap');") && open.matches(".append(menu)").count() == 1, "the menu is put somewhere other than its button's wrap:\n{open}");
+    // A greyed row (ignored, archived) is never see-through (P19.9: no opacity at all, so the rows
+    // below cannot show through its open menu either); the row with the menu is above the others.
+    assert!(css.contains(".mail.ignored, .mail.archived { background: rgba(147, 160, 181, 0.05);"), "greyed rows");
+    assert!(css.contains(".mail.menu-open { overflow: visible; z-index: 30; }"), "a row's open menu is under the rows after it");
+    // One menu per desk: a tab switch (click or keyboard) and a page put out of view shut it.
+    assert!(function_body(&src("mcr.js"), "switchTab").starts_with("name) {\n  closeMenu(false);\n  currentTab = name;"), "a menu stays open in a hidden tab");
+    assert!(desk.contains("document.addEventListener('visibilitychange', () => {\n  if (document.hidden) closeMenu(false);\n});"), "a menu stays open in a hidden page");
+    let keys = function_body(&desk, "menuKeys");
+    for needle in [
+        "if (ev.key === 'ArrowDown') to = (at + 1) % all.length;",
+        "else if (ev.key === 'ArrowUp') to = (at - 1 + all.length) % all.length;",
+        "else if (ev.key === 'Home') to = 0;",
+        "else if (ev.key === 'End') to = all.length - 1;",
+        "else if (ev.key === 'Escape' || ev.key === 'Tab') {\n    ev.preventDefault();\n    ev.stopPropagation();\n    closeMenu(true);",
+    ] {
+        assert!(keys.contains(needle), "the menu's keys lack {needle}:\n{keys}");
+    }
+    let outside = function_body(&desk, "outsideMenu");
+    assert!(outside.contains("if (shownMenu.menu.contains(ev.target) || shownMenu.button.contains(ev.target)) return;\n  closeMenu(false);"), "a press elsewhere does not shut it:\n{outside}");
+    let close = function_body(&desk, "closeMenu");
+    for needle in [
+        "document.removeEventListener('pointerdown', outsideMenu, true);",
+        "menu.remove();",
+        "button.setAttribute('aria-expanded', 'false');",
+        "if (refocus && button.isConnected && button.offsetParent !== null) button.focus({ preventScroll: true });",
+        "if (onClose) onClose();",
+    ] {
+        assert!(close.contains(needle), "closeMenu lacks {needle}:\n{close}");
+    }
+    // Placed under its button, right edges aligned; up near the bottom; never under the header.
+    let place = function_body(&desk, "placeMenu");
+    assert!(place.contains("document.querySelector('.topbar')") && place.contains("if (box.top < top || box.top >= bottom) {"), "a scrolled menu goes under the header:\n{place}");
+    assert!(place.contains("const up = need > bottom - box.bottom - 8 && need <= box.top - top - 8;") && place.contains("menu.classList.toggle('up', up);"), "the menu does not turn up:\n{place}");
+    assert!(css.contains(".menu.up { top: auto; bottom: calc(100% + 6px); }") && css.contains(".mail.menu-open { overflow: visible; z-index: 30;"), "the row clips its menu");
+    assert!(assets["static/status.css"].contains(".menu {\n  position: absolute; right: 0; top: calc(100% + 6px); z-index: 50;"), "the menu does not align to its button's right edge");
+
+    // (a) The 5 s refresh: the slot is rebuilt only when its set of buttons changes, and then its menu shuts
+    // first; a row redrawn as a receipt, gone or folded shuts its menu (no orphan).
+    let head = function_body(&inbox, "paintHead");
+    assert!(head.contains("if (quickSig !== c.quickSig) {\n    c.quickSig = quickSig;\n    closeMenuIn(c.quick);\n    keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));"), "a rebuilt slot leaves its menu open:\n{head}");
+    let list = function_body(&inbox, "renderList");
+    assert!(list.contains("reconcile(host, withReceipts(wanted));\n  restoreFocus(host, addr);\n  reapMenu();"), "a redrawn list leaves a menu without its row:\n{list}");
+    assert!(function_body(&inbox, "applyFolds").contains("reapMenu();"), "a folded row keeps its menu open");
+    let reap = function_body(&desk, "reapMenu");
+    assert!(reap.contains("(!shownMenu.button.isConnected || shownMenu.button.offsetParent === null)"), "{reap}");
+    // (i) An open menu holds the list still, wherever the pointer is; its shutting lets it go.
+    let aim = function_body(&inbox, "inList");
+    assert!(aim.find("if (menuOpenIn(host)) return true;").is_some_and(|m| m < aim.find("return mouseIn").unwrap()), "an open menu does not hold the list:\n{aim}");
+    assert!(inbox.contains("const menuClosed = () => setTimeout(leftSoon, 0);") && split.contains("{ onClose: menuClosed },") && more.contains("{ onClose: menuClosed },"), "a shut menu leaves the list held");
+    // (b) A line acts on the row as it is at the click, from the newest data.
+    assert!(inbox.contains("const liveEntry = (id) => entries.find((x) => entryId(x) === id) || cards.get(id)?.entry || null;"));
+    let still = function_body(&inbox, "whenStill");
+    assert!(still.contains("const now = liveEntry(id);\n    if (now && applies(now)) return act(button, now);") && still.contains("paintHead(c);"), "a line acts on a stale row:\n{still}");
+    assert!(split.contains("() => { const e = liveEntry(id); return e ? rejectMenuItems(e) : []; },") && more.contains("() => secondItems(liveEntry(id) || e),"), "a menu is made from the entry its button was drawn with");
+    assert!(inbox.contains("const rejectable = (e) => e.kind !== 'manual' && e.state !== 'archived' && e.state !== 'done';"));
+    // (e) The rule from a folded row: its view loaded first (the call that opens a mail), the button
+    // busy meanwhile, the mail not opened.
+    let rule = function_body(&inbox, "ruleFromRow");
+    assert!(rule.contains("api(`/api/mails/view?${new URLSearchParams({ kind: e.kind, key: e.key })}`)") && function_body(&inbox, "loadDetail").contains("api(`/api/mails/view?${new URLSearchParams({ kind: want.kind, key: want.key })}`)"), "the row's rule does not load the mail's view:\n{rule}");
+    assert!(rule.contains("button.setAttribute('aria-busy', 'true');") && rule.contains("} finally {\n      button.removeAttribute('aria-busy');"), "the button is not busy while the view loads:\n{rule}");
+    assert!(!rule.contains("toggle(") && !rule.contains("open = "), "the rule opens the mail:\n{rule}");
+    assert!(button.matches("button.getAttribute('aria-busy') !== 'true'").count() == 2, "a busy button opens its menu again");
+    // (f) «Επαναφορά» of an archived mail stays in the slot (beside «Έγινε ingest (n)», under «⋯»).
+    let second = function_body(&inbox, "secondItems");
+    assert!(second.contains("{ act: 'restore', label: t('action.restore'), note: t('mail.unarchive.title'), run: whenStill(id, archived, (b, now) => unarchiveMail(b, now.key)) }"), "«Επαναφορά» is out of reach:\n{second}");
+    assert!(second.contains("return rejectMenuItems(e);"), "«⋯» lacks «Απόρριψη»");
+    // …and an opened archived mail still says what archived means: a notice line, no second button.
+    let body = function_body(&inbox, "detailNode");
+    assert!(
+        body.contains("if (d.archived_at) {\n    root.append(el('div', { class: 'md-notes md-archived' }, el('div', { class: 'note-line' }, icon('info'), el('span', {}, t('mail.archived.text')))));\n  }"),
+        "an opened archived mail does not say what that means:\n{body}"
+    );
+    assert!(!body.contains("mailButtons(") && !body.contains("unarchiveMail("), "the open mail's body has a second «Επαναφορά»");
+    // (d) One request per press: an action started from either half of «Απόρριψη ▾», from its menu, from
+    // «⋯» or «Έγινε ingest (n)» turns off the whole slot while it runs, and turns it on again on failure.
+    let busy = function_body(&inbox, "slotBusy");
+    assert!(
+        busy.contains("const slot = button.closest('.mail-quick');\n  for (const b of slot ? slot.querySelectorAll('button') : [button]) b.disabled = on;"),
+        "only the pressed button is turned off: the other half sends a second request:\n{busy}"
+    );
+    for action in ["archiveMail", "archiveDoneMail", "unarchiveMail", "ingestMail"] {
+        let body = function_body(&inbox, action);
+        assert!(body.contains("button.disabled = true;\n  slotBusy(button, true);"), "{action} leaves the rest of its slot live:\n{body}");
+        let caught = body.find("} catch (").expect("a catch");
+        assert!(body[caught..].contains("button.disabled = false;\n") && body[caught..].contains("slotBusy(button, false);"), "{action} leaves its slot off after a failure:\n{body}");
+    }
+
+    // (g) The status words: each part with its tone's mark; the "needs" parts in the strong text.
+    let sum = function_body(&inbox, "summary");
+    for needle in [
+        "sumPart('bad', tn('mail.sum.failed', c.bad), need)",
+        "sumPart('warn', tn('mail.sum.check', c.warn), need)",
+        "sumPart('run', c.run === 1",
+        "sumPart('wait', `${c.wait} ${STATUS.PENDING.phrase}`)",
+        "sumPart('ok', tn('mail.sum.done', c.ok))",
+        "const need = NEEDS_MCR.has(e.state);",
+    ] {
+        assert!(sum.contains(needle), "the summary lacks {needle}:\n{sum}");
+    }
+    assert!(function_body(&inbox, "sumPart").contains("markNode(name), text)"), "a status part has no mark");
+    assert!(function_body(&inbox, "compactStatus").contains("sumPart('ingested', t('mail.ingest.count', { ingested, total: js.length }))"), "the one-line status has a part without its mark");
+    assert!(css.contains(".mail-sum .need { color: var(--text); font-weight: 700; }"), "what needs MCR does not stand out");
+    assert!(src("status.js").contains("export function markNode(name)"), "the marks are not the legend's");
+
+    for (key, text) in [
+        ("mail.reject.menu", "Επιλογές απόρριψης"),
+        ("mail.reject.this", "Απόρριψη αυτού του email"),
+        ("mail.reject.rule", "Κανόνας για τα επόμενα…"),
+        ("mail.rule.link", "κανόνας…"),
+        ("action.more", "Περισσότερα"),
+        ("mail.archive.button", "Απόρριψη"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+}
+
+/// P19.5b: «Απόρριψη και αγνόηση του {address}» / «…όλου του {domain}» in «Απόρριψη ▾». Offered only
+/// where the mail offers its rule; the rule first, then the one archive call; a mail not archived takes
+/// its rule back at once; «Αναίρεση» brings the mail back first, then the rule (200 / 404 / 409); a
+/// refused rule (400) rejects nothing and opens the dialog; the second plain reject of a sender today
+/// only offers the rule.
+/// Negative controls: the compensation `if (rule) await ruleNotKept(rule);` removed → fails; the rule's
+/// undo moved before the mail's → fails.
+#[test]
+fn a_sender_is_rejected_and_ignored_in_one_click() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let inbox = src("inbox.js");
+    let words = desk_dictionary(&assets);
+
+    // The two lines: right after «Απόρριψη αυτού του email», before the separator, only under `ruleOffered`
+    // (so `ignoreOffered`), and acting on the row as it is at the click.
+    let menu = function_body(&inbox, "rejectMenuItems");
+    let this = menu.find("act: 'reject-this'").expect("no «Απόρριψη αυτού του email»");
+    let gate = menu.find("if (oneClickRule(e)) {\n    const { address, domain } = senderOf(e);").expect("the two lines are not behind `oneClickRule`");
+    // Review round 1: never for a mail with a roster journalist; the one «Χωρίς δημοσιογράφο» test
+    // of P19.2 (the badge's and the strip's), not a second one. Such a mail keeps «Απόρριψη αυτού του
+    // email» and «Κανόνας για τα επόμενα…» (the dialog with its preview).
+    assert!(inbox.contains("const oneClickRule = (e) => ruleOffered(e) && noJournalist(e);"), "a roster journalist's mail gets a rule in one click");
+    assert!(function_body(&inbox, "noJournalist").contains("return e.kind !== 'manual' && e.state !== 'failed' && (!e.journalist || e.journalist === 'MCR');"));
+    assert!(function_body(&inbox, "paintHead").contains("journalist = noJournalist(e)") && inbox.contains("const quietMail = (e) => e.state === 'empty' && noJournalist(e)"), "the badge and the strip ask another question");
+    assert_eq!(inbox.matches("e.journalist === 'MCR'").count(), 1, "a second test of «has a journalist»");
+    assert!(menu.contains("if (ruleOffered(e)) {\n    items.push('sep', { act: 'reject-rule',"), "a journalist's mail loses the dialog line:\n{menu}");
+    let sender = menu.find("act: 'reject-sender'").expect("no «Απόρριψη και αγνόηση του …»");
+    let domain = menu.find("act: 'reject-domain'").expect("no «Απόρριψη και αγνόηση όλου του …»");
+    let sep = menu.find("'sep'").expect("no separator");
+    assert!(this < gate && gate < sender && sender < domain && domain < sep, "the two lines are not between the first line and the separator:\n{menu}");
+    assert_eq!(menu.matches("act: 'reject-sender'").count() + menu.matches("act: 'reject-domain'").count(), 2, "{menu}");
+    assert!(menu.contains("const both = (x) => rejectable(x) && oneClickRule(x) && senderOf(x).address === address;"), "the line acts on a row that no longer offers it (a journalist found meanwhile):\n{menu}");
+    assert!(menu.contains("run: whenStill(id, both, (b, now) => rejectAndIgnore(b, now, false)) }") && menu.contains("run: whenStill(id, both, (b, now) => rejectAndIgnore(b, now, true)) }"), "the address line and the domain line are not the two rules:\n{menu}");
+    // (e) A long address: shortened in the middle for the line, the whole of it in `title`; through el().
+    assert!(menu.contains("label: t('mail.reject.sender', { address: middle(address) }), title: address,") && menu.contains("label: t('mail.reject.domain', { domain: middle(domain) }), title: `@${domain}`,"), "{menu}");
+    let mid = function_body(&inbox, "middle");
+    assert!(mid.contains("if (s.length <= max) return s;") && mid.contains("`${s.slice(0, head)}…${s.slice(s.length - (max - 1 - head))}`"), "not shortened in the middle:\n{mid}");
+    assert!(src("desk.js").contains("'data-act': `menu-${line.act}`, title: line.title,"), "a menu line has no `title`");
+    assert!(assets["static/app.css"].contains(".menu-item { min-height: 36px; white-space: normal; overflow-wrap: anywhere; }"), "a long word breaks the menu's width");
+
+    // The rule first (sender only, no phrase), then the same archive as «Απόρριψη»; (c) the slot off meanwhile.
+    let save = function_body(&inbox, "saveSenderRule");
+    // Review round 2: the one-click save carries `quick: true` (the server refuses a protected sender, 400
+    // E_PROTECTED, which takes the refused path: nothing rejected, its words, the dialog); the dialog's does not.
+    assert!(save.contains("api('/api/mails/ignore-rule', { method: 'POST', body: { key: e.key, whole_domain: wholeDomain, quick: true } })") && !save.contains("phrase"), "{save}");
+    assert_eq!(inbox.matches("quick: true").count(), 1, "another call sends `quick`");
+    let dialog = function_body(&inbox, "ignoreNext");
+    assert!(!dialog.contains("quick") && dialog.contains("api('/api/mails/ignore-rule', { method: 'POST', body: ask(false) })"), "the dialog's save sends `quick`:\n{dialog}");
+    assert!(function_body(&inbox, "ruleOffer").contains("ignoreSenderLater(b, e)") && function_body(&inbox, "ignoreSenderLater").contains("saveSenderRule(e, false)"), "the offer does not go through the quick save");
+    assert!(save.contains("who: wholeDomain ? `@${domain}` : address") && save.contains("return { refused: err.status === 400 };"), "{save}");
+    // Review round 1: no HTTP answer (api() throws code NETWORK) → "the rule may have been saved"; an
+    // HTTP refusal keeps the server's own words.
+    assert!(save.contains("toast(err.code === 'NETWORK' ? t('mail.rule.no_answer') : err.message, 'bad');"), "a lost answer is not told:\n{save}");
+    assert!(assets["static/app.js"].contains("throw new ApiError('NETWORK',"), "api() no longer tells a lost answer apart");
+    let both = function_body(&inbox, "rejectAndIgnore");
+    let busy = both.find("if (button.disabled) return;\n  slotBusy(button, true);").expect("a second press sends a second rule");
+    let rule = both.find("const saved = await saveSenderRule(e, wholeDomain);").expect("no rule");
+    let not_saved = both.find("if (!saved.rule) {\n    slotBusy(button, false);\n    if (saved.refused) await ruleFromRow(button, e);\n    return;\n  }").expect("(d) a refused rule rejects the mail, or opens no dialog");
+    let archive_at = both.find("await archiveMail(button, e.key, saved.rule);").expect("not the one archive call");
+    assert!(busy < rule && rule < not_saved && not_saved < archive_at, "not the rule first, then the archive:\n{both}");
+    assert!(!both.contains("/api/mails/archive"), "a second archive call");
+
+    // (a) A mail not archived takes its rule back at once, before the slot is on again, and says so.
+    let archive = function_body(&inbox, "archiveMail");
+    assert!(archive.starts_with("button, key, rule = null) {"), "{archive}");
+    let caught = archive.find("} catch (e) {").unwrap();
+    let back = archive[caught..].find("if (rule) await ruleNotKept(rule);").expect("a rule stays for a mail that was not rejected") + caught;
+    assert!(back < archive.find("slotBusy(button, false);").unwrap(), "the slot is on again before the rule was taken back:\n{archive}");
+    let not_kept = function_body(&inbox, "ruleNotKept");
+    assert!(not_kept.contains("const back = await takeBackRule(rule.id);") && not_kept.contains("t('mail.reject.rule_back')") && not_kept.contains("t('mail.reject.rule_stuck', { name: rule.name || rule.who, message: back.message })"), "{not_kept}");
+    assert!(archive.contains("if (r?.already) {\n    if (rule) ruleReceipt(rule, answerAt(row));"), "an already archived mail hides the rule just made:\n{archive}");
+    let take = function_body(&inbox, "takeBackRule");
+    assert!(take.contains("api('/api/mails/ignore-rule/undo', { method: 'POST', body: { id } })") && take.contains("if (e.status === 404) return { gone: true, matched: 0 };") && take.contains("return { gone: false, message: e.message };"), "{take}");
+
+    // (g) The receipt says both, and stays true: the archive's own words, then the rule's.
+    assert!(archive.contains("if (rule) text += ` ${t('mail.reject.done_rule', { who: rule.who })}`;"), "{archive}");
+    // (b) «Αναίρεση»: the mail first; only when it is back, the rule. A mail still archived keeps its rule and says so.
+    let undo_at = archive.find("await unarchiveWhenStopped(key);").unwrap();
+    let failed = archive.find("toast(rule ? `${e.message} ${t('mail.reject.rule_kept')}` : e.message, 'bad');").expect("a failed undo does not say the rule stays");
+    let rule_back = archive.find("if (rule) await ruleAfterMail(rule);").expect("«Αναίρεση» leaves the rule");
+    assert!(undo_at < failed && failed < archive.find("return false;").unwrap() && archive.find("return false;").unwrap() < rule_back, "not the mail first, then the rule:\n{archive}");
+    assert!(archive.contains("else if (!rule) toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');"), "two messages for one undo");
+    let after = function_body(&inbox, "ruleAfterMail");
+    // Review round 1: a rule not known to be gone (409, no answer, 5xx) is named, said to hold, and the
+    // message stays until closed ('bad').
+    assert!(after.contains("if (back.gone) toast(ruleGone('mail.reject.undone_rule', back), 'ok');") && after.contains("else toast(`${t('mail.unarchive.done')} ${t('mail.rule.holds', { name: rule.name || rule.who, message: back.message })}`, 'bad');"), "200/404 or a rule that still holds not told:\n{after}");
+    assert!(take.contains("if (e.status === 404) return { gone: true, matched: 0 };\n    return { gone: false, message: e.message };"), "only 404 counts as gone:\n{take}");
+    assert!(inbox.contains("const ruleGone = (done, back) => [t(done), back.matched ? tn('mail.reject.undone_matched', back.matched) : ''].filter(Boolean).join(' ');"));
+
+    // (f) The second plain reject of a sender today: an offer on the receipt, never a rule by itself;
+    // its «Αναίρεση» takes back only the rule.
+    assert!(archive.contains("const sender = before && oneClickRule(before) ? senderOf(before).address : null;"), "a journalist's mail is counted or offered a rule:\n{archive}");
+    assert!(archive.contains("const before = rule ? null : liveEntry(row);") &&archive.contains("const offer = sender && countReject(sender, 1) >= 2 ? ruleOffer(before) : null;") && archive.contains("if (sender) countReject(sender, -1);"), "{archive}");
+    assert!(archive.contains("}, { ...answerAt(row), extra: offer });"), "{archive}");
+    assert!(function_body(&inbox, "countReject").contains("if (day !== rejectsDay) {\n    rejectsToday.clear();"), "the count outlives its day");
+    let offer = function_body(&inbox, "ruleOffer");
+    assert!(offer.contains("run: (b) => ignoreSenderLater(b, e)") && !offer.contains("api("), "the offer makes a rule by itself:\n{offer}");
+    let later = function_body(&inbox, "ignoreSenderLater");
+    assert!(later.contains("if (button.disabled) return;\n  button.disabled = true;") && later.contains("const saved = await saveSenderRule(e, false);") && later.contains("if (saved.refused) await ruleFromRow(button, e);") && later.contains("ruleReceipt(saved.rule);"), "{later}");
+    assert!(!later.contains("archiveMail(") && !later.contains("/api/mails/"), "the offer touches the mail:\n{later}");
+    let receipt = function_body(&inbox, "ruleReceipt");
+    assert!(receipt.contains("undoToast(t('mail.rule.saved'), async () => {") && receipt.contains("const back = await takeBackRule(rule.id);") && receipt.contains("return false;") && !receipt.contains("unarchive"), "{receipt}");
+    let undo = src("undo.js");
+    assert!(undo.contains("export function undoToast(text, undo, { anchor = null, name = null, extra = null } = {})"));
+    assert!(undo.contains("if (line.extra) line.extra.addEventListener('click', () => extra.run(line.extra));") && function_body(&undo, "toReceipt").contains("line.extra, line.button, line.secs, line.bar);") && function_body(&undo, "toStrip").contains("line.extra, line.button, line.secs, line.bar);"), "the offer is not on the receipt");
+    assert!(function_body(&undo, "undoFailed").contains("if (line.extra) line.extra.remove();"));
+
+    for (key, text) in [
+        ("mail.reject.sender", "Απόρριψη και αγνόηση του {address}"),
+        ("mail.reject.sender.note", "Και τα επόμενα email από αυτή τη διεύθυνση πηγαίνουν στα «Αγνοημένα»."),
+        ("mail.reject.domain", "Απόρριψη και αγνόηση όλου του {domain}"),
+        ("mail.reject.domain.note", "Κάθε διεύθυνση που τελειώνει σε @{domain}."),
+        ("mail.reject.done_rule", "Και τα επόμενα από {who} θα αγνοούνται."),
+        ("mail.reject.undone_rule", "Το email επέστρεψε και ο κανόνας αφαιρέθηκε."),
+        ("mail.reject.undone_matched.other", "{n} email που αγνοήθηκαν στο μεταξύ έμειναν στα «Αγνοημένα»."),
+        ("mail.reject.offer_rule", "Αγνόηση και των επόμενων"),
+        ("mail.rule.saved", "Ο κανόνας αποθηκεύτηκε."),
+        ("mail.rule.no_answer", "Δεν ήρθε απάντηση από την υπηρεσία. Ο κανόνας μπορεί να αποθηκεύτηκε: ελέγξτε τα «Αγνοημένα» ή ρωτήστε τον διαχειριστή."),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    for key in ["mail.reject.undone_matched.one", "mail.reject.rule_kept", "mail.reject.rule_back", "mail.reject.rule_stuck", "mail.reject.offer_rule.title", "mail.rule.undone", "mail.rule.holds"] {
+        assert!(words.contains_key(key), "text.el.js has no `{key}`");
+    }
+}
+
+/// P19.7b: the sound, the reminder and the numbers are for today only. `personCount` reads the
+/// server's `waiting_today` (an older server: the old sum); the reminder reads `oldest_today_at` from
+/// the same answer and fetches no list; the review badge and the «Θέλουν προσοχή» chip show today's
+/// number with the older ones muted beside it; the «needs you» chime of a settled mail is today's only.
+/// Negative controls: `personCount` back to the old sum → fails; the `today` check dropped from the
+/// settled chimes → fails.
+#[test]
+fn only_todays_videos_ring() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let notify = src("notify.js");
+    let words = desk_dictionary(&assets);
+
+    // (b) Today's from the server; an older server's answer (no field) behaves as before, never as "nothing waits".
+    let person = function_body(&notify, "personCount");
+    let today = person.find("if (typeof q.waiting_today === 'number') return q.waiting_today;").expect("the sound counts every day");
+    let fallback = person.find("return (q.review || 0) + (q.manual || 0) + (q.failed || 0);").expect("an older server's answer counts nothing");
+    assert!(today < fallback && !person.contains("approval") && !person.contains("waiting_older"), "{person}");
+    // (a) The diff compares today's counts, and the first answer after a load is silent.
+    let diff = function_body(&notify, "diffStatus");
+    assert!(diff.contains("if (!prev || !next) return out;") && diff.contains("out.needsPerson = Math.max(0, personCount(next.queue) - personCount(prev.queue));"), "{diff}");
+    let watch = function_body(&notify, "watchStatus");
+    assert!(watch.starts_with("data) {\n  const diff = diffStatus(lastStatus, data);\n  lastStatus = data;"), "a reload rings:\n{watch}");
+    // The message counts today's; the older ones are a quiet second line, with no sound of their own.
+    // P19.12: as news (not an error), with the same quiet second line.
+    assert!(watch.contains("const older = olderCount(data.queue);") && watch.contains("toast(text, 'news', { topic: 'review', sub: older > 0 ? t('notify.review.older', { n: older }) : null, action: view(() => onOpenReview()) });"), "{watch}");
+    assert_eq!(watch.matches("play('person')").count(), 2, "the older ones ring (one for today's, one for late videos)");
+    assert!(notify.contains("const olderCount = (q) => (q && typeof q.waiting_older === 'number' ? q.waiting_older : 0);"));
+    let toast = src("toast.js");
+    // (P19.12: the second line also comes in the options' `sub`.)
+    assert!(toast.contains("export function toast(message, kind = '', sub = null)") && toast.contains("const opts = sub && typeof sub === 'object' ? sub : { sub };") && toast.contains("el('span', { class: 'toast-sub' }, String(opts.sub))"), "no quiet second line");
+
+    // (c) The reminder: today's oldest wait from the status answer; null or unreadable is never due;
+    // nothing today resets it; (d) no list fetched any more, and nothing else wanted it.
+    let remind = function_body(&notify, "remind");
+    assert!(remind.contains("if (personCount(q) === 0) { lastRemind = 0; return; }") && remind.contains("remindDue({ now: Date.now(), oldestAt: oldestTodayAt(q), lastRemind, mins: p.remindMins })"), "{remind}");
+    assert!(!notify.contains("view=review") && !notify.contains("oldestWaitAt") && !notify.contains("REMIND_CHECK_MS") && !notify.contains("per_page=100"), "the per-minute review list fetch is still there");
+    let oldest = function_body(&notify, "oldestTodayAt");
+    assert!(oldest.contains("typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN") && oldest.contains("return Number.isFinite(at) ? at : null;"), "{oldest}");
+    assert!(function_body(&notify, "remindDue").contains("if (oldestAt === null || !Number.isFinite(oldestAt)) return false;"), "an unknown time reminds");
+    assert!(!notify.contains("today_since"), "the browser decides with its own clock");
+
+    // (g) Settled mail: «videos ready» for all as before; «needs you» only when `today` (absent = today).
+    let poll = function_body(&notify, "poll");
+    assert!(poll.contains("filter((s) => s.settled && previous.get(s.id) === false && (s.ok || s.today !== false))"), "a mail of an older day rings «needs you»:\n{poll}");
+    assert!(function_body(&notify, "announce").contains("play(allOk ? 'delivered' : 'person')"));
+
+    // (e) The review tab: today's number, the older ones muted beside it, in place; an older server: the old sum.
+    let mcr = src("mcr.js");
+    let counts = function_body(&mcr, "showCounts");
+    assert!(counts.contains("const split = typeof counts.review_today === 'number';") && counts.contains("set('review-count', split ? counts.review_today : (counts.review || 0) + (counts.approval || 0));"), "{counts}");
+    assert!(counts.contains("showOlder(document.getElementById('review-older'), split ? counts.review_older : 0, 'counts.older.title.videos');"), "{counts}");
+    let page = assets.get("mcr.html").unwrap();
+    assert!(page.contains("<span id=\"review-count\" class=\"badge warn\" hidden>0</span> <span id=\"review-older\" class=\"tab-older\" hidden></span>"), "no muted part on the review tab");
+    let older = function_body(&src("desk.js"), "showOlder").to_string();
+    for needle in ["const hide = m <= 0;", "if (node.hidden !== hide) node.hidden = hide;", "t('counts.older', { n: m })", "const title = tn(titleKey, m);", "if (node.textContent !== text) node.textContent = text;"] {
+        assert!(older.contains(needle), "showOlder lacks {needle}:\n{older}");
+    }
+    assert!(!older.contains("el(") && !older.contains("replaceChildren"), "the muted part is rebuilt");
+    // (f) The chip: today's number, the older ones muted; it still filters every attention mail.
+    let inbox = src("inbox.js");
+    let chips = function_body(&inbox, "renderFilters");
+    for needle in [
+        "const older = key === 'attention' ? el('span', { class: 'tab-older', hidden: true }) : null;",
+        "const split = typeof counts.attention_today === 'number';",
+        "const today = split ? counts.attention_today : (counts.attention ?? 0);",
+        "const before = split ? counts.attention_older || 0 : 0;",
+        "showOlder(older, before, 'counts.older.title.mails');",
+        "list.filter = key;",
+    ] {
+        assert!(chips.contains(needle), "renderFilters lacks {needle}:\n{chips}");
+    }
+    assert!(inbox.contains("['attention', 'warn'],"), "the chip no longer filters attention mail");
+
+    // (i) The look: 12 px, no pill, the faint grey that reads at 4.5:1 on the page, the chip and its hover; one line.
+    let app_css = assets.get("static/app.css").unwrap();
+    assert!(app_css.contains(".tab-older { font-size: 12px; font-weight: 600; color: var(--text-faint); line-height: 1; white-space: nowrap; }"), "no muted style");
+    let both = format!("{app_css}\n{}", assets.get("static/status.css").unwrap());
+    let faint = css_var(&both, "text-faint");
+    let page_bg = css_var(&both, "bg");
+    // The page is also the tabs' background (a tab, active or not, has none of its own).
+    for bg in [page_bg.as_str(), "#0e1220", "#141a2b"] {
+        assert!(contrast(&faint, bg) >= 4.5, "the muted part is {:.2}:1 on {bg}", contrast(&faint, bg));
+    }
+    // Review: the pressed chip is the cyan tint over the chip, where the faint grey is too weak; the
+    // dim grey there. The tint is read from app.css and blended here.
+    let tint = app_css.split(".fchip[aria-pressed=\"true\"] { background: rgba(").nth(1).and_then(|s| s.split(')').next()).expect("the pressed chip's tint");
+    let parts: Vec<f64> = tint.split(',').map(|p| p.trim().parse().unwrap()).collect();
+    let chip = [0x0e, 0x12, 0x20];
+    let pressed: String = format!(
+        "#{}",
+        (0..3).map(|i| format!("{:02x}", (f64::from(chip[i]) + parts[3] * (parts[i] - f64::from(chip[i]))).round() as u8)).collect::<String>()
+    );
+    let colour = if app_css.contains(".fchip[aria-pressed=\"true\"] .tab-older { color: var(--text-dim); }") { css_var(&both, "text-dim") } else { faint.clone() };
+    assert!(contrast(&colour, &pressed) >= 4.5, "the muted part is {:.2}:1 on the pressed chip ({pressed})", contrast(&colour, &pressed));
+
+    for (key, text) in [
+        ("counts.older", "+{n} παλαιότερα"),
+        ("counts.older.title.videos.other", "{n} βίντεο από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν."),
+        ("counts.older.title.mails.other", "{n} email από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν."),
+        ("notify.review.older", "+{n} από προηγούμενες ημέρες"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    assert!(words.contains_key("counts.older.title.videos.one") && words.contains_key("counts.older.title.mails.one"));
+}
+
+/// P19.6: one video card, one order, one word, on every tab (owner decision 7). The opened mail, the
+/// queue, the review tab and the completed table draw a video's actions with desk.js's one builder:
+/// the next step (a state outline, never filled cyan), the helpers (quiet, «Άνοιγμα συνδέσμου»), and
+/// at the right edge «Ολοκληρώθηκε» and «Περισσότερα ▾», whose lines come in MORE_ORDER with their
+/// explanations, «Ακύρωση» / «Αφαίρεση» last after a separator, in red. No action is lost: the gates
+/// are those of the buttons before. A card holding an open menu is not rebuilt (a tick would shut it),
+/// a card that leaves takes its menu along (no orphan), a line acts on the job as it is at the click.
+/// The queue card says «Επείγον» as the late strip does; no card starts with the raw id.
+/// Negative controls: a narrowed `remove` gate → fails (no action lost); `menuOpenIn` dropped from
+/// syncKeyedList → fails; MORE_ORDER's lines swapped → job_cards_offer_done_and_archive_beside_remove fails.
+/// Review round 1: `!isGone(j)` back on completed `redownload` or on review `retry` → fails; the
+/// focus put on the first line when it is red → fails.
+#[test]
+fn a_video_card_reads_the_same_on_every_tab() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let desk = src("desk.js");
+    let mcr = src("mcr.js");
+    let inbox = src("inbox.js");
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    let words = desk_dictionary(&assets);
+
+    // The four places use the one builder, each with its tab.
+    let more = function_body(&inbox, "moreNode");
+    assert!(more.contains("const actions = jobActions(j, {\n    ctx: 'mail',"), "the opened mail draws its own actions:\n{more}");
+    for (card, ctx) in [("activeCard", "queue"), ("deliveredCard", "queue"), ("reviewCard", "review"), ("completedRow", "completed")] {
+        let body = function_body(&mcr, card);
+        assert!(body.contains("jobActions(job, {") && body.contains(&format!("ctx: '{ctx}',")), "{card} draws its own actions:\n{body}");
+    }
+    assert_eq!(desk.matches("export function jobActions(job, opts) {").count(), 1);
+
+    // One colour logic: no filled cyan and no plain «Αφαίρεση» in any card's action code. The review
+    // card's link field keeps its own submit (the owner's exception); nothing after it is filled.
+    let builder = function_body(&desk, "jobActions");
+    let review = function_body(&mcr, "reviewCard");
+    let review_actions = review.split("const fieldFirst = ").nth(1).expect("the review card's actions after its link field");
+    for (name, body) in [
+        ("jobActions", builder),
+        ("moreNode", more),
+        ("activeCard", function_body(&mcr, "activeCard")),
+        ("deliveredCard", function_body(&mcr, "deliveredCard")),
+        ("completedRow", function_body(&mcr, "completedRow")),
+        ("reviewCard", review_actions),
+    ] {
+        assert!(!body.contains("btn-primary"), "{name} has a filled cyan button:\n{body}");
+        assert!(!body.contains("btn-danger"), "{name} has a red button on the card:\n{body}");
+        assert!(!body.contains("t('action.remove')") && !body.contains("t('action.cancel')"), "{name} draws «Αφαίρεση» / «Ακύρωση» outside the menu");
+    }
+    assert!(!mcr.contains("t('action.remove')") && !inbox.contains("t('action.remove')"), "a list draws «Αφαίρεση» of its own");
+    assert_eq!(desk.matches("t('action.remove')").count(), 1, "«Αφαίρεση» is drawn in more than the menu's line");
+    assert!(desk.contains("  remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],") && desk.contains("const DANGER = ['cancel', 'remove'];"), "«Αφαίρεση» is not a red menu line");
+    assert!(builder.contains("lines.push({ act, label, note, danger, run: (b) => perform(act, b, RUN[act]) });"), "the menu's lines do not say which are red");
+    let open = function_body(&desk, "openMenu");
+    assert!(open.contains("if (line.danger) item.classList.add('danger');"), "a red line is drawn plain:\n{open}");
+    // The next step is an outline in the card's state colour.
+    for (next, cls) in [("retry", "'btn btn-state warn'"), ("finish", "'btn btn-state warn'"), ("ingest", "'btn btn-state'")] {
+        assert!(builder.contains(&format!("if (next === '{next}') first = button('{next}', {cls},")), "the next step {next} is not a state outline:\n{builder}");
+    }
+    assert!(css.contains(".btn.btn-state.warn { color: var(--warn); border-color: var(--warn); }") && css.contains(".btn.btn-quiet { background: none; border-color: transparent; }"), "no amber outline or quiet button");
+
+    // One word to open the link; the helpers are quiet.
+    assert_eq!(words["action.open_link"], "Άνοιγμα συνδέσμου");
+    assert!(builder.contains("class: 'btn btn-quiet', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(job.url), 'data-act': 'open-link',") && builder.contains("}, icon('external-link'), t('action.open_link')));"), "the open-link helper is not the one word, quiet");
+    for (name, body) in [("moreNode", more), ("completedRow", function_body(&mcr, "completedRow")), ("reviewCard", review)] {
+        assert!(!body.contains("t('mail.open')") && !body.contains("t('action.open_link')"), "{name} opens the link with words of its own");
+    }
+
+    // (a) No action lost: per tab, exactly the predicate that gives what that tab's buttons offered
+    // at HEAD 60526b3 (inbox.js moreNode; mcr.js activeCard, deliveredCard, reviewCard, the completed
+    // rows), plus the brief's additions for a video that is not removed. Review: whatever removed_at
+    // (the hidden ones shown); completed and queue: «Νέα λήψη…» on an archived delivered row too;
+    // the mail rail: a removed video has «Επαναφορά» and its link only.
+    let expected: [(&str, [&str; 4]); 13] = [
+        ("retry", ["(j) => working(j) && RETRYABLE.includes(j.status)", "never", "(j) => RETRYABLE.includes(j.status)", "never"]),
+        ("finish", ["(j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL'", "(j) => canFinish(j)", "always", "never"]),
+        ("ingest", ["(j) => !isGone(j) && canIngest(j)", "(j) => !isGone(j) && canIngest(j)", "never", "(j) => !isGone(j) && canIngest(j)"]),
+        (
+            "other-link",
+            [
+                "(j, o) => !!o.otherLink && working(j) && (isPhoto(j) || j.status === 'REQUIRES_REVIEW' || j.status === 'FAILED')",
+                "never",
+                "(j, o) => !!o.otherLink && j.status !== 'MANUAL_DOWNLOAD'",
+                "never",
+            ],
+        ),
+        ("rename", ["(j, o) => !!o.rename && working(j) && canRename(j)", "(j, o) => !!o.rename && canRename(j)", "(j, o) => !!o.rename && canRename(j)", "never"]),
+        ("redownload", ["(j) => !isGone(j) && isDelivered(j)", "(j) => isDelivered(j)", "never", "(j) => isDelivered(j)"]),
+        ("undo-done", ["(j) => !isGone(j) && !!j.done_at", "never", "never", "never"]),
+        ("undo-ingest", ["(j) => !isGone(j) && !!j.ingested_at", "never", "never", "never"]),
+        ("history", ["never", "never", "(j, o) => !!o.history", "never"]),
+        ("archive", ["(j) => canArchive(j)", "(j) => canArchive(j)", "(j) => canArchive(j)", "(j) => canArchive(j)"]),
+        ("cancel", ["(j) => working(j) && isLive(j)", "(j) => isLive(j)", "never", "never"]),
+        ("remove", ["(j) => !isGone(j) && !isDelivered(j) && j.status !== 'AWAITING_APPROVAL'", "(j) => isLive(j)", "(j) => !isGone(j)", "never"]),
+        ("restore", ["(j) => isGone(j)", "never", "(j) => isGone(j)", "never"]),
+    ];
+    for (act, by_tab) in expected {
+        for (ctx, want) in ["mail", "queue", "review", "completed"].into_iter().zip(by_tab) {
+            assert_eq!(gate(&desk, act, ctx), want, "«{act}» on the {ctx} tab is offered for other states than before P19.6");
+        }
+    }
+    assert!(desk.contains("const working = (j) => !isGone(j) && !j.done_at;") && desk.contains("const never = () => false;") && desk.contains("const always = () => true;"));
+    assert!(function_body(&desk, "offers").contains("const gate = GATES[act] && GATES[act][opts.ctx];\n  return !!gate && gate(job, opts);"), "a gate is read without its tab");
+    // Only a held video has no actions in the mail (its approval card has them).
+    assert!(builder.starts_with("job, opts) {\n  if (job.status === 'AWAITING_APPROVAL' && !isGone(job)) return null;"), "a card loses its actions:\n{builder}");
+    // The next step: the review card's primary whatever removed_at; elsewhere by state.
+    let next = function_body(&desk, "nextStep");
+    for line in [
+        "if (opts.ctx === 'review') {\n    if (job.status === 'MANUAL_DOWNLOAD' || opts.primary === 'markdone') return offers('finish', job, opts) ? 'finish' : null;\n    if (opts.primary === 'override') return null;\n    return offers('retry', job, opts) ? 'retry' : null;\n  }",
+        "if (job.status === 'MANUAL_DOWNLOAD') return offers('finish', job, opts) ? 'finish' : null;",
+    ] {
+        assert!(next.contains(line), "the next step lost: {line}\n{next}");
+    }
+    // What is not the next step is still on the card or in the menu: «Δοκιμή ξανά» in the menu when it
+    // is not the next step, «Ολοκληρώθηκε» at the right edge when it is not, beside «Επαναφορά».
+    assert!(function_body(&desk, "moreActs").contains("&& !(act === 'retry' && next === 'retry'));"), "«Δοκιμή ξανά» is lost when it is not the next step");
+    assert!(builder.contains("if (next !== 'finish' && offers('finish', job, opts)) end.push(button('finish', 'btn', t('action.done'), finishTitle(job)));\n  if (offers('restore', job, opts))"), "«Ολοκληρώθηκε» is lost when it is not the next step, or beside «Επαναφορά»");
+    // Each tab passes the hooks its gates need: the mail its rename and link field; the queue its
+    // rename; the review card its rename, link field and history.
+    assert!(more.contains("rename: (now) => toggleRename(now.id),") && more.contains("ctx: 'mail',"), "the opened mail lost «Μετονομασία…»");
+    assert!(function_body(&mcr, "activeCard").contains("rename: renameJob })"), "the queue card lost «Μετονομασία…»");
+    assert!(review.contains("otherLink: fieldFirst ? null : { open: overrideShown.has(job.id), toggle: () => toggleOverride(job) },"), "the review card lost «Άλλος σύνδεσμος…»");
+    assert!(review.contains("!fieldFirst && !locker && overrideShown.has(job.id) ? overrideForm() : null,") && review.contains("fieldFirst ? overrideForm() : null,"), "the review card's link field is lost");
+
+    // (b) Cards rebuilt by a refresh or an event: never under an open menu; a card that leaves takes
+    // its menu along; a redraw that must happen shuts the menu first, focus back to its button.
+    let sync = function_body(&mcr, "syncKeyedList");
+    assert!(sync.contains("((prev.sig === s || underPress(prev.node)) || menuOpenIn(prev.node))"), "a card is rebuilt under its open menu:\n{sync}");
+    assert!(sync.contains("restoreFocus(host, focused);\n  reapMenu();"), "a card that left the list leaves its menu behind:\n{sync}");
+    assert!(function_body(&mcr, "onLiveMessage").contains("if (menuOpenIn(entry.node)) return;"), "a progress event shuts an open menu");
+    let paint = function_body(&inbox, "paintJob");
+    assert!(paint.contains("if (!force && menuOpenIn(card)) return;\n  closeMenuIn(card);"), "the opened mail rebuilds a card under its menu:\n{paint}");
+    assert!(function_body(&inbox, "paintRail").contains("closeMenuIn(rail);\n  keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));\n  reapMenu();"), "the rail leaves a card's menu behind");
+    // (c) A line or button acts on the job as it is at the click; the gate is checked again there.
+    assert!(builder.contains("const now = current();\n    if (!now || !offers(act, now, opts)) {\n      after();\n      return;\n    }"), "a stale card acts:\n{builder}");
+    assert!(builder.contains("() => moreItems(current() || job),"), "the menu is made from the job the card was drawn with");
+    assert!(more.contains("live: () => (index && index.jobById.get(j.id)) || null,"), "the opened mail's card reads no newer job");
+    assert!(mcr.contains("const liveJob = (view, id) => () => jobsNow[view].get(id) || null;"));
+    for (view, at) in [("live", "loadQueue"), ("review", "loadReview"), ("completed", "loadCompleted")] {
+        assert!(function_body(&mcr, at).contains(&format!("jobsNow.{view} = new Map(jobs.map((j) => [j.id, j]));")), "{at} does not keep its jobs for the click");
+    }
+    // One request per press: while an action runs, the others do nothing and the menu does not open.
+    assert!(builder.contains("if (box.getAttribute('aria-busy') === 'true') return;") && builder.contains("busy(true);\n    try {\n      await fn(now, anchor);\n    } finally {\n      busy(false);\n    }"), "a card sends two requests:\n{builder}");
+    // (d) Nothing destructive one key away: separator and last; opening (a click, Enter, ↓ or ↑)
+    // never puts the focus on a red line: when the first line is red the focus stays on the button
+    // (the menu open), and ↓ there goes into the menu, Escape shuts it.
+    assert!(
+        open.contains("const safe = safeLines(all);\n  const first = last ? safe[safe.length - 1] : (all[0] && safe[0] === all[0] ? all[0] : null);\n  if (first) first.focus({ preventScroll: true });\n  else button.focus({ preventScroll: true });"),
+        "a menu opens with the focus on a red line:\n{open}"
+    );
+    assert!(desk.contains("const safeLines = (all) => all.filter((n) => !n.classList.contains('danger'));"));
+    let mbutton = function_body(&desk, "menuButton");
+    assert!(
+        mbutton.contains("const mine = !!shownMenu && shownMenu.button === button;")
+            && mbutton.contains("if (mine && ev.key === 'Escape') {\n      ev.preventDefault();\n      ev.stopPropagation();\n      closeMenu(true);")
+            && mbutton.contains("const to = ev.key === 'ArrowDown' ? all[0] : safeLines(all).pop() || all[all.length - 1];"),
+        "the focus on the button of an open menu cannot go in or shut it:\n{mbutton}"
+    );
+    // (b') A menu left open does not hold its card for ever: 30 s without a pointer or a key in it, or
+    // the window losing the focus, shut it (its card is drawn at the next refresh).
+    assert!(desk.contains("export const MENU_IDLE_MS = 30000;") && desk.contains("const MENU_ACTIVITY = ['pointermove', 'pointerdown', 'keydown'];"));
+    assert!(function_body(&desk, "menuActive").contains("clearTimeout(menuIdle);\n  menuIdle = setTimeout(() => {\n    if (shownMenu) closeMenu(shownMenu.menu.contains(document.activeElement));\n  }, MENU_IDLE_MS);"));
+    assert!(open.contains("for (const type of MENU_ACTIVITY) wrap.addEventListener(type, menuActive);\n  menuActive();"), "an open menu has no idle limit:\n{open}");
+    let close = function_body(&desk, "closeMenu");
+    assert!(close.contains("clearTimeout(menuIdle);\n  for (const type of MENU_ACTIVITY) wrap.removeEventListener(type, menuActive);"), "a shut menu keeps its timer:\n{close}");
+    assert!(desk.contains("window.addEventListener('blur', () => closeMenu(false));"), "a window switch leaves the menu open");
+    let order = desk.split("export const MORE_ORDER = [").nth(1).and_then(|s| s.split("];").next()).unwrap();
+    assert!(order.ends_with("'cancel', 'remove'"), "«Ακύρωση» / «Αφαίρεση» are not last: {order}");
+
+    // (e) R and Enter on a review card: retry, and its «Περισσότερα ▾».
+    assert!(review.contains("retry: locker ? null : () => retryJob(job),") && review.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"));
+    // (f) The completed table, the opened mail and a queue card do not clip or cover an open menu.
+    for rule in [
+        ".card.flush:has(tr.menu-open) { overflow: visible; }",
+        ".mail.menu-open .mail-x-inner { overflow: visible; }",
+        ".card.menu-open { position: relative; z-index: 30; }",
+        ".jcard.menu-open { z-index: 30; }",
+        ".jcard.compact .jc-more { flex: 0 1 auto; margin-left: auto; }",
+    ] {
+        assert!(css.contains(rule), "app.css lacks {rule}");
+    }
+    // (h) «Επείγον» only for an urgent job, as the late strip; (j) no raw id first: a muted #N at the end.
+    assert!(function_body(&mcr, "urgentBadge").contains("return Number(job.priority) >= URGENT_PRIORITY ? el('span', { class: 'badge warn' }, t('mail.urgent')) : null;"));
+    assert!(function_body(&mcr, "activeCard").contains("urgentBadge(job),"), "the queue card has no «Επείγον»");
+    assert!(function_body(&mcr, "lateRow").contains("Number(job.priority) >= URGENT_PRIORITY"), "the late strip and the card read urgency differently");
+    assert!(function_body(&mcr, "jobNumber").contains("el('span', { class: 'job-num', title: t('card.id.title') }, `#${job.id}`)"));
+    for (card, name) in [("activeCard", "fileName(job)"), ("deliveredCard", "deliveredName(job)"), ("reviewCard", "fileName(job)")] {
+        let body = function_body(&mcr, card);
+        assert!(!body.contains("class: 'job-id'") && body.contains(&format!("el('h3', {{ class: 'job-name' }}, {name}, jobNumber(job))")), "{card} starts with the raw id:\n{body}");
+    }
+    // (i) The held video's card (approval.js) keeps «Ιστορικό» as its button.
+    assert!(function_body(&mcr, "historyPanel").contains("return [button, box];") && !src("approval.js").contains("jobActions"));
+}
+
+/// P19.9: the small things that make the desk readable. Greyed rows keep their text colours (no
+/// transparency); fields, waiting segments and dashed cards have a 3:1 edge (`--field-border`);
+/// the browser draws its parts dark; one focus ring; nothing focused hides under the header;
+/// 24-28 px targets; the opened mail starts with its whole subject; the colour key behind
+/// «Υπόμνημα»; one form per number in the words; a compact row's own narrow layout; the shimmer
+/// only on screen; filled cyan only for «+ Προσθήκη συνδέσμου».
+/// Negative control: `.mail.ignored, .mail.archived { opacity: 0.6; }` put back → fails.
+#[test]
+fn the_desk_is_readable() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let code = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    // CSS without its `/* … */` comments (is_comment would also drop the `--name:` lines).
+    let sheet = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped")).replace("\r\n", "\n");
+        let mut out = String::new();
+        let mut rest = src.as_str();
+        while let Some(at) = rest.find("/*") {
+            out.push_str(&rest[..at]);
+            rest = rest[at..].split_once("*/").map_or("", |(_, after)| after);
+        }
+        out.push_str(rest);
+        out
+    };
+    let app = sheet("static/app.css");
+    let status = sheet("static/status.css");
+    let css = format!("{app}\n{status}");
+    // The declarations of every rule (also inside @media / @container) one of whose selectors is `sel`.
+    let rules = |sel: &str| -> Vec<String> {
+        css.split('}')
+            .filter_map(|block| block.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let head = head.rsplit_once('{').map_or(*head, |(_, h)| h);
+                head.split(',').any(|s| s.trim() == sel)
+            })
+            .map(|(_, body)| body.to_string())
+            .collect()
+    };
+    // Every rule naming a selector that starts with `sel` (`.mail.archived`, `.mail.archived .mail-subject`, …).
+    let rules_from = |sel: &str| -> Vec<String> {
+        css.split('}')
+            .filter_map(|block| block.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let head = head.rsplit_once('{').map_or(*head, |(_, h)| h);
+                head.split(',').any(|s| s.trim().starts_with(sel))
+            })
+            .map(|(_, body)| body.to_string())
+            .collect()
+    };
+    let has = |sel: &str, decl: &str| rules(sel).iter().any(|b| b.contains(decl));
+
+    // 3. Greyed rows: never transparent; quieter by their tint, no stripe, a lighter subject.
+    for sel in [".mail.ignored", ".mail.archived", ".jcard.off"] {
+        for body in rules_from(sel) {
+            assert!(!body.contains("opacity"), "{sel} is drawn see-through, its words under 4.5:1: {{{body}}}");
+        }
+    }
+    assert!(has(".mail.archived", "background: rgba(147, 160, 181, 0.05)") && has(".mail.ignored::before", "background: var(--line-soft)"), "a greyed row looks like a live one");
+    assert!(has(".mail.archived .mail-subject", "font-weight: 500"), "a greyed row's subject is as loud as a live one's");
+    assert!(has(".jcard.off", "background: rgba(147, 160, 181, 0.05)"), "a removed video looks like a live one");
+    // Their faint and dim words at 4.5:1 at least, computed (WCAG 2.x) with the values in effect on
+    // /mcr, where these rows are drawn: --text-faint as status.css sets it (it overrides app.css),
+    // --text-dim and --bg from app.css; the grey tint over the page (a mail row), and over the rail,
+    // the mail's panel and the page (a removed video).
+    let var = |sheet: &str, name: &str| -> [f64; 3] {
+        let at = sheet.find(&format!("{name}: #")).unwrap_or_else(|| panic!("{name} is not a colour here"));
+        let hex = &sheet[at + name.len() + 3..at + name.len() + 9];
+        let c = |i: usize| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+        [c(0), c(2), c(4)]
+    };
+    let over = |top: [f64; 3], alpha: f64, under: [f64; 3]| -> [f64; 3] {
+        [0, 1, 2].map(|i| top[i] * alpha + under[i] * (1.0 - alpha))
+    };
+    let lum = |c: [f64; 3]| -> f64 {
+        let lin = |v: f64| { let v = v / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    };
+    let ratio = |a: [f64; 3], b: [f64; 3]| -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    let faint = var(&status, "--text-faint");
+    let dim = var(&app, "--text-dim");
+    let page = var(&app, "--bg");
+    let tint = [147.0, 160.0, 181.0];
+    let mail_row = over(tint, 0.05, page);
+    let rail = over(tint, 0.05, over([6.0, 8.0, 14.0], 0.45, over([18.0, 20.0, 29.0], 0.78, page)));
+    for (what, fg, bg) in [("faint on a greyed mail", faint, mail_row), ("dim on a greyed mail", dim, mail_row), ("faint on a removed video", faint, rail), ("dim on a removed video", dim, rail)] {
+        let r = ratio(fg, bg);
+        assert!(r >= 4.5, "{what} reads at {r:.2}:1 on /mcr");
+    }
+    assert!(app.contains(".jcard.off { background: rgba(147, 160, 181, 0.05);") && app.contains(".rail { border-left: 1px solid var(--line); background: rgba(6, 8, 14, 0.45);") && app.contains("--panel: rgba(18, 20, 29, 0.78);"), "the colours the ratios assume changed");
+
+    // 4. A 3:1 edge: fields, the search fields, waiting / running / cancelled segments, dashed cards.
+    assert!(has(":root", "--field-border: #5b6780;"), "no --field-border");
+    for sel in ["textarea", "input[type=\"search\"]", ".skipcard", ".seg.none", ".legend i.skip"] {
+        assert!(rules(sel).iter().any(|b| b.contains("var(--field-border)")), "{sel} has no 3:1 edge");
+    }
+    assert!(has(".seg", "background: var(--field-border);") && has(".seg.run", "box-shadow: inset 0 0 0 1px var(--field-border);"), "a waiting or running segment has no 3:1 edge");
+    assert!(has(".seg.off", "repeating-linear-gradient(135deg, var(--field-border) 0 2px"), "a cancelled segment has no 3:1 edge");
+    for old in ["#222a3b", "#2f3a52", "border: 1px dashed #2a3346"] {
+        assert!(!css.contains(old), "a 1.3-1.7:1 edge is back: {old}");
+    }
+
+    // 5. The browser's own parts (scrollbars, a select's list, checkboxes) dark: every page is dark.
+    assert!(has(":root", "color-scheme: dark;"), "no color-scheme: dark");
+
+    // 6. One focus ring: status.css's 3 px; no weaker ring of a part's own; a field adds a 2 px one.
+    assert!(has(":focus-visible", "outline: 3px solid var(--accent); outline-offset: 2px;"), "the desk's one ring is gone");
+    for sel in [".fchip:focus-visible", ".fold:focus-visible", ".mail-head:focus-visible", ".jcard:focus-visible", ".mail-link:focus-visible", ".new-bar:focus-visible", ".day-bar:focus-visible"] {
+        for body in rules(sel) {
+            assert!(!body.contains("outline: "), "{sel} draws a ring of its own: {{{body}}}");
+        }
+    }
+    // Inset, and more specific than status.css's later `[data-nav]:focus-visible` (offset 2px), or the
+    // row's `overflow: hidden` cuts the ring.
+    assert!(has(".mail-head[data-nav]:focus-visible", "outline-offset: -3px;"), "the row clips the mail head's ring");
+    assert!(has("[data-nav]:focus-visible", "outline-offset: 2px;") && rules(".mail-head:focus-visible").is_empty(), "the mail head's inset offset loses to [data-nav]");
+    assert!(has("input:focus", "outline: 2px solid var(--accent);") && has("input:focus", "box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.12);"), "a focused field has no 3:1 ring");
+    assert!(!css.contains("outline: none"), "a part takes the focus ring away");
+    assert!(has(".ap-card:focus", "outline: 3px solid var(--accent);"), "an approval card reached by a click has no ring");
+
+    // 7. Under the sticky header: one variable, the page's scroll padding; no card counts it twice.
+    assert!(has(":root", "--sticky-top: 61px;") && has("html", "scroll-padding-top: calc(var(--sticky-top) + 12px);"), "a focused card hides under the header");
+    assert!(!css.contains("scroll-margin-top"), "a card adds the header's height a second time");
+    assert!(has(".rail-sticky", "top: calc(var(--sticky-top) + 12px);"), "the rail sticks under the header by a number of its own");
+
+    // 8. Targets: «Τεχνικές λεπτομέρειες» and the other folds 28 px buttons; the rest at least 24 px.
+    for decl in ["min-height: 28px;", "list-style: none;", "border: 1px solid var(--line);"] {
+        assert!(has(".tech > summary", decl) && has(".wl-more > summary", decl), "a fold's summary is bare text: {decl}");
+    }
+    assert!(has(".fold", "min-height: 24px;"), "«Εμφάνιση: …» is under 24 px");
+    assert!(has(".toast-close", "min-width: 24px; min-height: 24px;"), "a message's ✕ is under 24 px");
+    assert!(has("button.jc-name", "padding: 3px 0; margin: -3px 0;"), "a video's name is under 24 px, or its line moves");
+    assert!(has(".mail-link", "padding: 3px 0;") && has(".mail-link", "margin: 1px 0 -3px;"), "«→ email» is under 24 px, or its line moves");
+
+    // A tone's mark has its own gap after it, everywhere («! 1 θέλει έλεγχο»), from one rule.
+    assert!(has(".mark", "display: inline-block; min-width: 1em; margin-right: 4px; text-align: center;"), "a mark touches its number");
+    for each in [".badge .mark", ".tag .mark", ".mail-sum .mark"] {
+        assert!(rules(each).is_empty(), "{each} sets its own gap");
+    }
+    // The reject menu fits an ordinary address on one line: up to 420 px, never wider than the window.
+    assert!(has(".menu.menu-notes", "width: max-content; min-width: min(340px, calc(100vw - 32px)); max-width: min(420px, calc(100vw - 32px));") && has(".menu-item .mi-note", "width: 0; min-width: 100%;"), "the menu does not grow for its words");
+    // On a pointed line's tint the faint note is 4.3:1: the dim one there.
+    assert!(has(".menu-item:hover .mi-note", "color: var(--text-dim);"), "a pointed line's note is under 4.5:1");
+
+    // 1. The opened mail starts with its whole subject; the row's cut one has it on pointing.
+    let inbox = code("static/inbox.js");
+    assert!(function_body(&inbox, "detailNode").contains("root.append(titleNode(d), metaNode(d));"), "the opened mail has no subject heading");
+    let title = function_body(&inbox, "titleNode");
+    assert!(
+        title.contains("? el('h3', { class: 'mail-title', hidden: true }, subject)") && title.contains(": el('h3', { class: 'mail-title none', hidden: true }, t('mail.no_subject'));"),
+        "the subject heading is not the whole subject, or a mail with none says nothing:\n{title}"
+    );
+    // Shown only while the row's own line cuts the subject (or the row is one compact line): a
+    // subject the row shows whole is not said twice. Checked when the mail opens, when its row is
+    // redrawn, and when the line's width changes; the watch ends with the mail.
+    let sync = function_body(&inbox, "syncTitle");
+    assert!(
+        sync.contains("const cut = c.card.classList.contains('compact') || line.scrollWidth > line.clientWidth;")
+            && sync.contains("if (heading.hidden === cut) heading.hidden = !cut;"),
+        "the heading shows whether or not the row cuts the subject:\n{sync}"
+    );
+    assert!(inbox.contains("const subjectWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => syncTitle()) : null;"), "a resized window does not check the heading again");
+    assert!(function_body(&inbox, "watchTitle").contains("if (subjectWatch && line) subjectWatch.observe(line);"), "the row's line is not watched");
+    assert!(function_body(&inbox, "loadDetail").contains("render(c.inner, detailNode(d));\n    watchTitle();"), "the heading is not checked when the mail opens");
+    assert!(function_body(&inbox, "paintHead").contains("if (isOpen) watchTitle();"), "a redrawn row does not check the heading again");
+    assert!(function_body(&inbox, "close").contains("if (subjectWatch) subjectWatch.disconnect();"), "a closed mail's row stays watched");
+    assert!(has(".mail-title", "font-size: 16px; font-weight: 600;") && has(".mail-title", "overflow-wrap: anywhere;"), "the heading is cut or not a heading");
+    assert!(function_body(&inbox, "paintHead").contains("el('span', { class: 'mail-subject', title: e.subject || '' }, e.subject || t('mail.no_subject')),"), "the row's cut subject has no title");
+
+    // 2. The colour key once, behind «Υπόμνημα»: shut, aria-expanded, Escape shuts it (not the mail).
+    assert_eq!(inbox.matches("legendNode()").count(), 1, "the colour key is drawn more than once");
+    let legend = function_body(&inbox, "legend");
+    for needle in [
+        "el('div', { class: 'legend-pop', id: `legend-${++legendSeq}`, hidden: true }, legendNode())",
+        "'aria-expanded': 'false', 'aria-controls': box.id",
+        "t('mail.legend.button')",
+        "if (ev.key !== 'Escape' || box.hidden) return;",
+        "ev.stopPropagation();",
+        "button.addEventListener('keydown', escape);",
+        "box.addEventListener('keydown', escape);",
+        "return [button, box];",
+    ] {
+        assert!(legend.contains(needle), "«Υπόμνημα» lacks {needle}:\n{legend}");
+    }
+    // It opens in the flow, a line of its own under the title: the opened mail clips what floats.
+    let pop = rules(".legend-pop").join(" ");
+    assert!(pop.contains("flex: 1 0 100%;") && !pop.contains("position: absolute"), "the key floats and a short mail cuts it: {{{pop}}}");
+    assert!(inbox.contains("el('div', { class: 'pane-title' }, el('span', {}, t(d.kind === 'manual' ? 'mail.pane.link' : 'mail.pane.text')), legend()),"), "«Υπόμνημα» is not beside the text's title");
+    assert!(code("static/status.js").contains("return el('span', { class: 'legend' },"), "the asked-for key is hidden from a screen reader");
+    assert_eq!(words.get("mail.legend.button").map(String::as_str), Some("Υπόμνημα"));
+
+    // 9. One form per number, and the slips.
+    assert!(code("static/approval.js").contains("tn('approval.expires_mins', Math.max(mins, 1), { at })"), "«Λήγει σε 1 λεπτά»");
+    assert!(code("static/notify.js").contains("tn(s.ok ? 'notify.mail.all' : 'notify.mail.some', s.delivered, {"), "«1/1 βίντεο παραδόθηκαν»");
+    assert!(code("static/board.js").contains("tn('late.more', total - RUNNING_SHOWN)"), "the board says «και άλλα 1»");
+    for (key, text) in [
+        ("approval.expires_mins.one", "Λήγει σε 1 λεπτό ({at})"),
+        ("approval.expires_mins.other", "Λήγει σε {n} λεπτά ({at})"),
+        ("notify.mail.all.one", "{delivered}/{total} βίντεο παραδόθηκε"),
+        ("notify.mail.all.other", "{delivered}/{total} βίντεο παραδόθηκαν"),
+        ("notify.mail.some.one", "{delivered}/{total} παραδόθηκε · τα υπόλοιπα θέλουν έλεγχο"),
+        ("notify.mail.some.other", "{delivered}/{total} παραδόθηκαν · τα υπόλοιπα θέλουν έλεγχο"),
+        ("late.more.one", "και άλλο 1"),
+        ("user.page.notify", "Ειδοποιήστε με όταν ολοκληρωθεί ένα βίντεό μου"),
+        ("approval.reject.note", "Σημείωση (προαιρετική)"),
+        ("user.page.notes", "Σημείωση για το MCR (προαιρετική)"),
+        ("mail.ignore.subject", "Το θέμα περιέχει (προαιρετικό)"),
+        ("mail.ignore.body", "Το κείμενο περιέχει (προαιρετικό)"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    for old in ["approval.expires_mins", "notify.mail.all", "notify.mail.some", "late.more"] {
+        assert!(!words.contains_key(old), "`{old}` keeps one form for every number");
+    }
+    assert!(words["mail.text_gone"].ends_with("Τα βίντεό του είναι δεξιά."), "«Τα βίντεο του»");
+    assert!(!words.values().any(|w| w.contains("(προαιρετικά)")), "«(προαιρετικά)» beside a singular noun");
+
+    // 11. A compact row, narrow: the sender and its badges on one wrapping line, the subject under it
+    // (12 characters at least), then the status; no column of the wide row left over.
+    for (decl, what) in [
+        (".mail.compact .mail-head { grid-template-columns: 24px minmax(0, 1fr) 56px 18px; }", "1180 px"),
+        (".mail.compact .mail-main { display: block; }", "the subject's own line"),
+        (".mail.compact .mail-from { flex-wrap: wrap; row-gap: 2px; }", "badges wrap"),
+        (".mail.compact .mail-subject { margin-top: 2px; min-width: 12ch; }", "12 characters"),
+        (".mail.compact .mail-head .mail-status { grid-column: 2 / 3; grid-row: 2; }", "the status under the subject"),
+        (".mail.compact .mail-head { grid-template-columns: 24px minmax(0, 1fr) 44px; gap: 10px; padding: 6px 12px 6px 14px; }", "760 px"),
+    ] {
+        assert!(app.contains(decl), "the compact row has no narrow layout ({what})");
+    }
+    let narrow = app.split("@media (max-width: 1180px) {").nth(1).expect("the 1180 px block");
+    assert!(narrow.split("\n}").next().unwrap().contains(".mail.compact .mail-head {"), "the 1180 px block resets the row but not the compact row");
+
+    // 10. The shimmer runs only while its row is on screen; less motion stops it.
+    assert!(has(".seg.run::after", "animation-play-state: paused;") && has(".mail.in-view .seg.run::after", "animation-play-state: running;"), "the shimmer runs off screen");
+    assert!(inbox.contains("new IntersectionObserver((seen) => { for (const x of seen) x.target.classList.toggle('in-view', x.isIntersecting); })"), "no row knows it is on screen");
+    assert!(function_body(&inbox, "createCard").contains("if (inView) inView.observe(card);") && function_body(&inbox, "forgetCard").contains("inView.unobserve(c.card)"), "a row is not watched, or kept alive by the watcher");
+    assert!(app.contains(".seg.run::after, .mail.arrived, .lnk.pulse, .jcard.pulse, .skipcard.pulse { animation: none; }"), "less motion does not stop the shimmer");
+
+    // Filled cyan only for «+ Προσθήκη συνδέσμου»: the review card's link, a mail's «Να διαβαστεί
+    // ξανά» / «Επεξεργασία κανονικά» and the rename field's «Αποθήκευση» are the amber outline.
+    let mcr = code("static/mcr.js");
+    // The same act, the same look on both tabs: the review card's and the opened mail's «Χρήση».
+    assert!(function_body(&mcr, "reviewCard").contains("class: 'btn btn-state warn',\n          type: 'button',\n          onClick: () => overrideJob(job, input.value),"), "the review card's «Χρήση αυτού του συνδέσμου» is filled");
+    assert!(inbox.contains("el('button', { class: 'btn btn-state warn', type: 'button', onClick: submit }, t('mail.other_link.use'))"), "the opened mail's «Χρήση» looks other than the review card's");
+    for (module, name) in [("static/inbox.js", "failedNode"), ("static/inbox.js", "ignoredNode"), ("static/desk.js", "renameForm"), ("static/mcr.js", "reviewCard")] {
+        let body = function_body(&code(module), name).to_string();
+        assert!(!body.contains("btn-primary") && body.contains("btn btn-state warn"), "{name} has a filled cyan button:\n{body}");
+    }
+    assert!(assets["mcr.html"].contains("<button class=\"btn btn-primary\" type=\"button\" id=\"add-btn\""), "«+ Προσθήκη συνδέσμου» is no longer the one filled button");
+
+    // In the 410 px rail a video card's helpers go to the top of its menu: two lines at most.
+    assert!(has(".rail", "container: rail / inline-size;") && app.contains("@container rail (max-width: 459px) {"), "the rail does not know it is narrow");
+    assert!(app.contains(".jc-actions .act-help { display: none; }") && app.contains(".menu .menu-item.narrow-only, .menu .menu-sep.narrow-only { display: block; }"), "a narrow rail keeps the helpers on the card");
+    let desk = code("static/desk.js");
+    let builder = function_body(&desk, "jobActions");
+    assert!(
+        builder.contains("if (inRail) narrow.push({ act: 'other-link', label: t('mail.other_link'),")
+            && builder.contains("act: 'open-link', label: t('action.open_link'), note: shownUrl(job.url),")
+            && builder.contains("return narrow.length ? [...narrow, ...(lines.length ? ['sep-narrow', ...lines] : [])] : lines;"),
+        "the menu does not start with the rail's helpers:\n{builder}"
+    );
+    assert!(function_body(&desk, "openMenu").contains("if (line.narrow) item.classList.add('narrow-only');"), "a helper's line shows in a wide rail");
+    // A menu with no line shown in this layout does not open (a wide rail hides the helpers' lines).
+    let opening = function_body(&desk, "openMenu");
+    let guard = opening.find("wrap.append(menu);\n  if (!menuLines(menu).length) {\n    menu.remove();\n    return;\n  }").expect("an empty menu opens");
+    assert!(guard < opening.find("shownMenu = {").expect("openMenu keeps the open menu"), "the empty-menu check comes after the menu is kept");
+    assert!(desk.contains("filter((n) => !n.disabled && n.offsetParent !== null)"), "the arrows walk onto a hidden line");
+}
+
+/// P19.11: the list starts near the top. The tab strip sticks under the header (its height and the
+/// header's measured into `--header-h` / `--sticky-top`, which P19.9's scroll padding uses), opaque,
+/// in the right layer; the Email toolbar is one flex line that wraps without scrolling sideways,
+/// «?» never alone; every tab's helper sentence is behind its «?» (aria-expanded, aria-controls,
+/// Escape, a press outside), no longer a standing paragraph; a menu never goes under the strip.
+/// Negative control: `.ib-filters { display: flex; … }` put back (the «?» wraps alone) → fails.
+#[test]
+fn the_list_starts_near_the_top() {
+    let assets = all_assets();
+    let page = assets["mcr.html"].as_str();
+    let code = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let sheet = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped")).replace("\r\n", "\n");
+        let mut out = String::new();
+        let mut rest = src.as_str();
+        while let Some(at) = rest.find("/*") {
+            out.push_str(&rest[..at]);
+            rest = rest[at..].split_once("*/").map_or("", |(_, after)| after);
+        }
+        out.push_str(rest);
+        out
+    };
+    let css = format!("{}\n{}", sheet("static/app.css"), sheet("static/status.css"));
+    let rules = |sel: &str| -> Vec<String> {
+        css.split('}')
+            .filter_map(|block| block.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let head = head.rsplit_once('{').map_or(*head, |(_, h)| h);
+                head.split(',').any(|s| s.trim() == sel)
+            })
+            .map(|(_, body)| body.to_string())
+            .collect()
+    };
+    let has = |sel: &str, decl: &str| rules(sel).iter().any(|b| b.contains(decl));
+    let z = |sel: &str| -> i32 {
+        rules(sel)
+            .iter()
+            .find_map(|b| b.split("z-index:").nth(1).and_then(|v| v.split(';').next()).map(|v| v.trim().parse().unwrap()))
+            .unwrap_or_else(|| panic!("{sel} has no z-index"))
+    };
+
+    // 1. The strip sticks under the header, opaque, as wide as the page's padding, with a shadow when stuck.
+    assert!(has(".desk-page .tabs", "position: sticky; top: var(--header-h); z-index: 35;"), "the tab strip does not stick under the header");
+    assert!(has(".desk-page .tabs", "background: var(--bg);") && has(".desk-page .tabs", "margin: 0 -24px 12px; padding: 0 24px 2px;"), "the list shows through or beside the stuck strip");
+    assert!(has(".desk-page .tabs.stuck", "box-shadow:"), "a stuck strip has no edge");
+    // Its layer: above a row with an open menu, under the header (and its panel), the side panel, the dialogs.
+    let strip = z(".desk-page .tabs");
+    assert!(z(".mail.menu-open") < strip && z(".help-pop") < strip, "a row or a «?» box is drawn over the stuck strip");
+    for over in [".topbar", ".side-panel", ".modal", ".toast-host"] {
+        assert!(z(over) > strip, "{over} opens under the tab strip");
+    }
+    let header = page.split("<header").nth(1).and_then(|s| s.split("</header>").next()).unwrap();
+    assert!(header.contains("id=\"health-panel\""), "the pill's panel left the header (its layer is the header's, over the strip)");
+    let strip_html = page.split("<div class=\"tabs\">").nth(1).and_then(|s| s.split("<!-- Every mail").next()).expect("the tab strip");
+    assert!(strip_html.contains("id=\"help-menu\"") && strip_html.contains("id=\"add-btn\""), "«Βοήθεια» or «+ Προσθήκη συνδέσμου» left the strip");
+    // The late strip, the self-heal lines and the offline banner stay above it and scroll away.
+    let main = page.split("<main>").nth(1).unwrap();
+    let tabs_at = main.find("<div class=\"tabs\">").unwrap();
+    for id in ["id=\"offline-banner\"", "id=\"health-banner\"", "id=\"selfheal-lines\"", "id=\"late-strip\""] {
+        assert!(main.find(id).expect(id) < tabs_at, "{id} is not above the tabs");
+    }
+    for sel in ["#offline-banner", "#health-banner", "#selfheal-lines", ".late-strip", ".attn"] {
+        for body in rules(sel) {
+            assert!(!body.contains("sticky"), "{sel} sticks");
+        }
+    }
+    // The heights, measured: at the start, on a resize and when the header or the strip wraps.
+    assert!(has(":root", "--header-h: 61px;") && has("html", "scroll-padding-top: calc(var(--sticky-top) + 12px);"), "no --header-h, or the scroll padding is not --sticky-top's");
+    let mcr = code("static/mcr.js");
+    let measure = function_body(&mcr, "measureSticky");
+    for needle in [
+        "const header = Math.ceil(topbar ? topbar.getBoundingClientRect().height : 61);",
+        "const strip = Math.ceil(tabStrip ? tabStrip.getBoundingClientRect().height : 0);",
+        "document.documentElement.style.setProperty('--header-h', `${header}px`);",
+        "document.documentElement.style.setProperty('--sticky-top', `${header + strip}px`);",
+    ] {
+        assert!(measure.contains(needle), "--header-h / --sticky-top lost {needle}");
+    }
+    for needle in [
+        // (P19.12: the same observer and listeners also place the messages.)
+        "const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });",
+        "for (const node of [topbar, tabStrip, ...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))]) {\n    if (node) watch.observe(node);",
+        "window.addEventListener('resize', () => { measureSticky(); placeMessages(); });",
+        "window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });",
+    ] {
+        assert!(mcr.contains(needle), "the sticky heights are not kept right: {needle}");
+    }
+    // A row's menu turns or shuts before it reaches the strip.
+    let place = function_body(&assets["static/desk.js"], "placeMenu").to_string();
+    assert!(place.contains("const strip = document.querySelector('.tabs');") && place.contains("strip ? strip.getBoundingClientRect().bottom : 0"), "a menu goes under the sticky tab strip:\n{place}");
+
+    // 2. The Email toolbar: one flex line, chips → «?» + «Καθαρισμός λίστας» → search, wrapping, never sideways.
+    let toolbar = page.split("<div class=\"ib-toolbar\">").nth(1).and_then(|s| s.split("<div id=\"inbox-list\"").next()).expect("the toolbar");
+    let at = |needle: &str| toolbar.find(needle).unwrap_or_else(|| panic!("the toolbar has no {needle}"));
+    assert!(at("id=\"inbox-filters\"") < at("id=\"inbox-tail\"") && at("id=\"inbox-tail\"") < at("id=\"help-q-email\"") && at("id=\"help-q-email\"") < at("id=\"inbox-search\""), "the toolbar's order is not chips, «?», search");
+    assert!(code("static/inbox.js").contains("document.getElementById('inbox-tail').append(el('button', {"), "«Καθαρισμός λίστας» is not at the end of the chips");
+    assert!(has(".ib-toolbar", "display: flex;") && has(".ib-toolbar", "flex-wrap: wrap;"), "the toolbar is not one wrapping line");
+    assert!(has(".ib-filters", "display: contents;"), "the chips are a box of their own: «?» wraps alone after them");
+    assert!(has(".ib-chips", "flex-wrap: wrap;") && has(".ib-chips", "min-width: 0;"), "the chips do not wrap in a narrow window");
+    assert!(has(".ib-tail", "display: inline-flex;") && has(".ib-tail", "flex: none;"), "«?» and «Καθαρισμός λίστας» can part");
+    // The search shrinks to 200 px before it takes a line of its own; its placeholder is cut with an ellipsis.
+    assert!(has(".ib-toolbar input[type=\"search\"]", "flex: 1 1 200px; width: auto; min-width: 0; max-width: 420px;") && has(".ib-toolbar input[type=\"search\"]", "text-overflow: ellipsis;"), "the search keeps a fixed width that pushes the line sideways");
+    // One row for the strip and the header down to 900 px: the short forms under 1100 px, «?» for «Βοήθεια» under 1000 px.
+    let narrow = css.split("@media (max-width: 1100px) {").nth(1).and_then(|s| s.split("\n}").next()).expect("the 1100 px block");
+    assert!(narrow.contains("#review-older[data-short]:not([data-short=\"\"])::before { content: attr(data-short) / \"\"; font-size: 12px; }") && narrow.contains("#health-admin[data-short]:not([data-short=\"\"])::before { content: attr(data-short) / \"\"; font-size: 14px; }"), "the strip or the header wraps at 960 px");
+    let narrower = css.split("@media (max-width: 1000px) {").nth(1).and_then(|s| s.split("\n}").next()).expect("the 1000 px block");
+    assert!(narrower.contains("#help-btn::before { content: \"?\" / \"\";"), "«Βοήθεια» keeps the strip on two rows at 960 px");
+    assert!(mcr.contains("const olderShort = split && counts.review_older > 0 ? t('counts.older.short', { n: counts.review_older }) : '';") && mcr.contains("if (admin.dataset.short !== (s.adminShort || '')) admin.dataset.short = s.adminShort || '';"), "no short form is given");
+    assert_eq!(desk_dictionary(&assets).get("counts.older.short").map(String::as_str), Some("+{n}"));
+    for sel in [".ib-toolbar", ".ib-chips", ".ib-filters"] {
+        for body in rules(sel) {
+            assert!(!body.contains("overflow-x") && !body.contains("nowrap"), "{sel} scrolls sideways or cannot wrap");
+        }
+    }
+
+    // 3. Every tab's sentence behind its «?»: no standing paragraph, the same words.
+    let words = desk_dictionary(&assets);
+    for (tab, key) in [("email", "inbox.intro"), ("queue", "queue.intro"), ("review", "review.intro"), ("completed", "completed.intro")] {
+        let button = format!("<button class=\"btn btn-icon btn-more help-q\" type=\"button\" id=\"help-q-{tab}\" data-act=\"help-{tab}\" aria-expanded=\"false\" aria-controls=\"help-pop-{tab}\" data-t-aria-label=\"help.tab\" data-t-title=\"help.tab\">?</button>");
+        assert!(page.contains(&button), "the {tab} tab has no «?»");
+        let pop = page.split(&format!("<div class=\"help-pop\" id=\"help-pop-{tab}\" hidden>")).nth(1).and_then(|s| s.split("</div>").next()).unwrap_or_else(|| panic!("no box for the {tab} tab"));
+        assert!(pop.contains(&format!("<p data-t=\"{key}\"></p>")), "the {tab} tab's sentence is not in its box");
+        assert_eq!(page.matches(&format!("data-t=\"{key}\"")).count(), 1, "the {tab} tab's sentence still stands on the page");
+        let section = page.split(&format!("id=\"tab-{tab}\"")).nth(1).and_then(|s| s.split("</section>").next()).unwrap();
+        assert!(section.contains(&button), "the {tab} tab's «?» is not in its tab");
+        assert!(words.get(key).is_some_and(|w| !w.is_empty()), "`{key}` has no words");
+    }
+    assert_eq!(words.get("help.tab").map(String::as_str), Some("Τι δείχνει αυτή η καρτέλα"));
+    // The other tabs keep their controls.
+    for id in ["clear-finished", "review-journalist", "review-search", "hide-old-review", "journalist-filter", "group-filter", "completed-search"] {
+        assert!(page.contains(&format!("id=\"{id}\"")), "a tab lost #{id}");
+    }
+    let help = function_body(&mcr, "helpBox");
+    for needle in [
+        "button.setAttribute('aria-expanded', 'true');",
+        "button.setAttribute('aria-expanded', 'false');",
+        // Escape anywhere on the page shuts it; the focus goes back to «?» only from inside the box.
+        "document.addEventListener('keydown', (ev) => {\n    if (ev.key !== 'Escape' || box.hidden) return;",
+        "shut(box.contains(document.activeElement));",
+        "if (!box.hidden && !box.contains(ev.target) && !button.contains(ev.target)) shut(false);",
+        // Inside the window, 16 px from both edges, at every width.
+        "box.style.setProperty('--pop-shift', '0px');",
+        "const left = Math.max(HELP_EDGE, Math.min(r.left, width - HELP_EDGE - r.width));",
+        "box.style.setProperty('--pop-shift', `${Math.round(left - r.left)}px`);",
+    ] {
+        assert!(help.contains(needle), "«?» lacks {needle}:\n{help}");
+    }
+    assert!(mcr.contains("const HELP_EDGE = 16;"), "the «?» box has no edge");
+    assert!(mcr.contains("for (const button of document.querySelectorAll('.help-q')) helpBox(button);"), "a «?» opens nothing");
+    // It floats (a box in the flow would move the list under the press that shuts it), and it fits the window.
+    assert!(has(".help-pop", "position: absolute;") && has(".help-pop", "left: var(--pop-shift, 0px);") && has(".help-pop", "max-width: min(420px, calc(100vw - 32px));"), "the «?» box moves the list or leaves the window");
+    assert!(has(".card:has(.help-pop:not([hidden]))", "z-index: 30;"), "a «?» box in a card is under the next card");
+
+    // 4. The rhythm: 12 px under the header and under the strip, 8 px under a strip above the tabs, 8 px under the toolbar.
+    assert!(has(".desk-page main", "padding-top: 12px;") && has("#health-banner", "margin-bottom: 8px;") && has("#tab-email.stack > * + *", "margin-top: 8px;"), "the top is not on the 4/8 px steps");
+    assert!(has(".attn-row", "min-height: 36px;") && has(".attn .btn", "min-height: 28px;"), "a line of «Προσοχή» is not one line, or its buttons are under 24 px");
+}
+
+/// P19.11: where every health check shows on the desk, by state. Nothing `down` is hidden from MCR,
+/// whoever fixes it: it is in «Προσοχή» and in the pill's own (coloured) number. A degraded check is
+/// there too when it is MCR's, unknown to the desk, or one whose degraded state already misses videos
+/// (`mail`, `browser`); only the administrator's other degraded checks are the muted «· Διαχ. N».
+/// The LLM is in the panel only, as before (`healthProblems`). The table below is the pin; it is
+/// computed from notify.js's own table and rule, so a change to either fails here.
+/// Negative controls: `mail` down hidden (the `down` line of `forMcr` removed) → fails; an
+/// administrator-only degraded check listed (`tools` added to MISSES_VIDEOS) → fails.
+#[test]
+fn every_check_has_its_place_on_the_desk() {
+    let assets = all_assets();
+    let notify = assets["static/notify.js"].as_str();
+    // The rule, as written.
+    let rule = function_body(notify, "forMcr");
+    assert!(
+        rule.contains("  if (check && check.state === 'down') return true;\n  const who = CHECK_WHO[name];\n  return !who || who === 'mcr' || MISSES_VIDEOS.includes(name);"),
+        "forMcr is not «anything down; MCR's, unknown or missing videos when degraded»:\n{rule}"
+    );
+    assert!(function_body(notify, "healthProblems").contains("c.state !== 'ok' && name !== 'llm'"), "the LLM's place changed");
+    let misses: Vec<&str> = notify
+        .split("export const MISSES_VIDEOS = [")
+        .nth(1)
+        .and_then(|s| s.split("];").next())
+        .expect("MISSES_VIDEOS")
+        .split(',')
+        .map(|s| s.trim().trim_matches('\''))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let table = notify.split("export const CHECK_WHO = {").nth(1).and_then(|s| s.split("\n};").next()).expect("CHECK_WHO");
+    let who = |name: &str| -> Option<String> {
+        table.lines().find_map(|l| l.strip_prefix(&format!("  {name}: '")).and_then(|s| s.split('\'').next()).map(str::to_string))
+    };
+    // Where a check shows: "banner" (in «Προσοχή» and the pill's number), "admin" (the muted
+    // «· Διαχ. N» and the panel), "panel" (the panel only).
+    let place = |name: &str, state: &str| -> &'static str {
+        if name == "llm" {
+            return "panel";
+        }
+        if state == "down" {
+            return "banner";
+        }
+        match who(name) {
+            None => "banner",
+            Some(w) if w == "mcr" || misses.contains(&name) => "banner",
+            Some(_) => "admin",
+        }
+    };
+    let health_rs = include_str!("../../omni-core/src/health.rs");
+    let module = health_rs.split("pub mod checks {").nth(1).and_then(|s| s.split("\n}").next()).expect("checks module");
+    let names: Vec<&str> = module.lines().filter_map(|l| l.trim().strip_prefix("pub const ")).filter_map(|l| l.split('"').nth(1)).collect();
+    // The pin: one row per check of the server, `degraded / down`.
+    let expected: BTreeMap<&str, (&str, &str)> = [
+        ("mail", ("banner", "banner")),
+        ("llm", ("panel", "panel")),
+        ("tools", ("admin", "banner")),
+        ("pinned_tools", ("admin", "banner")),
+        ("encoder", ("admin", "banner")),
+        ("watchfolder", ("banner", "banner")),
+        ("browser", ("banner", "banner")),
+        ("disk", ("admin", "banner")),
+        ("queue", ("banner", "banner")),
+        ("selfcheck", ("admin", "banner")),
+        ("deno", ("admin", "banner")),
+        ("accounts", ("admin", "banner")),
+        ("sites", ("banner", "banner")),
+        ("cookies", ("admin", "banner")),
+        ("lockdown", ("admin", "banner")),
+        ("archive", ("admin", "banner")),
+        ("workers", ("admin", "banner")),
+        ("config", ("admin", "banner")),
+        ("maintenance", ("admin", "banner")),
+        ("database", ("admin", "banner")),
+        ("tasks", ("admin", "banner")),
+        ("secrets", ("admin", "banner")),
+        ("egress", ("admin", "banner")),
+        ("adblock", ("admin", "banner")),
+    ]
+    .into_iter()
+    .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        let want = expected.get(name).unwrap_or_else(|| panic!("the server's `{name}` check has no row in this table"));
+        assert_eq!((place(name, "degraded"), place(name, "down")), *want, "`{name}` (degraded, down) shows elsewhere");
+        seen.insert(name);
+    }
+    assert_eq!(seen.len(), expected.len(), "the table names a check the server does not have");
+    // A check the desk does not know (a newer server): in «Προσοχή», never hidden.
+    assert_eq!((place("a_new_check", "degraded"), place("a_new_check", "down")), ("banner", "banner"));
+    // Only a `down` that stops videos is never folded: the mailbox's `down` may fold with the rest.
+    assert!(function_body(notify, "stopsVideos").contains("return !!check && check.state === 'down' && name !== 'mail';"));
+}
+
+/// P19.12: news is not an error. What the desk tells by itself (a video that needs a person, a
+/// health problem, a mail that settled with failures, the reminder, a list that did not load) is
+/// news: amber, polite, 15 s, one «Προβολή»; the red, sticky error is only for the operator's own
+/// click. The reminder says how many and how long; a failing poll is one line, not a toast per poll;
+/// the messages sit top right under the sticky strip on the desk; /user keeps its place.
+/// Negative control: the review message raised as `'bad'` again → fails.
+#[test]
+fn news_is_not_an_error() {
+    let assets = all_assets();
+    let code = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let words = desk_dictionary(&assets);
+    let notify = code("static/notify.js");
+
+    // 1. The system's messages are news, each with its action; no error kind left in notify.js.
+    for line in notify.lines().filter(|l| l.contains("toast(")) {
+        assert!(!line.contains("'bad'"), "notify.js still raises an error message: {}", line.trim());
+    }
+    let watch = function_body(&notify, "watchStatus");
+    for needle in [
+        "toast(text, 'news', { topic: 'review', sub: older > 0 ? t('notify.review.older', { n: older }) : null, action: view(() => onOpenReview()) });",
+        "toast(t('notify.problem.line', { name: ct.name, happened: ct.happened }), 'news', { topic: `health:${bad.name}`, action: view(() => onOpenHealth()) });",
+        "clearNews(`health:${name}`);",
+    ] {
+        assert!(watch.contains(needle), "watchStatus lacks {needle}:\n{watch}");
+    }
+    let announce = function_body(&notify, "announce");
+    assert!(
+        announce.contains("if (s.ok) toast(text, 'ok', { action: view(() => onOpen(s.id)) });")
+            && announce.contains("else toast(text, 'news', { topic: `mail:${s.id}`, action: view(() => onOpen(s.id)) });"),
+        "a settled mail is not news, or has no «Προβολή»:\n{announce}"
+    );
+    assert!(notify.contains("const view = (run) => ({ label: t('news.view'), run });") && notify.contains("onOpenHealth = openHealth || onOpenHealth;"));
+    // «Προβολή» goes there, with the focus: the mail (its folded day opens in openMail), the review tab, the pill's panel.
+    let mcr = code("static/mcr.js");
+    for needle in [
+        "await openMail(id.slice(0, cut), id.slice(cut + 1));",
+        "document.querySelector(`#inbox-list .mail[data-key=\"${CSS.escape(id)}\"] .mail-head`)?.focus({ preventScroll: true });",
+        "switchTab('review');\n  document.getElementById('tabbtn-review')?.focus();",
+        "setHealthOpen(true);\n  healthPill.focus();",
+    ] {
+        assert!(mcr.contains(needle), "«Προβολή» does not go there: {needle}");
+    }
+
+    // 2. The reminder: how many, and how long the oldest has waited; no age when it is not known.
+    let remind = function_body(&notify, "remind");
+    assert!(remind.contains("toast(remindText(personCount(q), oldestTodayAt(q), Date.now()), 'news', { topic: 'remind', action: view(() => onOpenReview()) });"), "{remind}");
+    let age = function_body(&notify, "waitAge");
+    assert!(
+        age.contains("if (!Number.isFinite(ms) || ms < 0) return '';")
+            && age.contains("if (mins < 60) return t('notify.age.mins', { m: mins });")
+            && age.contains("t('notify.age.hours', { h: Math.floor(mins / 60), m: String(mins % 60).padStart(2, '0') })"),
+        "{age}"
+    );
+    let text = function_body(&notify, "remindText");
+    assert!(text.contains("const age = oldestAt === null ? '' : waitAge(now - oldestAt);") && text.contains("const ageText = age ? t(n === 1 ? 'notify.remind.age.one' : 'notify.remind.age.other', { age }) : '';") && text.contains("return tn('notify.remind', n, { age: ageText });"), "{text}");
+    for (key, want) in [
+        ("notify.remind.one", "Υπενθύμιση · 1 βίντεο περιμένει εσάς{age}"),
+        ("notify.remind.other", "Υπενθύμιση · {n} βίντεο περιμένουν εσάς{age}"),
+        ("notify.remind.age.one", " εδώ και {age}"),
+        ("notify.remind.age.other", ", το παλαιότερο {age}"),
+        ("notify.age.mins", "{m}′"),
+        ("notify.age.hours", "{h} ώ {m}′"),
+        ("news.view", "Προβολή"),
+        ("poll.failed", "Η λίστα δεν ανανεώθηκε· γίνεται νέα προσπάθεια."),
+        ("api.failed", "Δεν έγινε. Δοκιμάστε ξανά· αν επαναλαμβάνεται, ενημερώστε τον διαχειριστή."),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(want), "`{key}`");
+    }
+    // The fallback error of api(): the dictionary's words.
+    let app = &assets["static/app.js"];
+    assert!(app.contains(&format!("let message = err.message || '{}';", words["api.failed"])) && !app.contains("Το αίτημα απέτυχε."), "api()'s fallback says only that it failed");
+
+    // 3. A failing poll: one line, raised once after a success, gone when every list loads again;
+    // the outage (NETWORK) stays the banner's; nothing else changes the offline logic.
+    let failed = function_body(&mcr, "failed");
+    assert!(
+        failed.contains("if (e.code === 'NETWORK') return;")
+            && failed.contains("if (pollRaised) return;\n  pollRaised = true;\n  toast(t('poll.failed'), 'news', { topic: 'poll', stay: true });")
+            && !failed.contains("'bad'"),
+        "a failing poll toasts every time:\n{failed}"
+    );
+    let answered = function_body(&mcr, "pollAnswered");
+    assert!(answered.contains("if (!pollFailing.delete(source) || pollFailing.size) return;") && answered.contains("clearNews('poll');"), "{answered}");
+    let refresh = function_body(&mcr, "refresh");
+    assert!(refresh.contains("const failures = listFailures;") && refresh.contains("if (listFailures === failures) pollAnswered('list');"), "a loaded list does not take the line away:\n{refresh}");
+    assert!(mcr.contains("} catch (e) { failed(e, 'late'); return; }\n    pollAnswered('late');"), "the late strip's failures are not counted apart");
+
+    // 4. Where they sit: on the desk top right under the sticky strip, never bottom right; an empty
+    // host takes no press; narrow: across. /user and the admin pages keep theirs (app.css).
+    let status = &assets["static/status.css"];
+    let desk_host = status.split(".desk-page .desk-toasts {").nth(1).and_then(|s| s.split('}').next()).expect("the desk's host");
+    // The top follows the tab strip's bottom edge as it is NOW (not stuck at the top of the page, under
+    // «Προσοχή»), so a line never covers «+ Προσθήκη συνδέσμου» or «Βοήθεια» (negative control: back to
+    // `--sticky-top` → fails).
+    assert!(desk_host.contains("top: var(--msg-top, calc(var(--sticky-top, 61px) + 8px)); bottom: auto; right: 16px;") && desk_host.contains("width: min(420px, calc(100vw - 32px)); pointer-events: none;"), "the desk's messages are not under the strip:\n{desk_host}");
+    let place = function_body(&mcr, "placeMessages");
+    for needle in [
+        "if (msgFrame) return;\n  msgFrame = requestAnimationFrame(() => {",
+        "const header = topbar ? topbar.getBoundingClientRect().bottom : 61;",
+        "const strip = tabStrip ? tabStrip.getBoundingClientRect() : null;",
+        "const top = `${Math.ceil(Math.max(header + (strip ? strip.height : 0), strip ? strip.bottom : 0)) + 8}px`;",
+        "document.documentElement.style.setProperty('--msg-top', top);",
+    ] {
+        assert!(place.contains(needle), "the messages' top lacks {needle}:\n{place}");
+    }
+    for needle in [
+        "window.addEventListener('resize', () => { measureSticky(); placeMessages(); });",
+        "window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });",
+        "const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });",
+        "...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))",
+    ] {
+        assert!(mcr.contains(needle), "the messages' top is not kept: {needle}");
+    }
+    // Right at every moment a line can be seen: (a) after the first paint and on `load`; (b) before
+    // every line is drawn (toast.js `toast:line`, all three kinds); (c) the observer above; and the
+    // area unseen until its place is measured (negative control: drop (b) → fails).
+    for needle in [
+        "requestAnimationFrame(() => requestAnimationFrame(placeMessages));",
+        "window.addEventListener('load', placeMessages);",
+        "window.addEventListener('toast:line', placeMessages);",
+    ] {
+        assert!(mcr.contains(needle), "the messages' place is stale when a line appears: {needle}");
+    }
+    assert!(place.contains("document.documentElement.dataset.msgPlaced = '1';"), "the area shows before it is measured");
+    let toast_lines = code("static/toast.js");
+    assert!(toast_lines.contains("function placeLine() {\n  window.dispatchEvent(new Event('toast:line'));"), "a new line does not ask for its place");
+    for append in ["placeLine();\n  news.append(node);", "placeLine();\n    errors.append(node);", "placeLine();\n  notes.append(node);"] {
+        assert!(toast_lines.contains(append), "a line is drawn before its place is measured: {append}");
+    }
+    assert!(
+        status.contains(".desk-page .desk-toasts { visibility: hidden; }\nhtml[data-msg-placed] .desk-page .desk-toasts { visibility: visible; }"),
+        "the area is seen at a guessed place"
+    );
+    let attention = function_body(&mcr, "paintAttention");
+    assert!(attention.contains("fold)));\n  placeMessages();") && attention.contains("writeFold(null);\n    placeMessages();\n    return;"), "«Προσοχή» changes height and the messages stay");
+    assert!(status.contains(".desk-page .desk-toasts .toast { pointer-events: auto; }") && status.contains(".toast-stack:empty { display: none; }"));
+    assert!(status.contains("@media (max-width: 700px) {\n  .desk-page .desk-toasts { left: 8px; right: 8px; width: auto; max-width: none; }"), "a narrow window's messages are not across");
+    // The pill's panel open: an error of MCR's own click stays over it (the host keeps z 80); news and notes step out.
+    assert!(status.contains("body.desk-page:has(#health-panel:not([hidden])) .desk-toasts > .toast-stack:not([role=\"alert\"]) { display: none; }"), "the messages cover the pill's panel");
+    for body in status.split(".desk-toasts").skip(1).filter_map(|s| s.split('}').next()) {
+        assert!(!body.contains("z-index"), "the desk's messages go under something: an error of MCR's own click can be hidden");
+    }
+    let host_z: i32 = assets["static/app.css"]
+        .split(".toast-host {")
+        .nth(1)
+        .and_then(|s| s.split("z-index:").nth(1))
+        .and_then(|s| s.split(';').next())
+        .and_then(|v| v.trim().parse().ok())
+        .expect("the host's z-index");
+    assert!(host_z > 50, "an error is drawn under the pill's panel (50, in the header)");
+    assert!(status.contains("body.desk-page:has(#add-panel:not([hidden])) .desk-toasts { right: calc(min(480px, 100vw) + 16px);"), "the messages cover the add-link panel");
+    // A line that had the focus goes: the focus to the open tab, never <body>; a line changed in place keeps its «Προβολή».
+    let toast_src = code("static/toast.js");
+    assert!(function_body(&toast_src, "drop").contains("if (hadFocus) document.querySelector('.tab[aria-selected=\"true\"]')?.focus({ preventScroll: true });"), "a closed line drops the focus");
+    let shown = function_body(&toast_src, "showNews");
+    assert!(shown.contains("same.act = opts.action ? opts.action.run : null;") && shown.contains("if (old && opts.action) {\n      if (old.textContent !== opts.action.label) old.textContent = opts.action.label;"), "a line changed in place rebuilds its button:\n{shown}");
+    assert!(function_body(&toast_src, "actionButton").contains("const run = node.act;"), "«Προβολή» runs an old action");
+    // Four mails settled at once: two notes and «Και 2 ακόμη», within the desk's three.
+    let announced = function_body(&notify, "announce");
+    assert!(announced.contains("const shown = done.length > 3 ? 2 : done.length;") && announced.contains("if (done.length > shown) toast(tn('notify.mails.more', done.length - shown), 'ok');"), "the «+N» note takes the first mail's away");
+    let app_css = &assets["static/app.css"];
+    let base = app_css.split(".toast-host {").nth(1).and_then(|s| s.split('}').next()).unwrap();
+    assert!(base.contains("bottom: 16px;"), "/user and the admin pages lost their place");
+    assert!(status.contains(".toast.news { display: flex; align-items: center; gap: 10px; border-left-color: var(--warn); }") && status.contains(".toast .toast-act { flex: none; min-height: 28px;"), "news has no amber edge or no small action");
+
+    // 5. /user and the admin pages: notes as before (6 s, no cap, no pause) where the page is not the desk.
+    let toast = code("static/toast.js");
+    assert!(toast.contains("const DESK = document.body.classList.contains('desk-page');") && toast.contains("if (!DESK) {\n    setTimeout(() => node.remove(), PASSING_MS);\n    return;\n  }"), "/user's notes changed");
+    assert!(toast.contains("while (notes.children.length > MAX_NOTES) drop(notes.firstElementChild);") && toast.contains("export const MAX_NOTES = 3;"), "the desk's notes pile up");
+    assert!(!assets["user.html"].contains("desk-page"), "/user takes the desk's place for messages");
 }

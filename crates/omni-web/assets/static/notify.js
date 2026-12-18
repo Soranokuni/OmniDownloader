@@ -14,6 +14,7 @@
  * person, one held for approval, one running late, a health check that got
  * worse; and, while something has waited for a person longer than the
  * reminder's minutes, the reminder, again every so many minutes (P12.9).
+ * A video that needs a person rings only when it is today's (P19.7).
  * The sounds, their switches and the volume are in sound.js.
  *
  * Only a change seen happening is announced: an email already finished
@@ -22,12 +23,13 @@
  * Every word is in text.el.js (P12.7): `notify.*` and `health.*`.
  */
 
-import { api, el } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=23';
-import { t, tn, has } from '/static/text.js?v=21';
+import { api, el } from '/static/app.js?v=9';
+import { toast } from '/static/toast.js?v=24';
+import { clearNews } from '/static/toast.js?v=24';
+import { t, tn, has } from '/static/text.js?v=22';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=20';
+} from '/static/sound.js?v=21';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;
@@ -131,14 +133,51 @@ export function healthProblems(checks) {
   return Object.entries(checks || {}).filter(([name, c]) => c && c.state !== 'ok' && name !== 'llm');
 }
 
-/** The header's pill (P12.5): «Όλα καλά», or how many problems, in the
- *  colour of the worst. */
+/** A check that stops videos: any `down` but the mailbox's (today's rule
+ *  for the red headline «Η λήψη βίντεο έχει σταματήσει»). */
+export function stopsVideos(name, check) {
+  return !!check && check.state === 'down' && name !== 'mail';
+}
+
+/** Administrator checks whose DEGRADED state already means videos are being
+ *  missed now, so MCR sees them too (the who-badge still says who acts):
+ *  `mail`, mail that does not arrive brings no video; `browser`, a page's
+ *  video is not found. */
+export const MISSES_VIDEOS = ['mail', 'browser'];
+
+/** A problem for MCR (P19.11): anything `down`, whoever fixes it (never
+ *  hidden from MCR); MCR's own (`CHECK_WHO`); a check the desk does not know;
+ *  one of `MISSES_VIDEOS`. Only the administrator's other degraded checks are
+ *  left to the pill's muted «· Διαχ. N» and its panel. */
+export function forMcr(name, check) {
+  if (check && check.state === 'down') return true;
+  const who = CHECK_WHO[name];
+  return !who || who === 'mcr' || MISSES_VIDEOS.includes(name);
+}
+
+/** The header's pill (P12.5, P19.11): MCR's problems in its words and its
+ *  colour («Όλα καλά», «1 πρόβλημα»; red when anything is down); the
+ *  administrator's as a muted «· Διαχ. N» beside it. `all` / `allTone` count
+ *  every problem, as before P19.11: the panel's title and the wall board. */
 export function healthSummary(checks) {
   const problems = healthProblems(checks);
-  const count = problems.length;
-  if (!count) return { count, tone: 'ok', text: t('health.pill.ok') };
-  const tone = problems.some(([, c]) => c.state === 'down') ? 'bad' : 'warn';
-  return { count, tone, text: tn('health.pill.problems', count) };
+  const mine = problems.filter(([name, c]) => forMcr(name, c));
+  const count = mine.length;
+  const admin = problems.length - count;
+  const total = problems.length;
+  const out = {
+    count,
+    admin,
+    total,
+    all: total ? tn('health.pill.problems', total) : t('health.pill.ok'),
+    allTone: !total ? 'ok' : (problems.some(([, c]) => c.state === 'down') ? 'bad' : 'warn'),
+    adminText: admin ? t('health.pill.admin', { n: admin }) : '',
+    adminShort: admin ? t('health.pill.admin.short', { n: admin }) : '',
+    adminTitle: admin ? tn('health.pill.admin.title', admin) : '',
+  };
+  if (!count) return { ...out, tone: 'ok', text: t('health.pill.ok') };
+  const tone = mine.some(([, c]) => c.state === 'down') ? 'bad' : 'warn';
+  return { ...out, tone, text: tn('health.pill.problems', count) };
 }
 
 const SEVERITY = { ok: 0, degraded: 1, down: 2 };
@@ -149,10 +188,17 @@ function sev(check) {
 }
 
 /** Waits for a person to fix or decide: review, file-locker links, failures
- *  (a held video is its own news, with its own reminder). */
+ *  (a held video is its own news, with its own reminder). Today's only
+ *  (P19.7): made or retried by MCR since the desk's today, on the server's
+ *  clock; older ones are counted apart (`waiting_older`) and never ring. An
+ *  older server without the field (an upgrade): every day, as before. */
 function personCount(q) {
+  if (typeof q.waiting_today === 'number') return q.waiting_today;
   return (q.review || 0) + (q.manual || 0) + (q.failed || 0);
 }
+
+/** Older ones still waiting, for the quiet second line; 0 from an older server. */
+const olderCount = (q) => (q && typeof q.waiting_older === 'number' ? q.waiting_older : 0);
 
 /**
  * Pure: what changed between two /api/system/status payloads. `prev` null
@@ -193,6 +239,10 @@ const SAME_NEWS_MS = 15000;
 let lastBadNews = 0;
 let unseenBad = false;
 let onOpenReview = () => {};
+let onOpenHealth = () => {};
+
+/** A news line's one action (P19.12): «Προβολή», to where the fact is. */
+const view = (run) => ({ label: t('news.view'), run });
 
 function plainNotification(title, tag, onClick = () => onOpenReview()) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -216,7 +266,10 @@ export function watchStatus(data) {
     const covered = Date.now() - lastBadNews <= SAME_NEWS_MS;
     lastBadNews = Date.now();
     if (!covered) play('person');
-    toast(text, 'bad');
+    // Older ones still waiting: a quiet second line, no sound of their own. News, not an error
+    // (P19.12): it leaves after 15 s; the review tab's number and the rows keep the fact.
+    const older = olderCount(data.queue);
+    toast(text, 'news', { topic: 'review', sub: older > 0 ? t('notify.review.older', { n: older }) : null, action: view(() => onOpenReview()) });
     plainNotification(text, 'omni-review');
     if (!covered) count(n, true);
   }
@@ -236,10 +289,12 @@ export function watchStatus(data) {
   for (const bad of diff.wentBad) {
     const ct = checkTexts(bad.name, bad);
     const text = t('notify.problem', { name: ct.name, happened: ct.happened, todo: ct.todo });
-    toast(text, 'bad');
+    // One line, «Προβολή» opens the pill's panel; «Προσοχή» and the pill keep the fact (P19.12).
+    toast(t('notify.problem.line', { name: ct.name, happened: ct.happened }), 'news', { topic: `health:${bad.name}`, action: view(() => onOpenHealth()) });
     plainNotification(text, `omni-health-${bad.name}`);
   }
   for (const name of diff.recovered) {
+    clearNews(`health:${name}`);
     toast(t('notify.recovered', { name: CHECK_INFO[name]?.name || name }), 'ok');
   }
   remind(data);
@@ -248,17 +303,14 @@ export function watchStatus(data) {
 /* ------------------------------------------------------------------ *
  * The reminder (P12.9): while something has waited for a person longer
  * than `remindMins`, the «remind» sound and a message, again every
- * `remindMins`. «Waited» is from the job's last change (updated_at), read
- * from the review list once a minute at most, and only while the status
- * says something waits. A video hidden from the review list («Απόκρυψη») is
- * not in that list, so it does not remind. A held video has a reminder of
- * its own (P12.14, below), so it is not counted here twice.
+ * `remindMins`. «Waited» is from the last change of today's longest waiting
+ * video (`queue.oldest_today_at`, P19.7), in the same status answer: no list
+ * is fetched. Older videos never make it due; a hidden one is not counted by
+ * the server. A held video has a reminder of its own (P12.14, below), so it
+ * is not counted here twice.
  * ------------------------------------------------------------------ */
 
-const REMIND_CHECK_MS = 60000;
 let lastRemind = 0;
-let lastRemindCheck = 0;
-let reminding = false;
 
 /**
  * Pure: whether the reminder is due. `oldestAt` is the time (ms) the longest
@@ -270,39 +322,40 @@ export function remindDue({ now, oldestAt, lastRemind: last, mins }) {
   return now - oldestAt >= span && (!last || now - last >= span);
 }
 
-/** The time (ms) of the longest wait, from the review list; null if none. */
-async function oldestWaitAt() {
-  const data = await api('/api/jobs?view=review&page=1&per_page=100');
-  let oldest = null;
-  for (const job of data.jobs || []) {
-    // A missing or unreadable time is skipped, never taken as "now".
-    const at = job.updated_at ? Date.parse(job.updated_at) : NaN;
-    if (Number.isFinite(at) && (oldest === null || at < oldest)) oldest = at;
-  }
-  return oldest;
+/** Pure: the time (ms) today's longest wait began, from `q.oldest_today_at`; null when it is
+ *  absent, null or unreadable (never taken as "now", nor as long ago). */
+export function oldestTodayAt(q) {
+  const at = q && typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN;
+  return Number.isFinite(at) ? at : null;
 }
 
-async function remind(data) {
+function remind(data) {
   const p = soundPrefs();
   const q = data && data.queue;
   if (!q) return; // could not count: change nothing
-  if (personCount(q) === 0) { lastRemind = 0; return; } // nothing waits: the next wait starts afresh
-  if (!p.on || !p.remind || reminding) return;
-  const now = Date.now();
-  if (now - lastRemindCheck < REMIND_CHECK_MS) return;
-  lastRemindCheck = now;
-  reminding = true;
-  try {
-    const oldestAt = await oldestWaitAt();
-    if (!remindDue({ now: Date.now(), oldestAt, lastRemind, mins: p.remindMins })) return;
-    lastRemind = Date.now();
-    play('remind');
-    toast(tn('notify.remind', p.remindMins), 'warn');
-  } catch {
-    // The status line and the outage banner say when the server is gone.
-  } finally {
-    reminding = false;
-  }
+  if (personCount(q) === 0) { lastRemind = 0; return; } // nothing waits today: the next wait starts afresh
+  if (!p.on || !p.remind) return;
+  if (!remindDue({ now: Date.now(), oldestAt: oldestTodayAt(q), lastRemind, mins: p.remindMins })) return;
+  lastRemind = Date.now();
+  play('remind');
+  // What and where (P19.12): how many wait, how long the oldest has; news of its own topic, so a new
+  // reminder replaces the last one. The review tab's number keeps the fact.
+  toast(remindText(personCount(q), oldestTodayAt(q), Date.now()), 'news', { topic: 'remind', action: view(() => onOpenReview()) });
+}
+
+/** Pure: a wait in the reminder's words, «12′» or «1 ώ 05′»; '' when it is not known (never «NaN»). */
+export function waitAge(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const mins = Math.floor(ms / 60000);
+  if (mins < 60) return t('notify.age.mins', { m: mins });
+  return t('notify.age.hours', { h: Math.floor(mins / 60), m: String(mins % 60).padStart(2, '0') });
+}
+
+/** Pure: «Υπενθύμιση · {n} βίντεο περιμένουν εσάς, το παλαιότερο {age}»; without the age part when it is not known. */
+export function remindText(n, oldestAt, now) {
+  const age = oldestAt === null ? '' : waitAge(now - oldestAt);
+  const ageText = age ? t(n === 1 ? 'notify.remind.age.one' : 'notify.remind.age.other', { age }) : '';
+  return tn('notify.remind', n, { age: ageText });
 }
 
 /* ------------------------------------------------------------------ *
@@ -364,7 +417,8 @@ export function serviceBack() {
 }
 
 function describe(s) {
-  return t(s.ok ? 'notify.mail.all' : 'notify.mail.some', { delivered: s.delivered, total: s.total });
+  // «1/1 βίντεο παραδόθηκε», «2/3 … παραδόθηκαν»: the verb follows the delivered count (P19.9).
+  return tn(s.ok ? 'notify.mail.all' : 'notify.mail.some', s.delivered, { delivered: s.delivered, total: s.total });
 }
 
 const subjectOf = (s) => s.subject || t('mail.no_subject');
@@ -408,10 +462,17 @@ function announce(done) {
     lastBadNews = Date.now();
   }
   if (!covered) play(allOk ? 'delivered' : 'person');
-  for (const s of done.slice(0, 3)) {
-    toast(t('notify.mail.toast', { mark: s.ok ? '✔' : '⚠', subject: subjectOf(s), what: describe(s) }), s.ok ? 'ok' : 'bad');
+  // Three lines at most, the «Και N ακόμη» one among them: the desk keeps three notes, and a fourth
+  // would take the first mail's away the moment it came (P19.12).
+  const shown = done.length > 3 ? 2 : done.length;
+  for (const s of done.slice(0, shown)) {
+    // «Προβολή» opens the mail (P19.12). All delivered: a passing note. Some need a person: news of
+    // that mail, which leaves after 15 s; the mail's row and «Θέλουν προσοχή» keep the fact.
+    const text = t('notify.mail.toast', { mark: s.ok ? '✔' : '⚠', subject: subjectOf(s), what: describe(s) });
+    if (s.ok) toast(text, 'ok', { action: view(() => onOpen(s.id)) });
+    else toast(text, 'news', { topic: `mail:${s.id}`, action: view(() => onOpen(s.id)) });
   }
-  if (done.length > 3) toast(tn('notify.mails.more', done.length - 3), 'ok');
+  if (done.length > shown) toast(tn('notify.mails.more', done.length - shown), 'ok');
   systemNotification(done);
   if (!covered) count(done.length, !allOk);
 }
@@ -425,7 +486,9 @@ async function poll() {
   }
   const now = new Map((data.entries || []).map((s) => [s.id, s]));
   if (previous) {
-    const done = [...now.values()].filter((s) => s.settled && previous.get(s.id) === false);
+    // «Videos ready» for every mail that settled, as before; «this mail needs you» only for
+    // today's (P19.7: `today` false is in its day bar with its number; absent counts as today).
+    const done = [...now.values()].filter((s) => s.settled && previous.get(s.id) === false && (s.ok || s.today !== false));
     if (done.length) announce(done);
   }
   previous = new Map([...now.values()].map((s) => [s.id, s.settled]));
@@ -445,9 +508,10 @@ function paintButton() {
  * settings (P12.9); `open(id)` shows an entry (`mail:<Message-ID>` or
  * `manual:<job id>`) when a notification is clicked.
  */
-export function initNotify(host, open, openReview) {
+export function initNotify(host, open, openReview, openHealth) {
   onOpen = open || onOpen;
   onOpenReview = openReview || onOpenReview;
+  onOpenHealth = openHealth || onOpenHealth;
   if (host) {
     button = el('button', {
       class: 'btn',
