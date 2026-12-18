@@ -3177,8 +3177,11 @@ pub async fn api_get_mail_settlements(RequireMcr(_): RequireMcr, State(state): S
     let (_, window) = mail_window(&state).await;
     let parser = state.config.read().await.parser.clone();
     let all = state.inbox.get(&state.repo, window, &parser).await.map_err(internal_error("Could not read the mail list."))?;
-    let since = chrono::Utc::now() - chrono::Duration::days(2);
-    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements(&all, since) })))
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::days(2);
+    // Each entry says whether it is the desk's today's (P19.7a), by the Attention chip's rule.
+    let today = omni_core::timestamps::desk_today_since(now);
+    Ok(Json(serde_json::json!({ "entries": omni_email::inbox::settlements_at(&all, since, today) })))
 }
 
 /// One page of the mail view's list: handled mail and links added by hand,
@@ -3192,7 +3195,10 @@ pub async fn api_get_mails(
     // The parser's settings now: the list counts each mail's links still worth a look (P19.2).
     let parser = state.config.read().await.parser.clone();
     let all = state.inbox.get(&state.repo, window, &parser).await.map_err(internal_error("Could not read the mail list."))?;
-    let since = chrono::Utc::now() - chrono::Duration::days(days);
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::days(days);
+    // The Attention chip's today split (P19.7a): one start for the whole page.
+    let today = omni_core::timestamps::desk_today_since(now);
     let entries = crate::inbox_cache::received_since(&all, since);
     let page = omni_email::inbox::page_with_focus(
         entries,
@@ -3201,6 +3207,7 @@ pub async fn api_get_mails(
         query.page.unwrap_or(1),
         query.per_page.unwrap_or(20),
         query.focus.as_deref(),
+        today,
     );
 
     // Who added a link by hand, by name.

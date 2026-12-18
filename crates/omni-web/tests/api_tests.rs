@@ -1238,6 +1238,45 @@ async fn mcr_can_hide_old_review_videos_and_show_them_again() -> Result<()> {
     Ok(())
 }
 
+/// P19.7a: the status, the job list and the mail list carry the desk's
+/// today split; `oldest_today_at` is null while nothing waits today.
+#[tokio::test]
+async fn the_status_and_the_lists_carry_the_today_split() -> Result<()> {
+    let app = App::new()?;
+    let (_, st) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    let q = &st["queue"];
+    assert_eq!((&q["waiting_today"], &q["waiting_older"]), (&json!(0), &json!(0)), "{q}");
+    assert!(q["oldest_today_at"].is_null(), "nothing waits, yet a time: {q}");
+    let since = chrono::DateTime::parse_from_rfc3339(q["today_since"].as_str().expect("today_since"))?;
+    // min(local midnight, now - 2 h), within the request's second.
+    let now = chrono::Utc::now();
+    let want = omni_core::timestamps::local_midnight(now).min(now - chrono::Duration::hours(2));
+    assert!((since.with_timezone(&chrono::Utc) - want).num_seconds().abs() <= 1, "{since} vs {want}");
+
+    let id = app
+        .repo
+        .enqueue(
+            &omni_core::models::NewJob::new("https://example.gr/today", "1_NIKOLAOU_TODAY", "NIKOLAOU"),
+            omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
+        )?
+        .job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    app.repo.finish(id, "test-worker", JobStatus::RequiresReview, Some("E_TEST"), Some("why"), None)?;
+
+    let (_, st) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    let q = &st["queue"];
+    assert_eq!((&q["waiting_today"], &q["waiting_older"]), (&json!(1), &json!(0)), "{q}");
+    assert!(q["oldest_today_at"].is_string(), "{q}");
+    let (_, page) = app.send("GET", "/api/jobs?view=review", &app.mcr_token, None).await?;
+    assert_eq!((&page["counts"]["review_today"], &page["counts"]["review_older"]), (&json!(1), &json!(0)), "{page}");
+    let (_, mails) = app.send("GET", "/api/mails", &app.mcr_token, None).await?;
+    assert_eq!(mails["counts"]["attention_today"], 1, "{}", mails["counts"]);
+    assert_eq!(mails["counts"]["attention_older"], 0, "{}", mails["counts"]);
+    assert_eq!(mails["job_counts"]["review_older"], 0, "{}", mails["job_counts"]);
+    assert_eq!(mails["job_counts"]["review_today"], 1, "{}", mails["job_counts"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_self_check_panel_lists_thirty_days_of_self_heal() -> Result<()> {
     let app = App::new()?;

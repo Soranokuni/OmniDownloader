@@ -149,6 +149,13 @@ pub struct Entry {
     /// Lowercase text the search looks in, in both scripts.
     #[serde(skip)]
     haystack: String,
+    /// A listed video waits for a person (review, manual, failed or approval; P19.7a).
+    #[serde(skip)]
+    waits: bool,
+    /// The latest `retry_from`, else `created_at`, of those waiting videos;
+    /// `None` when none is readable. Decides the Attention chip's today split.
+    #[serde(skip)]
+    waiting_from: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -162,6 +169,10 @@ pub struct InboxCounts {
     pub ignored: usize,
     /// Mails MCR archived (P18.14); not part of `all` nor of any other count.
     pub archived: usize,
+    /// The part of `attention` that waits since the desk's today began (P19.7a).
+    pub attention_today: usize,
+    /// The rest of `attention`: `attention == attention_today + attention_older`.
+    pub attention_older: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +279,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
                 .flatten()
                 .chain(js.iter().flat_map(|j| [j.slug.as_str(), j.url.as_str()])),
         );
+        let (waits, waiting_from) = waiting_of(&js);
         out.push(Entry {
             kind: EntryKind::Mail,
             key: m.internet_message_id.clone(),
@@ -297,6 +309,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             other_links: links.other,
             journalist,
             haystack,
+            waits,
+            waiting_from,
         });
     }
 
@@ -308,6 +322,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
         let mut js: Vec<&InboxJobRow> = Vec::new();
         gather(j.id, &by_id, &children, &mut seen, &mut js);
         let (removed, archived_jobs) = take_removed(&mut js);
+        let (waits, waiting_from) = waiting_of(&js);
         out.push(Entry {
             kind: EntryKind::Manual,
             key: j.id.to_string(),
@@ -336,6 +351,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             ignored_rule: None,
             open_links: 0,
             other_links: 0,
+            waits,
+            waiting_from,
         });
     }
 
@@ -356,6 +373,10 @@ pub struct Settlement {
     pub ok: bool,
     pub delivered: usize,
     pub total: usize,
+    /// The entry is the desk's today's ([`Entry::is_todays`], P19.7a): only
+    /// then may a settled entry that needs MCR sound its call.
+    #[serde(default)]
+    pub today: bool,
 }
 
 /// The entries received at or after `since` that have videos, each with
@@ -364,6 +385,12 @@ pub struct Settlement {
 /// Settled is not [`EntryState::Done`]: a mail with one video in review and
 /// another still downloading is Attention, and not finished yet.
 pub fn settlements(entries: &[Entry], since: DateTime<Utc>) -> Vec<Settlement> {
+    settlements_at(entries, since, omni_core::timestamps::desk_today_since(Utc::now()))
+}
+
+/// [`settlements`] with the start of the desk's today given (P19.7a), for
+/// [`Settlement::today`]; it does not narrow the list.
+pub fn settlements_at(entries: &[Entry], since: DateTime<Utc>, today_since: DateTime<Utc>) -> Vec<Settlement> {
     use JobStatus::*;
     entries
         .iter()
@@ -385,12 +412,25 @@ pub fn settlements(entries: &[Entry], since: DateTime<Utc>) -> Vec<Settlement> {
                 ok: e.state == EntryState::Done,
                 delivered: e.jobs.iter().filter(|j| matches!(status(j), Some(Completed | CompletedManual))).count(),
                 total: e.jobs.len(),
+                today: e.is_todays(today_since),
             }
         })
         .collect()
 }
 
 impl Entry {
+    /// The entry is the desk's today's (P19.7a): its waiting videos were made
+    /// or MCR last retried one at or after `since`; with none waiting (a
+    /// failed mail, links waiting past the limit, all ended), it came in then.
+    /// The Attention chip's split and [`Settlement::today`] both use it.
+    pub fn is_todays(&self, since: DateTime<Utc>) -> bool {
+        if self.waits {
+            self.waiting_from.is_some_and(|t| t >= since)
+        } else {
+            self.at.is_some_and(|t| t >= since)
+        }
+    }
+
     /// `mail:<Message-ID>` or `manual:<job id>`: what the desk calls it.
     pub fn id(&self) -> String {
         match self.kind {
@@ -402,11 +442,12 @@ impl Entry {
 
 /// One page of `entries` for a filter chip and a search.
 pub fn page(entries: Vec<Entry>, filter: InboxFilter, search: &str, page: usize, per_page: usize) -> InboxPage {
-    page_with_focus(entries, filter, search, page, per_page, None)
+    page_with_focus(entries, filter, search, page, per_page, None, omni_core::timestamps::desk_today_since(Utc::now()))
 }
 
 /// [`page`], but the page that holds the entry `focus` (an [`Entry::id`])
 /// when it is in the list: the desk opening a mail from a video.
+/// `today_since`: the start of the desk's today, for the Attention chip's split (P19.7a).
 pub fn page_with_focus(
     entries: Vec<Entry>,
     filter: InboxFilter,
@@ -414,6 +455,7 @@ pub fn page_with_focus(
     page: usize,
     per_page: usize,
     focus: Option<&str>,
+    today_since: DateTime<Utc>,
 ) -> InboxPage {
     let q = search.trim().to_lowercase();
     let q_latin = translit(search.trim()).to_lowercase();
@@ -430,7 +472,14 @@ pub fn page_with_focus(
         }
         match e.state {
             EntryState::Active => counts.active += 1,
-            EntryState::Attention | EntryState::Approval | EntryState::Failed => counts.attention += 1,
+            EntryState::Attention | EntryState::Approval | EntryState::Failed => {
+                counts.attention += 1;
+                if e.is_todays(today_since) {
+                    counts.attention_today += 1;
+                } else {
+                    counts.attention_older += 1;
+                }
+            }
             EntryState::Done => counts.done += 1,
             EntryState::Empty => counts.empty += 1,
             EntryState::Ignored => counts.ignored += 1,
@@ -473,6 +522,16 @@ fn gather<'a>(
             }
         }
     }
+}
+
+/// Whether a listed video waits for a person, and the latest moment one of
+/// them was made or retried by MCR (P19.7a): [`Entry::waits`], [`Entry::waiting_from`].
+fn waiting_of(js: &[&InboxJobRow]) -> (bool, Option<DateTime<Utc>>) {
+    let waiting: Vec<&&InboxJobRow> = js
+        .iter()
+        .filter(|j| matches!(j.status.as_str(), "REQUIRES_REVIEW" | "MANUAL_DOWNLOAD" | "FAILED" | "AWAITING_APPROVAL"))
+        .collect();
+    (!waiting.is_empty(), waiting.iter().filter_map(|j| j.retry_from.or(j.created_at)).max())
 }
 
 /// Take the jobs MCR removed (P18.12) or archived (P18.17) out of an

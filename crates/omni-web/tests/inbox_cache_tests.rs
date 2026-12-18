@@ -233,7 +233,8 @@ async fn the_list_is_the_same_as_before() -> Result<()> {
     ];
     for (uri, filter, search, page, per_page, focus) in cases {
         let got = app.get(&uri).await?;
-        let want = inbox::page_with_focus(entries.clone(), filter, search, page, per_page, focus.as_deref());
+        let today = omni_core::timestamps::desk_today_since(Utc::now());
+        let want = inbox::page_with_focus(entries.clone(), filter, search, page, per_page, focus.as_deref(), today);
         let want = json!({
             "entries": serde_json::to_value(&want.entries)?,
             "total": want.total,
@@ -262,12 +263,24 @@ async fn settlements_read_the_shared_build() -> Result<()> {
     mail(r, "<s2@example.gr>", "Λιμάνι", 30, "https://youtu.be/sett0002", &[("https://youtu.be/sett0002", JobStatus::Pending)]);
     // Listed, but older than the two days the chime looks at.
     mail(r, "<s3@example.gr>", "Παλιό", 60 * 24 * 5, "https://youtu.be/sett0003", &[("https://youtu.be/sett0003", JobStatus::Completed)]);
+    // P19.7a: yesterday's mail is still in play (its «ready» chime), but not today's.
+    mail(r, "<s4@example.gr>", "Χθεσινό", 60 * 30, "https://youtu.be/sett0004", &[("https://youtu.be/sett0004", JobStatus::Completed)]);
+    // Yesterday's mail whose failed video MCR retried now and that failed again: today's.
+    let retried = mail(r, "<s5@example.gr>", "Ξανά", 60 * 30, "https://youtu.be/sett0005", &[("https://youtu.be/sett0005", JobStatus::Failed)]);
+    assert!(r.retry_job(retried[0], None)?);
+    r.update_job_status(retried[0], JobStatus::Failed, None, None, None)?;
 
     app.get("/api/mails").await?;
     let got = app.get("/api/mails/settled").await?;
     assert_eq!(app.cache.builds(), 1, "the settlements built a list of their own");
     let want = inbox::settlements(&direct(r, 30), Utc::now() - Days::days(2));
-    assert_eq!(want.len(), 2);
+    assert_eq!(want.len(), 4);
     assert_eq!(got, json!({ "entries": serde_json::to_value(&want)? }));
+    let today = |id: &str| {
+        got["entries"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap_or_else(|| panic!("{id} not settled: {got}"))["today"].clone()
+    };
+    assert_eq!(today("mail:<s1@example.gr>"), json!(true), "a mail received now");
+    assert_eq!(today("mail:<s4@example.gr>"), json!(false), "yesterday's mail is not today's");
+    assert_eq!(today("mail:<s5@example.gr>"), json!(true), "retried by MCR today: today's");
     Ok(())
 }

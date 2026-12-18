@@ -582,6 +582,12 @@ pub struct JobCounts {
     /// Waiting or working for longer than the late limit right now (P11.3b).
     #[serde(default)]
     pub late: i64,
+    /// `review` + `approval` made or retried by MCR since the desk's today began (P19.7a); hidden and removed jobs never.
+    #[serde(default)]
+    pub review_today: i64,
+    /// The same jobs from before the desk's today began (P19.7a).
+    #[serde(default)]
+    pub review_older: i64,
 }
 
 /// What the `queue` health check looks at (plan P7.19).
@@ -619,6 +625,19 @@ pub struct QueueSummary {
     /// Waiting or working for longer than the late limit (P11.3b); the desk chimes when it rises.
     #[serde(default)]
     pub late: i64,
+    /// Review, manual and failed jobs, not hidden or removed, made or retried
+    /// by MCR since `today_since` (P19.7a): what the desk's sound counts.
+    #[serde(default)]
+    pub waiting_today: i64,
+    /// The same jobs from before `today_since` (P19.7a); silent.
+    #[serde(default)]
+    pub waiting_older: i64,
+    /// The earliest `updated_at` among `waiting_today`; `None` when nothing waits today.
+    #[serde(default)]
+    pub oldest_today_at: Option<DateTime<Utc>>,
+    /// The start of the desk's today these counts used; always set by `queue_summary`.
+    #[serde(default)]
+    pub today_since: Option<DateTime<Utc>>,
 }
 
 /// One row of `login_attempts` (plan P2.2).
@@ -967,6 +986,8 @@ pub struct InboxJobRow {
     pub ingested_at: Option<DateTime<Utc>>,
     /// The job records a delivered file (`file_path` set and not empty).
     pub has_file: bool,
+    /// When MCR last restarted it; with `created_at`, decides the desk's "today" (P19.7a).
+    pub retry_from: Option<DateTime<Utc>>,
 }
 
 /// A job to be queued (plan P1.1).

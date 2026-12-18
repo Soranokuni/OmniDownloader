@@ -45,6 +45,14 @@ pub fn local_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
     now
 }
 
+/// Hours after local midnight during which yesterday's last ones still count as today's (P19.7a).
+pub const DESK_TODAY_MARGIN_HOURS: i64 = 2;
+
+/// Start of the desk's "today" (P19.7a): local midnight, or 2 h ago if that is earlier.
+pub fn desk_today_since(now: DateTime<Utc>) -> DateTime<Utc> {
+    local_midnight(now).min(now - chrono::Duration::hours(DESK_TODAY_MARGIN_HOURS))
+}
+
 /// Parse a stored timestamp, tolerating the legacy `CURRENT_TIMESTAMP` shape.
 ///
 /// Returns `None` rather than `Utc::now()` for an unparseable value: a caller
@@ -112,5 +120,55 @@ mod tests {
         let next_year = format(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
         assert!(early < late);
         assert!(late < next_year);
+    }
+
+    #[test]
+    fn desk_today_since_holds_on_every_day_of_the_year() {
+        use chrono::{Datelike, Duration, Local, NaiveDate};
+        let margin = Duration::hours(DESK_TODAY_MARGIN_HOURS);
+        let mut day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let mut checked = 0;
+        while day.year() == 2026 {
+            for (h, m) in [(0, 5), (1, 59), (2, 0), (3, 30), (12, 0)] {
+                // A local time the clocks skip does not exist: nothing to check.
+                let Some(local) = Local.from_local_datetime(&day.and_hms_opt(h, m, 0).unwrap()).earliest() else {
+                    continue;
+                };
+                let now = local.with_timezone(&Utc);
+                let midnight = local_midnight(now);
+                let since = desk_today_since(now);
+                assert!(since <= now - margin, "{now}: since {since} is later than now - 2 h");
+                assert!(since <= midnight, "{now}: since {since} is later than midnight {midnight}");
+                if now - midnight >= margin {
+                    assert_eq!(since, midnight, "{now}");
+                } else {
+                    assert_eq!(since, now - margin, "{now}");
+                }
+                checked += 1;
+            }
+            day = day.succ_opt().unwrap();
+        }
+        assert!(checked >= 365 * 4, "only {checked} local times were checked");
+
+        // The DST days of the station's zone; chrono-tz is not a dependency,
+        // so this part runs only when the host itself is on Greek time.
+        let offset = |y, mo, d| {
+            Local.from_local_datetime(&NaiveDate::from_ymd_opt(y, mo, d).unwrap().and_hms_opt(12, 0, 0).unwrap())
+                .single()
+                .map(|t| t.offset().local_minus_utc())
+        };
+        if offset(2026, 1, 15) != Some(2 * 3600) || offset(2026, 7, 15) != Some(3 * 3600) {
+            eprintln!("WARNING: host zone is not EET/EEST; DST part of desk_today_since_holds_on_every_day_of_the_year skipped");
+            return;
+        }
+        let noon = |mo, d| {
+            Local
+                .from_local_datetime(&NaiveDate::from_ymd_opt(2026, mo, d).unwrap().and_hms_opt(12, 0, 0).unwrap())
+                .single()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        assert_eq!(local_midnight(noon(3, 29)), Utc.with_ymd_and_hms(2026, 3, 28, 22, 0, 0).unwrap());
+        assert_eq!(local_midnight(noon(10, 25)), Utc.with_ymd_and_hms(2026, 10, 24, 21, 0, 0).unwrap());
     }
 }

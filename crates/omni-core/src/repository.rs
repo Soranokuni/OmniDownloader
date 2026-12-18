@@ -153,13 +153,28 @@ pub const INBOX_JOB_SQL: &str =
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
             removed_at IS NOT NULL AS removed, done_at,
             (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived,
-            ingested_at, (file_path IS NOT NULL AND file_path <> '') AS has_file
+            ingested_at, (file_path IS NOT NULL AND file_path <> '') AS has_file, retry_from
      FROM queue
      WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
 /// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
 /// `job_counts_since`. ?1 is the start of today, stored format.
 pub const JOB_COUNTS_SQL: &str =
     "SELECT status, cleared_at IS NULL, COUNT(*), COALESCE(SUM(completed_at >= ?1), 0) FROM queue GROUP BY 1, 2";
+/// Waiting-for-a-person jobs split at the desk's "today" (P19.7a). ?1 = since, stored format.
+pub const WAITING_SPLIT_SQL: &str =
+    "SELECT status = 'AWAITING_APPROVAL', COALESCE(retry_from, created_at, '') >= ?1, COUNT(*), MIN(updated_at)
+     FROM queue
+     WHERE status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','AWAITING_APPROVAL')
+       AND cleared_at IS NULL AND removed_at IS NULL
+     GROUP BY 1, 2";
+
+/// One group of `WAITING_SPLIT_SQL`.
+struct WaitingGroup {
+    approval: bool,
+    today: bool,
+    count: i64,
+    oldest_updated: Option<DateTime<Utc>>,
+}
 
 /// The late badge (P17.31): the late rule of `late_clause`, four bound values.
 pub fn late_count_sql() -> String {
@@ -561,17 +576,6 @@ fn truncate_chars(s: &str, max: usize) -> String {
 pub const DEFAULT_ADMIN_LOGIN: &str = "admin";
 pub const DEFAULT_ADMIN_PASSWORD: &str = "Admin";
 
-/// The start of today in the server's local time, as UTC.
-fn local_midnight_utc() -> chrono::DateTime<Utc> {
-    use chrono::{Local, TimeZone};
-    let midnight = Local::now().date_naive().and_hms_opt(0, 0, 0);
-    midnight
-        .and_then(|m| Local.from_local_datetime(&m).earliest())
-        .map(|d| d.with_timezone(&Utc))
-        // A midnight that does not exist locally: fall back to 24 h ago.
-        .unwrap_or_else(|| Utc::now() - Duration::hours(24))
-}
-
 /// Days an autonomy outcome row is kept (P11.0): longer than a year, so the
 /// report can compare a month with the same month last year.
 pub const OUTCOME_KEEP_DAYS: i64 = 400;
@@ -592,7 +596,7 @@ const NOT_ENDED_STATUSES: &[&str] =
     &["PENDING", "RUNNING", "REQUIRES_REVIEW", "MANUAL_DOWNLOAD", "AWAITING_APPROVAL", "FAILED"];
 
 /// The calendar day of `at` in the server's local time, as the desk's
-/// "today" counts it ([`local_midnight_utc`]).
+/// "today" counts it ([`timestamps::local_midnight`]).
 fn local_day(at: chrono::DateTime<Utc>) -> String {
     at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()
 }
@@ -3991,9 +3995,18 @@ impl Repository {
     /// by loading them would make the panel slower the longer the station runs
     /// (defect W-12's smaller sibling).
     pub fn queue_summary(&self, late: crate::models::LateAfter) -> Result<QueueSummary> {
+        self.queue_summary_at(late, timestamps::desk_today_since(Utc::now()))
+    }
+
+    /// `queue_summary` with the start of the desk's "today" given (P19.7a), so a test can pin it.
+    pub fn queue_summary_at(
+        &self,
+        late: crate::models::LateAfter,
+        today_since: DateTime<Utc>,
+    ) -> Result<QueueSummary> {
         let conn = self.pool.get()?;
 
-        let mut summary = QueueSummary::default();
+        let mut summary = QueueSummary { today_since: Some(today_since), ..Default::default() };
         // Late: the same rule as `Job::is_late` and the desk's late view (P11.3b).
         let (late_sql, late_values) = Self::late_clause(late);
         summary.late = conn.query_row(
@@ -4039,7 +4052,37 @@ impl Repository {
             .and_then(|s| timestamps::parse_opt(Some(s)))
             .map(|t| (Utc::now() - t).num_seconds().max(0));
 
+        // What the desk's sound and reminder count (P19.7a): approval is not
+        // part of it, and hidden or removed jobs never are.
+        for g in Self::waiting_split(&conn, today_since)? {
+            if g.approval {
+                continue;
+            }
+            if g.today {
+                summary.waiting_today += g.count;
+                summary.oldest_today_at = g.oldest_updated;
+            } else {
+                summary.waiting_older += g.count;
+            }
+        }
+
         Ok(summary)
+    }
+
+    /// The groups of `WAITING_SPLIT_SQL` (P19.7a) at `since`.
+    fn waiting_split(conn: &rusqlite::Connection, since: DateTime<Utc>) -> Result<Vec<WaitingGroup>> {
+        let mut stmt = conn.prepare(WAITING_SPLIT_SQL)?;
+        let rows = stmt
+            .query_map(params![timestamps::format(since)], |r| {
+                Ok(WaitingGroup {
+                    approval: r.get::<_, bool>(0)?,
+                    today: r.get::<_, bool>(1)?,
+                    count: r.get(2)?,
+                    oldest_updated: timestamps::parse_opt(r.get::<_, Option<String>>(3)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4198,7 +4241,8 @@ impl Repository {
     /// Tab badge counts for the MCR desk, in one query.
     pub fn job_counts(&self, late: crate::models::LateAfter) -> Result<crate::models::JobCounts> {
         // "Today" is the station's day, not UTC's: local midnight, stored as UTC.
-        self.job_counts_since(local_midnight_utc(), late)
+        let now = Utc::now();
+        self.job_counts_at(timestamps::local_midnight(now), timestamps::desk_today_since(now), late)
     }
 
     /// The stored-format cutoffs of "late" (P11.3b): a job whose age starts at
@@ -4251,15 +4295,27 @@ impl Repository {
     }
 
     /// `job_counts` with the start of "today" given (UTC), so a test can pin it.
+    /// The desk's today split (P19.7a) uses the same start.
     pub fn job_counts_since(
         &self,
         day_start_utc: chrono::DateTime<Utc>,
         late: crate::models::LateAfter,
     ) -> Result<crate::models::JobCounts> {
+        self.job_counts_at(day_start_utc, day_start_utc, late)
+    }
+
+    /// `job_counts` with the start of the calendar day (`completed_today`) and
+    /// of the desk's "today" (`review_today`, P19.7a) given, so a test can pin them.
+    pub fn job_counts_at(
+        &self,
+        day_start_utc: chrono::DateTime<Utc>,
+        today_since: chrono::DateTime<Utc>,
+        late: crate::models::LateAfter,
+    ) -> Result<crate::models::JobCounts> {
         let today_start = timestamps::format(day_start_utc);
         let (_, late_values) = Self::late_clause(late);
         let mut conn = self.pool.get()?;
-        // One deferred read transaction: both statements see the same snapshot.
+        // One deferred read transaction: the three statements see the same snapshot.
         let tx = conn.transaction()?;
         let groups = {
             let mut stmt = tx.prepare(JOB_COUNTS_SQL)?;
@@ -4272,9 +4328,17 @@ impl Repository {
         };
         let late: i64 =
             tx.query_row(&late_count_sql(), rusqlite::params_from_iter(late_values.iter()), |r| r.get(0))?;
+        let split = Self::waiting_split(&tx, today_since)?;
         tx.commit()?;
 
         let mut c = crate::models::JobCounts { late, ..Default::default() };
+        for g in split {
+            if g.today {
+                c.review_today += g.count;
+            } else {
+                c.review_older += g.count;
+            }
+        }
         for (status, uncleared, n, today) in groups {
             match status.as_str() {
                 "PENDING" | "RUNNING" => c.active += n,
@@ -7815,6 +7879,7 @@ impl Repository {
                 archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
                 ingested_at: timestamps::parse_opt(r.get("ingested_at").ok().flatten()),
                 has_file: r.get::<_, Option<bool>>("has_file")?.unwrap_or(false),
+                retry_from: timestamps::parse_opt(r.get("retry_from").ok().flatten()),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

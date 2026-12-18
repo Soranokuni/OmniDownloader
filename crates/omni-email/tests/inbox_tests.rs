@@ -283,13 +283,62 @@ fn the_page_that_holds_an_entry_is_found_by_its_id() {
         mail(&repo, &format!("<f{i:02}@x>"), "ΘΕΜΑ", 100 - i, &[(&format!("https://youtu.be/f{i}"), JobStatus::Pending)]);
     }
     // Newest first: <f11@x> is on page 1, <f00@x> on page 3 of 5 per page.
-    let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 5, Some("mail:<f00@x>"));
+    let today = omni_core::timestamps::desk_today_since(Utc::now());
+    let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 5, Some("mail:<f00@x>"), today);
     assert_eq!(p.page, 3);
     assert!(p.entries.iter().any(|e| e.key == "<f00@x>"));
     assert_eq!(p.entries.iter().find(|e| e.key == "<f00@x>").unwrap().id(), "mail:<f00@x>");
     // Not in the list: the page asked for.
-    let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 2, 5, Some("mail:<gone@x>"));
+    let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 2, 5, Some("mail:<gone@x>"), today);
     assert_eq!(p.page, 2);
+}
+
+/// P19.7a: the «Θέλουν προσοχή» count splits into today's and older ones by
+/// when its waiting videos were made or MCR last retried them; an entry with
+/// no waiting video (a failed mail) by when it came in.
+/// Negative control: deciding from `e.at` only fails on `<retried@x>`.
+#[test]
+fn the_attention_count_splits_today_and_older() {
+    let (d, repo) = repo();
+    let since = Utc::now() - Duration::hours(5);
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    let age = |id: i64| {
+        conn.execute(
+            "UPDATE queue SET created_at = ? WHERE id = ?",
+            rusqlite::params![omni_core::timestamps::format(Utc::now() - Duration::hours(30)), id],
+        )
+        .unwrap();
+    };
+    let failed_mail = |key: &str, minutes_ago: i64| {
+        repo.record_processed_mail(&ProcessedMail {
+            internet_message_id: key.into(),
+            outcome: "FAILED".into(),
+            subject: Some("Πλάνα λιμάνι".into()),
+            received_at: Some(Utc::now() - Duration::minutes(minutes_ago)),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    mail(&repo, "<new@x>", "ΚΑΙΡΟΣ", 0, &[("https://youtu.be/t1", JobStatus::RequiresReview)]);
+    let old = mail(&repo, "<old@x>", "ΣΕΙΣΜΟΣ", 30 * 60, &[("https://youtu.be/t2", JobStatus::RequiresReview)]);
+    age(old[0]);
+    let retried = mail(&repo, "<retried@x>", "ΠΥΡΚΑΓΙΑ", 30 * 60, &[("https://youtu.be/t3", JobStatus::RequiresReview)]);
+    age(retried[0]);
+    assert!(repo.retry_job(retried[0], None).unwrap());
+    set_status(&repo, retried[0], JobStatus::Failed);
+    failed_mail("<failed-now@x>", 0);
+    failed_mail("<failed-old@x>", 30 * 60);
+    let held = mail(&repo, "<held@x>", "ΧΙΟΝΙ", 30 * 60, &[("https://youtu.be/t4", JobStatus::AwaitingApproval)]);
+    age(held[0]);
+
+    let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 20, None, since);
+    let c = &p.counts;
+    assert_eq!(c.attention, 6, "{c:?}");
+    assert_eq!(c.attention, c.attention_today + c.attention_older);
+    assert_eq!((c.attention_today, c.attention_older), (3, 3), "{c:?}");
+    // The split never goes out with an entry: the entry's JSON is unchanged.
+    let json = serde_json::to_value(p.entries.iter().find(|e| e.key == "<retried@x>").unwrap()).unwrap();
+    assert!(json.get("waits").is_none() && json.get("waiting_from").is_none(), "{json}");
 }
 
 #[test]
