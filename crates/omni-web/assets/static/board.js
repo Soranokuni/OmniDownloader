@@ -99,7 +99,7 @@ function paintRunning(jobs, runningTotal) {
       el('div', { class: 'progress board-progress' }, el('span', { style: `width:${progress}%` })),
       el('div', { class: 'board-job-pct mono' }, `${progress.toFixed(0)}%`));
   });
-  if (total > RUNNING_SHOWN) rows.push(el('div', { class: 'board-more' }, t('late.more', { n: total - RUNNING_SHOWN })));
+  if (total > RUNNING_SHOWN) rows.push(el('div', { class: 'board-more' }, tn('late.more', total - RUNNING_SHOWN)));
   render('board-jobs', rows);
 }
 

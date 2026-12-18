@@ -670,6 +670,7 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   paintNewBar();
   renderedFrozen = frozen;
   if (!order.length && !above) {
+    for (const c of cards.values()) forgetCard(c);
     cards.clear();
     stripNodes.clear();
     dayGroups = [];
@@ -744,7 +745,10 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
     if (!groups.some((g) => g.strip && g.key === key)) stripNodes.delete(key);
   }
   for (const id of [...cards.keys()]) {
-    if (!ids.has(id) && !(open && open.id === id)) cards.delete(id);
+    if (!ids.has(id) && !(open && open.id === id)) {
+      forgetCard(cards.get(id));
+      cards.delete(id);
+    }
   }
   for (const id of [...heightHeld]) if (!cards.has(id)) heightHeld.delete(id);
   dayGroups = groups;
@@ -1055,6 +1059,17 @@ function reconcile(host, wanted) {
   }
 }
 
+/** A running segment shimmers only while its row is on screen (P19.9): the row is `.in-view` then
+ *  (app.css). Each row is watched while it is in `cards`. */
+const inView = typeof IntersectionObserver === 'function'
+  ? new IntersectionObserver((seen) => { for (const x of seen) x.target.classList.toggle('in-view', x.isIntersecting); })
+  : null;
+
+/** A row leaves `cards`: it is no longer watched (the observer would keep it alive). */
+function forgetCard(c) {
+  if (inView && c) inView.unobserve(c.card);
+}
+
 function createCard(id) {
   // The id lets a day's bar name the rows it folds (`aria-controls`).
   // `data-key`: the row's address for the focus kept across redraws (desk.js, P19.10).
@@ -1070,6 +1085,7 @@ function createCard(id) {
   navCard(head, { reject: () => pressKeyed(quick, 'E') });
   const inner = el('div', { class: 'mail-x-inner' });
   card.append(el('div', { class: 'mail-top' }, head, quick), el('div', { class: 'mail-x' }, inner));
+  if (inView) inView.observe(card);
   return { card, head, quick, inner, entry: null, sig: '', quickSig: '' };
 }
 
@@ -1180,13 +1196,16 @@ function paintHead(c, { frozen = false } = {}) {
         e.attachments ? el('span', { class: 'clip', title: t('mail.attachments') }, icon('paperclip'), String(e.attachments)) : null,
         unread ? el('span', { class: 'new-pill' }, t('mail.new')) : null,
       ),
-      el('span', { class: 'mail-subject' }, e.subject || t('mail.no_subject')),
+      // The line cuts a long subject: the whole of it on pointing (and as the opened mail's heading).
+      el('span', { class: 'mail-subject', title: e.subject || '' }, e.subject || t('mail.no_subject')),
       el('span', { class: 'mail-preview' }, e.preview || ''),
     ),
     compact ? compactStatus(e, row) : el('span', { class: 'mail-status' }, segbar(e), el('span', { class: 'mail-sum' }, summary(e))),
     el('span', { class: 'mail-time', title: fmtTime(e.at) }, clock(e.at)),
     icon('chevron-down', 'chev'),
   );
+  // The opened mail's heading follows its row's new line (P19.9).
+  if (isOpen) watchTitle();
 }
 
 /** A one-line mail's status (P18.17): the mark and the count of its videos
@@ -1264,6 +1283,7 @@ async function loadDetail(c, want) {
     if (!open || open.id !== want.id) return;
     setDetail(d);
     render(c.inner, detailNode(d));
+    watchTitle();
     setTimeout(() => {
       if (open && open.id === want.id) c.card.scrollIntoView({ block: 'nearest', behavior: smooth() });
     }, 330);
@@ -1282,6 +1302,7 @@ function close({ keepDay = true } = {}) {
   const strip = day && day.strip && day.quiet.includes(c) ? day : null;
   const stripWasShown = !!strip && stripShown(strip);
   open = null;
+  if (subjectWatch) subjectWatch.disconnect();
   // The day showed only for this mail: it stays, remembered, so the next poll does not fold it.
   if (keepDay && dayWasShown && !dayShown(day)) {
     openedDays.add(day.key);
@@ -1342,7 +1363,7 @@ function setDetail(d) {
 
 function detailNode(d) {
   const root = el('div', { class: 'md' });
-  root.append(metaNode(d));
+  root.append(titleNode(d), metaNode(d));
   if (d.notes && d.notes.length) {
     root.append(el('div', { class: 'md-notes' }, d.notes.map((n) => el('div', { class: `note-line ${n.level === 'warn' ? 'warn' : ''}`.trim() },
       icon(n.level === 'warn' ? 'alert-triangle' : 'info'), el('span', {}, n.text)))));
@@ -1366,6 +1387,38 @@ function detailNode(d) {
       letterNode(d)),
     el('div', { class: 'rail' }, rail)));
   return root;
+}
+
+/** The whole subject, first in the opened mail, wrapping (P19.9); none, the row's own words, muted.
+ *  Shut until `syncTitle` finds the row's line cutting it: a subject the row shows whole is not
+ *  said twice. */
+function titleNode(d) {
+  const subject = (open && cards.get(open.id)?.entry?.subject) || d.subject || '';
+  return subject
+    ? el('h3', { class: 'mail-title', hidden: true }, subject)
+    : el('h3', { class: 'mail-title none', hidden: true }, t('mail.no_subject'));
+}
+
+/** The opened mail's row line, watched for its width (a window resized, the rail moved). */
+const subjectWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => syncTitle()) : null;
+
+/** The heading shows while the row cuts the subject (or the row is one compact line). */
+function syncTitle() {
+  const c = open && cards.get(open.id);
+  const heading = c && c.inner.querySelector('.mail-title');
+  const line = c && c.head.querySelector('.mail-subject');
+  if (!heading || !line) return;
+  const cut = c.card.classList.contains('compact') || line.scrollWidth > line.clientWidth;
+  if (heading.hidden === cut) heading.hidden = !cut;
+}
+
+/** Watch the opened mail's row line (it is new after every redraw of the row's head), then check. */
+function watchTitle() {
+  if (subjectWatch) subjectWatch.disconnect();
+  const c = open && cards.get(open.id);
+  const line = c && c.head.querySelector('.mail-subject');
+  if (subjectWatch && line) subjectWatch.observe(line);
+  syncTitle();
 }
 
 function metaNode(d) {
@@ -1448,7 +1501,8 @@ function failedNode() {
   return el('div', { class: 'md-failed' },
     el('p', {}, t('mail.failed.text')),
     el('div', { class: 'row' },
-      el('button', { class: 'btn btn-primary', type: 'button', onClick: (ev) => reprocess(ev.currentTarget) }, icon('refresh'), t('mail.reprocess')),
+      // MCR's next step on the mail: the amber outline, never filled cyan (P19.9).
+      el('button', { class: 'btn btn-state warn', type: 'button', onClick: (ev) => reprocess(ev.currentTarget) }, icon('refresh'), t('mail.reprocess')),
       el('span', { class: 'note' }, t('mail.reprocess.note'))));
 }
 
@@ -2035,7 +2089,7 @@ function ignoredNode(d) {
   return el('div', { class: 'md-failed' },
     el('p', {}, t('mail.ignored.by', { name: d.ignored_rule.name || '' })),
     d.can_reprocess ? el('div', { class: 'row' },
-      el('button', { class: 'btn btn-primary', type: 'button', onClick: (ev) => reprocess(ev.currentTarget, 'mail.ignored.reprocess.done') },
+      el('button', { class: 'btn btn-state warn', type: 'button', onClick: (ev) => reprocess(ev.currentTarget, 'mail.ignored.reprocess.done') },
         icon('refresh'), t('mail.ignored.reprocess'))) : null);
 }
 
@@ -2121,8 +2175,32 @@ async function ignoreNext(d) {
   if (done && saved) toast(t('mail.ignore.done', { name: saved.name || '' }), 'ok');
 }
 
+let legendSeq = 0;
+
+/** «Υπόμνημα» (P19.9): the colours' key behind a quiet button at the right of the text's title,
+ *  shut until asked for; the button again or Escape shuts it (the focus back on the button). The
+ *  key opens in the flow, as a line under the title: never cut by the opened mail's edge. */
 function legend() {
-  return legendNode();
+  const box = el('div', { class: 'legend-pop', id: `legend-${++legendSeq}`, hidden: true }, legendNode());
+  const button = el('button', {
+    class: 'btn btn-quiet legend-btn', type: 'button', 'aria-expanded': 'false', 'aria-controls': box.id, 'data-act': 'legend',
+  }, t('mail.legend.button'));
+  const show = (on) => {
+    box.hidden = !on;
+    button.setAttribute('aria-expanded', String(on));
+  };
+  button.addEventListener('click', () => show(box.hidden));
+  // Escape shuts the key, not the mail as well.
+  const escape = (ev) => {
+    if (ev.key !== 'Escape' || box.hidden) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    show(false);
+    button.focus();
+  };
+  button.addEventListener('keydown', escape);
+  box.addEventListener('keydown', escape);
+  return [button, box];
 }
 
 /* The text, block by block: what the parser read; a forward's headers,
@@ -2443,7 +2521,8 @@ function moreNode(j, sel, compact) {
     };
     input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
     box.append(el('div', { class: 'jc-override' }, el('div', { class: 'grow' }, input),
-      el('button', { class: 'btn btn-warn', type: 'button', onClick: submit }, t('mail.other_link.use'))));
+      // The same look as the review card's «Χρήση αυτού του συνδέσμου»: the amber outline (P19.9).
+      el('button', { class: 'btn btn-state warn', type: 'button', onClick: submit }, t('mail.other_link.use'))));
   }
   if (sel) box.append(historyNode(j.id));
   return box.childNodes.length ? box : null;

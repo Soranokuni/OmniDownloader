@@ -327,7 +327,8 @@ export function showOlder(node, n, titleKey) {
 let shownMenu = null;
 let menuSeq = 0;
 
-const menuLines = (menu) => [...menu.querySelectorAll('[role="menuitem"]')].filter((n) => !n.disabled);
+/** The lines the arrows walk: not off, and shown (a `narrow-only` line is not, in a wide rail). */
+const menuLines = (menu) => [...menu.querySelectorAll('[role="menuitem"]')].filter((n) => !n.disabled && n.offsetParent !== null);
 
 /**
  * A button that opens a menu. `items()` gives its lines when it opens:
@@ -391,14 +392,15 @@ function openMenu(button, items, last, onClose) {
   closeMenu(false);
   const wrap = button.closest('.menu-wrap');
   const lines = (items() || []).filter(Boolean);
-  if (!wrap || !lines.some((l) => l !== 'sep')) return;
+  if (!wrap || !lines.some((l) => l !== 'sep' && l !== 'sep-narrow')) return;
   const menu = el('div', {
     class: 'menu menu-notes', role: 'menu', id: `menu-${++menuSeq}`,
     'aria-label': button.getAttribute('aria-label') || button.textContent.trim(),
   });
   for (const line of lines) {
-    if (line === 'sep') {
-      menu.append(el('div', { class: 'menu-sep', role: 'separator' }));
+    // `sep-narrow` and a `narrow` line: shown only in a narrow rail (P19.9, app.css `.narrow-only`).
+    if (line === 'sep' || line === 'sep-narrow') {
+      menu.append(el('div', { class: line === 'sep' ? 'menu-sep' : 'menu-sep narrow-only', role: 'separator' }));
       continue;
     }
     const item = el('button', {
@@ -410,6 +412,7 @@ function openMenu(button, items, last, onClose) {
     }, el('span', { class: 'mi-label' }, line.label), line.note ? el('span', { class: 'mi-note' }, line.note) : null);
     // What throws work away (a video card's «Ακύρωση», «Αφαίρεση», P19.6): red words.
     if (line.danger) item.classList.add('danger');
+    if (line.narrow) item.classList.add('narrow-only');
     menu.append(item);
   }
   menu.addEventListener('keydown', menuKeys);
@@ -419,6 +422,12 @@ function openMenu(button, items, last, onClose) {
     if (!menu.contains(ev.relatedTarget) && ev.relatedTarget !== button) closeMenu(false);
   });
   wrap.append(menu);
+  // Not one line shown in this layout (the job changed since the card was drawn, and a wide rail
+  // hides the `narrow` ones): no empty menu opens (P19.9).
+  if (!menuLines(menu).length) {
+    menu.remove();
+    return;
+  }
   // Its row (and any row around it) lets it out of its box while it is open (`.menu-open`).
   const rows = [];
   for (let n = rowOf(wrap); n; n = rowOf(n.parentElement)) rows.push(n);
@@ -641,7 +650,8 @@ export function renameForm(job, after, rerender) {
     el('label', { for: id }, t('desk.rename.label')),
     el('div', { class: 'row' },
       el('div', { class: 'grow' }, input),
-      el('button', { class: 'btn btn-primary', type: 'button', onClick: save }, t('desk.rename.save')),
+      // On a card: the amber outline of MCR's step, never filled cyan (P19.9).
+      el('button', { class: 'btn btn-state warn', type: 'button', onClick: save }, t('desk.rename.save')),
       el('button', { class: 'btn', type: 'button', onClick: close }, t('dialog.cancel'))),
     preview);
 }
@@ -1143,19 +1153,30 @@ export function jobActions(job, opts) {
   else if (next === 'finish') first = button('finish', 'btn btn-state warn', t('action.done'), finishTitle(job));
   else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));
 
-  // 2. The helpers: quiet text buttons.
+  // 2. The helpers: quiet text buttons. In the opened mail's rail they are also the first lines of
+  // «Περισσότερα ▾» (`narrow`), shown there instead of on the card when the rail is narrow (app.css
+  // container `rail`, P19.9): the same acts, so the card keeps two lines at most.
   const helpers = [];
+  const narrow = [];
+  const inRail = opts.ctx === 'mail';
   if (offers('other-link', job, opts)) {
     helpers.push(el('button', {
       class: 'btn btn-quiet', type: 'button', 'data-act': 'other-link', 'aria-expanded': String(!!opts.otherLink.open),
       onClick: () => opts.otherLink.toggle(),
     }, t('mail.other_link')));
+    if (inRail) narrow.push({ act: 'other-link', label: t('mail.other_link'), note: t('mail.other_link.label'), narrow: true, run: () => opts.otherLink.toggle() });
   }
   const href = safeHref(job.url);
   if (href) {
     helpers.push(el('a', {
       class: 'btn btn-quiet', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(job.url), 'data-act': 'open-link',
     }, icon('external-link'), t('action.open_link')));
+    if (inRail) {
+      narrow.push({
+        act: 'open-link', label: t('action.open_link'), note: shownUrl(job.url), title: shownUrl(job.url), narrow: true,
+        run: () => window.open(href, '_blank', 'noopener,noreferrer'),
+      });
+    }
   }
 
   // 3. At the right edge: «Ολοκληρώθηκε» (when it is not the next step), «Επαναφορά», «Περισσότερα ▾».
@@ -1169,13 +1190,15 @@ export function jobActions(job, opts) {
       const [label, note] = ACT_WORDS[act](j, opts);
       lines.push({ act, label, note, danger, run: (b) => perform(act, b, RUN[act]) });
     }
-    return lines;
+    // The rail's helpers first, then a line, then the rest; all three only while the rail is narrow.
+    return narrow.length ? [...narrow, ...(lines.length ? ['sep-narrow', ...lines] : [])] : lines;
   };
   const end = [];
   if (next !== 'finish' && offers('finish', job, opts)) end.push(button('finish', 'btn', t('action.done'), finishTitle(job)));
   if (offers('restore', job, opts)) end.push(button('restore', 'btn', t('action.restore')));
-  if (moreActs(job, opts).length) {
-    end.push(el('div', { class: 'menu-wrap' }, menuButton(
+  if (moreActs(job, opts).length || narrow.length) {
+    // With only the helpers in it, the menu is there only while the rail is narrow.
+    end.push(el('div', { class: moreActs(job, opts).length ? 'menu-wrap' : 'menu-wrap narrow-only' }, menuButton(
       { class: 'btn btn-more-text', 'aria-label': t('action.more'), title: t('card.more.title'), 'data-act': 'more' },
       [t('action.more'), el('span', { class: 'caret', 'aria-hidden': 'true' }, '▾')],
       () => moreItems(current() || job),

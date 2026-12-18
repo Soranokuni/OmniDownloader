@@ -355,7 +355,8 @@ export function serviceBack() {
 }
 
 function describe(s) {
-  return t(s.ok ? 'notify.mail.all' : 'notify.mail.some', { delivered: s.delivered, total: s.total });
+  // «1/1 βίντεο παραδόθηκε», «2/3 … παραδόθηκαν»: the verb follows the delivered count (P19.9).
+  return tn(s.ok ? 'notify.mail.all' : 'notify.mail.some', s.delivered, { delivered: s.delivered, total: s.total });
 }
 
 const subjectOf = (s) => s.subject || t('mail.no_subject');

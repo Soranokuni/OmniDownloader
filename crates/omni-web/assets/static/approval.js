@@ -60,7 +60,7 @@ export function expiryText(iso, now = Date.now()) {
   const mins = Math.floor((until - now) / 60000);
   if (mins < 0) return t('approval.expired');
   const at = clock(iso);
-  if (mins < 60) return t('approval.expires_mins', { n: Math.max(mins, 1), at });
+  if (mins < 60) return tn('approval.expires_mins', Math.max(mins, 1), { at });
   return tn('approval.expires_hours', Math.round(mins / 60), { at });
 }
 

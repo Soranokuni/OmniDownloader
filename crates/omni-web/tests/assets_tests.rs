@@ -468,7 +468,11 @@ fn the_late_strip_is_loaded_every_cycle_and_reconciled_in_place() {
     assert!(row.contains("runNow(job, ev.currentTarget)"), "the late row's button does not run the job now");
     // P12.7: the words are in the dictionary (text.el.js), the code reads them by key.
     let words = desk_dictionary(&assets);
-    assert!(mcr.contains("t('late.more'") && words["late.more"].contains("και άλλα"), "the strip does not cap its rows");
+    // P19.9: «και άλλο 1», «και άλλα 3» (one form per number).
+    assert!(
+        mcr.contains("tn('late.more', extra)") && words["late.more.other"] == "και άλλα {n}" && words["late.more.one"] == "και άλλο 1",
+        "the strip does not cap its rows"
+    );
     let page = assets.get("mcr.html").expect("mcr.html shipped");
     let strip = page.find("id=\"late-strip\"").expect("the strip is in mcr.html");
     assert!(strip < page.find("class=\"tabs\"").unwrap(), "the strip is not above the tab bar");
@@ -1054,7 +1058,11 @@ fn the_desk_uses_no_native_dialogs() {
         assert!(!more.contains(gate), "an Email-tab card still hides actions until selected: {gate}");
     }
     assert!(builder.contains("let first = null;\n  if (next === 'retry') first = button('retry',") && builder.contains("end.push(button('finish', 'btn', t('action.done'), finishTitle(job)))"), "the next step or «Ολοκληρώθηκε» is not on the card:\n{builder}");
-    assert!(builder.contains("end.push(el('div', { class: 'menu-wrap' }, menuButton("), "«Περισσότερα ▾» is not the menu helper's button");
+    // P19.9: a wrap with only the rail's helpers in its menu is there only while the rail is narrow.
+    assert!(
+        builder.contains("end.push(el('div', { class: moreActs(job, opts).length ? 'menu-wrap' : 'menu-wrap narrow-only' }, menuButton("),
+        "«Περισσότερα ▾» is not the menu helper's button"
+    );
     assert!(function_body(&code("inbox.js"), "jobCard").contains("if (ev.target.closest('button, input, a, summary, details, .menu')) return;"), "a press in a card's menu selects the card");
 }
 
@@ -2018,7 +2026,8 @@ fn the_list_holds_still_while_the_operator_aims() {
     );
 
     let css = assets.get("static/app.css").expect("app.css shipped");
-    assert!(css.contains(".new-bar {") && css.contains(".new-bar:focus-visible {"), "no new-mail bar style");
+    // P19.9: its focus is the desk's one ring (status.css), no ring of its own.
+    assert!(css.contains(".new-bar {") && !css.contains(".new-bar:focus-visible {"), "no new-mail bar style, or a focus ring of its own");
 }
 
 /// P19.2: mail that needs no action is gathered at the end of its day under one folded «Χωρίς
@@ -3809,10 +3818,10 @@ fn the_row_slot_has_one_colour_logic() {
     // The menu goes into its button's own `.menu-wrap` (in the row), never elsewhere: a redraw of the
     // row takes it along.
     assert!(open.contains("const wrap = button.closest('.menu-wrap');") && open.matches(".append(menu)").count() == 1, "the menu is put somewhere other than its button's wrap:\n{open}");
-    // A greyed row (ignored, archived) is opaque while its menu is open, and that rule wins.
-    let greyed = css.find(".mail.ignored, .mail.archived { opacity: 0.6; }").expect("greyed rows");
-    let opaque = css.find(".mail.menu-open { overflow: visible; z-index: 30; opacity: 1; }").expect("a greyed row's menu is see-through");
-    assert!(greyed < opaque, "the greyed rows' opacity comes after the open menu's and wins");
+    // A greyed row (ignored, archived) is never see-through (P19.9: no opacity at all, so the rows
+    // below cannot show through its open menu either); the row with the menu is above the others.
+    assert!(css.contains(".mail.ignored, .mail.archived { background: rgba(147, 160, 181, 0.05);"), "greyed rows");
+    assert!(css.contains(".mail.menu-open { overflow: visible; z-index: 30; }"), "a row's open menu is under the rows after it");
     // One menu per desk: a tab switch (click or keyboard) and a page put out of view shut it.
     assert!(function_body(&src("mcr.js"), "switchTab").starts_with("name) {\n  closeMenu(false);\n  currentTab = name;"), "a menu stays open in a hidden tab");
     assert!(desk.contains("document.addEventListener('visibilitychange', () => {\n  if (document.hidden) closeMenu(false);\n});"), "a menu stays open in a hidden page");
@@ -4357,4 +4366,278 @@ fn a_video_card_reads_the_same_on_every_tab() {
     }
     // (i) The held video's card (approval.js) keeps «Ιστορικό» as its button.
     assert!(function_body(&mcr, "historyPanel").contains("return [button, box];") && !src("approval.js").contains("jobActions"));
+}
+
+/// P19.9: the small things that make the desk readable. Greyed rows keep their text colours (no
+/// transparency); fields, waiting segments and dashed cards have a 3:1 edge (`--field-border`);
+/// the browser draws its parts dark; one focus ring; nothing focused hides under the header;
+/// 24-28 px targets; the opened mail starts with its whole subject; the colour key behind
+/// «Υπόμνημα»; one form per number in the words; a compact row's own narrow layout; the shimmer
+/// only on screen; filled cyan only for «+ Προσθήκη συνδέσμου».
+/// Negative control: `.mail.ignored, .mail.archived { opacity: 0.6; }` put back → fails.
+#[test]
+fn the_desk_is_readable() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let code = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    // CSS without its `/* … */` comments (is_comment would also drop the `--name:` lines).
+    let sheet = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped")).replace("\r\n", "\n");
+        let mut out = String::new();
+        let mut rest = src.as_str();
+        while let Some(at) = rest.find("/*") {
+            out.push_str(&rest[..at]);
+            rest = rest[at..].split_once("*/").map_or("", |(_, after)| after);
+        }
+        out.push_str(rest);
+        out
+    };
+    let app = sheet("static/app.css");
+    let status = sheet("static/status.css");
+    let css = format!("{app}\n{status}");
+    // The declarations of every rule (also inside @media / @container) one of whose selectors is `sel`.
+    let rules = |sel: &str| -> Vec<String> {
+        css.split('}')
+            .filter_map(|block| block.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let head = head.rsplit_once('{').map_or(*head, |(_, h)| h);
+                head.split(',').any(|s| s.trim() == sel)
+            })
+            .map(|(_, body)| body.to_string())
+            .collect()
+    };
+    // Every rule naming a selector that starts with `sel` (`.mail.archived`, `.mail.archived .mail-subject`, …).
+    let rules_from = |sel: &str| -> Vec<String> {
+        css.split('}')
+            .filter_map(|block| block.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let head = head.rsplit_once('{').map_or(*head, |(_, h)| h);
+                head.split(',').any(|s| s.trim().starts_with(sel))
+            })
+            .map(|(_, body)| body.to_string())
+            .collect()
+    };
+    let has = |sel: &str, decl: &str| rules(sel).iter().any(|b| b.contains(decl));
+
+    // 3. Greyed rows: never transparent; quieter by their tint, no stripe, a lighter subject.
+    for sel in [".mail.ignored", ".mail.archived", ".jcard.off"] {
+        for body in rules_from(sel) {
+            assert!(!body.contains("opacity"), "{sel} is drawn see-through, its words under 4.5:1: {{{body}}}");
+        }
+    }
+    assert!(has(".mail.archived", "background: rgba(147, 160, 181, 0.05)") && has(".mail.ignored::before", "background: var(--line-soft)"), "a greyed row looks like a live one");
+    assert!(has(".mail.archived .mail-subject", "font-weight: 500"), "a greyed row's subject is as loud as a live one's");
+    assert!(has(".jcard.off", "background: rgba(147, 160, 181, 0.05)"), "a removed video looks like a live one");
+    // Their faint and dim words at 4.5:1 at least, computed (WCAG 2.x) with the values in effect on
+    // /mcr, where these rows are drawn: --text-faint as status.css sets it (it overrides app.css),
+    // --text-dim and --bg from app.css; the grey tint over the page (a mail row), and over the rail,
+    // the mail's panel and the page (a removed video).
+    let var = |sheet: &str, name: &str| -> [f64; 3] {
+        let at = sheet.find(&format!("{name}: #")).unwrap_or_else(|| panic!("{name} is not a colour here"));
+        let hex = &sheet[at + name.len() + 3..at + name.len() + 9];
+        let c = |i: usize| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+        [c(0), c(2), c(4)]
+    };
+    let over = |top: [f64; 3], alpha: f64, under: [f64; 3]| -> [f64; 3] {
+        [0, 1, 2].map(|i| top[i] * alpha + under[i] * (1.0 - alpha))
+    };
+    let lum = |c: [f64; 3]| -> f64 {
+        let lin = |v: f64| { let v = v / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    };
+    let ratio = |a: [f64; 3], b: [f64; 3]| -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    let faint = var(&status, "--text-faint");
+    let dim = var(&app, "--text-dim");
+    let page = var(&app, "--bg");
+    let tint = [147.0, 160.0, 181.0];
+    let mail_row = over(tint, 0.05, page);
+    let rail = over(tint, 0.05, over([6.0, 8.0, 14.0], 0.45, over([18.0, 20.0, 29.0], 0.78, page)));
+    for (what, fg, bg) in [("faint on a greyed mail", faint, mail_row), ("dim on a greyed mail", dim, mail_row), ("faint on a removed video", faint, rail), ("dim on a removed video", dim, rail)] {
+        let r = ratio(fg, bg);
+        assert!(r >= 4.5, "{what} reads at {r:.2}:1 on /mcr");
+    }
+    assert!(app.contains(".jcard.off { background: rgba(147, 160, 181, 0.05);") && app.contains(".rail { border-left: 1px solid var(--line); background: rgba(6, 8, 14, 0.45);") && app.contains("--panel: rgba(18, 20, 29, 0.78);"), "the colours the ratios assume changed");
+
+    // 4. A 3:1 edge: fields, the search fields, waiting / running / cancelled segments, dashed cards.
+    assert!(has(":root", "--field-border: #5b6780;"), "no --field-border");
+    for sel in ["textarea", "input[type=\"search\"]", ".skipcard", ".seg.none", ".legend i.skip"] {
+        assert!(rules(sel).iter().any(|b| b.contains("var(--field-border)")), "{sel} has no 3:1 edge");
+    }
+    assert!(has(".seg", "background: var(--field-border);") && has(".seg.run", "box-shadow: inset 0 0 0 1px var(--field-border);"), "a waiting or running segment has no 3:1 edge");
+    assert!(has(".seg.off", "repeating-linear-gradient(135deg, var(--field-border) 0 2px"), "a cancelled segment has no 3:1 edge");
+    for old in ["#222a3b", "#2f3a52", "border: 1px dashed #2a3346"] {
+        assert!(!css.contains(old), "a 1.3-1.7:1 edge is back: {old}");
+    }
+
+    // 5. The browser's own parts (scrollbars, a select's list, checkboxes) dark: every page is dark.
+    assert!(has(":root", "color-scheme: dark;"), "no color-scheme: dark");
+
+    // 6. One focus ring: status.css's 3 px; no weaker ring of a part's own; a field adds a 2 px one.
+    assert!(has(":focus-visible", "outline: 3px solid var(--accent); outline-offset: 2px;"), "the desk's one ring is gone");
+    for sel in [".fchip:focus-visible", ".fold:focus-visible", ".mail-head:focus-visible", ".jcard:focus-visible", ".mail-link:focus-visible", ".new-bar:focus-visible", ".day-bar:focus-visible"] {
+        for body in rules(sel) {
+            assert!(!body.contains("outline: "), "{sel} draws a ring of its own: {{{body}}}");
+        }
+    }
+    // Inset, and more specific than status.css's later `[data-nav]:focus-visible` (offset 2px), or the
+    // row's `overflow: hidden` cuts the ring.
+    assert!(has(".mail-head[data-nav]:focus-visible", "outline-offset: -3px;"), "the row clips the mail head's ring");
+    assert!(has("[data-nav]:focus-visible", "outline-offset: 2px;") && rules(".mail-head:focus-visible").is_empty(), "the mail head's inset offset loses to [data-nav]");
+    assert!(has("input:focus", "outline: 2px solid var(--accent);") && has("input:focus", "box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.12);"), "a focused field has no 3:1 ring");
+    assert!(!css.contains("outline: none"), "a part takes the focus ring away");
+    assert!(has(".ap-card:focus", "outline: 3px solid var(--accent);"), "an approval card reached by a click has no ring");
+
+    // 7. Under the sticky header: one variable, the page's scroll padding; no card counts it twice.
+    assert!(has(":root", "--sticky-top: 61px;") && has("html", "scroll-padding-top: calc(var(--sticky-top) + 12px);"), "a focused card hides under the header");
+    assert!(!css.contains("scroll-margin-top"), "a card adds the header's height a second time");
+    assert!(has(".rail-sticky", "top: calc(var(--sticky-top) + 12px);"), "the rail sticks under the header by a number of its own");
+
+    // 8. Targets: «Τεχνικές λεπτομέρειες» and the other folds 28 px buttons; the rest at least 24 px.
+    for decl in ["min-height: 28px;", "list-style: none;", "border: 1px solid var(--line);"] {
+        assert!(has(".tech > summary", decl) && has(".wl-more > summary", decl), "a fold's summary is bare text: {decl}");
+    }
+    assert!(has(".fold", "min-height: 24px;"), "«Εμφάνιση: …» is under 24 px");
+    assert!(has(".toast-close", "min-width: 24px; min-height: 24px;"), "a message's ✕ is under 24 px");
+    assert!(has("button.jc-name", "padding: 3px 0; margin: -3px 0;"), "a video's name is under 24 px, or its line moves");
+    assert!(has(".mail-link", "padding: 3px 0;") && has(".mail-link", "margin: 1px 0 -3px;"), "«→ email» is under 24 px, or its line moves");
+
+    // A tone's mark has its own gap after it, everywhere («! 1 θέλει έλεγχο»), from one rule.
+    assert!(has(".mark", "display: inline-block; min-width: 1em; margin-right: 4px; text-align: center;"), "a mark touches its number");
+    for each in [".badge .mark", ".tag .mark", ".mail-sum .mark"] {
+        assert!(rules(each).is_empty(), "{each} sets its own gap");
+    }
+    // The reject menu fits an ordinary address on one line: up to 420 px, never wider than the window.
+    assert!(has(".menu.menu-notes", "width: max-content; min-width: min(340px, calc(100vw - 32px)); max-width: min(420px, calc(100vw - 32px));") && has(".menu-item .mi-note", "width: 0; min-width: 100%;"), "the menu does not grow for its words");
+    // On a pointed line's tint the faint note is 4.3:1: the dim one there.
+    assert!(has(".menu-item:hover .mi-note", "color: var(--text-dim);"), "a pointed line's note is under 4.5:1");
+
+    // 1. The opened mail starts with its whole subject; the row's cut one has it on pointing.
+    let inbox = code("static/inbox.js");
+    assert!(function_body(&inbox, "detailNode").contains("root.append(titleNode(d), metaNode(d));"), "the opened mail has no subject heading");
+    let title = function_body(&inbox, "titleNode");
+    assert!(
+        title.contains("? el('h3', { class: 'mail-title', hidden: true }, subject)") && title.contains(": el('h3', { class: 'mail-title none', hidden: true }, t('mail.no_subject'));"),
+        "the subject heading is not the whole subject, or a mail with none says nothing:\n{title}"
+    );
+    // Shown only while the row's own line cuts the subject (or the row is one compact line): a
+    // subject the row shows whole is not said twice. Checked when the mail opens, when its row is
+    // redrawn, and when the line's width changes; the watch ends with the mail.
+    let sync = function_body(&inbox, "syncTitle");
+    assert!(
+        sync.contains("const cut = c.card.classList.contains('compact') || line.scrollWidth > line.clientWidth;")
+            && sync.contains("if (heading.hidden === cut) heading.hidden = !cut;"),
+        "the heading shows whether or not the row cuts the subject:\n{sync}"
+    );
+    assert!(inbox.contains("const subjectWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => syncTitle()) : null;"), "a resized window does not check the heading again");
+    assert!(function_body(&inbox, "watchTitle").contains("if (subjectWatch && line) subjectWatch.observe(line);"), "the row's line is not watched");
+    assert!(function_body(&inbox, "loadDetail").contains("render(c.inner, detailNode(d));\n    watchTitle();"), "the heading is not checked when the mail opens");
+    assert!(function_body(&inbox, "paintHead").contains("if (isOpen) watchTitle();"), "a redrawn row does not check the heading again");
+    assert!(function_body(&inbox, "close").contains("if (subjectWatch) subjectWatch.disconnect();"), "a closed mail's row stays watched");
+    assert!(has(".mail-title", "font-size: 16px; font-weight: 600;") && has(".mail-title", "overflow-wrap: anywhere;"), "the heading is cut or not a heading");
+    assert!(function_body(&inbox, "paintHead").contains("el('span', { class: 'mail-subject', title: e.subject || '' }, e.subject || t('mail.no_subject')),"), "the row's cut subject has no title");
+
+    // 2. The colour key once, behind «Υπόμνημα»: shut, aria-expanded, Escape shuts it (not the mail).
+    assert_eq!(inbox.matches("legendNode()").count(), 1, "the colour key is drawn more than once");
+    let legend = function_body(&inbox, "legend");
+    for needle in [
+        "el('div', { class: 'legend-pop', id: `legend-${++legendSeq}`, hidden: true }, legendNode())",
+        "'aria-expanded': 'false', 'aria-controls': box.id",
+        "t('mail.legend.button')",
+        "if (ev.key !== 'Escape' || box.hidden) return;",
+        "ev.stopPropagation();",
+        "button.addEventListener('keydown', escape);",
+        "box.addEventListener('keydown', escape);",
+        "return [button, box];",
+    ] {
+        assert!(legend.contains(needle), "«Υπόμνημα» lacks {needle}:\n{legend}");
+    }
+    // It opens in the flow, a line of its own under the title: the opened mail clips what floats.
+    let pop = rules(".legend-pop").join(" ");
+    assert!(pop.contains("flex: 1 0 100%;") && !pop.contains("position: absolute"), "the key floats and a short mail cuts it: {{{pop}}}");
+    assert!(inbox.contains("el('div', { class: 'pane-title' }, el('span', {}, t(d.kind === 'manual' ? 'mail.pane.link' : 'mail.pane.text')), legend()),"), "«Υπόμνημα» is not beside the text's title");
+    assert!(code("static/status.js").contains("return el('span', { class: 'legend' },"), "the asked-for key is hidden from a screen reader");
+    assert_eq!(words.get("mail.legend.button").map(String::as_str), Some("Υπόμνημα"));
+
+    // 9. One form per number, and the slips.
+    assert!(code("static/approval.js").contains("tn('approval.expires_mins', Math.max(mins, 1), { at })"), "«Λήγει σε 1 λεπτά»");
+    assert!(code("static/notify.js").contains("tn(s.ok ? 'notify.mail.all' : 'notify.mail.some', s.delivered, {"), "«1/1 βίντεο παραδόθηκαν»");
+    assert!(code("static/board.js").contains("tn('late.more', total - RUNNING_SHOWN)"), "the board says «και άλλα 1»");
+    for (key, text) in [
+        ("approval.expires_mins.one", "Λήγει σε 1 λεπτό ({at})"),
+        ("approval.expires_mins.other", "Λήγει σε {n} λεπτά ({at})"),
+        ("notify.mail.all.one", "{delivered}/{total} βίντεο παραδόθηκε"),
+        ("notify.mail.all.other", "{delivered}/{total} βίντεο παραδόθηκαν"),
+        ("notify.mail.some.one", "{delivered}/{total} παραδόθηκε · τα υπόλοιπα θέλουν έλεγχο"),
+        ("notify.mail.some.other", "{delivered}/{total} παραδόθηκαν · τα υπόλοιπα θέλουν έλεγχο"),
+        ("late.more.one", "και άλλο 1"),
+        ("user.page.notify", "Ειδοποιήστε με όταν ολοκληρωθεί ένα βίντεό μου"),
+        ("approval.reject.note", "Σημείωση (προαιρετική)"),
+        ("user.page.notes", "Σημείωση για το MCR (προαιρετική)"),
+        ("mail.ignore.subject", "Το θέμα περιέχει (προαιρετικό)"),
+        ("mail.ignore.body", "Το κείμενο περιέχει (προαιρετικό)"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    for old in ["approval.expires_mins", "notify.mail.all", "notify.mail.some", "late.more"] {
+        assert!(!words.contains_key(old), "`{old}` keeps one form for every number");
+    }
+    assert!(words["mail.text_gone"].ends_with("Τα βίντεό του είναι δεξιά."), "«Τα βίντεο του»");
+    assert!(!words.values().any(|w| w.contains("(προαιρετικά)")), "«(προαιρετικά)» beside a singular noun");
+
+    // 11. A compact row, narrow: the sender and its badges on one wrapping line, the subject under it
+    // (12 characters at least), then the status; no column of the wide row left over.
+    for (decl, what) in [
+        (".mail.compact .mail-head { grid-template-columns: 24px minmax(0, 1fr) 56px 18px; }", "1180 px"),
+        (".mail.compact .mail-main { display: block; }", "the subject's own line"),
+        (".mail.compact .mail-from { flex-wrap: wrap; row-gap: 2px; }", "badges wrap"),
+        (".mail.compact .mail-subject { margin-top: 2px; min-width: 12ch; }", "12 characters"),
+        (".mail.compact .mail-head .mail-status { grid-column: 2 / 3; grid-row: 2; }", "the status under the subject"),
+        (".mail.compact .mail-head { grid-template-columns: 24px minmax(0, 1fr) 44px; gap: 10px; padding: 6px 12px 6px 14px; }", "760 px"),
+    ] {
+        assert!(app.contains(decl), "the compact row has no narrow layout ({what})");
+    }
+    let narrow = app.split("@media (max-width: 1180px) {").nth(1).expect("the 1180 px block");
+    assert!(narrow.split("\n}").next().unwrap().contains(".mail.compact .mail-head {"), "the 1180 px block resets the row but not the compact row");
+
+    // 10. The shimmer runs only while its row is on screen; less motion stops it.
+    assert!(has(".seg.run::after", "animation-play-state: paused;") && has(".mail.in-view .seg.run::after", "animation-play-state: running;"), "the shimmer runs off screen");
+    assert!(inbox.contains("new IntersectionObserver((seen) => { for (const x of seen) x.target.classList.toggle('in-view', x.isIntersecting); })"), "no row knows it is on screen");
+    assert!(function_body(&inbox, "createCard").contains("if (inView) inView.observe(card);") && function_body(&inbox, "forgetCard").contains("inView.unobserve(c.card)"), "a row is not watched, or kept alive by the watcher");
+    assert!(app.contains(".seg.run::after, .mail.arrived, .lnk.pulse, .jcard.pulse, .skipcard.pulse { animation: none; }"), "less motion does not stop the shimmer");
+
+    // Filled cyan only for «+ Προσθήκη συνδέσμου»: the review card's link, a mail's «Να διαβαστεί
+    // ξανά» / «Επεξεργασία κανονικά» and the rename field's «Αποθήκευση» are the amber outline.
+    let mcr = code("static/mcr.js");
+    // The same act, the same look on both tabs: the review card's and the opened mail's «Χρήση».
+    assert!(function_body(&mcr, "reviewCard").contains("class: 'btn btn-state warn',\n          type: 'button',\n          onClick: () => overrideJob(job, input.value),"), "the review card's «Χρήση αυτού του συνδέσμου» is filled");
+    assert!(inbox.contains("el('button', { class: 'btn btn-state warn', type: 'button', onClick: submit }, t('mail.other_link.use'))"), "the opened mail's «Χρήση» looks other than the review card's");
+    for (module, name) in [("static/inbox.js", "failedNode"), ("static/inbox.js", "ignoredNode"), ("static/desk.js", "renameForm"), ("static/mcr.js", "reviewCard")] {
+        let body = function_body(&code(module), name).to_string();
+        assert!(!body.contains("btn-primary") && body.contains("btn btn-state warn"), "{name} has a filled cyan button:\n{body}");
+    }
+    assert!(assets["mcr.html"].contains("<button class=\"btn btn-primary\" type=\"button\" id=\"add-btn\""), "«+ Προσθήκη συνδέσμου» is no longer the one filled button");
+
+    // In the 410 px rail a video card's helpers go to the top of its menu: two lines at most.
+    assert!(has(".rail", "container: rail / inline-size;") && app.contains("@container rail (max-width: 459px) {"), "the rail does not know it is narrow");
+    assert!(app.contains(".jc-actions .act-help { display: none; }") && app.contains(".menu .menu-item.narrow-only, .menu .menu-sep.narrow-only { display: block; }"), "a narrow rail keeps the helpers on the card");
+    let desk = code("static/desk.js");
+    let builder = function_body(&desk, "jobActions");
+    assert!(
+        builder.contains("if (inRail) narrow.push({ act: 'other-link', label: t('mail.other_link'),")
+            && builder.contains("act: 'open-link', label: t('action.open_link'), note: shownUrl(job.url),")
+            && builder.contains("return narrow.length ? [...narrow, ...(lines.length ? ['sep-narrow', ...lines] : [])] : lines;"),
+        "the menu does not start with the rail's helpers:\n{builder}"
+    );
+    assert!(function_body(&desk, "openMenu").contains("if (line.narrow) item.classList.add('narrow-only');"), "a helper's line shows in a wide rail");
+    // A menu with no line shown in this layout does not open (a wide rail hides the helpers' lines).
+    let opening = function_body(&desk, "openMenu");
+    let guard = opening.find("wrap.append(menu);\n  if (!menuLines(menu).length) {\n    menu.remove();\n    return;\n  }").expect("an empty menu opens");
+    assert!(guard < opening.find("shownMenu = {").expect("openMenu keeps the open menu"), "the empty-menu check comes after the menu is kept");
+    assert!(desk.contains("filter((n) => !n.disabled && n.offsetParent !== null)"), "the arrows walk onto a hidden line");
 }

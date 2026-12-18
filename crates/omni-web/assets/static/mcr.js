@@ -1121,7 +1121,9 @@ function reviewCard(job) {
       el('div', { class: 'row' },
         el('div', { class: 'grow' }, input),
         el('button', {
-          class: primary === 'override' ? 'btn btn-primary' : 'btn btn-warn',
+          // An outline in the card's amber, never filled (filled cyan is only «+ Προσθήκη
+          // συνδέσμου»), the same as the opened mail's «Χρήση» for the same act (P19.9).
+          class: 'btn btn-state warn',
           type: 'button',
           onClick: () => overrideJob(job, input.value),
         }, t('review.override.use'))));
@@ -1531,7 +1533,7 @@ async function loadLate() {
     if (focused && !lateStrip.contains(document.activeElement)) {
       lateRows.querySelector(`.late-row[data-id="${CSS.escape(focused)}"] button`)?.focus({ preventScroll: true });
     }
-    const more = extra > 0 ? t('late.more', { n: extra }) : '';
+    const more = extra > 0 ? tn('late.more', extra) : '';
     if (lateMore.textContent !== more) lateMore.textContent = more;
     if (lateMore.hidden !== (extra === 0)) lateMore.hidden = extra === 0;
     if (lateStrip.hidden !== (shown.length === 0)) lateStrip.hidden = shown.length === 0;

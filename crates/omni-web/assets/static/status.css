@@ -13,7 +13,10 @@
 /* A photo link (P15.5): calm, neither a waiting grey nor the running blue. */
 :root { --photo: #7fa7bf; }
 
-.badge .mark { margin-right: 5px; font-weight: 700; }
+/* A tone's mark (status.js markNode), wherever it stands: a box one letter wide with the glyph in
+ * its middle, then 4 px, so a narrow «!» never touches the number after it («! 1 θέλει έλεγχο»)
+ * and the words after a mark start at the same place on every row (P19.9). */
+.mark { display: inline-block; min-width: 1em; margin-right: 4px; text-align: center; font-weight: 700; }
 
 .badge.wait     { color: var(--text-dim); }
 .badge.run      { color: var(--info); background: rgba(96, 165, 250, 0.1);  border-color: rgba(96, 165, 250, 0.22); }
@@ -23,12 +26,12 @@
 /* «Έγινε ingest» (P18.28): the existing info blue, a solid border to tell it from running. */
 .badge.ingested { color: var(--info); background: rgba(96, 165, 250, 0.14); border-color: rgba(96, 165, 250, 0.5); font-size: 12px; }
 
-.tag .mark { margin-right: 3px; }
 .tag.off  { background: transparent; color: var(--text-dim); border: 1px dashed #3a4762; }
 .tag.photo { background: var(--photo); color: #0a1a24; }
 .tag.ingested { background: var(--info); color: #061631; }
 
-.seg.off { background: repeating-linear-gradient(135deg, #2a3346 0 2px, transparent 2px 5px); }
+/* Cancelled: stripes in the field border's grey, 3.3:1 on the row (P19.9; they were 1.5:1). */
+.seg.off { background: repeating-linear-gradient(135deg, var(--field-border) 0 2px, transparent 2px 5px); }
 .seg.photo { background: var(--photo); }
 .dot.photo { background: var(--photo); }
 .seg.ingested { background: var(--info); }
@@ -42,11 +45,11 @@
 }
 .legend i.ok   { color: #03281a; }
 .legend i.run  { color: #061631; }
-.legend i.wait { color: var(--text-dim); }
+.legend i.wait { color: var(--text); }
 .legend i.warn { color: #241800; }
 .legend i.bad  { color: #2e0812; }
 .legend i.approval { background: var(--busy); color: #1a0f3a; }
-.legend i.off  { border: 1px dashed #3a4762; color: var(--text-dim); }
+.legend i.off  { border: 1px dashed var(--field-border); color: var(--text-dim); }
 .legend i.photo { background: var(--photo); color: #0a1a24; }
 .legend i.ingested { background: var(--info); color: #061631; }
 .legend i.skip { min-width: 14px; }
@@ -63,8 +66,7 @@
 .wl-why { margin: 0; font-size: 14px; font-weight: 600; color: var(--warn); line-height: 1.45; }
 .wl-override label { margin-bottom: 6px; }
 .wl-more > summary,
-.card .tech > summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }
-.wl-more > .row,
+.card .tech > summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }.wl-more > .row,
 .wl-more > .wl-override { margin-top: 10px; }
 .card .tech p { margin: 6px 0 0; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
 
@@ -237,6 +239,9 @@ strong.block { display: block; }
   background: none; border: 1px solid var(--line); border-radius: 6px;
   color: var(--text-dim); font: inherit; font-size: 13px; line-height: 1;
   padding: 4px 7px; cursor: pointer;
+  /* At least 24 × 24 px (P19.9; it was about 23 × 22). */
+  min-width: 24px; min-height: 24px;
+  display: inline-flex; align-items: center; justify-content: center;
 }
 .toast-close:hover { color: var(--text); border-color: var(--text-dim); }
 
@@ -256,7 +261,10 @@ button.lnk {
   margin: 0;
 }
 button.jc-name {
-  appearance: none; background: none; border: 0; padding: 0; margin: 0;
+  appearance: none; background: none; border: 0;
+  /* 25 px to press (P19.9; it was 19): the padding is given back by the margin, so its line and
+   * the text's place do not move. */
+  padding: 3px 0; margin: -3px 0;
   font-family: inherit; text-align: left; cursor: pointer;
 }
 .ap-pic, .ap-sheet-btn {
