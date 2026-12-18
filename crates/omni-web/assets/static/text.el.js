@@ -269,8 +269,18 @@ export default {
   // ---- The sound's settings (sound.js, P12.9) ----
   'notify.held.one': 'Ένα βίντεο περιμένει έγκριση για το Dalet',
   'notify.held.other': '{n} βίντεο περιμένουν έγκριση για το Dalet',
-  'notify.remind.one': 'Υπενθύμιση: κάτι περιμένει εσάς πάνω από 1 λεπτό',
-  'notify.remind.other': 'Υπενθύμιση: κάτι περιμένει εσάς πάνω από {n} λεπτά',
+  // The reminder says what and where (P19.12); `{age}` is left out when the wait is not known.
+  'notify.remind.one': 'Υπενθύμιση · 1 βίντεο περιμένει εσάς{age}',
+  'notify.remind.other': 'Υπενθύμιση · {n} βίντεο περιμένουν εσάς{age}',
+  'notify.remind.age.one': ' εδώ και {age}',
+  'notify.remind.age.other': ', το παλαιότερο {age}',
+  'notify.age.mins': '{m}′',
+  'notify.age.hours': '{h} ώ {m}′',
+  // A message's one action (P19.12), a health problem in one line, a list that did not load.
+  'news.view': 'Προβολή',
+  'notify.problem.line': 'Πρόβλημα: {name} — {happened}',
+  'poll.failed': 'Η λίστα δεν ανανεώθηκε· γίνεται νέα προσπάθεια.',
+  'api.failed': 'Δεν έγινε. Δοκιμάστε ξανά· αν επαναλαμβάνεται, ενημερώστε τον διαχειριστή.',
   'sound.settings.title': 'Ρυθμίσεις ήχου',
   'sound.settings.intro': 'Οι ρυθμίσεις ισχύουν μόνο για αυτόν τον υπολογιστή και αυτόν τον browser.',
   'sound.settings.browser': 'Ο browser παίζει ήχο μόνο αφού πατήσετε κάπου στη σελίδα. Τα αναδυόμενα μηνύματα εμφανίζονται πάντα, με ή χωρίς ήχο.',

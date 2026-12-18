@@ -25,6 +25,7 @@
 
 import { api, el } from '/static/app.js?v=8';
 import { toast } from '/static/toast.js?v=23';
+import { clearNews } from '/static/toast.js?v=23';
 import { t, tn, has } from '/static/text.js?v=21';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
@@ -238,6 +239,10 @@ const SAME_NEWS_MS = 15000;
 let lastBadNews = 0;
 let unseenBad = false;
 let onOpenReview = () => {};
+let onOpenHealth = () => {};
+
+/** A news line's one action (P19.12): «Προβολή», to where the fact is. */
+const view = (run) => ({ label: t('news.view'), run });
 
 function plainNotification(title, tag, onClick = () => onOpenReview()) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -261,9 +266,10 @@ export function watchStatus(data) {
     const covered = Date.now() - lastBadNews <= SAME_NEWS_MS;
     lastBadNews = Date.now();
     if (!covered) play('person');
-    // Older ones still waiting: a quiet second line, no sound of their own.
+    // Older ones still waiting: a quiet second line, no sound of their own. News, not an error
+    // (P19.12): it leaves after 15 s; the review tab's number and the rows keep the fact.
     const older = olderCount(data.queue);
-    toast(text, 'bad', older > 0 ? t('notify.review.older', { n: older }) : null);
+    toast(text, 'news', { topic: 'review', sub: older > 0 ? t('notify.review.older', { n: older }) : null, action: view(() => onOpenReview()) });
     plainNotification(text, 'omni-review');
     if (!covered) count(n, true);
   }
@@ -283,10 +289,12 @@ export function watchStatus(data) {
   for (const bad of diff.wentBad) {
     const ct = checkTexts(bad.name, bad);
     const text = t('notify.problem', { name: ct.name, happened: ct.happened, todo: ct.todo });
-    toast(text, 'bad');
+    // One line, «Προβολή» opens the pill's panel; «Προσοχή» and the pill keep the fact (P19.12).
+    toast(t('notify.problem.line', { name: ct.name, happened: ct.happened }), 'news', { topic: `health:${bad.name}`, action: view(() => onOpenHealth()) });
     plainNotification(text, `omni-health-${bad.name}`);
   }
   for (const name of diff.recovered) {
+    clearNews(`health:${name}`);
     toast(t('notify.recovered', { name: CHECK_INFO[name]?.name || name }), 'ok');
   }
   remind(data);
@@ -330,7 +338,24 @@ function remind(data) {
   if (!remindDue({ now: Date.now(), oldestAt: oldestTodayAt(q), lastRemind, mins: p.remindMins })) return;
   lastRemind = Date.now();
   play('remind');
-  toast(tn('notify.remind', p.remindMins), 'warn');
+  // What and where (P19.12): how many wait, how long the oldest has; news of its own topic, so a new
+  // reminder replaces the last one. The review tab's number keeps the fact.
+  toast(remindText(personCount(q), oldestTodayAt(q), Date.now()), 'news', { topic: 'remind', action: view(() => onOpenReview()) });
+}
+
+/** Pure: a wait in the reminder's words, «12′» or «1 ώ 05′»; '' when it is not known (never «NaN»). */
+export function waitAge(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const mins = Math.floor(ms / 60000);
+  if (mins < 60) return t('notify.age.mins', { m: mins });
+  return t('notify.age.hours', { h: Math.floor(mins / 60), m: String(mins % 60).padStart(2, '0') });
+}
+
+/** Pure: «Υπενθύμιση · {n} βίντεο περιμένουν εσάς, το παλαιότερο {age}»; without the age part when it is not known. */
+export function remindText(n, oldestAt, now) {
+  const age = oldestAt === null ? '' : waitAge(now - oldestAt);
+  const ageText = age ? t(n === 1 ? 'notify.remind.age.one' : 'notify.remind.age.other', { age }) : '';
+  return tn('notify.remind', n, { age: ageText });
 }
 
 /* ------------------------------------------------------------------ *
@@ -437,10 +462,17 @@ function announce(done) {
     lastBadNews = Date.now();
   }
   if (!covered) play(allOk ? 'delivered' : 'person');
-  for (const s of done.slice(0, 3)) {
-    toast(t('notify.mail.toast', { mark: s.ok ? '✔' : '⚠', subject: subjectOf(s), what: describe(s) }), s.ok ? 'ok' : 'bad');
+  // Three lines at most, the «Και N ακόμη» one among them: the desk keeps three notes, and a fourth
+  // would take the first mail's away the moment it came (P19.12).
+  const shown = done.length > 3 ? 2 : done.length;
+  for (const s of done.slice(0, shown)) {
+    // «Προβολή» opens the mail (P19.12). All delivered: a passing note. Some need a person: news of
+    // that mail, which leaves after 15 s; the mail's row and «Θέλουν προσοχή» keep the fact.
+    const text = t('notify.mail.toast', { mark: s.ok ? '✔' : '⚠', subject: subjectOf(s), what: describe(s) });
+    if (s.ok) toast(text, 'ok', { action: view(() => onOpen(s.id)) });
+    else toast(text, 'news', { topic: `mail:${s.id}`, action: view(() => onOpen(s.id)) });
   }
-  if (done.length > 3) toast(tn('notify.mails.more', done.length - 3), 'ok');
+  if (done.length > shown) toast(tn('notify.mails.more', done.length - shown), 'ok');
   systemNotification(done);
   if (!covered) count(done.length, !allOk);
 }
@@ -476,9 +508,10 @@ function paintButton() {
  * settings (P12.9); `open(id)` shows an entry (`mail:<Message-ID>` or
  * `manual:<job id>`) when a notification is clicked.
  */
-export function initNotify(host, open, openReview) {
+export function initNotify(host, open, openReview, openHealth) {
   onOpen = open || onOpen;
   onOpenReview = openReview || onOpenReview;
+  onOpenHealth = openHealth || onOpenHealth;
   if (host) {
     button = el('button', {
       class: 'btn',

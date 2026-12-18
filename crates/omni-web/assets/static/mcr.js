@@ -16,6 +16,7 @@ import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=8';
 import { toast } from '/static/toast.js?v=23';
+import { clearNews } from '/static/toast.js?v=23';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride,
@@ -131,13 +132,42 @@ function markStuck() {
   const stuck = window.scrollY > 0 && tabStrip.getBoundingClientRect().top <= topbar.getBoundingClientRect().bottom + 1;
   if (tabStrip.classList.contains('stuck') !== stuck) tabStrip.classList.toggle('stuck', stuck);
 }
-measureSticky();
-if (typeof ResizeObserver === 'function') {
-  const watch = new ResizeObserver(() => { measureSticky(); markStuck(); });
-  for (const node of [topbar, tabStrip]) if (node) watch.observe(node);
+/* The messages sit under the tab strip's bottom edge as it is now (P19.12):
+ * stuck, that is header + strip; at the top of the page, under the strips
+ * above it («Προσοχή», the late videos) it is lower. `--msg-top`, once a
+ * frame at most, on a scroll, a resize, and when anything above the strip
+ * changes height. */
+let msgFrame = 0;
+let msgTop = '';
+function placeMessages() {
+  if (msgFrame) return;
+  msgFrame = requestAnimationFrame(() => {
+    msgFrame = 0;
+    const header = topbar ? topbar.getBoundingClientRect().bottom : 61;
+    const strip = tabStrip ? tabStrip.getBoundingClientRect() : null;
+    const top = `${Math.ceil(Math.max(header + (strip ? strip.height : 0), strip ? strip.bottom : 0)) + 8}px`;
+    if (top === msgTop) return;
+    msgTop = top;
+    document.documentElement.style.setProperty('--msg-top', top);
+    // The messages show only once their place is measured (status.css).
+    document.documentElement.dataset.msgPlaced = '1';
+  });
 }
-window.addEventListener('resize', measureSticky);
-window.addEventListener('scroll', markStuck, { passive: true });
+measureSticky();
+placeMessages();
+// Again after the first paint and once everything has loaded (fonts, the first answers), and before
+// every new message line is drawn (toast.js says so with `toast:line`).
+requestAnimationFrame(() => requestAnimationFrame(placeMessages));
+window.addEventListener('load', placeMessages);
+window.addEventListener('toast:line', placeMessages);
+if (typeof ResizeObserver === 'function') {
+  const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });
+  for (const node of [topbar, tabStrip, ...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))]) {
+    if (node) watch.observe(node);
+  }
+}
+window.addEventListener('resize', () => { measureSticky(); placeMessages(); });
+window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });
 
 // The Email tab's «Για έγκριση» chip: open the review tab at that card.
 window.addEventListener('desk:approval', (ev) => {
@@ -367,6 +397,7 @@ function paintAttention(data) {
     banner.dataset.sig = '';
     // Nothing left to fold: a problem that comes back is new.
     if (readFold() !== null) writeFold(null);
+    placeMessages();
     return;
   }
   const sig = attnSignature(listed, data.sites);
@@ -408,6 +439,8 @@ function paintAttention(data) {
   },
   el('div', { class: 'attn-body' }, stopping ? el('strong', { class: 'attn-stop' }, t('health.banner.stopped')) : null, lines),
   fold)));
+  // The strip moved: the messages under it move too (P19.12).
+  placeMessages();
 }
 
 /* ------------------------------------------------------------------ *
@@ -608,24 +641,44 @@ async function refresh() {
   try {
     do {
       refreshAgain = false;
+      const failures = listFailures;
       if (currentTab === 'email') await loadInbox();
       else if (currentTab === 'review') await loadReview();
       else if (currentTab === 'completed') await loadCompleted();
       // The live queue keeps the tab counts current.
       else await loadQueue();
+      if (listFailures === failures) pollAnswered('list');
     } while (refreshAgain);
   } finally {
     refreshing = false;
   }
 }
 
-function failed(e) {
+/* A list that did not load (P19.12) is not an error of MCR's: one news line,
+ * «Η λίστα δεν ανανεώθηκε· γίνεται νέα προσπάθεια.», raised by the first
+ * failure after a success, the same line (same words: not announced again)
+ * while failures go on, taken away when every list that failed loads again.
+ * An unreachable service is the outage banner's to say (within ~10 s), and
+ * the actions MCR clicks report their own errors. */
+let listFailures = 0;
+const pollFailing = new Set();
+let pollRaised = false;
+
+function failed(e, source = 'list') {
   if (e.code === 'UNAUTHENTICATED') return;
-  // The lists reload every 5 s: an unreachable service is the outage
-  // banner's to say (within ~10 s), not a toast per list per poll. Actions
-  // MCR clicks report their own errors.
   if (e.code === 'NETWORK') return;
-  toast(e.message, 'bad');
+  if (source === 'list') listFailures += 1;
+  pollFailing.add(source);
+  if (pollRaised) return;
+  pollRaised = true;
+  toast(t('poll.failed'), 'news', { topic: 'poll', stay: true });
+}
+
+/** `source` ('list', 'late') loaded: the line goes when no list fails any more. */
+function pollAnswered(source) {
+  if (!pollFailing.delete(source) || pollFailing.size) return;
+  pollRaised = false;
+  clearNews('poll');
 }
 
 /* «Email: …»: from a video to the mail it came from, opened in the Email
@@ -1675,11 +1728,20 @@ document.getElementById('logout-btn').addEventListener('click', logout);
 
 initInbox({ onCounts: showCounts, refresh: () => refresh(), groupName, onLoadError: failed });
 // Jingle and notification when every video of an email has finished (P5.4).
-initNotify(document.getElementById('sound-slot'), (id) => {
+// «Προβολή» on a message (P19.12) and a click on a browser notification: the mail (its folded day
+// opens, P19.1), the review tab, the pill's panel; the focus goes there with it.
+initNotify(document.getElementById('sound-slot'), async (id) => {
   const cut = id.indexOf(':');
   switchTab('email');
-  openMail(id.slice(0, cut), id.slice(cut + 1));
-}, () => switchTab('review'));
+  await openMail(id.slice(0, cut), id.slice(cut + 1));
+  document.querySelector(`#inbox-list .mail[data-key="${CSS.escape(id)}"] .mail-head`)?.focus({ preventScroll: true });
+}, () => {
+  switchTab('review');
+  document.getElementById('tabbtn-review')?.focus();
+}, () => {
+  setHealthOpen(true);
+  healthPill.focus();
+});
 loadFilters();
 switchTab(currentTab);
 
@@ -1743,7 +1805,8 @@ async function loadLate() {
     try {
       // Twice the strip, so a row hidden by a pending «Αναίρεση» leaves no gap; no badges (P17.31).
       data = await api(`/api/jobs?view=late&per_page=${LATE_ROWS * 2}&counts=0`);
-    } catch (e) { failed(e); return; }
+    } catch (e) { failed(e, 'late'); return; }
+    pollAnswered('late');
     const jobs = visible('late', data.jobs || []);
     const shown = jobs.slice(0, LATE_ROWS);
     const extra = Math.max(0, (Number(data.total) || jobs.length) - shown.length);

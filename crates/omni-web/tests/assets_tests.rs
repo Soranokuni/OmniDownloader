@@ -1404,6 +1404,7 @@ fn the_desk_is_laid_out_for_the_control_room() {
                     || value.starts_with("setProperty('--header-h'")
                     || value.starts_with("setProperty('--sticky-top'")
                     || value.starts_with("setProperty('--pop-shift'")
+                    || value.starts_with("setProperty('--msg-top'")
                     || value.starts_with("scrollMarginTop"),
                 "{module} sets a style property: {}",
                 &value[..value.len().min(60)]
@@ -1596,7 +1597,37 @@ fn health_is_told_in_plain_greek() {
     assert!(toast.contains("role: 'alert', 'aria-live': 'assertive'"), "errors are not announced assertively");
     assert!(toast.contains("export const MAX_ERRORS = 3;") && toast.contains("errors.children.length > MAX_ERRORS"), "errors can pile up");
     let bad = toast.split("if (kind === 'bad') {").nth(1).and_then(|s| s.split("\n  }\n").next()).expect("the error branch");
-    assert!(bad.contains("toast-close") && !bad.contains("setTimeout"), "an error message goes away by itself");
+    assert!(bad.contains("toast-close") && !bad.contains("setTimeout") && !bad.contains("leaveAfter"), "an error message goes away by itself");
+    // P19.12: news, a kind of its own. It goes before the errors are touched (never counts toward
+    // their three, never takes one's place), leaves after 15 s paused while pointed at, focused or
+    // hidden, is changed in place by topic, two at most; errors stay first in the host.
+    let entry = function_body(toast, "toast");
+    let news_at = entry.find("if (kind === 'news') {\n    showNews(text, opts);\n    return;\n  }").expect("no news kind");
+    assert!(news_at < entry.find("if (kind === 'bad') {").unwrap(), "news goes through the errors' branch");
+    let show = function_body(toast, "showNews");
+    // Everything news does lives between `drop` and `toast`; the errors' list is named only where
+    // the host is made and in the errors' own branch.
+    let machinery = toast.split("function drop(").nth(1).and_then(|s| s.split("export function toast(").next()).expect("the news code");
+    assert!(!machinery.contains("errors"), "news touches the errors");
+    assert_eq!(toast.matches("errors.").count(), 4, "the errors' list is used somewhere new");
+    for needle in [
+        "const same = [...news.children].find((n) => n.dataset.topic === topic);",
+        "if (same.dataset.words === words) return;",
+        "if (same.leave) same.leave.restart();",
+        "if (news.children.length >= MAX_NEWS) {",
+        "now - Number(n.dataset.shown) >= NEWS_SEEN_MS);",
+        "if (!opts.stay) leaveAfter(node, NEWS_MS);",
+    ] {
+        assert!(show.contains(needle), "news lacks {needle}:\n{show}");
+    }
+    for needle in ["export const NEWS_MS = 15000;", "export const MAX_NEWS = 2;", "export const NEWS_SEEN_MS = 5000;", "host = el('div', { class: 'toast-host desk-toasts' }, errors, news, notes);", "news = el('div', { class: 'toast-stack', role: 'status', 'aria-live': 'polite' });"] {
+        assert!(toast.contains(needle), "toast.js lacks {needle}");
+    }
+    let leave = function_body(toast, "leaveAfter");
+    for needle in ["const held = () => document.hidden || node.matches(':hover') || node.contains(document.activeElement);", "node.addEventListener('pointerenter', hold);", "node.addEventListener('focusin', hold);"] {
+        assert!(leave.contains(needle), "a news line does not pause: {needle}");
+    }
+    assert!(toast.contains("if (document.hidden) node.leave.hold();\n    else node.leave.run();"), "a hidden page's news runs out unseen");
     for module in ["desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "undo.js"] {
         let src = assets.get(&format!("static/{module}")).unwrap();
         assert!(src.contains("import { toast } from '/static/toast.js?v="), "{module} does not use the desk's messages");
@@ -2413,7 +2444,8 @@ fn the_desk_sounds_are_chosen_per_browser() {
     assert!(remind.contains("oldestAt: oldestTodayAt(q)") && !remind.contains("api("), "the reminder fetches a list:\n{remind}");
     let oldest = function_body(&notify, "oldestTodayAt");
     assert!(oldest.contains("typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN") && oldest.contains("return Number.isFinite(at) ? at : null;"), "a missing time is taken as some time");
-    assert!(words["notify.remind.other"].contains("{n} λεπτά"), "the reminder does not say how long");
+    // P19.12 (rewritten): it says how many wait and how long the oldest has (`news_is_not_an_error`).
+    assert!(words["notify.remind.other"].contains("{n} βίντεο") && words["notify.remind.other"].ends_with("{age}"), "the reminder does not say how long");
 }
 
 /// P12.10: only desk work on the desk. Four tabs; adding a link is a side panel opened by a
@@ -4221,11 +4253,13 @@ fn only_todays_videos_ring() {
     let watch = function_body(&notify, "watchStatus");
     assert!(watch.starts_with("data) {\n  const diff = diffStatus(lastStatus, data);\n  lastStatus = data;"), "a reload rings:\n{watch}");
     // The message counts today's; the older ones are a quiet second line, with no sound of their own.
-    assert!(watch.contains("const older = olderCount(data.queue);") && watch.contains("toast(text, 'bad', older > 0 ? t('notify.review.older', { n: older }) : null);"), "{watch}");
+    // P19.12: as news (not an error), with the same quiet second line.
+    assert!(watch.contains("const older = olderCount(data.queue);") && watch.contains("toast(text, 'news', { topic: 'review', sub: older > 0 ? t('notify.review.older', { n: older }) : null, action: view(() => onOpenReview()) });"), "{watch}");
     assert_eq!(watch.matches("play('person')").count(), 2, "the older ones ring (one for today's, one for late videos)");
     assert!(notify.contains("const olderCount = (q) => (q && typeof q.waiting_older === 'number' ? q.waiting_older : 0);"));
     let toast = src("toast.js");
-    assert!(toast.contains("export function toast(message, kind = '', sub = null)") && toast.contains("el('span', { class: 'toast-sub' }, String(sub))"), "no quiet second line");
+    // (P19.12: the second line also comes in the options' `sub`.)
+    assert!(toast.contains("export function toast(message, kind = '', sub = null)") && toast.contains("const opts = sub && typeof sub === 'object' ? sub : { sub };") && toast.contains("el('span', { class: 'toast-sub' }, String(opts.sub))"), "no quiet second line");
 
     // (c) The reminder: today's oldest wait from the status answer; null or unreadable is never due;
     // nothing today resets it; (d) no list fetched any more, and nothing else wanted it.
@@ -4854,10 +4888,11 @@ fn the_list_starts_near_the_top() {
         assert!(measure.contains(needle), "--header-h / --sticky-top lost {needle}");
     }
     for needle in [
-        "const watch = new ResizeObserver(() => { measureSticky(); markStuck(); });",
-        "for (const node of [topbar, tabStrip]) if (node) watch.observe(node);",
-        "window.addEventListener('resize', measureSticky);",
-        "window.addEventListener('scroll', markStuck, { passive: true });",
+        // (P19.12: the same observer and listeners also place the messages.)
+        "const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });",
+        "for (const node of [topbar, tabStrip, ...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))]) {\n    if (node) watch.observe(node);",
+        "window.addEventListener('resize', () => { measureSticky(); placeMessages(); });",
+        "window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });",
     ] {
         assert!(mcr.contains(needle), "the sticky heights are not kept right: {needle}");
     }
@@ -5022,4 +5057,179 @@ fn every_check_has_its_place_on_the_desk() {
     assert_eq!((place("a_new_check", "degraded"), place("a_new_check", "down")), ("banner", "banner"));
     // Only a `down` that stops videos is never folded: the mailbox's `down` may fold with the rest.
     assert!(function_body(notify, "stopsVideos").contains("return !!check && check.state === 'down' && name !== 'mail';"));
+}
+
+/// P19.12: news is not an error. What the desk tells by itself (a video that needs a person, a
+/// health problem, a mail that settled with failures, the reminder, a list that did not load) is
+/// news: amber, polite, 15 s, one «Προβολή»; the red, sticky error is only for the operator's own
+/// click. The reminder says how many and how long; a failing poll is one line, not a toast per poll;
+/// the messages sit top right under the sticky strip on the desk; /user keeps its place.
+/// Negative control: the review message raised as `'bad'` again → fails.
+#[test]
+fn news_is_not_an_error() {
+    let assets = all_assets();
+    let code = |name: &str| -> String {
+        let src = assets.get(name).unwrap_or_else(|| panic!("{name} shipped"));
+        src.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let words = desk_dictionary(&assets);
+    let notify = code("static/notify.js");
+
+    // 1. The system's messages are news, each with its action; no error kind left in notify.js.
+    for line in notify.lines().filter(|l| l.contains("toast(")) {
+        assert!(!line.contains("'bad'"), "notify.js still raises an error message: {}", line.trim());
+    }
+    let watch = function_body(&notify, "watchStatus");
+    for needle in [
+        "toast(text, 'news', { topic: 'review', sub: older > 0 ? t('notify.review.older', { n: older }) : null, action: view(() => onOpenReview()) });",
+        "toast(t('notify.problem.line', { name: ct.name, happened: ct.happened }), 'news', { topic: `health:${bad.name}`, action: view(() => onOpenHealth()) });",
+        "clearNews(`health:${name}`);",
+    ] {
+        assert!(watch.contains(needle), "watchStatus lacks {needle}:\n{watch}");
+    }
+    let announce = function_body(&notify, "announce");
+    assert!(
+        announce.contains("if (s.ok) toast(text, 'ok', { action: view(() => onOpen(s.id)) });")
+            && announce.contains("else toast(text, 'news', { topic: `mail:${s.id}`, action: view(() => onOpen(s.id)) });"),
+        "a settled mail is not news, or has no «Προβολή»:\n{announce}"
+    );
+    assert!(notify.contains("const view = (run) => ({ label: t('news.view'), run });") && notify.contains("onOpenHealth = openHealth || onOpenHealth;"));
+    // «Προβολή» goes there, with the focus: the mail (its folded day opens in openMail), the review tab, the pill's panel.
+    let mcr = code("static/mcr.js");
+    for needle in [
+        "await openMail(id.slice(0, cut), id.slice(cut + 1));",
+        "document.querySelector(`#inbox-list .mail[data-key=\"${CSS.escape(id)}\"] .mail-head`)?.focus({ preventScroll: true });",
+        "switchTab('review');\n  document.getElementById('tabbtn-review')?.focus();",
+        "setHealthOpen(true);\n  healthPill.focus();",
+    ] {
+        assert!(mcr.contains(needle), "«Προβολή» does not go there: {needle}");
+    }
+
+    // 2. The reminder: how many, and how long the oldest has waited; no age when it is not known.
+    let remind = function_body(&notify, "remind");
+    assert!(remind.contains("toast(remindText(personCount(q), oldestTodayAt(q), Date.now()), 'news', { topic: 'remind', action: view(() => onOpenReview()) });"), "{remind}");
+    let age = function_body(&notify, "waitAge");
+    assert!(
+        age.contains("if (!Number.isFinite(ms) || ms < 0) return '';")
+            && age.contains("if (mins < 60) return t('notify.age.mins', { m: mins });")
+            && age.contains("t('notify.age.hours', { h: Math.floor(mins / 60), m: String(mins % 60).padStart(2, '0') })"),
+        "{age}"
+    );
+    let text = function_body(&notify, "remindText");
+    assert!(text.contains("const age = oldestAt === null ? '' : waitAge(now - oldestAt);") && text.contains("const ageText = age ? t(n === 1 ? 'notify.remind.age.one' : 'notify.remind.age.other', { age }) : '';") && text.contains("return tn('notify.remind', n, { age: ageText });"), "{text}");
+    for (key, want) in [
+        ("notify.remind.one", "Υπενθύμιση · 1 βίντεο περιμένει εσάς{age}"),
+        ("notify.remind.other", "Υπενθύμιση · {n} βίντεο περιμένουν εσάς{age}"),
+        ("notify.remind.age.one", " εδώ και {age}"),
+        ("notify.remind.age.other", ", το παλαιότερο {age}"),
+        ("notify.age.mins", "{m}′"),
+        ("notify.age.hours", "{h} ώ {m}′"),
+        ("news.view", "Προβολή"),
+        ("poll.failed", "Η λίστα δεν ανανεώθηκε· γίνεται νέα προσπάθεια."),
+        ("api.failed", "Δεν έγινε. Δοκιμάστε ξανά· αν επαναλαμβάνεται, ενημερώστε τον διαχειριστή."),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(want), "`{key}`");
+    }
+    // The fallback error of api(): the dictionary's words.
+    let app = &assets["static/app.js"];
+    assert!(app.contains(&format!("let message = err.message || '{}';", words["api.failed"])) && !app.contains("Το αίτημα απέτυχε."), "api()'s fallback says only that it failed");
+
+    // 3. A failing poll: one line, raised once after a success, gone when every list loads again;
+    // the outage (NETWORK) stays the banner's; nothing else changes the offline logic.
+    let failed = function_body(&mcr, "failed");
+    assert!(
+        failed.contains("if (e.code === 'NETWORK') return;")
+            && failed.contains("if (pollRaised) return;\n  pollRaised = true;\n  toast(t('poll.failed'), 'news', { topic: 'poll', stay: true });")
+            && !failed.contains("'bad'"),
+        "a failing poll toasts every time:\n{failed}"
+    );
+    let answered = function_body(&mcr, "pollAnswered");
+    assert!(answered.contains("if (!pollFailing.delete(source) || pollFailing.size) return;") && answered.contains("clearNews('poll');"), "{answered}");
+    let refresh = function_body(&mcr, "refresh");
+    assert!(refresh.contains("const failures = listFailures;") && refresh.contains("if (listFailures === failures) pollAnswered('list');"), "a loaded list does not take the line away:\n{refresh}");
+    assert!(mcr.contains("} catch (e) { failed(e, 'late'); return; }\n    pollAnswered('late');"), "the late strip's failures are not counted apart");
+
+    // 4. Where they sit: on the desk top right under the sticky strip, never bottom right; an empty
+    // host takes no press; narrow: across. /user and the admin pages keep theirs (app.css).
+    let status = &assets["static/status.css"];
+    let desk_host = status.split(".desk-page .desk-toasts {").nth(1).and_then(|s| s.split('}').next()).expect("the desk's host");
+    // The top follows the tab strip's bottom edge as it is NOW (not stuck at the top of the page, under
+    // «Προσοχή»), so a line never covers «+ Προσθήκη συνδέσμου» or «Βοήθεια» (negative control: back to
+    // `--sticky-top` → fails).
+    assert!(desk_host.contains("top: var(--msg-top, calc(var(--sticky-top, 61px) + 8px)); bottom: auto; right: 16px;") && desk_host.contains("width: min(420px, calc(100vw - 32px)); pointer-events: none;"), "the desk's messages are not under the strip:\n{desk_host}");
+    let place = function_body(&mcr, "placeMessages");
+    for needle in [
+        "if (msgFrame) return;\n  msgFrame = requestAnimationFrame(() => {",
+        "const header = topbar ? topbar.getBoundingClientRect().bottom : 61;",
+        "const strip = tabStrip ? tabStrip.getBoundingClientRect() : null;",
+        "const top = `${Math.ceil(Math.max(header + (strip ? strip.height : 0), strip ? strip.bottom : 0)) + 8}px`;",
+        "document.documentElement.style.setProperty('--msg-top', top);",
+    ] {
+        assert!(place.contains(needle), "the messages' top lacks {needle}:\n{place}");
+    }
+    for needle in [
+        "window.addEventListener('resize', () => { measureSticky(); placeMessages(); });",
+        "window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });",
+        "const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });",
+        "...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))",
+    ] {
+        assert!(mcr.contains(needle), "the messages' top is not kept: {needle}");
+    }
+    // Right at every moment a line can be seen: (a) after the first paint and on `load`; (b) before
+    // every line is drawn (toast.js `toast:line`, all three kinds); (c) the observer above; and the
+    // area unseen until its place is measured (negative control: drop (b) → fails).
+    for needle in [
+        "requestAnimationFrame(() => requestAnimationFrame(placeMessages));",
+        "window.addEventListener('load', placeMessages);",
+        "window.addEventListener('toast:line', placeMessages);",
+    ] {
+        assert!(mcr.contains(needle), "the messages' place is stale when a line appears: {needle}");
+    }
+    assert!(place.contains("document.documentElement.dataset.msgPlaced = '1';"), "the area shows before it is measured");
+    let toast_lines = code("static/toast.js");
+    assert!(toast_lines.contains("function placeLine() {\n  window.dispatchEvent(new Event('toast:line'));"), "a new line does not ask for its place");
+    for append in ["placeLine();\n  news.append(node);", "placeLine();\n    errors.append(node);", "placeLine();\n  notes.append(node);"] {
+        assert!(toast_lines.contains(append), "a line is drawn before its place is measured: {append}");
+    }
+    assert!(
+        status.contains(".desk-page .desk-toasts { visibility: hidden; }\nhtml[data-msg-placed] .desk-page .desk-toasts { visibility: visible; }"),
+        "the area is seen at a guessed place"
+    );
+    let attention = function_body(&mcr, "paintAttention");
+    assert!(attention.contains("fold)));\n  placeMessages();") && attention.contains("writeFold(null);\n    placeMessages();\n    return;"), "«Προσοχή» changes height and the messages stay");
+    assert!(status.contains(".desk-page .desk-toasts .toast { pointer-events: auto; }") && status.contains(".toast-stack:empty { display: none; }"));
+    assert!(status.contains("@media (max-width: 700px) {\n  .desk-page .desk-toasts { left: 8px; right: 8px; width: auto; max-width: none; }"), "a narrow window's messages are not across");
+    // The pill's panel open: an error of MCR's own click stays over it (the host keeps z 80); news and notes step out.
+    assert!(status.contains("body.desk-page:has(#health-panel:not([hidden])) .desk-toasts > .toast-stack:not([role=\"alert\"]) { display: none; }"), "the messages cover the pill's panel");
+    for body in status.split(".desk-toasts").skip(1).filter_map(|s| s.split('}').next()) {
+        assert!(!body.contains("z-index"), "the desk's messages go under something: an error of MCR's own click can be hidden");
+    }
+    let host_z: i32 = assets["static/app.css"]
+        .split(".toast-host {")
+        .nth(1)
+        .and_then(|s| s.split("z-index:").nth(1))
+        .and_then(|s| s.split(';').next())
+        .and_then(|v| v.trim().parse().ok())
+        .expect("the host's z-index");
+    assert!(host_z > 50, "an error is drawn under the pill's panel (50, in the header)");
+    assert!(status.contains("body.desk-page:has(#add-panel:not([hidden])) .desk-toasts { right: calc(min(480px, 100vw) + 16px);"), "the messages cover the add-link panel");
+    // A line that had the focus goes: the focus to the open tab, never <body>; a line changed in place keeps its «Προβολή».
+    let toast_src = code("static/toast.js");
+    assert!(function_body(&toast_src, "drop").contains("if (hadFocus) document.querySelector('.tab[aria-selected=\"true\"]')?.focus({ preventScroll: true });"), "a closed line drops the focus");
+    let shown = function_body(&toast_src, "showNews");
+    assert!(shown.contains("same.act = opts.action ? opts.action.run : null;") && shown.contains("if (old && opts.action) {\n      if (old.textContent !== opts.action.label) old.textContent = opts.action.label;"), "a line changed in place rebuilds its button:\n{shown}");
+    assert!(function_body(&toast_src, "actionButton").contains("const run = node.act;"), "«Προβολή» runs an old action");
+    // Four mails settled at once: two notes and «Και 2 ακόμη», within the desk's three.
+    let announced = function_body(&notify, "announce");
+    assert!(announced.contains("const shown = done.length > 3 ? 2 : done.length;") && announced.contains("if (done.length > shown) toast(tn('notify.mails.more', done.length - shown), 'ok');"), "the «+N» note takes the first mail's away");
+    let app_css = &assets["static/app.css"];
+    let base = app_css.split(".toast-host {").nth(1).and_then(|s| s.split('}').next()).unwrap();
+    assert!(base.contains("bottom: 16px;"), "/user and the admin pages lost their place");
+    assert!(status.contains(".toast.news { display: flex; align-items: center; gap: 10px; border-left-color: var(--warn); }") && status.contains(".toast .toast-act { flex: none; min-height: 28px;"), "news has no amber edge or no small action");
+
+    // 5. /user and the admin pages: notes as before (6 s, no cap, no pause) where the page is not the desk.
+    let toast = code("static/toast.js");
+    assert!(toast.contains("const DESK = document.body.classList.contains('desk-page');") && toast.contains("if (!DESK) {\n    setTimeout(() => node.remove(), PASSING_MS);\n    return;\n  }"), "/user's notes changed");
+    assert!(toast.contains("while (notes.children.length > MAX_NOTES) drop(notes.firstElementChild);") && toast.contains("export const MAX_NOTES = 3;"), "the desk's notes pile up");
+    assert!(!assets["user.html"].contains("desk-page"), "/user takes the desk's place for messages");
 }
