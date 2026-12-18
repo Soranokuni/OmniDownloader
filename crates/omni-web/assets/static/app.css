@@ -802,7 +802,7 @@ body.desk-wide main { max-width: 1480px; }
 .mail.menu-open { overflow: visible; z-index: 30; opacity: 1; }
 .menu.up { top: auto; bottom: calc(100% + 6px); }
 .menu.menu-notes { width: 340px; max-width: calc(100vw - 32px); }
-.menu-item { min-height: 36px; white-space: normal; }
+.menu-item { min-height: 36px; white-space: normal; overflow-wrap: anywhere; }
 .menu-item .mi-label { display: block; }
 .menu-item .mi-note { display: block; margin-top: 1px; font-size: 12px; font-weight: 400; line-height: 1.35; color: var(--text-faint); }
 .menu-sep { height: 1px; margin: 5px 4px; background: var(--line); }

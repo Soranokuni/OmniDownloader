@@ -2664,6 +2664,49 @@ async fn mcr_makes_an_ignore_rule_from_a_mail_with_its_own_sender() -> Result<()
     Ok(())
 }
 
+/// P19.5b: the desk's one-click rule (`quick: true`) is refused, before anything is saved, for a
+/// protected sender as the watcher sees it (`ignore_rules::is_protected`): a roster journalist's
+/// address, the station's own MCR mailbox (a mail filed under MCR, no journalist resolved), and the
+/// station's own domain. An outsider is saved. Without `quick` (the dialog) the same roster address
+/// is accepted as before. Negative control: skip the check → the three 400s fail.
+#[tokio::test]
+async fn a_one_click_rule_is_refused_for_a_protected_sender() -> Result<()> {
+    let app = App::new()?;
+    app.repo.save_journalist("GEORGIOU", "Eleni Georgiou", &["e.georgiou@station.example".into()], 0)?;
+    app.repo.save_journalist("MCR", "MCR", &["mcr.desk@station.example".into()], 0)?;
+    stored_mail(&app, "<j1@example.gr>", "E.Georgiou@station.example", "Πλάνα", "NO_LINKS", "[]", "Πλάνα.")?;
+    stored_mail(&app, "<m1@example.gr>", "mcr.desk@station.example", "FW: δελτίο", "NO_LINKS", "[]", "Προώθηση.")?;
+    stored_mail(&app, "<o1@example.gr>", "promo@letter.example", "Προσφορές", "NO_LINKS", "[]", "Προσφορές.")?;
+    let before = app.repo.list_mail_ignore_rules()?.len();
+
+    for (key, whole_domain) in [("<j1@example.gr>", false), ("<m1@example.gr>", false), ("<j1@example.gr>", true)] {
+        let (status, body) = app
+            .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": key, "whole_domain": whole_domain, "quick": true })))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key} {whole_domain}: {body}");
+        // Also for the own domain: E_PROTECTED comes first, not validate's own-domain refusal.
+        assert_eq!(body["error"]["code"], "E_PROTECTED", "{key} {whole_domain}: {body}");
+        assert!(body["error"]["message"].as_str().unwrap().contains("«Κανόνας για τα επόμενα…»"), "{body}");
+    }
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), before, "a refused one-click rule was saved");
+
+    let (status, body) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<o1@example.gr>", "whole_domain": false, "quick": true })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["rule"]["id"].as_i64().is_some(), "{body}");
+    assert_eq!(body["rule"]["sender"], "promo@letter.example");
+
+    // The dialog (no `quick`): the exact roster address is accepted, as at HEAD.
+    let (status, body) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": "<j1@example.gr>", "whole_domain": false })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rule"]["sender"], "e.georgiou@station.example");
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), before + 2);
+    Ok(())
+}
+
 /// P19.5a: «Αναίρεση» of the rule the desk has just made. Only its maker
 /// (not another MCR user, not the administrator, who uses /admin), never a
 /// built-in, only in the first minutes; a journalist and a cross-site post

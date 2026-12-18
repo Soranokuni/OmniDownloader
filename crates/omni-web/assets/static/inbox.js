@@ -1504,13 +1504,27 @@ function whenStill(id, applies, act) {
   };
 }
 
-/** The lines of «Απόρριψη ▾», in order. P19.5b puts its two lines ("and ignore the sender" /
- *  "the whole domain") right after the first one. */
+/** A rule in one click, with no preview (P19.5b): only where the mail offers its rule
+ *  (`ruleOffered`, so `ignoreOffered`) AND the row shows «Χωρίς δημοσιογράφο». A roster
+ *  journalist's mail gets the dialog only, with its preview of the videos it would drop. */
+const oneClickRule = (e) => ruleOffered(e) && noJournalist(e);
+
+/** The lines of «Απόρριψη ▾», in order. «Απόρριψη και αγνόηση…» (P19.5b) only under
+ *  `oneClickRule`: the address, or its whole domain, as the line says (shortened in the
+ *  middle when long, the whole of it in `title`). */
 function rejectMenuItems(e) {
   const id = entryId(e);
   const items = [
     { act: 'reject-this', label: t('mail.reject.this'), note: t('mail.archive.title'), run: whenStill(id, rejectable, (b, now) => archiveMail(b, now.key)) },
   ];
+  if (oneClickRule(e)) {
+    const { address, domain } = senderOf(e);
+    const both = (x) => rejectable(x) && oneClickRule(x) && senderOf(x).address === address;
+    items.push(
+      { act: 'reject-sender', label: t('mail.reject.sender', { address: middle(address) }), title: address, note: t('mail.reject.sender.note'), run: whenStill(id, both, (b, now) => rejectAndIgnore(b, now, false)) },
+      { act: 'reject-domain', label: t('mail.reject.domain', { domain: middle(domain) }), title: `@${domain}`, note: t('mail.reject.domain.note', { domain: middle(domain) }), run: whenStill(id, both, (b, now) => rejectAndIgnore(b, now, true)) },
+    );
+  }
   if (ruleOffered(e)) {
     items.push('sep', { act: 'reject-rule', label: t('mail.reject.rule'), note: t('mail.ignore.title'), run: whenStill(id, ruleOffered, ruleFromRow) });
   }
@@ -1710,16 +1724,25 @@ function mailButtons(kind, key, archived) {
  * server says which videos it stopped and what each was doing; «Αναίρεση»
  * brings the mail back and runs again only the ones that waited or ran
  * (as removeJob in desk.js does for one video).
+ *
+ * `rule` (P19.5b, «Απόρριψη και αγνόηση…»): the ignore rule the same click has
+ * just saved, `{ id, name, who }`. A mail that is not archived takes it back at
+ * once; the receipt says it; «Αναίρεση» brings the mail back first, then takes
+ * the rule back, and says what came of each.
  */
-async function archiveMail(button, key) {
+async function archiveMail(button, key, rule = null) {
   const row = actOn(button);
   button.disabled = true;
   slotBusy(button, true);
+  // A plain «Απόρριψη»: its sender, for the offer on the second one today.
+  const before = rule ? null : liveEntry(row);
   let r;
   try {
     r = await api('/api/mails/archive', { method: 'POST', body: { key } });
   } catch (e) {
     toast(e.message, 'bad');
+    // Never a rule kept for a mail that was not rejected; the slot waits for its answer.
+    if (rule) await ruleNotKept(rule);
     button.disabled = false;
     slotBusy(button, false);
     return;
@@ -1728,30 +1751,176 @@ async function archiveMail(button, key) {
   // An opened mail closes first; then its row answers in its place (P19.3).
   if (open && open.id === row) close();
   afterAction();
-  if (r?.already) return;
+  if (r?.already) {
+    // Archived meanwhile (another desk): the rule is all this click changed, with its own «Αναίρεση».
+    if (rule) ruleReceipt(rule, answerAt(row));
+    return;
+  }
   // The server's status before the archive, never this page's (it may be a refresh old).
   const live = (r?.jobs || []).filter((j) => j.was === 'PENDING' || j.was === 'RUNNING');
   const removed = Number(r?.removed) || 0;
   let text = removed ? tn('mail.archive.done_jobs', removed) : t('mail.archive.done');
   if (r?.delivering) text += tn('mail.archive.delivering', r.delivering);
+  if (rule) text += ` ${t('mail.reject.done_rule', { who: rule.who })}`;
+  // Counted and offered only for a mail with no roster journalist (`oneClickRule`).
+  const sender = before && oneClickRule(before) ? senderOf(before).address : null;
+  const offer = sender && countReject(sender, 1) >= 2 ? ruleOffer(before) : null;
   undoToast(text, async () => {
     try {
       await unarchiveWhenStopped(key);
     } catch (e) {
-      toast(e.message, 'bad');
+      // Still archived, and a rule made with it still holds: both said.
+      toast(rule ? `${e.message} ${t('mail.reject.rule_kept')}` : e.message, 'bad');
       afterAction();
       // Still archived: the row is not shown as restored (undo.js, P19.3).
       return false;
     }
+    if (sender) countReject(sender, -1);
     // Each video on its own: one that is still stopping does not keep the others back.
     let failed = null;
     for (const j of live) {
       try { await api(`/api/jobs/${j.id}/retry`, { method: 'POST' }); } catch (e) { failed = failed || e; }
     }
     if (failed) toast(failed.message, 'bad');
-    else toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');
+    else if (!rule) toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');
+    // The mail is back: now its rule (P19.5b).
+    if (rule) await ruleAfterMail(rule);
     afterAction();
-  }, answerAt(row));
+  }, { ...answerAt(row), extra: offer });
+}
+
+/* ------------------------------------------------------------------ *
+ * «Απόρριψη και αγνόηση…» in one click (P19.5b)
+ * ------------------------------------------------------------------ */
+
+/** A long address or domain shortened in the middle, for display only. Pure. */
+function middle(text, max = 36) {
+  const s = String(text);
+  if (s.length <= max) return s;
+  const head = Math.ceil((max - 1) / 2);
+  return `${s.slice(0, head)}…${s.slice(s.length - (max - 1 - head))}`;
+}
+
+/** The sender of a mail as a rule names it: its address and its domain. Pure. */
+function senderOf(e) {
+  const address = String((e && e.from_address) || '').trim().toLowerCase();
+  return { address, domain: address.slice(address.lastIndexOf('@') + 1) };
+}
+
+/** Plain «Απόρριψη» per sender address today, for this page load only. */
+const rejectsToday = new Map();
+let rejectsDay = '';
+
+/** Count a plain «Απόρριψη» of `address` (`by` -1: its «Αναίρεση»); the count today. */
+function countReject(address, by) {
+  const day = new Date().toDateString();
+  if (day !== rejectsDay) {
+    rejectsToday.clear();
+    rejectsDay = day;
+  }
+  const n = Math.max(0, (rejectsToday.get(address) || 0) + by);
+  rejectsToday.set(address, n);
+  return n;
+}
+
+/** The quiet «Αγνόηση και των επόμενων» on the receipt of a second plain «Απόρριψη» of a sender
+ *  today. Only an offer: no rule exists until it is pressed. */
+function ruleOffer(e) {
+  const { address } = senderOf(e);
+  return { act: 'ignore-offer', label: t('mail.reject.offer_rule'), title: t('mail.reject.offer_rule.title', { address }), run: (b) => ignoreSenderLater(b, e) };
+}
+
+/** `POST /api/mails/ignore-rule` for the sender of `e` (no phrase: the server names it).
+ *  `{ rule: { id, name, who } }` when saved; `{ refused }` (400) or nothing when not, its reason shown. */
+async function saveSenderRule(e, wholeDomain) {
+  const { address, domain } = senderOf(e);
+  try {
+    // `quick`: the server refuses a protected sender (the roster, the station's own) here; the dialog stays the way.
+    const r = await api('/api/mails/ignore-rule', { method: 'POST', body: { key: e.key, whole_domain: wholeDomain, quick: true } });
+    return { rule: { id: r.rule.id, name: r.rule.name || '', who: wholeDomain ? `@${domain}` : address } };
+  } catch (err) {
+    // No HTTP answer at all (api() throws code NETWORK): the rule may have been saved; said plainly.
+    toast(err.code === 'NETWORK' ? t('mail.rule.no_answer') : err.message, 'bad');
+    return { refused: err.status === 400 };
+  }
+}
+
+/** «Απόρριψη και αγνόηση του {address}» / «…όλου του {domain}»: the rule first, then the same archive
+ *  as «Απόρριψη». The whole slot is off meanwhile. A rule the server refuses (a transfer service, a
+ *  public provider, the station's own domain, several senders…): nothing is rejected, its reason
+ *  shows, and the rule dialog opens, where a phrase can narrow it. */
+async function rejectAndIgnore(button, e, wholeDomain) {
+  if (button.disabled) return;
+  slotBusy(button, true);
+  const saved = await saveSenderRule(e, wholeDomain);
+  if (!saved.rule) {
+    slotBusy(button, false);
+    if (saved.refused) await ruleFromRow(button, e);
+    return;
+  }
+  await archiveMail(button, e.key, saved.rule);
+}
+
+/** `POST /api/mails/ignore-rule/undo`: `{ gone, matched }`; 404 (already gone) counts as gone;
+ *  otherwise (409 and the rest) `{ gone: false, message }` in the server's words. */
+async function takeBackRule(id) {
+  try {
+    const r = await api('/api/mails/ignore-rule/undo', { method: 'POST', body: { id } });
+    return { gone: true, matched: Number(r?.matched) || 0 };
+  } catch (e) {
+    if (e.status === 404) return { gone: true, matched: 0 };
+    return { gone: false, message: e.message };
+  }
+}
+
+/** The words for a rule taken back: `done`, and the mails it ignored meanwhile, which stay ignored. */
+const ruleGone = (done, back) => [t(done), back.matched ? tn('mail.reject.undone_matched', back.matched) : ''].filter(Boolean).join(' ');
+
+/** The mail was not rejected after its rule was saved: the rule is taken back at once, and the
+ *  operator is told either way. */
+async function ruleNotKept(rule) {
+  const back = await takeBackRule(rule.id);
+  if (back.gone) toast(t('mail.reject.rule_back'), 'warn');
+  else toast(t('mail.reject.rule_stuck', { name: rule.name || rule.who, message: back.message }), 'bad');
+}
+
+/** «Αναίρεση» of «Απόρριψη και αγνόηση…», after the mail came back: its rule. Not known to be gone
+ *  (409, no answer, a server error): the mail is back and the rule, by name, still holds; an error
+ *  that stays until closed. */
+async function ruleAfterMail(rule) {
+  const back = await takeBackRule(rule.id);
+  if (back.gone) toast(ruleGone('mail.reject.undone_rule', back), 'ok');
+  else toast(`${t('mail.unarchive.done')} ${t('mail.rule.holds', { name: rule.name || rule.who, message: back.message })}`, 'bad');
+}
+
+/** «Ο κανόνας αποθηκεύτηκε.» with an «Αναίρεση» that takes back only the rule. */
+function ruleReceipt(rule, where = {}) {
+  undoToast(t('mail.rule.saved'), async () => {
+    const back = await takeBackRule(rule.id);
+    if (!back.gone) {
+      toast(t('mail.rule.holds', { name: rule.name || rule.who, message: back.message }), 'bad');
+      return false;
+    }
+    toast(ruleGone('mail.rule.undone', back), 'ok');
+  }, where);
+}
+
+/** «Αγνόηση και των επόμενων» on a receipt: the sender's rule only (the mail is already rejected).
+ *  Refused: its reason, and the rule dialog. */
+async function ignoreSenderLater(button, e) {
+  if (button.disabled) return;
+  button.disabled = true;
+  const saved = await saveSenderRule(e, false);
+  if (!saved.rule) {
+    button.disabled = false;
+    if (saved.refused) await ruleFromRow(button, e);
+    return;
+  }
+  const next = button.parentElement && button.parentElement.querySelector('[data-act="undo"]');
+  const had = document.activeElement === button;
+  button.remove();
+  if (had && next) next.focus({ preventScroll: true });
+  ruleReceipt(saved.rule);
 }
 
 /** The undo's unarchive. A video that ran a moment ago may still be stopping

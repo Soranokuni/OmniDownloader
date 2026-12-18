@@ -3865,9 +3865,15 @@ pub struct IgnoreRulePayload {
     body_phrase: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    /// The desk's one-click «Απόρριψη και αγνόηση…» (P19.5b): the only thing it
+    /// adds is a refusal of a protected sender (the roster, the station's own
+    /// addresses and domains), which the dialog, with its preview, still allows.
+    #[serde(default)]
+    quick: bool,
 }
 
-/// The stored mail `key`, and its sender address.
+/// A one-click rule for a protected sender (P19.5b): refused, before anything is saved.
+const E_PROTECTED: &str = "E_PROTECTED";
 fn rule_mail(state: &AppState, key: &str) -> Result<(omni_core::models::ProcessedMail, String), ApiError> {
     let mail = state
         .repo
@@ -3945,6 +3951,17 @@ pub async fn api_mail_ignore_rule(
         return Err(ApiError::bad_request("Ο κανόνας γίνεται από ένα email: ανοίξτε το email και πατήστε «Αγνόηση και των επόμενων»."));
     };
     let (mail, address) = rule_mail(&state, key)?;
+    // The watcher's own G1 test, on the roster as it is now (ignore_rules::is_protected).
+    if payload.quick {
+        let roster = state.repo.list_journalists().map_err(internal_error("Could not read the roster."))?;
+        if omni_email::ignore_rules::is_protected(&address, &roster) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                E_PROTECTED,
+                "Ο αποστολέας είναι του σταθμού ή δημοσιογράφος της λίστας. Για τέτοιον αποστολέα ο κανόνας γίνεται μόνο από το «Κανόνας για τα επόμενα…», όπου φαίνεται τι θα αγνοηθεί.",
+            ));
+        }
+    }
     let rule = validated_rule(
         &state,
         &omni_core::models::NewMailIgnoreRule {

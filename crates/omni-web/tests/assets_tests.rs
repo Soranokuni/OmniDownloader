@@ -947,8 +947,9 @@ fn the_desk_uses_no_native_dialogs() {
     for call in ["removeJob(j, afterAction, rowOf(ev.currentTarget))", "cancelJob(j, afterAction, rowOf(ev.currentTarget))"] {
         assert!(more.contains(call), "a video card of the Email tab does not pass its card: {call}");
     }
-    for name in ["archiveMail", "archiveDoneMail", "ingestMail"] {
-        assert!(function_body(&inbox, name).contains("}, answerAt(row));"), "{name} does not answer in its row");
+    // P19.5b: «Απόρριψη» also carries the second-reject offer beside «Αναίρεση».
+    for (name, tail) in [("archiveMail", "}, { ...answerAt(row), extra: offer });"), ("archiveDoneMail", "}, answerAt(row));"), ("ingestMail", "}, answerAt(row));")] {
+        assert!(function_body(&inbox, name).contains(tail), "{name} does not answer in its row");
     }
     let answer = function_body(&inbox, "answerAt");
     assert!(answer.contains("anchor: c ? c.card : null") && answer.contains("c.entry.subject"), "a mail answers away from its row:\n{answer}");
@@ -3234,7 +3235,8 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(archive.contains("(r?.jobs || []).filter((j) => j.was === 'PENDING' || j.was === 'RUNNING')"), "the undo does not use the server's `was`");
     assert!(archive.contains("undoToast("), "no «Αναίρεση»");
     // P19.3: it answers in the mail's row.
-    assert!(archive.contains("}, answerAt(row));"), "«Απόρριψη» answers away from its row");
+    // P19.5b: with the second-reject offer beside «Αναίρεση».
+    assert!(archive.contains("}, { ...answerAt(row), extra: offer });"), "«Απόρριψη» answers away from its row");
     assert!(!archive.contains("confirmDialog") && !archive.contains("formDialog"), "«Απόρριψη» asks first");
     assert!(function_body(inbox, "unarchiveMail").contains("api('/api/mails/unarchive', { method: 'POST', body: { key } })"));
 
@@ -3685,5 +3687,135 @@ fn the_row_slot_has_one_colour_logic() {
         ("mail.archive.button", "Απόρριψη"),
     ] {
         assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+}
+
+/// P19.5b: «Απόρριψη και αγνόηση του {address}» / «…όλου του {domain}» in «Απόρριψη ▾». Offered only
+/// where the mail offers its rule; the rule first, then the one archive call; a mail not archived takes
+/// its rule back at once; «Αναίρεση» brings the mail back first, then the rule (200 / 404 / 409); a
+/// refused rule (400) rejects nothing and opens the dialog; the second plain reject of a sender today
+/// only offers the rule.
+/// Negative controls: the compensation `if (rule) await ruleNotKept(rule);` removed → fails; the rule's
+/// undo moved before the mail's → fails.
+#[test]
+fn a_sender_is_rejected_and_ignored_in_one_click() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let inbox = src("inbox.js");
+    let words = desk_dictionary(&assets);
+
+    // The two lines: right after «Απόρριψη αυτού του email», before the separator, only under `ruleOffered`
+    // (so `ignoreOffered`), and acting on the row as it is at the click.
+    let menu = function_body(&inbox, "rejectMenuItems");
+    let this = menu.find("act: 'reject-this'").expect("no «Απόρριψη αυτού του email»");
+    let gate = menu.find("if (oneClickRule(e)) {\n    const { address, domain } = senderOf(e);").expect("the two lines are not behind `oneClickRule`");
+    // Review round 1: never for a mail with a roster journalist; the one «Χωρίς δημοσιογράφο» test
+    // of P19.2 (the badge's and the strip's), not a second one. Such a mail keeps «Απόρριψη αυτού του
+    // email» and «Κανόνας για τα επόμενα…» (the dialog with its preview).
+    assert!(inbox.contains("const oneClickRule = (e) => ruleOffered(e) && noJournalist(e);"), "a roster journalist's mail gets a rule in one click");
+    assert!(function_body(&inbox, "noJournalist").contains("return e.kind !== 'manual' && e.state !== 'failed' && (!e.journalist || e.journalist === 'MCR');"));
+    assert!(function_body(&inbox, "paintHead").contains("journalist = noJournalist(e)") && inbox.contains("const quietMail = (e) => e.state === 'empty' && noJournalist(e)"), "the badge and the strip ask another question");
+    assert_eq!(inbox.matches("e.journalist === 'MCR'").count(), 1, "a second test of «has a journalist»");
+    assert!(menu.contains("if (ruleOffered(e)) {\n    items.push('sep', { act: 'reject-rule',"), "a journalist's mail loses the dialog line:\n{menu}");
+    let sender = menu.find("act: 'reject-sender'").expect("no «Απόρριψη και αγνόηση του …»");
+    let domain = menu.find("act: 'reject-domain'").expect("no «Απόρριψη και αγνόηση όλου του …»");
+    let sep = menu.find("'sep'").expect("no separator");
+    assert!(this < gate && gate < sender && sender < domain && domain < sep, "the two lines are not between the first line and the separator:\n{menu}");
+    assert_eq!(menu.matches("act: 'reject-sender'").count() + menu.matches("act: 'reject-domain'").count(), 2, "{menu}");
+    assert!(menu.contains("const both = (x) => rejectable(x) && oneClickRule(x) && senderOf(x).address === address;"), "the line acts on a row that no longer offers it (a journalist found meanwhile):\n{menu}");
+    assert!(menu.contains("run: whenStill(id, both, (b, now) => rejectAndIgnore(b, now, false)) }") && menu.contains("run: whenStill(id, both, (b, now) => rejectAndIgnore(b, now, true)) }"), "the address line and the domain line are not the two rules:\n{menu}");
+    // (e) A long address: shortened in the middle for the line, the whole of it in `title`; through el().
+    assert!(menu.contains("label: t('mail.reject.sender', { address: middle(address) }), title: address,") && menu.contains("label: t('mail.reject.domain', { domain: middle(domain) }), title: `@${domain}`,"), "{menu}");
+    let mid = function_body(&inbox, "middle");
+    assert!(mid.contains("if (s.length <= max) return s;") && mid.contains("`${s.slice(0, head)}…${s.slice(s.length - (max - 1 - head))}`"), "not shortened in the middle:\n{mid}");
+    assert!(src("desk.js").contains("'data-act': `menu-${line.act}`, title: line.title,"), "a menu line has no `title`");
+    assert!(assets["static/app.css"].contains(".menu-item { min-height: 36px; white-space: normal; overflow-wrap: anywhere; }"), "a long word breaks the menu's width");
+
+    // The rule first (sender only, no phrase), then the same archive as «Απόρριψη»; (c) the slot off meanwhile.
+    let save = function_body(&inbox, "saveSenderRule");
+    // Review round 2: the one-click save carries `quick: true` (the server refuses a protected sender, 400
+    // E_PROTECTED, which takes the refused path: nothing rejected, its words, the dialog); the dialog's does not.
+    assert!(save.contains("api('/api/mails/ignore-rule', { method: 'POST', body: { key: e.key, whole_domain: wholeDomain, quick: true } })") && !save.contains("phrase"), "{save}");
+    assert_eq!(inbox.matches("quick: true").count(), 1, "another call sends `quick`");
+    let dialog = function_body(&inbox, "ignoreNext");
+    assert!(!dialog.contains("quick") && dialog.contains("api('/api/mails/ignore-rule', { method: 'POST', body: ask(false) })"), "the dialog's save sends `quick`:\n{dialog}");
+    assert!(function_body(&inbox, "ruleOffer").contains("ignoreSenderLater(b, e)") && function_body(&inbox, "ignoreSenderLater").contains("saveSenderRule(e, false)"), "the offer does not go through the quick save");
+    assert!(save.contains("who: wholeDomain ? `@${domain}` : address") && save.contains("return { refused: err.status === 400 };"), "{save}");
+    // Review round 1: no HTTP answer (api() throws code NETWORK) → "the rule may have been saved"; an
+    // HTTP refusal keeps the server's own words.
+    assert!(save.contains("toast(err.code === 'NETWORK' ? t('mail.rule.no_answer') : err.message, 'bad');"), "a lost answer is not told:\n{save}");
+    assert!(assets["static/app.js"].contains("throw new ApiError('NETWORK',"), "api() no longer tells a lost answer apart");
+    let both = function_body(&inbox, "rejectAndIgnore");
+    let busy = both.find("if (button.disabled) return;\n  slotBusy(button, true);").expect("a second press sends a second rule");
+    let rule = both.find("const saved = await saveSenderRule(e, wholeDomain);").expect("no rule");
+    let not_saved = both.find("if (!saved.rule) {\n    slotBusy(button, false);\n    if (saved.refused) await ruleFromRow(button, e);\n    return;\n  }").expect("(d) a refused rule rejects the mail, or opens no dialog");
+    let archive_at = both.find("await archiveMail(button, e.key, saved.rule);").expect("not the one archive call");
+    assert!(busy < rule && rule < not_saved && not_saved < archive_at, "not the rule first, then the archive:\n{both}");
+    assert!(!both.contains("/api/mails/archive"), "a second archive call");
+
+    // (a) A mail not archived takes its rule back at once, before the slot is on again, and says so.
+    let archive = function_body(&inbox, "archiveMail");
+    assert!(archive.starts_with("button, key, rule = null) {"), "{archive}");
+    let caught = archive.find("} catch (e) {").unwrap();
+    let back = archive[caught..].find("if (rule) await ruleNotKept(rule);").expect("a rule stays for a mail that was not rejected") + caught;
+    assert!(back < archive.find("slotBusy(button, false);").unwrap(), "the slot is on again before the rule was taken back:\n{archive}");
+    let not_kept = function_body(&inbox, "ruleNotKept");
+    assert!(not_kept.contains("const back = await takeBackRule(rule.id);") && not_kept.contains("t('mail.reject.rule_back')") && not_kept.contains("t('mail.reject.rule_stuck', { name: rule.name || rule.who, message: back.message })"), "{not_kept}");
+    assert!(archive.contains("if (r?.already) {\n    if (rule) ruleReceipt(rule, answerAt(row));"), "an already archived mail hides the rule just made:\n{archive}");
+    let take = function_body(&inbox, "takeBackRule");
+    assert!(take.contains("api('/api/mails/ignore-rule/undo', { method: 'POST', body: { id } })") && take.contains("if (e.status === 404) return { gone: true, matched: 0 };") && take.contains("return { gone: false, message: e.message };"), "{take}");
+
+    // (g) The receipt says both, and stays true: the archive's own words, then the rule's.
+    assert!(archive.contains("if (rule) text += ` ${t('mail.reject.done_rule', { who: rule.who })}`;"), "{archive}");
+    // (b) «Αναίρεση»: the mail first; only when it is back, the rule. A mail still archived keeps its rule and says so.
+    let undo_at = archive.find("await unarchiveWhenStopped(key);").unwrap();
+    let failed = archive.find("toast(rule ? `${e.message} ${t('mail.reject.rule_kept')}` : e.message, 'bad');").expect("a failed undo does not say the rule stays");
+    let rule_back = archive.find("if (rule) await ruleAfterMail(rule);").expect("«Αναίρεση» leaves the rule");
+    assert!(undo_at < failed && failed < archive.find("return false;").unwrap() && archive.find("return false;").unwrap() < rule_back, "not the mail first, then the rule:\n{archive}");
+    assert!(archive.contains("else if (!rule) toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');"), "two messages for one undo");
+    let after = function_body(&inbox, "ruleAfterMail");
+    // Review round 1: a rule not known to be gone (409, no answer, 5xx) is named, said to hold, and the
+    // message stays until closed ('bad').
+    assert!(after.contains("if (back.gone) toast(ruleGone('mail.reject.undone_rule', back), 'ok');") && after.contains("else toast(`${t('mail.unarchive.done')} ${t('mail.rule.holds', { name: rule.name || rule.who, message: back.message })}`, 'bad');"), "200/404 or a rule that still holds not told:\n{after}");
+    assert!(take.contains("if (e.status === 404) return { gone: true, matched: 0 };\n    return { gone: false, message: e.message };"), "only 404 counts as gone:\n{take}");
+    assert!(inbox.contains("const ruleGone = (done, back) => [t(done), back.matched ? tn('mail.reject.undone_matched', back.matched) : ''].filter(Boolean).join(' ');"));
+
+    // (f) The second plain reject of a sender today: an offer on the receipt, never a rule by itself;
+    // its «Αναίρεση» takes back only the rule.
+    assert!(archive.contains("const sender = before && oneClickRule(before) ? senderOf(before).address : null;"), "a journalist's mail is counted or offered a rule:\n{archive}");
+    assert!(archive.contains("const before = rule ? null : liveEntry(row);") &&archive.contains("const offer = sender && countReject(sender, 1) >= 2 ? ruleOffer(before) : null;") && archive.contains("if (sender) countReject(sender, -1);"), "{archive}");
+    assert!(archive.contains("}, { ...answerAt(row), extra: offer });"), "{archive}");
+    assert!(function_body(&inbox, "countReject").contains("if (day !== rejectsDay) {\n    rejectsToday.clear();"), "the count outlives its day");
+    let offer = function_body(&inbox, "ruleOffer");
+    assert!(offer.contains("run: (b) => ignoreSenderLater(b, e)") && !offer.contains("api("), "the offer makes a rule by itself:\n{offer}");
+    let later = function_body(&inbox, "ignoreSenderLater");
+    assert!(later.contains("if (button.disabled) return;\n  button.disabled = true;") && later.contains("const saved = await saveSenderRule(e, false);") && later.contains("if (saved.refused) await ruleFromRow(button, e);") && later.contains("ruleReceipt(saved.rule);"), "{later}");
+    assert!(!later.contains("archiveMail(") && !later.contains("/api/mails/"), "the offer touches the mail:\n{later}");
+    let receipt = function_body(&inbox, "ruleReceipt");
+    assert!(receipt.contains("undoToast(t('mail.rule.saved'), async () => {") && receipt.contains("const back = await takeBackRule(rule.id);") && receipt.contains("return false;") && !receipt.contains("unarchive"), "{receipt}");
+    let undo = src("undo.js");
+    assert!(undo.contains("export function undoToast(text, undo, { anchor = null, name = null, extra = null } = {})"));
+    assert!(undo.contains("if (line.extra) line.extra.addEventListener('click', () => extra.run(line.extra));") && function_body(&undo, "toReceipt").contains("line.extra, line.button, line.secs, line.bar);") && function_body(&undo, "toStrip").contains("line.extra, line.button, line.secs, line.bar);"), "the offer is not on the receipt");
+    assert!(function_body(&undo, "undoFailed").contains("if (line.extra) line.extra.remove();"));
+
+    for (key, text) in [
+        ("mail.reject.sender", "Απόρριψη και αγνόηση του {address}"),
+        ("mail.reject.sender.note", "Και τα επόμενα email από αυτή τη διεύθυνση πηγαίνουν στα «Αγνοημένα»."),
+        ("mail.reject.domain", "Απόρριψη και αγνόηση όλου του {domain}"),
+        ("mail.reject.domain.note", "Κάθε διεύθυνση που τελειώνει σε @{domain}."),
+        ("mail.reject.done_rule", "Και τα επόμενα από {who} θα αγνοούνται."),
+        ("mail.reject.undone_rule", "Το email επέστρεψε και ο κανόνας αφαιρέθηκε."),
+        ("mail.reject.undone_matched.other", "{n} email που αγνοήθηκαν στο μεταξύ έμειναν στα «Αγνοημένα»."),
+        ("mail.reject.offer_rule", "Αγνόηση και των επόμενων"),
+        ("mail.rule.saved", "Ο κανόνας αποθηκεύτηκε."),
+        ("mail.rule.no_answer", "Δεν ήρθε απάντηση από την υπηρεσία. Ο κανόνας μπορεί να αποθηκεύτηκε: ελέγξτε τα «Αγνοημένα» ή ρωτήστε τον διαχειριστή."),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    for key in ["mail.reject.undone_matched.one", "mail.reject.rule_kept", "mail.reject.rule_back", "mail.reject.rule_stuck", "mail.reject.offer_rule.title", "mail.rule.undone", "mail.rule.holds"] {
+        assert!(words.contains_key(key), "text.el.js has no `{key}`");
     }
 }

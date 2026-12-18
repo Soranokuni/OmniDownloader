@@ -187,11 +187,13 @@ function shorten(text) {
 /** One answer with its «Αναίρεση». `onUndo` runs once if pressed in time (it
  *  answers `false` when it failed); `onExpire` once when the time ended (for a
  *  `deferred` request also after HOLD_MAX_MS of pause). Nothing else ends it. */
-function undoLine({ text, name = null, anchor = null, onUndo, onExpire, deferred = false }) {
+function undoLine({ text, name = null, anchor = null, onUndo, onExpire, deferred = false, extra = null }) {
   const words = name ? t('undo.named', { name: shorten(name), text }) : text;
   const line = {
     words, onUndo, onExpire, deferred, heldMs: 0, heldAt: null,
     button: el('button', { class: 'btn', type: 'button', 'data-act': 'undo' }, t('undo.button')),
+    // A second, quiet offer before «Αναίρεση» (P19.5b): `{ act, label, title, run(button) }`.
+    extra: extra ? el('button', { class: 'btn', type: 'button', 'data-act': extra.act, title: extra.title }, extra.label) : null,
     secs: el('span', { class: 'rc-secs', 'aria-hidden': 'true' }),
     fill: el('i'),
     bar: null, node: null, mode: null, key: null, kind: null, anchor: null, row: null,
@@ -199,6 +201,7 @@ function undoLine({ text, name = null, anchor = null, onUndo, onExpire, deferred
   };
   line.bar = el('span', { class: 'rc-bar', 'aria-hidden': 'true' }, line.fill);
   line.button.addEventListener('click', () => undo(line));
+  if (line.extra) line.extra.addEventListener('click', () => extra.run(line.extra));
   lines.push(line);
   const row = findRow(anchor);
   if (row && onScreen(row)) toReceipt(line, row);
@@ -226,7 +229,7 @@ function toReceipt(line, row) {
   const node = el('div', { class: 'row-receipt', role: 'status', [row.dataset.key != null ? 'data-key' : 'data-job']: key },
     el('span', { class: 'rc-mark', 'aria-hidden': 'true' }, '✓'),
     el('span', { class: 'rc-text', title: line.words }, line.words),
-    line.button, line.secs, line.bar);
+    line.extra, line.button, line.secs, line.bar);
   watchHolds(line, node);
   Object.assign(line, { mode: 'receipt', node, key, kind: kindOf(row), anchor: row, row });
   row.replaceWith(node);
@@ -237,7 +240,7 @@ function toReceipt(line, row) {
  *  Nothing here ends another line. */
 function toStrip(line) {
   const node = el('div', { class: 'toast undo' },
-    el('span', { class: 'rc-text' }, line.words), line.button, line.secs, line.bar);
+    el('span', { class: 'rc-text' }, line.words), line.extra, line.button, line.secs, line.bar);
   watchHolds(line, node);
   if (line.node) line.node.remove();
   line.holds.delete('pointer');
@@ -431,6 +434,7 @@ function undoFailed(line) {
   const { node, anchor, key } = line;
   restoring.delete(key);
   line.button.remove();
+  if (line.extra) line.extra.remove();
   line.secs.remove();
   line.bar.remove();
   node.classList.add('rc-done');
@@ -550,9 +554,10 @@ export function deferAction({ text, hides, run, after, done, anchor = null }) {
 }
 
 /** The change was made; «Αναίρεση» runs `undo()` (which reports its own failure).
- *  `anchor`: the row or card it was made on; `name`: a subject or file name to show. */
-export function undoToast(text, undo, { anchor = null, name = null } = {}) {
-  undoLine({ text, name, anchor, onUndo: undo, onExpire: null });
+ *  `anchor`: the row or card it was made on; `name`: a subject or file name to show;
+ *  `extra`: one more button before «Αναίρεση» (`{ act, label, title, run(button) }`). */
+export function undoToast(text, undo, { anchor = null, name = null, extra = null } = {}) {
+  undoLine({ text, name, anchor, onUndo: undo, onExpire: null, extra });
 }
 
 // Leaving the page sends what is still waiting, so an action the person saw

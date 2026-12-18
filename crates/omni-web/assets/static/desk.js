@@ -314,8 +314,9 @@ const menuLines = (menu) => [...menu.querySelectorAll('[role="menuitem"]')].filt
 
 /**
  * A button that opens a menu. `items()` gives its lines when it opens:
- * `{ act, label, note, run(button) }` (`act` names the line for the focus
- * kept across redraws, `note` is its line of explanation), `'sep'` for a
+ * `{ act, label, note, title, run(button) }` (`act` names the line for the focus
+ * kept across redraws, `note` is its line of explanation, `title` the whole of
+ * a label shortened for the line, optional), `'sep'` for a
  * separator, or null. `onClose` is told when the menu shuts. A button with
  * `aria-busy="true"` (its last line still at work) does not open.
  */
@@ -348,7 +349,7 @@ function openMenu(button, items, last, onClose) {
       continue;
     }
     menu.append(el('button', {
-      class: 'menu-item', type: 'button', role: 'menuitem', tabindex: '-1', 'data-act': `menu-${line.act}`,
+      class: 'menu-item', type: 'button', role: 'menuitem', tabindex: '-1', 'data-act': `menu-${line.act}`, title: line.title,
       onClick: () => {
         closeMenu(true);
         line.run(button);
