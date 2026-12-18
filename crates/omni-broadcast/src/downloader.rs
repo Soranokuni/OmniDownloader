@@ -158,6 +158,8 @@ const VIDEO_PLATFORMS: &[&str] = &[
     "dailymotion.com",
     "dai.ly",
     "streamable.com",
+    "t.me",
+    "telegram.me",
 ];
 
 /// The `--match-filters` expression that keeps live and upcoming videos out.
@@ -1315,6 +1317,9 @@ pub struct ProbeAnswer {
     pub post: Option<Probed>,
     /// How many entries yt-dlp lists for the link, when it said (P18.29).
     pub entries: Option<u32>,
+    /// yt-dlp printed a line on stdout (P21.5): with `--print` and no match filter it prints
+    /// one for every video it extracted, so a success with none extracted nothing.
+    pub printed: bool,
     /// The whole stderr tail, classified.
     pub code_tail: ErrorCode,
     /// The first error line (scrubbed of the jar's values), classified.
@@ -1332,6 +1337,7 @@ impl ProbeAnswer {
             platform: None,
             post: None,
             entries: None,
+            printed: false,
             code_tail: ErrorCode::PipelineFailed,
             code_first_line: ErrorCode::PipelineFailed,
         }
@@ -1339,10 +1345,18 @@ impl ProbeAnswer {
 }
 
 /// Whether the post has a video, as [`Downloader::probe`] read for the engine's
-/// `post_has_video`: `Some(false)` only on "no video in this post".
+/// `post_has_video`: `Some(false)` only on "no video in this post", or on a run
+/// that succeeded and printed nothing: the extractor returned nothing (a
+/// Telegram photo post, P21.5).
 pub fn has_video(a: &ProbeAnswer) -> Option<bool> {
     if a.success {
-        a.post.is_some().then_some(true)
+        if a.post.is_some() {
+            Some(true)
+        } else if a.ran && !a.timed_out && !a.cancelled && !a.printed {
+            Some(false)
+        } else {
+            None
+        }
     } else if a.ran && !a.timed_out && a.code_first_line == ErrorCode::NoStreamFound {
         Some(false)
     } else {
@@ -1479,6 +1493,7 @@ impl Downloader {
             platform,
             post,
             entries,
+            printed: o.stdout.lines().any(|l| !l.trim().is_empty()),
             code_tail: classify_download_error(&o.stderr_tail),
             code_first_line: classify_download_error(&self.scrubbed(first_error_line(&o.stderr_tail))),
         }
@@ -3921,6 +3936,34 @@ mod platform_probe_tests {
         }
         assert_eq!(fail("ERROR: [twitter] 1: This post is unavailable").code_tail, ErrorCode::LoginRequired);
         assert_eq!(answer_of(cooling_down("x.com", Duration::from_secs(30))).code_tail, ErrorCode::RateLimited);
+    }
+
+    /// P21.5 KEY: a probe that succeeded and printed nothing (yt-dlp's Telegram
+    /// extractor on a photo post) is "no video"; only a whole, finished run says so.
+    #[test]
+    fn a_successful_probe_that_printed_nothing_has_no_video() {
+        let empty = answer_of(facts_run(true, false, "", ""));
+        assert!(!empty.printed);
+        assert_eq!(has_video(&empty), Some(false));
+        assert_eq!(has_video(&answer_of(facts_run(true, false, "\n  \n", ""))), Some(false), "blank lines are nothing");
+        assert_eq!(has_video(&ProbeAnswer { timed_out: true, ..empty.clone() }), None);
+        assert_eq!(has_video(&ProbeAnswer { cancelled: true, ..empty.clone() }), None);
+        assert_eq!(has_video(&ProbeAnswer { ran: false, ..empty.clone() }), None);
+        let post = answer_of(facts_run(true, false, FULL_LINE, ""));
+        assert!(post.printed);
+        assert_eq!(has_video(&post), Some(true));
+        // A line without an extractor is not "nothing": it is still kept.
+        assert_eq!(has_video(&answer_of(facts_run(true, false, "154.5|720|False|not_live|NA|NA|NA", ""))), None);
+    }
+
+    /// P21.5: a Telegram post is a platform link; look-alike hosts are not.
+    #[test]
+    fn telegram_posts_are_a_video_platform() {
+        assert!(is_video_platform("https://t.me/ExampleChan/1"));
+        assert!(is_video_platform("https://telegram.me/x/1"));
+        assert!(!is_video_platform("https://not-t.me/x"));
+        assert!(!is_video_platform("https://t.me.example.org/x"));
+        assert_eq!(crate::pacing::platform_key("https://t.me/ExampleChan/1"), Some("telegram"));
     }
 
     /// Counts the runs of a fake probe that answers `answer`.

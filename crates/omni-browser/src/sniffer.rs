@@ -243,18 +243,26 @@ pub struct StreamMeta {
     /// only inside the article body.
     #[serde(default)]
     pub link: bool,
+    /// Found inside a card that links to another article of the same site:
+    /// never this job's video (P21.5).
+    #[serde(default)]
+    pub elsewhere: bool,
 }
 
 impl StreamMeta {
     /// Rank for choosing the primary, lower first: 0 for anything that is
     /// not demoted (in the article, unknown, a network stream), 1 for a video
     /// found outside the article, but only when `article_has_own` (some
-    /// non-contextual candidate is inside it), 2 for a contextual glomex
+    /// candidate inside it that is neither contextual nor another article's
+    /// card), 1 for a video of another
+    /// article's card whatever else is on the page, 2 for a contextual glomex
     /// playlist (a live match, an unrelated reel), always last. Within a rank
     /// the score decides.
     pub fn rank(&self, article_has_own: bool) -> u8 {
         if self.contextual {
             2
+        } else if self.elsewhere {
+            1
         } else if self.link && self.in_article != Some(true) {
             // A link outside the article body (a site's own show in its
             // header) is behind every embed and stream, whatever the score.
@@ -275,16 +283,18 @@ impl StreamMeta {
             },
             contextual: self.contextual && other.contextual,
             link: self.link && other.link,
+            elsewhere: self.elsewhere && other.elsewhere,
         }
     }
 }
 
 /// Whether `url` is one the sniffer ranks below the page's own videos: a
-/// contextual list, a link outside the article body, or an embed outside the
-/// article while some video is inside it. Exactly the candidates [`final_candidates`]
-/// sorts behind the others, so `meta` and this agree.
+/// contextual list, a link outside the article body, a video of another
+/// article's card, or an embed outside the article while some video is inside
+/// it. Exactly the candidates [`final_candidates`] sorts behind the others, so
+/// `meta` and this agree.
 pub fn is_demoted(meta: &HashMap<String, StreamMeta>, url: &str) -> bool {
-    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual);
+    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual && !m.elsewhere);
     meta.get(url).is_some_and(|m| m.rank(article_has_own) > 0)
 }
 
@@ -372,8 +382,9 @@ struct DiagFacts {
 
 /// StreamSniffer uses headless Chrome via CDP to navigate complex news websites,
 /// bypass cookie consent banners, detect embedded platform players (Twitter/X, Glomex,
-/// YouTube, Dailymotion, TikTok), filter out ad networks via UnifiedAdBlocker (HaGeZi + Greek),
-/// trigger programmatic lazy hydration, and extract broadcast-grade video streams.
+/// YouTube, Dailymotion, the Daily Mail player, TikTok, Telegram posts), filter out ad
+/// networks via UnifiedAdBlocker (HaGeZi + Greek), trigger programmatic lazy hydration,
+/// and extract broadcast-grade video streams.
 pub struct StreamSniffer;
 
 /// The context [`StreamSniffer::self_test`] puts on a browser that would not start (P2.13).
@@ -1035,7 +1046,8 @@ impl StreamSniffer {
         // Every script run in the page is bounded: a page whose thread is busy never answers (P17.16).
         let _ = tokio::time::timeout(LAZY_SCROLL_LIMIT, page.evaluate(LAZY_SCROLL_JS)).await;
 
-        // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion, TikTok, Inline Script HLS)
+        // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion,
+        // the Daily Mail player, TikTok, Telegram posts, Inline Script HLS)
         let dom_embed_js = r#"
             (() => {
                 const found = [];
@@ -1199,8 +1211,57 @@ impl StreamSniffer {
                         return marker ? false : null;
                     } catch (e) { return null; }
                 };
+                // A card of another article (P21.5): a small box around the
+                // element, with a picture, a heading or a card element, that
+                // links to another article of this site. Its video is that
+                // article's, never this one's. The walk stops at the story
+                // (its body container, main, the story <article>, anything
+                // holding the h1 or over 400 characters of text). Only markup
+                // is read; nothing from it is run or spliced.
+                const pathOf = (p) => p.replace(/\/+$/, '');
+                const bareHost = (h) => String(h || '').toLowerCase().replace(/^www\./, '');
+                const articleLike = (p) => p.split('/').some((s) => /^\d{4,}$/.test(s) || (s.match(/-/g) || []).length >= 3);
+                // A link in a box of its own inside `b` (a card with its own
+                // picture, an article or a list item that does not hold the
+                // element) is that box's, not the element's: a video page's
+                // player wrapper with an "up next" strip is not a card.
+                const ownCard = (a, b, el) => {
+                    for (let n = a.parentElement; n && n !== b; n = n.parentElement) {
+                        if (n.contains(el)) return false;
+                        if (n.tagName === 'ARTICLE' || n.tagName === 'LI' || n.querySelector('img, picture') !== null) return true;
+                    }
+                    return false;
+                };
+                const linksElsewhere = (b, el) => {
+                    const here = pathOf(location.pathname);
+                    const host = bareHost(location.hostname);
+                    for (const a of Array.from(b.querySelectorAll('a[href]')).slice(0, 20)) {
+                        if (ownCard(a, b, el)) continue;
+                        let u;
+                        try { u = new URL(a.getAttribute('href'), location.href); } catch (e) { continue; }
+                        if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+                        if (bareHost(u.hostname) !== host) continue;
+                        const p = pathOf(u.pathname);
+                        if (p !== here && articleLike(p)) return true;
+                    }
+                    return false;
+                };
+                const elsewhereCard = (el) => {
+                    try {
+                        let b = el.parentElement;
+                        for (let i = 0; i < 6 && b && b !== document.body && b !== document.documentElement; i++, b = b.parentElement) {
+                            if (b.matches(STRONG_SEL) || b.matches('main, [role="main"]')) return false;
+                            if (b.tagName === 'ARTICLE' && isStory(b)) return false;
+                            if (b.querySelector('h1') || textLen(b) > 400) return false;
+                            const cardish = b.tagName === 'ARTICLE' || b.tagName === 'LI' || b.querySelector('img, picture, h2, h3, h4, h5, h6') !== null;
+                            if (cardish && linksElsewhere(b, el)) return true;
+                        }
+                        return false;
+                    } catch (e) { return false; }
+                };
                 const add = (item, el) => {
                     item.in_article = el ? inArticle(el) : null;
+                    item.elsewhere = el ? elsewhereCard(el) : false;
                     found.push(item);
                 };
 
@@ -1366,6 +1427,17 @@ impl StreamSniffer {
                     if (m) add({ type: 'dailymotion', url: 'https://www.dailymotion.com/video/' + m[1] }, d);
                 }
 
+                // 8b. The Daily Mail player (P21.5), often lazy (data-src).
+                // yt-dlp's DailyMail extractor knows only the .co.uk address:
+                // host and path are fixed text, only the digits come from the page.
+                const mailIframes = Array.from(qa(
+                    'iframe[src*="dailymail.co"], iframe[data-src*="dailymail.co"], iframe[data-lazy-src*="dailymail.co"]'
+                ));
+                for (const f of mailIframes) {
+                    const m = getSrc(f).match(/dailymail\.(?:co\.uk|com)\/(?:embed\/video\/|video\/[^\/?#]+\/video-)(\d{1,12})\.html/i);
+                    if (m) add({ type: 'dailymail', url: 'https://www.dailymail.co.uk/embed/video/' + m[1] + '.html' }, f);
+                }
+
                 // 9. Vimeo embeds
                 const vimIframes = Array.from(qa(
                     'iframe[src*="player.vimeo.com"], iframe[data-src*="player.vimeo.com"], iframe[data-lazy-src*="player.vimeo.com"]'
@@ -1435,6 +1507,29 @@ impl StreamSniffer {
                     const id = ampId(n.getAttribute('data-tweetid'), 25);
                     if (id && /^[0-9]+$/.test(id)) addTweet(id, 'https://x.com/i/status/' + id, n);
                 }
+
+                // 10f. Telegram posts (P21.5): the widget script
+                // (data-telegram-post="channel/id") and the t.me iframe it
+                // renders. Keyed on the lower-cased channel and the id, so
+                // the script and its iframe count once and the better
+                // placement wins. The host is fixed text; channel and id are
+                // checked by the patterns before they go into the address.
+                const tgPosts = new Map();
+                const addTelegram = (chan, id, el) => {
+                    const key = chan.toLowerCase() + '/' + id;
+                    const seen = tgPosts.get(key);
+                    if (!seen) { const item = { type: 'telegram', url: 'https://t.me/' + chan + '/' + id }; tgPosts.set(key, item); add(item, el); }
+                    else if (seen.in_article !== true && inArticle(el) === true) seen.in_article = true;
+                };
+                const TG_NOT_A_CHANNEL = new Set(['s', 'share']);
+                for (const n of qa('script[data-telegram-post], blockquote[data-telegram-post], [data-telegram-post]')) {
+                    const m = String(n.getAttribute('data-telegram-post') || '').trim().match(/^([A-Za-z][A-Za-z0-9_]{3,31})\/(\d{1,12})$/);
+                    if (m && !TG_NOT_A_CHANNEL.has(m[1].toLowerCase())) addTelegram(m[1], m[2], n);
+                }
+                for (const f of qa('iframe[src*="t.me/"], iframe[data-src*="t.me/"], iframe[src*="telegram.me/"]')) {
+                    const m = getSrc(f).match(/(?:^|[\/.])(?:t|telegram)\.me\/([A-Za-z][A-Za-z0-9_]{3,31})\/(\d{1,12})(?:[?#\/]|$)/i);
+                    if (m && !TG_NOT_A_CHANNEL.has(m[1].toLowerCase())) addTelegram(m[1], m[2], f);
+                }
                 for (const n of qa('amp-facebook[data-href]')) {
                     const h = n.getAttribute('data-href') || '';
                     const isVideoUrl = /^https?:\/\/(?:(?:www\.|m\.|web\.)?facebook\.com\/(?:[^?#]*\/videos\/|watch|reel)|fb\.watch\/)/i.test(h);
@@ -1454,6 +1549,19 @@ impl StreamSniffer {
                     const src = getSrc(el);
                     if (src && src.startsWith('http')) {
                         add({ type: 'source_src', url: src }, el);
+                    }
+                }
+                // A player may fetch a video's other sources (a card's
+                // responsive one) once it plays: their placement only, never
+                // a candidate of its own (P21.5).
+                for (const v of Array.from(document.querySelectorAll('video'))) {
+                    for (const attr of ['data-src', 'data-responsive-src', 'data-lazy-src']) {
+                        const value = v.getAttribute(attr);
+                        if (!value) continue;
+                        try {
+                            const u = new URL(value, location.href);
+                            if (u.protocol === 'http:' || u.protocol === 'https:') add({ type: 'placement', url: u.href }, v);
+                        } catch (e) {}
                     }
                 }
 
@@ -1796,19 +1904,31 @@ impl StreamSniffer {
             };
             let in_article = obj.get("in_article").and_then(Value::as_bool);
             let link = obj.get("link").and_then(Value::as_bool).unwrap_or(false);
+            let elsewhere = obj.get("elsewhere").and_then(Value::as_bool).unwrap_or(false);
+            let embed_type = obj.get("type").and_then(Value::as_str).unwrap_or("embed");
+            if embed_type == "placement" {
+                // A video element's other source (P21.5): where it sits, for a
+                // stream the network may capture under that address. Never a
+                // candidate itself, and never marked handled with an address,
+                // so a real candidate with the same address is still added.
+                let seen = StreamMeta { in_article, link, elsewhere, ..Default::default() };
+                let mut m = meta.lock().await;
+                let merged = m.get(raw).map_or(seen, |old| old.merged(StreamMeta { contextual: old.contextual, ..seen }));
+                m.insert(raw.to_string(), merged);
+                continue;
+            }
             if let Some(known) = handled.get(raw) {
                 // The same address seen again, perhaps inside the article after
                 // a sidebar strip: the better placement wins, whatever came first.
                 if let Some(url) = known {
                     let mut m = meta.lock().await;
                     if let Some(old) = m.get(url).copied() {
-                        m.insert(url.clone(), old.merged(StreamMeta { in_article, contextual: old.contextual, link }));
+                        m.insert(url.clone(), old.merged(StreamMeta { in_article, contextual: old.contextual, link, elsewhere }));
                     }
                 }
                 continue;
             }
             handled.insert(raw.to_string(), None);
-            let embed_type = obj.get("type").and_then(Value::as_str).unwrap_or("embed");
 
             let mut contextual = false;
             let (score, url) = if let Some(embed) = glomex::parse_embed(raw) {
@@ -1838,13 +1958,14 @@ impl StreamSniffer {
             } else if embed_type == "video_src" || embed_type == "source_src" {
                 (Self::score_stream_url(raw), raw.to_string())
             } else {
-                // Embedded platform URL (Twitter, JWPlayer, YouTube, Dailymotion, TikTok, Brightcove, Vimeo)
+                // Embedded platform URL (Twitter, JWPlayer, YouTube, Dailymotion, the Daily Mail
+                // player, TikTok, Telegram, Brightcove, Vimeo)
                 (95, raw.to_string())
             };
 
             if score > 0 {
                 handled.insert(raw.to_string(), Some(url.clone()));
-                let seen = StreamMeta { in_article, contextual, link };
+                let seen = StreamMeta { in_article, contextual, link, elsewhere };
                 {
                     let mut m = meta.lock().await;
                     let merged = m.get(&url).map_or(seen, |old| old.merged(seen));
@@ -2180,7 +2301,7 @@ fn final_candidates(
         }
     }
     // Stable: among equal ranks and scores the one found first stays first.
-    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual);
+    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual && !m.elsewhere);
     let rank = |u: &str| meta.get(u).map_or(0, |m| m.rank(article_has_own));
     list.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(b.0.cmp(&a.0)));
     (list, meta)
@@ -2836,7 +2957,7 @@ mod tests {
         let cl = "https://player.glomex.com/integration/1/iframe-player.html?integrationId=i1&playlistId=cl-abc";
         let link = "https://www.youtube.com/watch?v=sTuDiOsHoW1";
         let net = "https://cdn.news.example/master.m3u8";
-        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link };
+        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link, elsewhere: false };
         let all: Vec<(u32, String)> = vec![
             (95, cl.into()), (95, link.into()), (95, yt_out.into()), (100, net.into()), (95, fb.into()),
         ];
@@ -3333,5 +3454,72 @@ mod tests {
                 assert!(!line.contains(bad), "`{bad}` on a line with the embed script: {line}");
             }
         }
+    }
+
+    /// P21.5 KEY: a video of another article's card is behind the page's
+    /// others whether or not the article has a video of its own, and a merge
+    /// keeps the mark only when both sightings had it.
+    #[test]
+    fn an_elsewhere_card_is_ranked_behind_even_without_an_in_article_video() {
+        let card = StreamMeta { elsewhere: true, ..Default::default() };
+        assert_eq!(card.rank(false), 1);
+        assert_eq!(card.rank(true), 1);
+        assert_eq!(StreamMeta { in_article: Some(true), ..card }.rank(false), 1, "a card inside a story box is still another story's");
+        assert_eq!(StreamMeta { contextual: true, ..card }.rank(false), 2, "contextual stays last");
+        // Found first, same score: the card's mp4 goes behind an unknown one found later.
+        let card_mp4 = "https://media.news.example/cards/other-story-hor.mp4";
+        let unknown = "https://media.news.example/clip.mp4";
+        let dom: HashMap<String, StreamMeta> = [(card_mp4.to_string(), card)].into();
+        let (out, meta) = final_candidates(vec![(40, card_mp4.into()), (40, unknown.into())], &dom);
+        assert_eq!(out[0].1, unknown, "{out:?}");
+        assert!(is_demoted(&meta, card_mp4) && !is_demoted(&meta, unknown));
+        // Alone, it is still listed (the worker decides it is not the job's).
+        let (out, _) = final_candidates(vec![(40, card_mp4.into())], &dom);
+        assert_eq!(out.len(), 1);
+        // Merged: elsewhere only when both sightings say so.
+        assert!(card.merged(card).elsewhere);
+        assert!(!card.merged(StreamMeta::default()).elsewhere);
+        assert!(!StreamMeta::default().merged(card).elsewhere);
+    }
+
+    /// P21.5: a card of another article inside the story box is not the
+    /// article's own video, so it does not push an outside embed behind it.
+    #[test]
+    fn an_elsewhere_card_in_the_article_does_not_count_as_its_own_video() {
+        let card_mp4 = "https://media.news.example/cards/other-story-hor.mp4";
+        let side = "https://www.youtube.com/watch?v=sIdEbAr0009";
+        let dom: HashMap<String, StreamMeta> = [
+            (card_mp4.to_string(), StreamMeta { in_article: Some(true), elsewhere: true, ..Default::default() }),
+            (side.to_string(), StreamMeta { in_article: Some(false), ..Default::default() }),
+        ]
+        .into();
+        let (out, meta) = final_candidates(vec![(40, card_mp4.into()), (95, side.into())], &dom);
+        assert!(!is_demoted(&meta, side), "no own video: the outside embed is not held");
+        assert!(is_demoted(&meta, card_mp4));
+        assert_eq!(out[0].1, side, "{out:?}");
+    }
+
+    /// The DOM embed script as the sniffer runs it.
+    fn dom_embed_script() -> &'static str {
+        let production = production_source();
+        let s = production.find("let dom_embed_js = r#\"").expect("the DOM embed script");
+        let e = production[s..].find("\"#;").expect("its end") + s;
+        &production[s..e]
+    }
+
+    /// P21.5 (HANDOFF 4.12): the Telegram and Daily Mail addresses are fixed
+    /// text with only checked ids appended, never a template.
+    #[test]
+    fn the_telegram_and_daily_mail_addresses_are_fixed_text() {
+        let script = dom_embed_script();
+        for fixed in ["'https://t.me/' + ", "'https://www.dailymail.co.uk/embed/video/' + "] {
+            let lines: Vec<&str> = script.lines().filter(|l| l.contains(fixed)).collect();
+            assert!(!lines.is_empty(), "{fixed} not in the script");
+            for l in lines {
+                assert!(!l.contains("${"), "a template on: {l}");
+            }
+        }
+        // The card test is in the script and every item gets its answer.
+        assert!(script.contains("item.elsewhere = el ? elsewhereCard(el) : false;"));
     }
 }

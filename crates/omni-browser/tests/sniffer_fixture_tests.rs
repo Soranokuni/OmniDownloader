@@ -604,3 +604,105 @@ async fn a_body_link_is_found_after_a_header_link_and_wins() {
     assert!(media.meta[&head].link && media.meta[&head].in_article != Some(true), "meta: {:?}", media.meta);
     within_budget(took);
 }
+
+/// Like [`sniff`], with its own deadline and no budget: a page whose only
+/// candidates score below 95 polls until the deadline.
+async fn sniff_until(page: &'static str, deadline_secs: u64) -> (String, DiscoveredMedia) {
+    let _turn = ONE_BROWSER.lock().await;
+    let adblock = tempfile::tempdir().unwrap();
+    UnifiedAdBlocker::init(adblock.path().to_path_buf());
+    let (base, _) = serve(page).await;
+    let media = StreamSniffer::extract_media_bundle(&format!("{base}/page"), deadline_secs)
+        .await
+        .unwrap_or_else(|e| panic!("sniffer found nothing: {e:#}"));
+    eprintln!("fixture streams: {:?}", media.all_streams);
+    (base, media)
+}
+
+/// P21.5, euronews shape: two Telegram widget scripts in the story's body
+/// become their t.me posts, in the article, the first one primary.
+#[tokio::test]
+async fn telegram_widget_scripts_in_the_body_become_t_me_posts() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/article_telegram_widgets.html")).await;
+    let (first, second) = ("https://t.me/ExampleChan/101", "https://t.me/OtherChan/202");
+    for u in [first, second] {
+        assert!(media.all_streams.iter().any(|s| s == u), "{u}: {:?}", media.all_streams);
+        assert_eq!(media.meta[u].in_article, Some(true), "{u}: {:?}", media.meta);
+        assert!(!media.meta[u].elsewhere, "{u}: {:?}", media.meta);
+    }
+    assert_eq!(media.primary_stream, first, "all: {:?}", media.all_streams);
+    within_budget(took);
+}
+
+/// P21.5: the widget script and the iframe it renders (channel names are
+/// not case-sensitive) are one post.
+#[tokio::test]
+async fn a_rendered_telegram_iframe_and_its_script_are_one_post() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/article_telegram_script_and_iframe.html")).await;
+    let posts: Vec<&String> =
+        media.all_streams.iter().filter(|u| u.eq_ignore_ascii_case("https://t.me/examplechan/101")).collect();
+    assert_eq!(posts.len(), 1, "all: {:?}", media.all_streams);
+    within_budget(took);
+}
+
+/// P21.5 KEY, protothema shape: the story's lazy Daily Mail player is the
+/// primary; the "most read" cards' videos belong to other articles.
+#[tokio::test]
+async fn a_lazy_daily_mail_player_beats_card_videos_of_other_stories() {
+    need_browser!();
+    let (base, media, took) = sniff(include_str!("fixtures/article_dailymail_and_card_videos.html")).await;
+    let dm = "https://www.dailymail.co.uk/embed/video/1234567.html";
+    assert_eq!(media.primary_stream, dm, "all: {:?}", media.all_streams);
+    assert!(!media.meta[dm].elsewhere && !omni_browser::sniffer::is_demoted(&media.meta, dm), "meta: {:?}", media.meta);
+    for c in ["a", "b", "c"] {
+        let hor = format!("{base}/media/cards/{c}-hor.mp4");
+        assert!(media.all_streams.contains(&hor), "{hor}: {:?}", media.all_streams);
+        assert!(media.meta[&hor].elsewhere, "{hor}: {:?}", media.meta);
+        assert!(omni_browser::sniffer::is_demoted(&media.meta, &hor), "{hor}");
+        let sq = format!("{base}/media/cards/{c}-sq.mp4");
+        if media.all_streams.contains(&sq) {
+            assert!(media.meta[&sq].elsewhere, "{sq}: {:?}", media.meta);
+        }
+    }
+    within_budget(took);
+}
+
+/// P21.5: a page whose only videos are other articles' cards: every one is
+/// marked, so none is a story video (the worker ends the job for review).
+#[tokio::test]
+async fn card_videos_of_other_stories_alone_are_all_elsewhere() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/card_videos_of_other_stories_only.html"), 8).await;
+    assert!(!media.all_streams.is_empty());
+    for u in &media.all_streams {
+        assert!(media.meta.get(u).is_some_and(|m| m.elsewhere), "{u}: {:?}", media.meta);
+        assert!(omni_browser::sniffer::is_demoted(&media.meta, u), "{u}");
+    }
+}
+
+/// P21.5 control: a short single story with a "read also" link to another
+/// article keeps its own video: the story is a boundary, not a card.
+#[tokio::test]
+async fn a_short_story_with_a_read_also_link_keeps_its_own_video() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/short_story_with_read_also_link.html")).await;
+    let own = yt("sHoRtSt0001");
+    assert_eq!(media.primary_stream, own, "all: {:?}", media.all_streams);
+    assert!(!media.meta[&own].elsewhere, "meta: {:?}", media.meta);
+    within_budget(took);
+}
+
+/// P21.5 control: a video page whose player wrapper also holds an "up next"
+/// strip of other videos' cards keeps its own video: the strip's links are
+/// the strip cards', not the player's.
+#[tokio::test]
+async fn a_video_pages_own_player_beside_an_up_next_strip_is_not_elsewhere() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/video_page_with_up_next_strip.html"), 8).await;
+    let own = format!("{base}/media/own/clip.mp4");
+    assert_eq!(media.primary_stream, own, "all: {:?}", media.all_streams);
+    assert!(!media.meta[&own].elsewhere, "meta: {:?}", media.meta);
+    assert!(!omni_browser::sniffer::is_demoted(&media.meta, &own));
+}

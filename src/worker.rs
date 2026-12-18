@@ -1250,6 +1250,18 @@ async fn run_job_steps(
                 streams = left;
                 furniture_urls.extend(dropped_held.iter().cloned());
                 refused_held.extend(dropped_held);
+                // A video in a card of another article of the site is that article's (P21.5): never
+                // this job's, never queued or offered, and refused if yt-dlp's own pick comes to it.
+                // Only the job's events list it. Not furniture: the repair ladder, whose videos always
+                // wait for MCR, may still recover one marked so by mistake.
+                let (own, other_stories) = split_other_stories(streams, &bundle.meta);
+                for u in &other_stories {
+                    info!("Job #{job_id}: {} belongs to another article; not taken", omni_core::cookies::host_and_path(u));
+                    note_event(repo, job_id, "WARN", Some(JobStage::Extract), &format!("Video of another article on the page, not taken: {u}"));
+                }
+                let only_other_stories = own.is_empty() && !other_stories.is_empty();
+                refused_held.extend(other_stories);
+                streams = own;
                 // Only what is left after the photo-only posts are dropped
                 // says the page has a video.
                 sniffed_streams = streams.clone();
@@ -1399,6 +1411,24 @@ async fn run_job_steps(
                         );
                         process_result = Err(anyhow::anyhow!(
                             "{}: the page's remaining videos are already queued as siblings",
+                            ErrorCode::NoStreamFound.as_str()
+                        )
+                        .context(ErrorCode::NoStreamFound.as_str()));
+                    }
+                    None if only_other_stories => {
+                        // Every video the browser found is another article's (P21.5). yt-dlp's own pick
+                        // is not asked: on such a page it is the same card video under this article's
+                        // title. The job goes to review as any NO_STREAM_FOUND.
+                        sniff_end = SniffEnd::OtherStories;
+                        note_event(
+                            repo,
+                            job_id,
+                            "ERROR",
+                            Some(JobStage::Extract),
+                            "The only videos on this page belong to other articles",
+                        );
+                        process_result = Err(anyhow::anyhow!(
+                            "{}: the only videos on the page belong to other articles",
                             ErrorCode::NoStreamFound.as_str()
                         )
                         .context(ErrorCode::NoStreamFound.as_str()));
@@ -1916,6 +1946,10 @@ enum SniffEnd {
     /// were left once those were out: none is the job's. yt-dlp's own pick is asked next, and refused
     /// if it is one of them (`guard_scan`).
     SiteWide,
+    /// Every video it found sits in a card of another article of the site (P21.5): none is the
+    /// job's. yt-dlp's own pick is not asked (it is the same card video); the job ends
+    /// NO_STREAM_FOUND and goes to review.
+    OtherStories,
     Cancelled,
     LeaseLost,
     /// The browser ended on a video platform's page (a meta refresh or script redirect): yt-dlp
@@ -2399,9 +2433,18 @@ fn page_scan_cands(
     let meta = videos
         .iter()
         .filter(|u| contextual(u))
-        .map(|u| (u.clone(), omni_browser::sniffer::StreamMeta { in_article: None, contextual: true, link: false }))
+        .map(|u| (u.clone(), omni_browser::sniffer::StreamMeta { in_article: None, contextual: true, link: false, elsewhere: false }))
         .collect();
     (cands, meta)
+}
+
+/// `streams` split into the page's own and those the sniffer found in a card of another article
+/// of the site (P21.5), each in the order given.
+fn split_other_stories(
+    streams: Vec<String>,
+    meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
+) -> (Vec<String>, Vec<String>) {
+    streams.into_iter().partition(|u| !meta.get(u).is_some_and(|m| m.elsewhere))
 }
 
 /// `streams` without the social posts yt-dlp says have no video, in page
@@ -4070,6 +4113,36 @@ mod sniff_fallback_tests {
         }
     }
 
+    /// P21.5 KEY: a page whose only videos are other articles' cards does not hand the job to
+    /// yt-dlp's own pick, which is the same card video under this article's title.
+    #[test]
+    fn other_articles_card_videos_do_not_fall_back_to_yt_dlp() {
+        assert!(!falls_back_to_ytdlp(true, SniffEnd::OtherStories));
+        assert!(!falls_back_to_ytdlp(false, SniffEnd::OtherStories));
+    }
+
+    /// P21.5: the cards' videos leave the candidates; the page's own stay, in order.
+    #[test]
+    fn other_articles_card_videos_are_split_from_the_pages_own() {
+        use omni_browser::sniffer::StreamMeta;
+        let cards: Vec<String> =
+            ["a", "b", "c"].iter().map(|c| format!("http://127.0.0.1:1/media/cards/{c}-hor.mp4")).collect();
+        let card = StreamMeta { elsewhere: true, ..Default::default() };
+        let mut meta: std::collections::HashMap<String, StreamMeta> = cards.iter().map(|u| (u.clone(), card)).collect();
+        let (own, other) = super::split_other_stories(cards.clone(), &meta);
+        assert!(own.is_empty());
+        assert_eq!(other, cards);
+        let dm = "https://www.dailymail.co.uk/embed/video/1234567.html".to_string();
+        let net = "https://cdn.news.example/clip.mp4".to_string();
+        meta.insert(dm.clone(), StreamMeta { in_article: Some(true), ..Default::default() });
+        let mut all = vec![cards[0].clone(), dm.clone()];
+        all.extend(cards[1..].iter().cloned());
+        all.push(net.clone());
+        let (own, other) = super::split_other_stories(all, &meta);
+        assert_eq!(own, vec![dm, net], "a stream with no meta is the page's own");
+        assert_eq!(other, cards);
+    }
+
     #[test]
     fn a_page_the_browser_was_not_asked_first_never_falls_back() {
         assert!(!falls_back_to_ytdlp(false, SniffEnd::Error));
@@ -4162,6 +4235,7 @@ fn furniture_only_end(pick_refused: bool, sniff: SniffEnd, fallback_refused: Opt
         | SniffEnd::AllLive
         | SniffEnd::AllDead
         | SniffEnd::SiblingsHoldTheRest
+        | SniffEnd::OtherStories
         | SniffEnd::Busy
         | SniffEnd::Cancelled
         | SniffEnd::LeaseLost => false,
