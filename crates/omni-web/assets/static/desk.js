@@ -292,6 +292,184 @@ export function keepFocus(container, redraw) {
 }
 
 /* ------------------------------------------------------------------ *
+ * A small menu under a button (P19.4): the mail row's «Απόρριψη ▾» and
+ * «⋯»; the video card's «Περισσότερα ▾» (P19.6) is the same one. Its lines
+ * are made when it opens, from `items()`, so they show the row as it is
+ * then; each line has its words and one line of explanation. The menu is
+ * put in the button's `.menu-wrap`, inside the row: a redraw that drops
+ * the button drops the menu with it, and the pointer on the menu is still
+ * on the list. One menu at a time. Enter, Space or ↓ on the button open it
+ * at the first line (↑ at the last); ↑/↓/Home/End move; Enter and Space
+ * act; Escape and Tab shut it, back to the button; a press anywhere else
+ * shuts it. It opens under the button, right edges aligned, and above it
+ * when there is no room below; it never goes under the page's sticky
+ * header: a scroll that would take it there turns it, or shuts it.
+ * ------------------------------------------------------------------ */
+
+/** The open menu: { button, menu, rows, onClose }. */
+let shownMenu = null;
+let menuSeq = 0;
+
+const menuLines = (menu) => [...menu.querySelectorAll('[role="menuitem"]')].filter((n) => !n.disabled);
+
+/**
+ * A button that opens a menu. `items()` gives its lines when it opens:
+ * `{ act, label, note, run(button) }` (`act` names the line for the focus
+ * kept across redraws, `note` is its line of explanation), `'sep'` for a
+ * separator, or null. `onClose` is told when the menu shuts. A button with
+ * `aria-busy="true"` (its last line still at work) does not open.
+ */
+export function menuButton(attrs, content, items, { onClose = null } = {}) {
+  const button = el('button', { type: 'button', ...attrs, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, content);
+  button.addEventListener('click', () => {
+    if (shownMenu && shownMenu.button === button) closeMenu(true);
+    else if (button.getAttribute('aria-busy') !== 'true') openMenu(button, items, false, onClose);
+  });
+  button.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    ev.preventDefault();
+    if (button.getAttribute('aria-busy') !== 'true') openMenu(button, items, ev.key === 'ArrowUp', onClose);
+  });
+  return button;
+}
+
+function openMenu(button, items, last, onClose) {
+  closeMenu(false);
+  const wrap = button.closest('.menu-wrap');
+  const lines = (items() || []).filter(Boolean);
+  if (!wrap || !lines.some((l) => l !== 'sep')) return;
+  const menu = el('div', {
+    class: 'menu menu-notes', role: 'menu', id: `menu-${++menuSeq}`,
+    'aria-label': button.getAttribute('aria-label') || button.textContent.trim(),
+  });
+  for (const line of lines) {
+    if (line === 'sep') {
+      menu.append(el('div', { class: 'menu-sep', role: 'separator' }));
+      continue;
+    }
+    menu.append(el('button', {
+      class: 'menu-item', type: 'button', role: 'menuitem', tabindex: '-1', 'data-act': `menu-${line.act}`,
+      onClick: () => {
+        closeMenu(true);
+        line.run(button);
+      },
+    }, el('span', { class: 'mi-label' }, line.label), line.note ? el('span', { class: 'mi-note' }, line.note) : null));
+  }
+  menu.addEventListener('keydown', menuKeys);
+  // The focus taken elsewhere (J/K, a click on a field) shuts it; a window switch does not.
+  menu.addEventListener('focusout', (ev) => {
+    if (!shownMenu || shownMenu.menu !== menu || !ev.relatedTarget) return;
+    if (!menu.contains(ev.relatedTarget) && ev.relatedTarget !== button) closeMenu(false);
+  });
+  wrap.append(menu);
+  // Its row (and any row around it) lets it out of its box while it is open (`.menu-open`).
+  const rows = [];
+  for (let n = rowOf(wrap); n; n = rowOf(n.parentElement)) rows.push(n);
+  for (const r of rows) r.classList.add('menu-open');
+  button.setAttribute('aria-expanded', 'true');
+  button.setAttribute('aria-controls', menu.id);
+  shownMenu = { button, menu, rows, onClose };
+  document.addEventListener('pointerdown', outsideMenu, true);
+  window.addEventListener('scroll', placeMenu, { capture: true, passive: true });
+  window.addEventListener('resize', placeMenu);
+  placeMenu();
+  if (!shownMenu) return;
+  const all = menuLines(menu);
+  const first = last ? all[all.length - 1] : all[0];
+  if (first) first.focus({ preventScroll: true });
+}
+
+function menuKeys(ev) {
+  if (!shownMenu) return;
+  const all = menuLines(shownMenu.menu);
+  const at = all.indexOf(document.activeElement);
+  let to = -1;
+  if (ev.key === 'ArrowDown') to = (at + 1) % all.length;
+  else if (ev.key === 'ArrowUp') to = (at - 1 + all.length) % all.length;
+  else if (ev.key === 'Home') to = 0;
+  else if (ev.key === 'End') to = all.length - 1;
+  else if (ev.key === 'Escape' || ev.key === 'Tab') {
+    // Nothing else hears it: Escape here does not also close the open mail.
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeMenu(true);
+    return;
+  }
+  if (to < 0 || !all[to]) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  all[to].focus({ preventScroll: true });
+}
+
+/** A press outside the menu and its button shuts it (the press then does what it does). */
+function outsideMenu(ev) {
+  if (!shownMenu) return;
+  if (shownMenu.menu.contains(ev.target) || shownMenu.button.contains(ev.target)) return;
+  closeMenu(false);
+}
+
+/** Under the button, or above it when there is no room below and room above; never under the
+ *  sticky header. A button that left the screen (scrolled under the header or away, folded,
+ *  redrawn) shuts its menu. */
+function placeMenu() {
+  if (!shownMenu) return;
+  const { button, menu } = shownMenu;
+  if (!button.isConnected || button.offsetParent === null) {
+    closeMenu(false);
+    return;
+  }
+  const box = button.closest('.menu-wrap').getBoundingClientRect();
+  const header = document.querySelector('.topbar');
+  const top = header ? Math.max(0, header.getBoundingClientRect().bottom) : 0;
+  const bottom = window.innerHeight;
+  if (box.top < top || box.top >= bottom) {
+    closeMenu(menu.contains(document.activeElement));
+    return;
+  }
+  const need = menu.offsetHeight + 6;
+  const up = need > bottom - box.bottom - 8 && need <= box.top - top - 8;
+  menu.classList.toggle('up', up);
+}
+
+/** Shut the open menu; `refocus`: the focus goes back to its button. */
+export function closeMenu(refocus = false) {
+  if (!shownMenu) return;
+  const { button, menu, rows, onClose } = shownMenu;
+  shownMenu = null;
+  document.removeEventListener('pointerdown', outsideMenu, true);
+  window.removeEventListener('scroll', placeMenu, true);
+  window.removeEventListener('resize', placeMenu);
+  menu.remove();
+  for (const r of rows) r.classList.remove('menu-open');
+  button.setAttribute('aria-expanded', 'false');
+  button.removeAttribute('aria-controls');
+  if (refocus && button.isConnected && button.offsetParent !== null) button.focus({ preventScroll: true });
+  if (onClose) onClose();
+}
+
+// A page put out of view (another window's tab, a minimised browser) shuts its menu: it is not
+// waiting, open and unseen, for the next click when the operator comes back.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) closeMenu(false);
+});
+
+/** A menu opened from inside `container` is open. */
+export function menuOpenIn(container) {
+  return !!shownMenu && !!container && container.contains(shownMenu.button);
+}
+
+/** Shut the menu opened from inside `container` before a redraw of it. The focus goes back to its
+ *  button when it was in the menu, so the redraw's focus keeper carries it on from there. */
+export function closeMenuIn(container) {
+  if (menuOpenIn(container)) closeMenu(shownMenu.menu.contains(document.activeElement));
+}
+
+/** Shut a menu whose button a redraw removed or hid: no menu is left behind its row. */
+export function reapMenu() {
+  if (shownMenu && (!shownMenu.button.isConnected || shownMenu.button.offsetParent === null)) closeMenu(false);
+}
+
+/* ------------------------------------------------------------------ *
  * Actions. What can be taken back acts at once with «Αναίρεση»
  * (undo.js); what sends a video on air or closes a job for good asks in
  * the page's dialog (dialog.js). Each says what happened and calls `after`

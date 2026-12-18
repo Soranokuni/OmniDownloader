@@ -571,9 +571,14 @@ fn mcr_lists_are_reconciled_not_rebuilt_every_refresh() {
     let inbox_src = assets.get("static/inbox.js").expect("inbox.js shipped");
     assert!(function_body(inbox_src, "offerCard").contains("'data-key': `offer:${j.id}:${o.url}`"), "an offer card has no focus address");
     assert!(function_body(inbox_src, "skipCard").contains("'data-key': `skip:${l.url}`"), "a skipped link has no focus address");
+    // P19.4: the slot is the one place of «Απόρριψη» (the open mail's body has none), so each of
+    // its controls has one name: the word, its «▾», «Επαναφορά», and every line of a menu.
     let buttons = function_body(inbox_src, "mailButtons");
-    assert!(buttons.contains("'data-act': `reject-${slot}`") && buttons.contains("'data-act': `restore-${slot}`"), "the line's and the body's «Απόρριψη» share a name");
-    assert!(function_body(inbox_src, "archiveNode").contains("mailButtons(d.kind, d.key, archived, 'body')"), "the body's «Απόρριψη» takes the line's name");
+    for name in ["'data-act': 'reject'", "'data-act': 'reject-menu'", "'data-act': 'restore'"] {
+        assert!(buttons.contains(name), "a control of the slot has no name of its own: {name}");
+    }
+    assert!(!inbox_src.contains("archiveNode("), "the open mail's body has a second «Απόρριψη»");
+    assert!(function_body(desk, "openMenu").contains("'data-act': `menu-${line.act}`"), "a menu line has no focus address");
     // Its places: the pager, the quick buttons, a video card, the rail, the keyed lists of the
     // other tabs (queue, review after an action, completed) and the queue's live replace.
     assert!(function_body(desk, "pager").contains("keepFocus(host, () => render(targetId,"), "the pager drops the focus");
@@ -3131,6 +3136,24 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
     assert!(ignore.contains("api('/api/mails/ignore-rule/preview', { method: 'POST'"), "no preview count");
     assert!(ignore.contains("readonly: true"), "the sender can be typed");
     assert!(ignore.contains("await formDialog({"), "not the in-page dialog");
+    // P19.4: the mail's own view says which mail (the dialog also opens from a row that is not open).
+    assert!(ignore.contains("const key = d.key;") && !ignore.contains("open.key") && !ignore.contains("if (!open) return;"), "the rule needs the mail open:\n{ignore}");
+    // Reachable from the quiet «κανόνας…» beside the sender, where it is offered…
+    let meta = function_body(&inbox, "metaNode");
+    assert!(
+        meta.contains("ignoreOffered(d) ? el('button', {\n        class: 'rule-link', type: 'button', title: t('mail.ignore.button'), 'data-act': 'rule-link',\n        onClick: () => ignoreNext(d),\n      }, t('mail.rule.link')) : null"),
+        "the open mail has no «κανόνας…», or offers it where it did not:\n{meta}"
+    );
+    assert!(!meta.contains("remember-btn', type: 'button',\n        onClick: () => ignoreNext(d)"), "the lone «Αγνόηση και των επόμενων» button is still there");
+    // …and from «Απόρριψη ▾», only where the open mail would offer it.
+    let menu = function_body(&inbox, "rejectMenuItems");
+    assert!(
+        menu.contains("if (ruleOffered(e)) {\n    items.push('sep', { act: 'reject-rule', label: t('mail.reject.rule'), note: t('mail.ignore.title'), run: whenStill(id, ruleOffered, ruleFromRow) });"),
+        "the menu has no «Κανόνας για τα επόμενα…», or offers it everywhere:\n{menu}"
+    );
+    assert!(inbox.contains("const ruleOffered = (e) => e.state !== 'failed' && ignoreOffered(e);"), "the row's rule is offered on other terms than the open mail's");
+    let row = function_body(&inbox, "ruleFromRow");
+    assert!(row.contains("if (ignoreOffered(d)) await ignoreNext(d);"), "the row's line does not open the same dialog:\n{row}");
     assert!(function_body(&inbox, "ignoredNode").contains("'mail.ignored.reprocess.done'"), "«Επεξεργασία κανονικά» says nothing");
     let offered = function_body(&inbox, "ignoreOffered");
     assert!(offered.contains("d.kind !== 'manual'") && offered.contains("d.outcome !== 'FAILED'"), "offered for a link added by hand or a failed mail");
@@ -3155,6 +3178,8 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
     }
     assert_eq!(desk["filter.ignored"], "Αγνοημένα");
     assert_eq!(desk["mail.ignore.button"], "Αγνόηση και των επόμενων");
+    assert_eq!(desk["mail.reject.rule"], "Κανόνας για τα επόμενα…");
+    assert_eq!(desk["mail.rule.link"], "κανόνας…");
     for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
         let words = dictionary(&assets, dict);
         for key in [
@@ -3167,7 +3192,9 @@ fn the_mail_ignore_rules_are_wired_and_worded() {
     }
 }
 
-/// P18.14: «Απόρριψη» on every mail row and in the open mail, «Επαναφορά» on an
+/// P18.14: «Απόρριψη» on every mail row (P19.4: once, in the row's slot, which the
+/// open mail shares; a neutral split button whose word is still one click with no
+/// question and whose menu's first line is the same archive), «Επαναφορά» on an
 /// archived one, the «Αρχειοθετημένα» filter, the undo that runs again only what
 /// the server said was live, and every word in the dictionary.
 #[test]
@@ -3181,12 +3208,21 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(function_body(inbox, "paintHead").contains("quickButtons(e)"), "the row has no quick button");
     // P18.17: «Απόρριψη» on a mail not finished, «Επαναφορά» on one MCR archived.
     let quick = function_body(inbox, "quickButtons");
-    // P18.28: «Έγινε ingest (n)» goes first, before them.
-    assert!(quick.contains("return [...ingest, ...mailButtons(e.kind, e.key, false)];") && quick.contains("mailButtons(e.kind, e.key, true)"), "the row has no «Απόρριψη»");
-    assert!(function_body(inbox, "detailNode").contains("archiveNode(d)"), "the open mail has no «Απόρριψη»");
+    assert!(quick.contains("return mailButtons(e.kind, e.key, false);") && quick.contains("if (e.state === 'archived') return e.mail_archived ? mailButtons(e.kind, e.key, true) : [];"), "the row has no «Απόρριψη» / «Επαναφορά»");
+    // P19.4: the open mail shows them once, in the slot at its top right (the same `.mail-quick`).
+    assert!(!function_body(inbox, "detailNode").contains("archiveNode(") && !inbox.contains("function archiveNode("), "the open mail shows «Απόρριψη» a second time");
     let buttons = function_body(inbox, "mailButtons");
     assert!(buttons.contains("t('mail.archive.button')") && buttons.contains("t('action.restore')"), "«Απόρριψη» / «Επαναφορά» missing");
-    assert!(buttons.contains("title: t('mail.archive.title')"), "«Απόρριψη» has no title");
+    // The left half of «Απόρριψη ▾» is today's «Απόρριψη»: one click, the same call, its title; neutral.
+    assert!(
+        buttons.contains("class: 'btn btn-split', type: 'button', title: t('mail.archive.title'), 'data-act': 'reject',\n      onClick: (ev) => archiveMail(ev.currentTarget, key),\n    }, t('mail.archive.button')),"),
+        "the word of «Απόρριψη ▾» no longer archives in one click:\n{buttons}"
+    );
+    assert!(!buttons.contains("btn-danger"), "«Απόρριψη» is red again");
+    // The menu's first line goes through the same archive call (the same receipt, P19.3), on the row as it is then.
+    let menu = function_body(inbox, "rejectMenuItems");
+    let first = menu.find("{ act: 'reject-this', label: t('mail.reject.this'), note: t('mail.archive.title'), run: whenStill(id, rejectable, (b, now) => archiveMail(b, now.key)) },").expect("the menu's first line is not «Απόρριψη αυτού του email» through archiveMail");
+    assert!(menu.find("'sep'").is_some_and(|sep| first < sep), "«Απόρριψη αυτού του email» is not the first line:\n{menu}");
     let archive = function_body(inbox, "archiveMail");
     assert!(archive.contains("api('/api/mails/archive', { method: 'POST', body: { key } })"), "the mail is never archived");
     assert!(archive.contains("await unarchiveWhenStopped(key);"), "the undo does not unarchive");
@@ -3212,6 +3248,9 @@ fn the_mail_archive_is_wired_and_worded() {
     }
     assert_eq!(words["filter.archived"], "Αρχειοθετημένα");
     assert_eq!(words["mail.archive.button"], "Απόρριψη");
+    assert_eq!(words["mail.reject.menu"], "Επιλογές απόρριψης");
+    assert_eq!(words["mail.reject.this"], "Απόρριψη αυτού του email");
+    assert_eq!(words["action.more"], "Περισσότερα");
     assert_eq!(
         words["mail.archive.title"],
         "Σταματά όλα τα βίντεο του email και το μεταφέρει στα Αρχειοθετημένα. Δεν διαγράφεται τίποτα."
@@ -3400,8 +3439,11 @@ fn ingest_done_is_wired_coloured_and_worded() {
     assert!(function_body(desk, "uningestJob").contains("`/api/jobs/${job.id}/uningested`"));
     let can = desk.split("export const canIngest = (job) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("canIngest");
     assert!(can.contains("job.status === 'COMPLETED'") && can.contains("job.file_path") && can.contains("!job.ingested_at"), "{can}");
-    // The mail's line: one button for every delivered video not yet marked.
-    assert!(function_body(inbox, "quickButtons").contains("e.to_ingest > 0"));
+    // The mail's line: one button for every delivered video not yet marked. P19.4: the row's next
+    // step, an outline in its done colour, never the filled cyan of «+ Προσθήκη συνδέσμου».
+    assert!(function_body(inbox, "quickButtons").contains("if (e.to_ingest > 0) return [ingestMailButton(e),"));
+    let line = function_body(inbox, "ingestMailButton");
+    assert!(line.contains("class: 'btn btn-state', type: 'button'") && !line.contains("btn-primary"), "«Έγινε ingest (n)» is not a state outline:\n{line}");
     assert!(function_body(inbox, "ingestMail").contains("api('/api/mails/ingested', { method: 'POST', body: { key: e.key } })"));
     assert!(function_body(inbox, "ingestMail").contains("`/api/jobs/${id}/uningested`"), "the mail's undo does not take each mark back");
     // P18.28 F1: the mail's undo counts only a file moved back as back; a refusal
@@ -3445,5 +3487,203 @@ fn ingest_done_is_wired_coloured_and_worded() {
         "mail.ingest.undone.cleared.one", "mail.ingest.undone.cleared.other", "mail.job.ingested_by",
     ] {
         assert!(words.get(key).is_some_and(|w| !w.is_empty()), "text.el.js has no `{key}`");
+    }
+}
+
+/// P19.4: the mail row's action slot has one colour logic and one menu. Nothing in it is red or
+/// filled cyan; it holds one text button and one icon button at most, 12 px apart; «Απόρριψη ▾» is
+/// one control (a shared border); «Έγινε ingest (n)» is a state outline. The menu is one helper in
+/// desk.js: made when it opens, in the button's row (a redraw that drops the button drops it, the
+/// pointer on it is on the list), one at a time, from the keyboard, shut by Escape/Tab (focus back
+/// to its button) and by a press elsewhere, turned up near the window's bottom, never under the
+/// sticky header. The 5 s refresh leaves an open menu alone unless the slot is rebuilt (then it
+/// shuts first), a redraw that removes or hides the row shuts it, and an open menu keeps the list
+/// still. A line acts on the row as it is at the click. The status words carry their marks.
+/// Negative controls: `btn-danger` back on «Απόρριψη» → fails (colour); Escape dropped from
+/// `menuKeys` → fails (menu).
+#[test]
+fn the_row_slot_has_one_colour_logic() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let inbox = src("inbox.js");
+    let desk = src("desk.js");
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    let words = desk_dictionary(&assets);
+
+    // One colour logic: no red and no filled cyan anywhere in the slot or its menus.
+    for name in ["quickButtons", "mailButtons", "ingestMailButton", "moreButton", "secondItems", "rejectMenuItems"] {
+        let body = function_body(&inbox, name);
+        for class in ["btn-danger", "btn-primary"] {
+            assert!(!body.contains(class), "{name} puts {class} in the row's slot:\n{body}");
+        }
+    }
+    assert!(function_body(&inbox, "ingestMailButton").contains("class: 'btn btn-state'"), "«Έγινε ingest (n)» is not the state outline");
+    assert!(css.contains(".btn.btn-state { color: var(--ok); border-color: var(--ok); background: transparent; }"), "no state outline style");
+    // One text button and one icon button at most: beside «Έγινε ingest (n)» the second action is «⋯».
+    assert!(
+        function_body(&inbox, "quickButtons").contains("if (e.to_ingest > 0) return [ingestMailButton(e), secondItems(e).length ? moreButton(e) : null].filter(Boolean);"),
+        "the slot can hold two text buttons"
+    );
+    let more = function_body(&inbox, "moreButton");
+    assert!(more.contains("{ class: 'btn btn-icon btn-more', 'aria-label': t('action.more'), title: t('action.more'), 'data-act': 'more' }"), "«⋯» has no name:\n{more}");
+    assert!(css.contains(".mail .mail-quick .btn.btn-more, .btn.btn-more { min-width: 28px; width: 28px; height: 28px;"), "«⋯» is under 28 px");
+    // Never touching: a flex row with a 12 px gap; every target at least 28 px, every menu line 36 px.
+    assert!(css.contains(".mail-quick { display: flex; align-items: center; gap: 12px; }"), "the slot's buttons touch");
+    assert!(css.contains(".mail-quick .btn { min-height: 28px; }") && css.contains(".menu-item { min-height: 36px;"), "a target is too small");
+    // «Απόρριψη ▾» reads as one control: two halves, the second over the first's border.
+    let split = function_body(&inbox, "mailButtons");
+    assert!(split.contains("el('div', { class: 'split menu-wrap' },") && split.contains("{ class: 'btn btn-split btn-caret', 'aria-label': t('mail.reject.menu'), title: t('mail.reject.menu'), 'data-act': 'reject-menu' },"), "«Απόρριψη ▾» is not one split control:\n{split}");
+    assert!(css.contains(".btn.btn-split + .btn.btn-split { margin-left: -1px; border-radius: 0 9px 9px 0;"), "the two halves do not share a border");
+
+    // The menu helper: one, in desk.js, exported for the video cards (P19.6).
+    for export in [
+        "export function menuButton(attrs, content, items, { onClose = null } = {})",
+        "export function closeMenu(refocus = false)",
+        "export function menuOpenIn(container)",
+        "export function closeMenuIn(container)",
+        "export function reapMenu()",
+    ] {
+        assert!(desk.contains(export), "desk.js lacks {export}");
+    }
+    assert!(!inbox.contains("role: 'menu'") && !inbox.contains("role: 'menuitem'"), "inbox.js builds a menu of its own");
+    let button = function_body(&desk, "menuButton");
+    assert!(button.contains("'aria-haspopup': 'menu', 'aria-expanded': 'false'"), "the menu's button does not say it opens one");
+    assert!(button.contains("if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;"), "↓/↑ on the button do not open it");
+    assert!(button.contains("if (shownMenu && shownMenu.button === button) closeMenu(true);"), "a second press does not shut it");
+    let open = function_body(&desk, "openMenu");
+    assert!(open.starts_with("button, items, last, onClose) {\n  closeMenu(false);"), "two menus can be open at once:\n{open}");
+    for needle in [
+        "const lines = (items() || []).filter(Boolean);",
+        "class: 'menu menu-notes', role: 'menu',",
+        "class: 'menu-item', type: 'button', role: 'menuitem', tabindex: '-1', 'data-act': `menu-${line.act}`,",
+        "onClick: () => {\n        closeMenu(true);\n        line.run(button);\n      },",
+        "el('span', { class: 'mi-label' }, line.label), line.note ? el('span', { class: 'mi-note' }, line.note) : null",
+        "wrap.append(menu);",
+        "button.setAttribute('aria-expanded', 'true');",
+        "document.addEventListener('pointerdown', outsideMenu, true);",
+        "window.addEventListener('scroll', placeMenu, { capture: true, passive: true });",
+        "if (first) first.focus({ preventScroll: true });",
+    ] {
+        assert!(open.contains(needle), "openMenu lacks {needle}:\n{open}");
+    }
+    // The menu goes into its button's own `.menu-wrap` (in the row), never elsewhere: a redraw of the
+    // row takes it along.
+    assert!(open.contains("const wrap = button.closest('.menu-wrap');") && open.matches(".append(menu)").count() == 1, "the menu is put somewhere other than its button's wrap:\n{open}");
+    // A greyed row (ignored, archived) is opaque while its menu is open, and that rule wins.
+    let greyed = css.find(".mail.ignored, .mail.archived { opacity: 0.6; }").expect("greyed rows");
+    let opaque = css.find(".mail.menu-open { overflow: visible; z-index: 30; opacity: 1; }").expect("a greyed row's menu is see-through");
+    assert!(greyed < opaque, "the greyed rows' opacity comes after the open menu's and wins");
+    // One menu per desk: a tab switch (click or keyboard) and a page put out of view shut it.
+    assert!(function_body(&src("mcr.js"), "switchTab").starts_with("name) {\n  closeMenu(false);\n  currentTab = name;"), "a menu stays open in a hidden tab");
+    assert!(desk.contains("document.addEventListener('visibilitychange', () => {\n  if (document.hidden) closeMenu(false);\n});"), "a menu stays open in a hidden page");
+    let keys = function_body(&desk, "menuKeys");
+    for needle in [
+        "if (ev.key === 'ArrowDown') to = (at + 1) % all.length;",
+        "else if (ev.key === 'ArrowUp') to = (at - 1 + all.length) % all.length;",
+        "else if (ev.key === 'Home') to = 0;",
+        "else if (ev.key === 'End') to = all.length - 1;",
+        "else if (ev.key === 'Escape' || ev.key === 'Tab') {\n    ev.preventDefault();\n    ev.stopPropagation();\n    closeMenu(true);",
+    ] {
+        assert!(keys.contains(needle), "the menu's keys lack {needle}:\n{keys}");
+    }
+    let outside = function_body(&desk, "outsideMenu");
+    assert!(outside.contains("if (shownMenu.menu.contains(ev.target) || shownMenu.button.contains(ev.target)) return;\n  closeMenu(false);"), "a press elsewhere does not shut it:\n{outside}");
+    let close = function_body(&desk, "closeMenu");
+    for needle in [
+        "document.removeEventListener('pointerdown', outsideMenu, true);",
+        "menu.remove();",
+        "button.setAttribute('aria-expanded', 'false');",
+        "if (refocus && button.isConnected && button.offsetParent !== null) button.focus({ preventScroll: true });",
+        "if (onClose) onClose();",
+    ] {
+        assert!(close.contains(needle), "closeMenu lacks {needle}:\n{close}");
+    }
+    // Placed under its button, right edges aligned; up near the bottom; never under the header.
+    let place = function_body(&desk, "placeMenu");
+    assert!(place.contains("document.querySelector('.topbar')") && place.contains("if (box.top < top || box.top >= bottom) {"), "a scrolled menu goes under the header:\n{place}");
+    assert!(place.contains("const up = need > bottom - box.bottom - 8 && need <= box.top - top - 8;") && place.contains("menu.classList.toggle('up', up);"), "the menu does not turn up:\n{place}");
+    assert!(css.contains(".menu.up { top: auto; bottom: calc(100% + 6px); }") && css.contains(".mail.menu-open { overflow: visible; z-index: 30;"), "the row clips its menu");
+    assert!(assets["static/status.css"].contains(".menu {\n  position: absolute; right: 0; top: calc(100% + 6px); z-index: 50;"), "the menu does not align to its button's right edge");
+
+    // (a) The 5 s refresh: the slot is rebuilt only when its set of buttons changes, and then its menu shuts
+    // first; a row redrawn as a receipt, gone or folded shuts its menu (no orphan).
+    let head = function_body(&inbox, "paintHead");
+    assert!(head.contains("if (quickSig !== c.quickSig) {\n    c.quickSig = quickSig;\n    closeMenuIn(c.quick);\n    keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));"), "a rebuilt slot leaves its menu open:\n{head}");
+    let list = function_body(&inbox, "renderList");
+    assert!(list.contains("reconcile(host, withReceipts(wanted));\n  restoreFocus(host, addr);\n  reapMenu();"), "a redrawn list leaves a menu without its row:\n{list}");
+    assert!(function_body(&inbox, "applyFolds").contains("reapMenu();"), "a folded row keeps its menu open");
+    let reap = function_body(&desk, "reapMenu");
+    assert!(reap.contains("(!shownMenu.button.isConnected || shownMenu.button.offsetParent === null)"), "{reap}");
+    // (i) An open menu holds the list still, wherever the pointer is; its shutting lets it go.
+    let aim = function_body(&inbox, "inList");
+    assert!(aim.find("if (menuOpenIn(host)) return true;").is_some_and(|m| m < aim.find("return mouseIn").unwrap()), "an open menu does not hold the list:\n{aim}");
+    assert!(inbox.contains("const menuClosed = () => setTimeout(leftSoon, 0);") && split.contains("{ onClose: menuClosed },") && more.contains("{ onClose: menuClosed },"), "a shut menu leaves the list held");
+    // (b) A line acts on the row as it is at the click, from the newest data.
+    assert!(inbox.contains("const liveEntry = (id) => entries.find((x) => entryId(x) === id) || cards.get(id)?.entry || null;"));
+    let still = function_body(&inbox, "whenStill");
+    assert!(still.contains("const now = liveEntry(id);\n    if (now && applies(now)) return act(button, now);") && still.contains("paintHead(c);"), "a line acts on a stale row:\n{still}");
+    assert!(split.contains("() => { const e = liveEntry(id); return e ? rejectMenuItems(e) : []; },") && more.contains("() => secondItems(liveEntry(id) || e),"), "a menu is made from the entry its button was drawn with");
+    assert!(inbox.contains("const rejectable = (e) => e.kind !== 'manual' && e.state !== 'archived' && e.state !== 'done';"));
+    // (e) The rule from a folded row: its view loaded first (the call that opens a mail), the button
+    // busy meanwhile, the mail not opened.
+    let rule = function_body(&inbox, "ruleFromRow");
+    assert!(rule.contains("api(`/api/mails/view?${new URLSearchParams({ kind: e.kind, key: e.key })}`)") && function_body(&inbox, "loadDetail").contains("api(`/api/mails/view?${new URLSearchParams({ kind: want.kind, key: want.key })}`)"), "the row's rule does not load the mail's view:\n{rule}");
+    assert!(rule.contains("button.setAttribute('aria-busy', 'true');") && rule.contains("} finally {\n      button.removeAttribute('aria-busy');"), "the button is not busy while the view loads:\n{rule}");
+    assert!(!rule.contains("toggle(") && !rule.contains("open = "), "the rule opens the mail:\n{rule}");
+    assert!(button.matches("button.getAttribute('aria-busy') !== 'true'").count() == 2, "a busy button opens its menu again");
+    // (f) «Επαναφορά» of an archived mail stays in the slot (beside «Έγινε ingest (n)», under «⋯»).
+    let second = function_body(&inbox, "secondItems");
+    assert!(second.contains("{ act: 'restore', label: t('action.restore'), note: t('mail.unarchive.title'), run: whenStill(id, archived, (b, now) => unarchiveMail(b, now.key)) }"), "«Επαναφορά» is out of reach:\n{second}");
+    assert!(second.contains("return rejectMenuItems(e);"), "«⋯» lacks «Απόρριψη»");
+    // …and an opened archived mail still says what archived means: a notice line, no second button.
+    let body = function_body(&inbox, "detailNode");
+    assert!(
+        body.contains("if (d.archived_at) {\n    root.append(el('div', { class: 'md-notes md-archived' }, el('div', { class: 'note-line' }, icon('info'), el('span', {}, t('mail.archived.text')))));\n  }"),
+        "an opened archived mail does not say what that means:\n{body}"
+    );
+    assert!(!body.contains("mailButtons(") && !body.contains("unarchiveMail("), "the open mail's body has a second «Επαναφορά»");
+    // (d) One request per press: an action started from either half of «Απόρριψη ▾», from its menu, from
+    // «⋯» or «Έγινε ingest (n)» turns off the whole slot while it runs, and turns it on again on failure.
+    let busy = function_body(&inbox, "slotBusy");
+    assert!(
+        busy.contains("const slot = button.closest('.mail-quick');\n  for (const b of slot ? slot.querySelectorAll('button') : [button]) b.disabled = on;"),
+        "only the pressed button is turned off: the other half sends a second request:\n{busy}"
+    );
+    for action in ["archiveMail", "archiveDoneMail", "unarchiveMail", "ingestMail"] {
+        let body = function_body(&inbox, action);
+        assert!(body.contains("button.disabled = true;\n  slotBusy(button, true);"), "{action} leaves the rest of its slot live:\n{body}");
+        let caught = body.find("} catch (").expect("a catch");
+        assert!(body[caught..].contains("button.disabled = false;\n") && body[caught..].contains("slotBusy(button, false);"), "{action} leaves its slot off after a failure:\n{body}");
+    }
+
+    // (g) The status words: each part with its tone's mark; the "needs" parts in the strong text.
+    let sum = function_body(&inbox, "summary");
+    for needle in [
+        "sumPart('bad', tn('mail.sum.failed', c.bad), need)",
+        "sumPart('warn', tn('mail.sum.check', c.warn), need)",
+        "sumPart('run', c.run === 1",
+        "sumPart('wait', `${c.wait} ${STATUS.PENDING.phrase}`)",
+        "sumPart('ok', tn('mail.sum.done', c.ok))",
+        "const need = NEEDS_MCR.has(e.state);",
+    ] {
+        assert!(sum.contains(needle), "the summary lacks {needle}:\n{sum}");
+    }
+    assert!(function_body(&inbox, "sumPart").contains("markNode(name), text)"), "a status part has no mark");
+    assert!(function_body(&inbox, "compactStatus").contains("sumPart('ingested', t('mail.ingest.count', { ingested, total: js.length }))"), "the one-line status has a part without its mark");
+    assert!(css.contains(".mail-sum .need { color: var(--text); font-weight: 700; }"), "what needs MCR does not stand out");
+    assert!(src("status.js").contains("export function markNode(name)"), "the marks are not the legend's");
+
+    for (key, text) in [
+        ("mail.reject.menu", "Επιλογές απόρριψης"),
+        ("mail.reject.this", "Απόρριψη αυτού του email"),
+        ("mail.reject.rule", "Κανόνας για τα επόμενα…"),
+        ("mail.rule.link", "κανόνας…"),
+        ("action.more", "Περισσότερα"),
+        ("mail.archive.button", "Απόρριψη"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
     }
 }

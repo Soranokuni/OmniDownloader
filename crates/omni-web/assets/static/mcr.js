@@ -21,7 +21,7 @@ import {
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus, rowOf,
+  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus, rowOf, closeMenu,
 } from '/static/desk.js?v=40';
 import { deferAction, visible, withReceipts } from '/static/undo.js?v=24';
 import { infoDialog } from '/static/dialog.js?v=23';
@@ -64,6 +64,8 @@ function tabFromHash() {
 let currentTab = tabFromHash();
 
 function switchTab(name) {
+  // A row's menu (P19.4) does not stay open in a tab put out of view, by click or by keyboard.
+  closeMenu(false);
   currentTab = name;
   for (const tab of TABS) {
     const button = document.querySelector(`.tab[data-tab="${tab}"]`);

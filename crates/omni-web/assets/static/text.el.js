@@ -484,6 +484,7 @@ export default {
   'action.rename': 'Μετονομασία…',
   'action.open_link': 'Άνοιγμα συνδέσμου',
   'action.history': 'Ιστορικό',
+  'action.more': 'Περισσότερα',
   'card.code': 'Κωδικός: {code}',
   'card.cause': 'Αιτία: {text}',
   'card.journalist': 'Δημοσιογράφος: {name}',
@@ -627,6 +628,11 @@ export default {
   // «Απόρριψη» of a whole mail (P18.14).
   'mail.archive.button': 'Απόρριψη',
   'mail.archive.title': 'Σταματά όλα τα βίντεο του email και το μεταφέρει στα Αρχειοθετημένα. Δεν διαγράφεται τίποτα.',
+  // «Απόρριψη ▾» and «κανόνας…» (P19.4).
+  'mail.reject.menu': 'Επιλογές απόρριψης',
+  'mail.reject.this': 'Απόρριψη αυτού του email',
+  'mail.reject.rule': 'Κανόνας για τα επόμενα…',
+  'mail.rule.link': 'κανόνας…',
   'mail.archive.done': 'Το email μεταφέρθηκε στα Αρχειοθετημένα.',
   'mail.archive.done_jobs.one': 'Το email μεταφέρθηκε στα Αρχειοθετημένα· σταμάτησε 1 βίντεο.',
   'mail.archive.done_jobs.other': 'Το email μεταφέρθηκε στα Αρχειοθετημένα· σταμάτησαν {n} βίντεο.',

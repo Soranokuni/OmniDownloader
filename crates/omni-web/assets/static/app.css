@@ -778,6 +778,47 @@ body.desk-wide main { max-width: 1480px; }
 .mail-quick { flex: none; padding-right: 12px; }
 .mail-quick:empty { display: none; }
 .md-actions { gap: 12px; padding: 8px 20px 4px 74px; font-size: 13px; }
+/* The row's action slot (P19.4): one text button and one icon button at most, 12 px apart, never
+ * touching; never red, never filled cyan. «Απόρριψη ▾» reads as one control: two halves on one
+ * shared border, a hairline between them. «Έγινε ingest (n)», the row's next step, is an outline
+ * in its done colour. Every target at least 28 px high. */
+.mail-quick { display: flex; align-items: center; gap: 12px; }
+.mail-quick .btn { min-height: 28px; }
+.split { position: relative; display: inline-flex; align-items: stretch; }
+.btn.btn-split { border-radius: 9px 0 0 9px; }
+.btn.btn-split + .btn.btn-split { margin-left: -1px; border-radius: 0 9px 9px 0; padding-left: 9px; padding-right: 9px; }
+.btn.btn-split:hover, .btn.btn-split:focus-visible, .btn.btn-split[aria-expanded="true"] { position: relative; z-index: 1; }
+.btn.btn-split[aria-expanded="true"] { color: var(--text); background: #141a2b; }
+.mail .mail-quick .btn.btn-more, .btn.btn-more { min-width: 28px; width: 28px; height: 28px; padding: 0; justify-content: center; font-size: 16px; line-height: 1; }
+.btn.btn-more { border-color: var(--line); }
+.btn.btn-more[aria-expanded="true"] { color: var(--text); background: #141a2b; }
+.btn.btn-state { color: var(--ok); border-color: var(--ok); background: transparent; }
+.btn.btn-state:hover { color: var(--ok); background: rgba(52, 211, 153, 0.1); }
+.btn[aria-busy="true"] { cursor: progress; opacity: 0.7; }
+/* Its menu: in the row, right edges aligned, above everything in the list; turned up near the
+ * bottom of the window (desk.js placeMenu). Each line has one muted line of explanation. */
+/* A greyed row (ignored, archived) is opaque while its menu is open: the rows below must not
+ * show through the menu's lines. After `.mail.ignored, .mail.archived` and as specific: it wins. */
+.mail.menu-open { overflow: visible; z-index: 30; opacity: 1; }
+.menu.up { top: auto; bottom: calc(100% + 6px); }
+.menu.menu-notes { width: 340px; max-width: calc(100vw - 32px); }
+.menu-item { min-height: 36px; white-space: normal; }
+.menu-item .mi-label { display: block; }
+.menu-item .mi-note { display: block; margin-top: 1px; font-size: 12px; font-weight: 400; line-height: 1.35; color: var(--text-faint); }
+.menu-sep { height: 1px; margin: 5px 4px; background: var(--line); }
+/* «κανόνας…» beside the sender of the open mail: a quiet link, the rule dialog one click away. */
+.rule-link {
+  appearance: none; background: none; border: 0; margin-left: 10px; padding: 2px 4px; min-height: 24px;
+  font: inherit; font-size: 12.5px; color: var(--accent); text-decoration: underline; cursor: pointer;
+}
+/* The row's status words, each with its mark; what asks MCR for something, in the strong text. */
+.mail-sum .mark { margin-right: 4px; font-weight: 700; }
+.mail-sum .sum-part.bad .mark { color: var(--bad); }
+.mail-sum .sum-part.warn .mark { color: var(--warn); }
+.mail-sum .sum-part.approval .mark { color: var(--busy); }
+.mail-sum .sum-part.run .mark, .mail-sum .sum-part.ingested .mark { color: var(--info); }
+.mail-sum .sum-part.ok .mark { color: var(--ok); }
+.mail-sum .need { color: var(--text); font-weight: 700; }
 .mail.arrived { animation: mail-arrive 0.6s ease-out, mail-glow 2.4s ease-out; }
 @keyframes mail-arrive { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 @keyframes mail-glow { 0% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.55); } 100% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0); } }

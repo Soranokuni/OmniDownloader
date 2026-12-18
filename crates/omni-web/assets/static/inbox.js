@@ -23,6 +23,7 @@ import {
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
   ingestButton, uningestJob, canIngest, keepFocus, focusAddress, restoreFocus, rowOf,
+  menuButton, menuOpenIn, closeMenuIn, reapMenu,
 } from '/static/desk.js?v=40';
 import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=24';
 import {
@@ -131,23 +132,31 @@ function summary(e) {
   for (const j of js) c[tone(j)] += 1;
   const head = el('b', {}, tn('mail.videos', js.length));
   // «Έγινε ingest» (P18.28) is a delivered video: counted as done, and how many said apart.
-  const ingest = c.ingested ? ` · ${t('mail.ingest.count', { ingested: c.ingested, total: js.length })}` : '';
+  const ingest = c.ingested ? [' · ', sumPart('ingested', t('mail.ingest.count', { ingested: c.ingested, total: js.length }))] : [];
   c.ok += c.ingested;
   // Closed by MCR (P18.17) counts as done, in its own words.
-  if (c.ok === js.length) return [head, tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length), ingest];
+  if (c.ok === js.length) return [head, tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length), ...ingest];
+  // What asks MCR for something stands out on a row that needs MCR (P19.4).
+  const need = NEEDS_MCR.has(e.state);
   const parts = [];
-  if (c.bad) parts.push(tn('mail.sum.failed', c.bad));
-  if (c.approval) parts.push(`${c.approval} ${STATUS.AWAITING_APPROVAL.phrase}`);
-  if (c.warn) parts.push(tn('mail.sum.check', c.warn));
+  if (c.bad) parts.push(sumPart('bad', tn('mail.sum.failed', c.bad), need));
+  if (c.approval) parts.push(sumPart('approval', `${c.approval} ${STATUS.AWAITING_APPROVAL.phrase}`, need));
+  if (c.warn) parts.push(sumPart('warn', tn('mail.sum.check', c.warn), need));
   if (c.run) {
     const r = js.find((j) => j.status === 'RUNNING');
-    parts.push(c.run === 1 ? `${r.index_str}: ${shortStatus(r)}` : `${c.run} ${STATUS.RUNNING.phrase}`);
+    parts.push(sumPart('run', c.run === 1 ? `${r.index_str}: ${shortStatus(r)}` : `${c.run} ${STATUS.RUNNING.phrase}`));
   }
-  if (c.wait) parts.push(`${c.wait} ${STATUS.PENDING.phrase}`);
-  if (c.off) parts.push(tn('mail.sum.cancelled', c.off));
-  if (c.photo) parts.push(tn('mail.sum.photo', c.photo));
-  if (c.ok) parts.push(tn('mail.sum.done', c.ok));
-  return [head, ' · ', parts.join(' · '), ingest];
+  if (c.wait) parts.push(sumPart('wait', `${c.wait} ${STATUS.PENDING.phrase}`));
+  if (c.off) parts.push(sumPart('off', tn('mail.sum.cancelled', c.off)));
+  if (c.photo) parts.push(sumPart('photo', tn('mail.sum.photo', c.photo)));
+  if (c.ok) parts.push(sumPart('ok', tn('mail.sum.done', c.ok)));
+  return [head, ' · ', ...parts.flatMap((p, i) => (i ? [' · ', p] : [p])), ...ingest];
+}
+
+/** One part of a mail's summary, its tone's mark before the words: the state is never told by
+ *  colour alone (P19.4). `need`: it asks MCR for something on a row that needs MCR (strong text). */
+function sumPart(name, text, need = false) {
+  return el('span', { class: need ? `sum-part ${name} need` : `sum-part ${name}` }, markNode(name), text);
 }
 
 function dayLabel(at) {
@@ -305,6 +314,8 @@ function inList() {
   const host = listHost();
   // A tab not on screen is aimed at by no one.
   if (!host || !isActiveTab()) return false;
+  // A menu opened from a row (P19.4) is the operator aiming, wherever the pointer is.
+  if (menuOpenIn(host)) return true;
   return mouseIn || touching || Date.now() < touchUntil || !!host.querySelector(':focus-visible');
 }
 
@@ -653,6 +664,7 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
     render(host, el('div', { class: 'card center' }, list.q || list.filter !== 'all'
       ? t('mail.list.no_match')
       : t('mail.list.empty', { n: windowDays })));
+    reapMenu();
     return;
   }
   const wanted = [newWrap];
@@ -732,6 +744,8 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));
   reconcile(host, withReceipts(wanted));
   restoreFocus(host, addr);
+  // A row's menu (P19.4) goes with its row: drawn as a receipt, gone from the list or folded away.
+  reapMenu();
   if (applied.size) actedFocus = null;
   for (const id of applied) acted.delete(id);
   // Only what is drawn is "seen": held mail arrives (and slides in) when drawn.
@@ -858,6 +872,8 @@ function applyFolds({ byOperator = false } = {}) {
     setText(g.day.act, t(show ? 'day.hide' : 'day.show'));
   }
   if (remembered) saveDays();
+  // A folded row's menu shuts (P19.4).
+  reapMenu();
 }
 
 /** A click on a day's bar. Folding the day of the open mail closes the mail
@@ -1117,10 +1133,12 @@ function paintHead(c, { frozen = false } = {}) {
   if (sig === c.sig) return;
   c.sig = sig;
   // The quick buttons are rebuilt only when the set of them changes, never on
-  // a video's progress, and a focused one keeps the focus (P19.10).
+  // a video's progress, and a focused one keeps the focus (P19.10). Their open
+  // menu stays across every other redraw; a rebuild shuts it first (P19.4).
   const quickSig = JSON.stringify([e.kind, e.key, e.state, e.mail_archived, e.to_ingest]);
   if (quickSig !== c.quickSig) {
     c.quickSig = quickSig;
+    closeMenuIn(c.quick);
     keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));
   }
 
@@ -1168,9 +1186,10 @@ function compactStatus(e, row) {
   // Colour is never the only signal: the mark, the count and the words.
   const words = [];
   if (done === js.length) words.push(tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length));
-  if (ingested > 0) words.push(` · ${t('mail.ingest.count', { ingested, total: js.length })}`);
-  if (off > 0) words.push(` · ${tn('mail.sum.cancelled', off)}`);
-  if (photos > 0) words.push(` · ${tn('mail.sum.photo', photos)}`);
+  // Each part with its mark (P19.4).
+  if (ingested > 0) words.push(' · ', sumPart('ingested', t('mail.ingest.count', { ingested, total: js.length })));
+  if (off > 0) words.push(' · ', sumPart('off', tn('mail.sum.cancelled', off)));
+  if (photos > 0) words.push(' · ', sumPart('photo', tn('mail.sum.photo', photos)));
   const mark = row === 'done' ? 'ok' : row === 'ingested' ? 'ingested' : 'off';
   return el('span', { class: 'mail-status' },
     el('span', { class: 'mail-sum' }, markNode(mark), t('mail.done_count', { done, total: js.length }), ...words));
@@ -1312,7 +1331,11 @@ function detailNode(d) {
     root.append(el('div', { class: 'md-notes' }, d.notes.map((n) => el('div', { class: `note-line ${n.level === 'warn' ? 'warn' : ''}`.trim() },
       icon(n.level === 'warn' ? 'alert-triangle' : 'info'), el('span', {}, n.text)))));
   }
-  if (d.kind !== 'manual') root.append(archiveNode(d));
+  // «Απόρριψη» / «Επαναφορά» are in the slot at the top right of the open mail, once (P19.4).
+  // An archived mail still says what that means, as a notice line with no button in it.
+  if (d.archived_at) {
+    root.append(el('div', { class: 'md-notes md-archived' }, el('div', { class: 'note-line' }, icon('info'), el('span', {}, t('mail.archived.text')))));
+  }
   if (d.outcome === 'FAILED') {
     // An archived mail is read again only after «Επαναφορά» (the server refuses it).
     if (!d.archived_at) root.append(failedNode());
@@ -1338,10 +1361,11 @@ function metaNode(d) {
     add(t('mail.meta.added'), fmtTime(d.received_at));
   } else {
     add(t('mail.meta.from'), el('b', {}, d.from_name || d.from_address || '—'), d.from_name && d.from_address ? ` <${d.from_address}>` : '',
+      // «κανόνας…» (P19.4): the rule dialog, one quiet click where it always was; also in «Απόρριψη ▾».
       ignoreOffered(d) ? el('button', {
-        class: 'btn remember-btn', type: 'button',
+        class: 'rule-link', type: 'button', title: t('mail.ignore.button'), 'data-act': 'rule-link',
         onClick: () => ignoreNext(d),
-      }, t('mail.ignore.button')) : null);
+      }, t('mail.rule.link')) : null);
     if (d.to && d.to.length) add(t('mail.meta.to'), d.to.join(', '), d.cc && d.cc.length ? t('mail.meta.cc', { list: d.cc.join(', ') }) : '');
     add(t('mail.meta.received'), fmtTime(d.received_at || d.processed_at));
   }
@@ -1428,28 +1452,126 @@ async function reprocess(button, done = 'mail.reprocess.done') {
  * «Απόρριψη» of a whole mail (P18.14)
  * ------------------------------------------------------------------ */
 
-/** The quick button of a list line (P18.17): none for a link added by hand
- *  (it is not a mail); «Επαναφορά» for a mail MCR archived (none when only its
- *  videos were archived: each has its own «Επαναφορά»); «Αρχειοθέτηση» for a
- *  finished mail, which stops nothing; otherwise «Απόρριψη». */
+/** The action slot of a list line, also the open mail's (P18.17, P19.4): one
+ *  text button and one icon button at most, never red, never filled cyan.
+ *  None for a link added by hand (it is not a mail); «Επαναφορά» for a mail
+ *  MCR archived (none when only its videos were archived: each has its own
+ *  «Επαναφορά»); «Αρχειοθέτηση» for a finished mail, which stops nothing;
+ *  otherwise «Απόρριψη ▾». While a delivered video waits for «Έγινε ingest
+ *  (n)», that is the row's next step and the other action goes under «⋯». */
 function quickButtons(e) {
-  // «Έγινε ingest (n)» (P18.28) first, while a delivered video waits for it.
-  const ingest = e.to_ingest > 0 ? [ingestMailButton(e)] : [];
-  if (e.kind === 'manual') return ingest;
-  if (e.state === 'archived') return [...ingest, ...(e.mail_archived ? mailButtons(e.kind, e.key, true) : [])];
+  if (e.to_ingest > 0) return [ingestMailButton(e), secondItems(e).length ? moreButton(e) : null].filter(Boolean);
+  if (e.kind === 'manual') return [];
+  if (e.state === 'archived') return e.mail_archived ? mailButtons(e.kind, e.key, true) : [];
   if (e.state === 'done') {
-    return [...ingest, el('button', {
+    return [el('button', {
       class: 'btn', type: 'button', title: t('mail.archive_done.title'), 'data-act': 'archive-done',
       onClick: (ev) => archiveDoneMail(ev.currentTarget, e.key),
     }, t('mail.archive_done.button'))];
   }
-  return [...ingest, ...mailButtons(e.kind, e.key, false)];
+  return mailButtons(e.kind, e.key, false);
 }
 
-/** «Έγινε ingest (n)» of a list line (P18.28). */
+/** A mail «Απόρριψη» applies to: not a link added by hand, not finished, not archived. */
+const rejectable = (e) => e.kind !== 'manual' && e.state !== 'archived' && e.state !== 'done';
+
+/** «Κανόνας για τα επόμενα…» from a row: only where the open mail offers its rule (`ignoreOffered`). */
+const ruleOffered = (e) => e.state !== 'failed' && ignoreOffered(e);
+
+/** Row `id` as the newest data has it, else as its row shows it: a menu line acts on this, read at
+ *  the click, never on the entry its menu was made from (P19.4). */
+const liveEntry = (id) => entries.find((x) => entryId(x) === id) || cards.get(id)?.entry || null;
+
+/** While an action started from the slot of `button` runs, every control of that slot is off:
+ *  both halves of «Απόρριψη ▾», «⋯», «Έγινε ingest (n)» (one request per press, never two).
+ *  A failure turns them on again; a success redraws the slot (its set of buttons changed). */
+function slotBusy(button, on) {
+  const slot = button.closest('.mail-quick');
+  for (const b of slot ? slot.querySelectorAll('button') : [button]) b.disabled = on;
+}
+
+/** A menu line's act on row `id` as it is at the click. When the row changed meanwhile so the act
+ *  no longer applies, nothing is sent and the row is drawn as it is now. */
+function whenStill(id, applies, act) {
+  return (button) => {
+    const now = liveEntry(id);
+    if (now && applies(now)) return act(button, now);
+    const c = cards.get(id);
+    if (!c) return;
+    c.sig = '';
+    c.quickSig = '';
+    paintHead(c);
+  };
+}
+
+/** The lines of «Απόρριψη ▾», in order. P19.5b puts its two lines ("and ignore the sender" /
+ *  "the whole domain") right after the first one. */
+function rejectMenuItems(e) {
+  const id = entryId(e);
+  const items = [
+    { act: 'reject-this', label: t('mail.reject.this'), note: t('mail.archive.title'), run: whenStill(id, rejectable, (b, now) => archiveMail(b, now.key)) },
+  ];
+  if (ruleOffered(e)) {
+    items.push('sep', { act: 'reject-rule', label: t('mail.reject.rule'), note: t('mail.ignore.title'), run: whenStill(id, ruleOffered, ruleFromRow) });
+  }
+  return items;
+}
+
+/** The row's second action, under «⋯» beside «Έγινε ingest (n)»: what the slot shows without it. */
+function secondItems(e) {
+  if (e.kind === 'manual') return [];
+  const id = entryId(e);
+  if (e.state === 'archived') {
+    if (!e.mail_archived) return [];
+    const archived = (x) => x.state === 'archived' && !!x.mail_archived;
+    return [{ act: 'restore', label: t('action.restore'), note: t('mail.unarchive.title'), run: whenStill(id, archived, (b, now) => unarchiveMail(b, now.key)) }];
+  }
+  if (e.state === 'done') {
+    const done = (x) => x.state === 'done';
+    return [{ act: 'archive-done', label: t('mail.archive_done.button'), note: t('mail.archive_done.title'), run: whenStill(id, done, (b, now) => archiveDoneMail(b, now.key)) }];
+  }
+  return rejectMenuItems(e);
+}
+
+/** A row's menu shut: what the list held back while it was open is drawn once the operator left. */
+const menuClosed = () => setTimeout(leftSoon, 0);
+
+/** «⋯» beside «Έγινε ingest (n)». */
+function moreButton(e) {
+  const id = entryId(e);
+  return el('div', { class: 'menu-wrap' }, menuButton(
+    { class: 'btn btn-icon btn-more', 'aria-label': t('action.more'), title: t('action.more'), 'data-act': 'more' },
+    el('span', { 'aria-hidden': 'true' }, '⋯'),
+    () => secondItems(liveEntry(id) || e),
+    { onClose: menuClosed },
+  ));
+}
+
+/** «Κανόνας για τα επόμενα…» from a row's menu: the dialog of the open mail's «κανόνας…». A row
+ *  that is not open has no view yet: it is loaded first (the call that opens a mail), the button
+ *  busy meanwhile. The mail is not opened. */
+async function ruleFromRow(button, e) {
+  if (button.getAttribute('aria-busy') === 'true') return;
+  let d = open && open.id === entryId(e) && detail ? detail : null;
+  if (!d) {
+    button.setAttribute('aria-busy', 'true');
+    try {
+      d = await api(`/api/mails/view?${new URLSearchParams({ kind: e.kind, key: e.key })}`);
+    } catch (err) {
+      toast(err.message, 'bad');
+      return;
+    } finally {
+      button.removeAttribute('aria-busy');
+    }
+  }
+  if (ignoreOffered(d)) await ignoreNext(d);
+}
+
+/** «Έγινε ingest (n)» of a list line (P18.28): the row's next step, in its done colour as an
+ *  outline (P19.4), never filled. */
 function ingestMailButton(e) {
   return el('button', {
-    class: 'btn btn-primary', type: 'button', title: t('desk.ingest.title'), 'data-act': 'ingest',
+    class: 'btn btn-state', type: 'button', title: t('desk.ingest.title'), 'data-act': 'ingest',
     // The row's entry as it is now: the button outlives refreshes that change only progress (P19.10).
     onClick: (ev) => ingestMail(ev.currentTarget, cards.get(entryId(e))?.entry || e),
   }, t('mail.ingest.button', { n: e.to_ingest }));
@@ -1462,6 +1584,7 @@ function ingestMailButton(e) {
 async function ingestMail(button, e) {
   const row = actOn(button);
   button.disabled = true;
+  slotBusy(button, true);
   let jobs = [];
   try {
     if (e.kind === 'manual') {
@@ -1478,6 +1601,7 @@ async function ingestMail(button, e) {
   } catch (err) {
     toast(err.message, 'bad');
     button.disabled = false;
+    slotBusy(button, false);
     return;
   }
   markActed(row);
@@ -1524,17 +1648,23 @@ function answerAt(id) {
 async function archiveDoneMail(button, key) {
   const row = actOn(button);
   button.disabled = true;
+  slotBusy(button, true);
   let r;
   try {
     r = await api('/api/mails/archive-finished', { method: 'POST', body: { keys: [key] } });
   } catch (e) {
     toast(e.message, 'bad');
     button.disabled = false;
+    slotBusy(button, false);
     return;
   }
   markActed(row);
   afterAction();
-  if (!(r?.keys || []).includes(key)) return;
+  if (!(r?.keys || []).includes(key)) {
+    // Not archived (no longer finished): nothing changed, so the slot works again.
+    slotBusy(button, false);
+    return;
+  }
   undoToast(t('mail.archive.done'), async () => {
     try {
       await api('/api/mails/unarchive-batch', { method: 'POST', body: { keys: [key] } });
@@ -1549,28 +1679,30 @@ async function archiveDoneMail(button, key) {
   }, answerAt(row));
 }
 
-/** The mail's «Απόρριψη», or «Επαναφορά» once archived. None for a link
- *  added by hand: it is not a mail. */
-function mailButtons(kind, key, archived, slot = 'row') {
+/** The mail's «Απόρριψη ▾», or «Επαναφορά» once archived. None for a link
+ *  added by hand: it is not a mail. «Απόρριψη ▾» is one control in two
+ *  halves (P19.4): the word does what it always did, in one click, with no
+ *  question; «▾» opens its menu. Neutral: what it does can be taken back. */
+function mailButtons(kind, key, archived) {
   if (kind === 'manual') return [];
-  // `slot`: the list line or the open mail's body; the two never share a focus address (P19.10).
-  return [archived
-    ? el('button', {
-      class: 'btn', type: 'button', title: t('mail.unarchive.title'), 'data-act': `restore-${slot}`,
+  if (archived) {
+    return [el('button', {
+      class: 'btn', type: 'button', title: t('mail.unarchive.title'), 'data-act': 'restore',
       onClick: (ev) => unarchiveMail(ev.currentTarget, key),
-    }, t('action.restore'))
-    : el('button', {
-      class: 'btn btn-danger', type: 'button', title: t('mail.archive.title'), 'data-act': `reject-${slot}`,
+    }, t('action.restore'))];
+  }
+  const id = `${kind}:${key}`;
+  return [el('div', { class: 'split menu-wrap' },
+    el('button', {
+      class: 'btn btn-split', type: 'button', title: t('mail.archive.title'), 'data-act': 'reject',
       onClick: (ev) => archiveMail(ev.currentTarget, key),
-    }, t('mail.archive.button'))];
-}
-
-/** The open mail's line: archived or not, with the same button. */
-function archiveNode(d) {
-  const archived = !!d.archived_at;
-  return el('div', { class: 'md-actions row' },
-    ...mailButtons(d.kind, d.key, archived, 'body'),
-    el('span', { class: 'note' }, archived ? t('mail.archived.text') : t('mail.archive.title')));
+    }, t('mail.archive.button')),
+    menuButton(
+      { class: 'btn btn-split btn-caret', 'aria-label': t('mail.reject.menu'), title: t('mail.reject.menu'), 'data-act': 'reject-menu' },
+      el('span', { 'aria-hidden': 'true' }, '▾'),
+      () => { const e = liveEntry(id); return e ? rejectMenuItems(e) : []; },
+      { onClose: menuClosed },
+    ))];
 }
 
 /**
@@ -1582,12 +1714,14 @@ function archiveNode(d) {
 async function archiveMail(button, key) {
   const row = actOn(button);
   button.disabled = true;
+  slotBusy(button, true);
   let r;
   try {
     r = await api('/api/mails/archive', { method: 'POST', body: { key } });
   } catch (e) {
     toast(e.message, 'bad');
     button.disabled = false;
+    slotBusy(button, false);
     return;
   }
   markActed(row);
@@ -1639,6 +1773,7 @@ async function unarchiveWhenStopped(key) {
 async function unarchiveMail(button, key) {
   const row = actOn(button);
   button.disabled = true;
+  slotBusy(button, true);
   try {
     await api('/api/mails/unarchive', { method: 'POST', body: { key } });
     markActed(row);
@@ -1646,6 +1781,7 @@ async function unarchiveMail(button, key) {
   } catch (e) {
     toast(e.message, 'bad');
     button.disabled = false;
+    slotBusy(button, false);
   }
   afterAction();
 }
@@ -1703,7 +1839,8 @@ function ignoredNode(d) {
         icon('refresh'), t('mail.ignored.reprocess'))) : null);
 }
 
-/** «Αγνόηση και των επόμενων»: a real mail with a sender address, read. Pure. */
+/** «Αγνόηση και των επόμενων» (since P19.4 «κανόνας…» and the line of «Απόρριψη ▾»): a real
+ *  mail with a sender address, read. Pure; a row's entry has the same fields. */
 export function ignoreOffered(d) {
   return !!d && d.kind !== 'manual' && d.outcome !== 'FAILED' && String(d.from_address || '').includes('@');
 }
@@ -1711,11 +1848,11 @@ export function ignoreOffered(d) {
 /**
  * The dialog: the sender is the mail's own (the server takes it from the
  * stored mail, never from here); the subject phrase starts as the server's
- * proposal; a live count of the stored mails the rule matches.
+ * proposal; a live count of the stored mails the rule matches. `d` is the
+ * mail's view: the open mail's, or one a row's menu loaded (P19.4).
  */
 async function ignoreNext(d) {
-  if (!open) return;
-  const key = open.key;
+  const key = d.key;
   const address = String(d.from_address || '').trim().toLowerCase();
   const domain = address.slice(address.lastIndexOf('@') + 1);
   const whole = el('input', { type: 'checkbox', id: 'ign-domain' });
