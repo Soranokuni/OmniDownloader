@@ -812,6 +812,38 @@ body.desk-wide main { max-width: 1480px; }
 .menu-item .mi-label { display: block; }
 .menu-item .mi-note { display: block; margin-top: 1px; font-size: 12px; font-weight: 400; line-height: 1.35; color: var(--text-faint); }
 .menu-sep { height: 1px; margin: 5px 4px; background: var(--line); }
+/* A video card's actions (P19.6), the same on every tab: three groups in one order, the next step,
+ * the helpers, and at the right edge «Ολοκληρώθηκε» and «Περισσότερα ▾». 8 px inside a group, 16 px
+ * between groups; a group wraps whole, never one button of it. One small button size on every
+ * card: 28 px high (24 px on a one-line card), 12.5 px words. The next step is an outline in the
+ * card's state colour (amber: MCR's turn; green: delivered); the helpers are quiet until pointed
+ * at or focused; red only for what throws work away, in the menu. */
+.jc-actions { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.jc-actions[aria-busy="true"] .btn { opacity: 0.6; cursor: progress; }
+.act-next, .act-help, .act-end { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
+.act-end { margin-left: auto; }
+.jc-actions .btn { min-height: 28px; padding: 4px 10px; font-size: 12.5px; line-height: 1.2; white-space: nowrap; }
+.jc-actions .menu-wrap { display: inline-flex; }
+.jc-actions .btn .caret { font-size: 12px; color: var(--text-faint); }
+.jc-actions .btn[aria-expanded="true"] { color: var(--text); background: #141a2b; }
+.btn.btn-state.warn { color: var(--warn); border-color: var(--warn); }
+.btn.btn-state.warn:hover { color: var(--warn); background: rgba(251, 191, 36, 0.1); }
+.btn.btn-quiet { background: none; border-color: transparent; }
+.btn.btn-quiet:hover, .btn.btn-quiet:focus-visible { color: var(--text); background: var(--line-soft); }
+.menu .menu-item.danger { color: var(--bad); }
+.jcard.compact .jc-more { flex: 0 1 auto; margin-left: auto; }
+.jcard.compact .jc-actions { margin-top: 0; gap: 4px 12px; }
+.jcard.compact .jc-actions .btn { min-height: 24px; padding: 2px 8px; }
+td .jc-actions { margin-top: 0; justify-content: flex-end; }
+/* The card whose menu is open is above the cards after it, and nothing around it clips the menu:
+ * the opened mail's body, the completed table's card. */
+.jcard.menu-open { z-index: 30; }
+.card.menu-open { position: relative; z-index: 30; }
+.mail.menu-open .mail-x-inner { overflow: visible; }
+.card.flush:has(tr.menu-open) { overflow: visible; }
+/* The job's number: muted, at the end of its card's first line. */
+.job-name .job-num { margin-left: 8px; font-size: 12px; font-weight: 500; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.job-head .head-main { min-width: 0; }
 /* «κανόνας…» beside the sender of the open mail: a quiet link, the rule dialog one click away. */
 .rule-link {
   appearance: none; background: none; border: 0; margin-left: 10px; padding: 2px 4px; min-height: 24px;
@@ -1123,15 +1155,12 @@ body.desk-wide main { max-width: 1480px; }
 .jc-hint strong { display: block; font-weight: 600; color: var(--warn); }
 .jc-hint.bad strong { color: var(--bad); }
 .jc-hint .note { display: block; margin-top: 3px; font-size: 10.5px; }
-.jc-actions { margin-top: 9px; display: flex; gap: 6px; flex-wrap: wrap; }
-.jc-actions .btn, .skipcard .btn { padding: 5px 10px; font-size: 12px; }
+.skipcard .btn { padding: 5px 10px; font-size: 12px; }
 .jc-override { margin-top: 8px; display: flex; gap: 6px; }
 /* A finished video on one line (P18.17): its actions stay on it, small (a touch screen has no hover). */
 .jcard.compact { padding: 5px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .jcard.compact .jc-top { flex: 1 1 220px; }
 .jcard.compact .jc-when { font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
-.jcard.compact .jc-actions { margin-top: 0; gap: 4px; }
-.jcard.compact .jc-actions .btn { padding: 2px 8px; font-size: 12px; }
 .jc-top .same-video { flex: 0 0 auto; }
 .jc-override input { font-size: 11.5px; padding: 6px 8px; }
 

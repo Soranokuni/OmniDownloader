@@ -20,14 +20,14 @@ import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/a
 import { toast } from '/static/toast.js?v=23';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
-  waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
-  renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
-  ingestButton, uningestJob, canIngest, keepFocus, focusAddress, restoreFocus, rowOf,
+  waitLine, stepTimeNode, stepIsLong, pager, overrideJob, queueOffer, canRename,
+  renameForm, renameOpen, autoDeliveredNode, sameVideoNode, jobActions,
+  keepFocus, focusAddress, restoreFocus,
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder,
 } from '/static/desk.js?v=40';
 import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=24';
 import {
-  STATUS, jobInfo, tone, needsAttention, isPhoto, isDone, statusBadge, statusTag, legendNode, markNode,
+  STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
 } from '/static/status.js?v=23';
 import { whyText } from '/static/worklist.js?v=22';
@@ -2228,7 +2228,10 @@ function paintRail(rail) {
   }
   // A video archived or removed here hands the focus to the next video (P19.10).
   // A card with a live receipt is drawn as its receipt (P19.3): kept, never rebuilt.
+  // A card's open menu shuts first (focus back to its button, which the keeper finds again, P19.6).
+  closeMenuIn(rail);
   keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));
+  reapMenu();
   rail.dataset.shape = railShape();
 }
 
@@ -2253,7 +2256,8 @@ function jobCard(j) {
   card.addEventListener('mouseenter', () => hover({ job: id }, true));
   card.addEventListener('mouseleave', () => hover({ job: id }, false));
   card.addEventListener('click', (ev) => {
-    if (ev.target.closest('button, input, a, summary, details')) return;
+    // A press in its open menu (a separator too) is not a press on the card.
+    if (ev.target.closest('button, input, a, summary, details, .menu')) return;
     // A one-line card opens out and stays open across polls (P18.17).
     if (card.classList.contains('compact')) expandedJobs.add(id);
     select({ job: id }, 'rail');
@@ -2278,6 +2282,10 @@ function paintJob(card, j, force) {
   if (!force && card.dataset.sig === sig) return;
   // Never rebuild a card under a field being typed in.
   if (!force && card.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  // Nor under its open «Περισσότερα ▾» (P19.6): a running video's tick would shut it; the next
+  // poll draws the card once it is shut. A forced redraw shuts it first (focus back to its button).
+  if (!force && menuOpenIn(card)) return;
+  closeMenuIn(card);
   card.dataset.sig = sig;
   card.classList.toggle('child', !!j.place.parent);
   card.classList.toggle('sel', sel);
@@ -2387,29 +2395,31 @@ function originLine(j) {
   return null;
 }
 
+/* A video's actions: desk.js's jobActions, the same three groups as on every tab (P19.6), on the
+ * card without selecting it first (P12.4). Here they have «Άλλος σύνδεσμος…» (a review video or a
+ * photo link, P15.12a), «Μετονομασία…» and «Αναίρεση ingest»; the history shows on selection. A held
+ * video has none: its chip leads to its approval card. A one-line card keeps the same groups. */
 function moreNode(j, sel, compact) {
   const box = el('div', { class: compact ? 'jc-more jc-compact' : 'jc-more' });
-  // «Ολοκληρώθηκε» and «Αρχειοθέτηση» (P18.17), beside «Αφαίρεση».
-  const finish = (cls = 'btn') => (canFinish(j) ? finishButton(j, afterAction, cls) : null);
-  const archive = () => (canArchive(j) ? archiveButton(j, afterAction) : null);
-  const remove = (cls = 'btn btn-danger') => el('button', {
-    class: cls, type: 'button', onClick: (ev) => removeJob(j, afterAction, rowOf(ev.currentTarget)),
-  }, t('action.remove'));
-  const href = safeHref(j.url);
-  const openLink = href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(j.url) }, icon('external-link'), t('mail.open')) : null;
-  // «Άλλος σύνδεσμος»: the button that opens the card's own field, and the field.
-  const otherLinkButton = () => el('button', {
-    class: 'btn btn-warn',
-    type: 'button',
-    'aria-expanded': String(overrideOpen.has(j.id)),
-    onClick: () => {
-      if (overrideOpen.has(j.id)) overrideOpen.delete(j.id); else overrideOpen.add(j.id);
-      repaintJob(j.id, true);
-      if (overrideOpen.has(j.id)) openRoot()?.querySelector(`.jcard[data-job="${j.id}"] input`)?.focus();
-    },
-  }, t('mail.other_link'));
-  const otherLinkForm = () => {
-    if (!overrideOpen.has(j.id)) return;
+  // A video that waits for MCR says why, in the review tab's sentence: by state as well as code (P12.2).
+  if (!j.removed_at && !j.done_at && needsAttention(j)) {
+    box.append(el('div', { class: `jc-hint ${j.status === 'FAILED' ? 'bad' : ''}`.trim() },
+      el('strong', {}, whyText(j)),
+      j.error_code ? el('span', { class: 'note mono' }, t('card.code', { code: j.error_code })) : null));
+  }
+  const actions = jobActions(j, {
+    ctx: 'mail',
+    after: afterAction,
+    live: () => (index && index.jobById.get(j.id)) || null,
+    rename: (now) => toggleRename(now.id),
+    otherLink: { open: overrideOpen.has(j.id), toggle: () => toggleOtherLink(j.id) },
+  });
+  if (actions) box.append(actions);
+  if (renameOpen.has(j.id) && !j.removed_at && !j.done_at && canRename(j)) {
+    box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
+  }
+  // «Άλλος σύνδεσμος…»'s field, while its button has it open.
+  if (overrideOpen.has(j.id) && actions && actions.querySelector('[data-act="other-link"]')) {
     const input = el('input', { type: 'url', class: 'mono', placeholder: t('mail.other_link.placeholder'), 'aria-label': t('mail.other_link.label') });
     const submit = async () => {
       if (await overrideJob(j, input.value, afterAction)) overrideOpen.delete(j.id);
@@ -2417,84 +2427,23 @@ function moreNode(j, sel, compact) {
     input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
     box.append(el('div', { class: 'jc-override' }, el('div', { class: 'grow' }, input),
       el('button', { class: 'btn btn-warn', type: 'button', onClick: submit }, t('mail.other_link.use'))));
-  };
-  if (j.removed_at) {
-    // Removed or archived by MCR (P18.12, P18.17): only «Επαναφορά»; nothing runs from here.
-    box.append(el('div', { class: 'jc-actions' },
-      openLink,
-      el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(j, afterAction) }, t('action.restore'))));
-  } else if (j.done_at) {
-    // Closed by MCR (P18.17): «Αναίρεση» takes the mark back; the job stays stopped.
-    box.append(el('div', { class: 'jc-actions' },
-      openLink,
-      el('button', { class: 'btn', type: 'button', onClick: () => unfinishJob(j, afterAction) }, t('action.undo_done')),
-      archive(),
-      remove()));
-  } else if (isPhoto(j)) {
-    // P15.12a: a photo link (P15.5). Not something to look at (never in
-    // needsAttention), but the hint asks the journalist for the video's link,
-    // so the card takes it: «Άλλος σύνδεσμος», as on a review card.
-    box.append(el('div', { class: 'jc-actions' },
-      el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')),
-      otherLinkButton(),
-      openLink,
-      finish(),
-      archive(),
-      remove()));
-    otherLinkForm();
-  } else if (needsAttention(j)) {
-    const locker = j.status === 'MANUAL_DOWNLOAD';
-    box.append(el('div', { class: `jc-hint ${j.status === 'FAILED' ? 'bad' : ''}`.trim() },
-      // The same sentence as the review tab's card: by state as well as code (P12.2).
-      el('strong', {}, whyText(j)),
-      j.error_code ? el('span', { class: 'note mono' }, t('card.code', { code: j.error_code })) : null));
-    // Every action is on the card without selecting it first (P12.4).
-    box.append(el('div', { class: 'jc-actions' },
-      locker ? null : el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')),
-      locker ? null : otherLinkButton(),
-      finish(locker ? 'btn btn-primary' : 'btn'),
-      openLink,
-      canRename(j) ? renameButton(j) : null,
-      archive(),
-      remove()));
-    if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
-    otherLinkForm();
-  } else if (j.status !== 'AWAITING_APPROVAL') {
-    // A held video's actions are on its approval card (the chip above leads there).
-    const done = j.status === 'COMPLETED' || j.status === 'COMPLETED_MANUAL';
-    const live = j.status === 'PENDING' || j.status === 'RUNNING';
-    box.append(el('div', { class: 'jc-actions' },
-      openLink,
-      canRename(j) ? renameButton(j) : null,
-      j.status === 'CANCELLED' ? el('button', { class: 'btn btn-primary', type: 'button', onClick: () => retryJob(j, afterAction) }, t('action.retry')) : null,
-      done
-        // «Έγινε ingest» first on a delivered video (P18.28); «Αναίρεση» once it is marked.
-        ? [canIngest(j) ? ingestButton(j, afterAction, compact ? 'btn' : 'btn btn-primary') : null,
-          j.ingested_at ? el('button', { class: 'btn', type: 'button', onClick: () => uningestJob(j, afterAction) }, t('action.undo_ingest')) : null,
-          el('button', { class: 'btn', type: 'button', onClick: () => redownloadJob(j, afterAction) }, t('desk.redownload.button')), archive()]
-        : live
-          // A running video can be removed too (P18.12): it stops at once, as on «Ακύρωση».
-          ? [el('button', { class: 'btn btn-danger', type: 'button', onClick: (ev) => cancelJob(j, afterAction, rowOf(ev.currentTarget)) }, t('action.cancel')),
-            finish(), remove('btn')]
-          : [finish(), archive(), remove()]));
-    if (renameOpen.has(j.id)) box.append(renameForm(j, afterAction, () => repaintJob(j.id, true)));
   }
   if (sel) box.append(historyNode(j.id));
   return box.childNodes.length ? box : null;
 }
 
-/** «Μετονομασία…»: opens the card's own field (P12.4), focused. */
-function renameButton(j) {
-  return el('button', {
-    class: 'btn',
-    type: 'button',
-    'aria-expanded': String(renameOpen.has(j.id)),
-    onClick: () => {
-      if (renameOpen.has(j.id)) renameOpen.delete(j.id); else renameOpen.add(j.id);
-      repaintJob(j.id, true);
-      if (renameOpen.has(j.id)) document.getElementById(`rename-${j.id}`)?.focus();
-    },
-  }, t('action.rename'));
+/** «Μετονομασία…» (in «Περισσότερα ▾»): opens the card's own field (P12.4), focused; again, shuts it. */
+function toggleRename(id) {
+  if (renameOpen.has(id)) renameOpen.delete(id); else renameOpen.add(id);
+  repaintJob(id, true);
+  if (renameOpen.has(id)) document.getElementById(`rename-${id}`)?.focus();
+}
+
+/** «Άλλος σύνδεσμος…»: opens the card's own field, focused; again, shuts it. */
+function toggleOtherLink(id) {
+  if (overrideOpen.has(id)) overrideOpen.delete(id); else overrideOpen.add(id);
+  repaintJob(id, true);
+  if (overrideOpen.has(id)) openRoot()?.querySelector(`.jcard[data-job="${id}"] .jc-override input`)?.focus();
 }
 
 function offerCard(j, o) {

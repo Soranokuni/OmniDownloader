@@ -8,9 +8,9 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, render } from '/static/app.js?v=8';
+import { api, el, render, safeHref, icon } from '/static/app.js?v=8';
 import { toast } from '/static/toast.js?v=23';
-import { STATUS } from '/static/status.js?v=23';
+import { STATUS, isPhoto } from '/static/status.js?v=23';
 import { undoToast } from '/static/undo.js?v=24';
 import { confirmDialog } from '/static/dialog.js?v=23';
 import { t, tn } from '/static/text.js?v=21';
@@ -344,12 +344,48 @@ export function menuButton(attrs, content, items, { onClose = null } = {}) {
     else if (button.getAttribute('aria-busy') !== 'true') openMenu(button, items, false, onClose);
   });
   button.addEventListener('keydown', (ev) => {
+    const mine = !!shownMenu && shownMenu.button === button;
+    // Its menu open with the focus still here (its first line throws work away, P19.6): Escape
+    // shuts it, Tab leaves it, ↓/↑ go into it.
+    if (mine && ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeMenu(true);
+      return;
+    }
+    if (mine && ev.key === 'Tab') {
+      closeMenu(false);
+      return;
+    }
     if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
     ev.preventDefault();
+    if (mine) {
+      const all = menuLines(shownMenu.menu);
+      const to = ev.key === 'ArrowDown' ? all[0] : safeLines(all).pop() || all[all.length - 1];
+      if (to) to.focus({ preventScroll: true });
+      return;
+    }
     if (button.getAttribute('aria-busy') !== 'true') openMenu(button, items, ev.key === 'ArrowUp', onClose);
   });
   return button;
 }
+
+/** The lines that throw nothing away. */
+const safeLines = (all) => all.filter((n) => !n.classList.contains('danger'));
+
+/** An open menu shuts after this long with no pointer or key in it or on its button, and when the
+ *  window loses the focus (P19.6): its card, held still while it is open, is drawn again. */
+export const MENU_IDLE_MS = 30000;
+let menuIdle = null;
+
+/** Pointer or key activity in the open menu: its 30 s start again. */
+function menuActive() {
+  clearTimeout(menuIdle);
+  menuIdle = setTimeout(() => {
+    if (shownMenu) closeMenu(shownMenu.menu.contains(document.activeElement));
+  }, MENU_IDLE_MS);
+}
+const MENU_ACTIVITY = ['pointermove', 'pointerdown', 'keydown'];
 
 function openMenu(button, items, last, onClose) {
   closeMenu(false);
@@ -365,13 +401,16 @@ function openMenu(button, items, last, onClose) {
       menu.append(el('div', { class: 'menu-sep', role: 'separator' }));
       continue;
     }
-    menu.append(el('button', {
+    const item = el('button', {
       class: 'menu-item', type: 'button', role: 'menuitem', tabindex: '-1', 'data-act': `menu-${line.act}`, title: line.title,
       onClick: () => {
         closeMenu(true);
         line.run(button);
       },
-    }, el('span', { class: 'mi-label' }, line.label), line.note ? el('span', { class: 'mi-note' }, line.note) : null));
+    }, el('span', { class: 'mi-label' }, line.label), line.note ? el('span', { class: 'mi-note' }, line.note) : null);
+    // What throws work away (a video card's «Ακύρωση», «Αφαίρεση», P19.6): red words.
+    if (line.danger) item.classList.add('danger');
+    menu.append(item);
   }
   menu.addEventListener('keydown', menuKeys);
   // The focus taken elsewhere (J/K, a click on a field) shuts it; a window switch does not.
@@ -386,15 +425,22 @@ function openMenu(button, items, last, onClose) {
   for (const r of rows) r.classList.add('menu-open');
   button.setAttribute('aria-expanded', 'true');
   button.setAttribute('aria-controls', menu.id);
-  shownMenu = { button, menu, rows, onClose };
+  shownMenu = { button, menu, rows, onClose, wrap };
   document.addEventListener('pointerdown', outsideMenu, true);
   window.addEventListener('scroll', placeMenu, { capture: true, passive: true });
   window.addEventListener('resize', placeMenu);
+  for (const type of MENU_ACTIVITY) wrap.addEventListener(type, menuActive);
+  menuActive();
   placeMenu();
   if (!shownMenu) return;
+  // Opening never puts the focus on a line that throws work away, whatever opened it (P19.6): ↓
+  // starts at the first line unless that one is red, ↑ at the last that is not; else the focus
+  // stays on the button, the menu open, and ↓ goes in.
   const all = menuLines(menu);
-  const first = last ? all[all.length - 1] : all[0];
+  const safe = safeLines(all);
+  const first = last ? safe[safe.length - 1] : (all[0] && safe[0] === all[0] ? all[0] : null);
   if (first) first.focus({ preventScroll: true });
+  else button.focus({ preventScroll: true });
 }
 
 function menuKeys(ev) {
@@ -452,8 +498,10 @@ function placeMenu() {
 /** Shut the open menu; `refocus`: the focus goes back to its button. */
 export function closeMenu(refocus = false) {
   if (!shownMenu) return;
-  const { button, menu, rows, onClose } = shownMenu;
+  const { button, menu, rows, onClose, wrap } = shownMenu;
   shownMenu = null;
+  clearTimeout(menuIdle);
+  for (const type of MENU_ACTIVITY) wrap.removeEventListener(type, menuActive);
   document.removeEventListener('pointerdown', outsideMenu, true);
   window.removeEventListener('scroll', placeMenu, true);
   window.removeEventListener('resize', placeMenu);
@@ -470,6 +518,8 @@ export function closeMenu(refocus = false) {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) closeMenu(false);
 });
+// Nor while the operator is in another window (P19.6): the card it holds still is drawn again.
+window.addEventListener('blur', () => closeMenu(false));
 
 /** A menu opened from inside `container` is open. */
 export function menuOpenIn(container) {
@@ -722,15 +772,6 @@ export async function unfinishJob(job, after) {
   after();
 }
 
-/** The «Ολοκληρώθηκε» button of a card, its tooltip saying what it does to this job. */
-export function finishButton(job, after, cls = 'btn') {
-  return el('button', {
-    class: cls, type: 'button',
-    title: t(finishKind(job) === 'manual_delivery' ? 'desk.done.title_manual' : 'desk.done.title_closed'),
-    onClick: (ev) => finishJob(job, after, rowOf(ev.currentTarget)),
-  }, t('action.done'));
-}
-
 /** «Αρχειοθέτηση»: hidden at once, nothing stopped or deleted; «Αναίρεση» shows it again. */
 export async function archiveJob(job, after, anchor = null) {
   const done = job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL';
@@ -751,14 +792,6 @@ export async function archiveJob(job, after, anchor = null) {
     }
     after();
   }, { anchor });
-}
-
-/** The «Αρχειοθέτηση» button of a card. */
-export function archiveButton(job, after, cls = 'btn') {
-  return el('button', {
-    class: cls, type: 'button', title: t('desk.archive.title'),
-    onClick: (ev) => archiveJob(job, after, rowOf(ev.currentTarget)),
-  }, t('action.archive'));
 }
 
 /* «Έγινε ingest» (P18.28): MCR dragged a delivered video into Dalet by hand;
@@ -799,14 +832,6 @@ export async function uningestJob(job, after) {
   else if (r && r.kind === 'moved_back') toast(t('desk.ingest.undone', { name: r.at || deliveredName(job) }), 'ok');
   else toast(t('desk.ingest.left', { at: (r && r.at) || '' }), 'warn');
   after();
-}
-
-/** The «Έγινε ingest» button of a delivered video's card. */
-export function ingestButton(job, after, cls = 'btn btn-primary') {
-  return el('button', {
-    class: cls, type: 'button', title: t('desk.ingest.title'),
-    onClick: (ev) => ingestJob(job, after, rowOf(ev.currentTarget)),
-  }, t('action.ingest'));
 }
 
 /** «Ίδιο βίντεο με #N» (P18.18): the same video queued before for another
@@ -878,6 +903,297 @@ export async function queueOffer(jobId, offer, after) {
     toast(t('desk.offer.done', { index: r.index_str, id: r.job_id }), 'ok');
     after();
   } catch (e) { toast(e.message, 'bad'); }
+}
+
+/* ------------------------------------------------------------------ *
+ * A video card's actions (P19.6): one card, one order, on every tab (the
+ * opened mail, «Σε εξέλιξη», «Θέλουν προσοχή», «Ολοκληρωμένα»). Three
+ * groups, always in this order: the next step (one button with weight, an
+ * outline in the card's state colour), the helpers (quiet), and at the
+ * right edge «Ολοκληρώθηκε» and «Περισσότερα ▾». The menu holds the rest,
+ * always in MORE_ORDER, each line with one line of explanation; what throws
+ * work away comes last, after a separator, in red. Every button and line
+ * acts on the job as the newest data has it (`live()`), its gate checked
+ * again at the click: when it no longer applies, nothing is sent and the
+ * list is drawn again; otherwise the server's answer decides. While one
+ * action runs, the others of the card do nothing (one request per press).
+ * ------------------------------------------------------------------ */
+
+/** The lines of «Περισσότερα ▾», in their one order; a separator before the first of DANGER. */
+export const MORE_ORDER = ['retry', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'];
+const DANGER = ['cancel', 'remove'];
+
+const isLive = (job) => job.status === 'PENDING' || job.status === 'RUNNING';
+const isDelivered = (job) => job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL';
+const isGone = (job) => !!job.removed_at;
+/** What «Δοκιμή ξανά» is for: a video that needs MCR (a photo is CANCELLED). */
+const RETRYABLE = ['REQUIRES_REVIEW', 'FAILED', 'CANCELLED'];
+/** A job's link as a person reads it: without our own `#omni-item=K` (P18.29b). */
+const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
+
+/** Not removed or archived, not closed by MCR: a video the opened mail still works on. */
+const working = (j) => !isGone(j) && !j.done_at;
+const never = () => false;
+const always = () => true;
+
+/**
+ * When each action is offered: action → tab → predicate `(job, opts)`. Checked when the card is
+ * drawn and again at the click. Each tab offers exactly what its own buttons offered before P19.6
+ * (HEAD 60526b3: inbox.js moreNode, mcr.js activeCard / deliveredCard / reviewCard / completed
+ * rows), plus what the brief added for a video that is not removed (open link everywhere; «Έγινε
+ * ingest» and «Αρχειοθέτηση» on the queue's delivered card and the completed table). So:
+ * - mail: a removed or archived video has «Άνοιγμα συνδέσμου» and «Επαναφορά» only; a closed one
+ *   «Αναίρεση ολοκλήρωσης», «Αρχειοθέτηση», «Αφαίρεση».
+ * - review: every action of the card whatever `removed_at` / `cleared_at` (the server's retry and
+ *   other link bring a removed video back); «Αφαίρεση», or «Επαναφορά» once removed.
+ * - queue / completed: «Νέα λήψη…» on every delivered row, an archived one too (the server
+ *   re-downloads it and shows it again).
+ */
+const GATES = {
+  retry: {
+    mail: (j) => working(j) && RETRYABLE.includes(j.status),
+    queue: never,
+    review: (j) => RETRYABLE.includes(j.status),
+    completed: never,
+  },
+  finish: {
+    mail: (j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL',
+    queue: (j) => canFinish(j),
+    review: always,
+    completed: never,
+  },
+  ingest: {
+    mail: (j) => !isGone(j) && canIngest(j),
+    queue: (j) => !isGone(j) && canIngest(j),
+    review: never,
+    completed: (j) => !isGone(j) && canIngest(j),
+  },
+  'other-link': {
+    mail: (j, o) => !!o.otherLink && working(j) && (isPhoto(j) || j.status === 'REQUIRES_REVIEW' || j.status === 'FAILED'),
+    queue: never,
+    review: (j, o) => !!o.otherLink && j.status !== 'MANUAL_DOWNLOAD',
+    completed: never,
+  },
+  rename: {
+    mail: (j, o) => !!o.rename && working(j) && canRename(j),
+    queue: (j, o) => !!o.rename && canRename(j),
+    review: (j, o) => !!o.rename && canRename(j),
+    completed: never,
+  },
+  redownload: {
+    mail: (j) => !isGone(j) && isDelivered(j),
+    queue: (j) => isDelivered(j),
+    review: never,
+    completed: (j) => isDelivered(j),
+  },
+  'undo-done': {
+    mail: (j) => !isGone(j) && !!j.done_at,
+    queue: never,
+    review: never,
+    completed: never,
+  },
+  'undo-ingest': {
+    mail: (j) => !isGone(j) && !!j.ingested_at,
+    queue: never,
+    review: never,
+    completed: never,
+  },
+  history: {
+    mail: never,
+    queue: never,
+    review: (j, o) => !!o.history,
+    completed: never,
+  },
+  archive: {
+    mail: (j) => canArchive(j),
+    queue: (j) => canArchive(j),
+    review: (j) => canArchive(j),
+    completed: (j) => canArchive(j),
+  },
+  cancel: {
+    mail: (j) => working(j) && isLive(j),
+    queue: (j) => isLive(j),
+    review: never,
+    completed: never,
+  },
+  remove: {
+    mail: (j) => !isGone(j) && !isDelivered(j) && j.status !== 'AWAITING_APPROVAL',
+    queue: (j) => isLive(j),
+    review: (j) => !isGone(j),
+    completed: never,
+  },
+  restore: {
+    mail: (j) => isGone(j),
+    queue: never,
+    review: (j) => isGone(j),
+    completed: never,
+  },
+};
+
+/** Whether `act` is offered for `job` on the card's tab (`opts.ctx`). */
+export function offers(act, job, opts) {
+  const gate = GATES[act] && GATES[act][opts.ctx];
+  return !!gate && gate(job, opts);
+}
+
+/**
+ * The next step of a job: 'retry' (it needs MCR), 'finish' (a file-locker link, or the review
+ * card's «Ολοκληρώθηκε» first), 'ingest' (delivered, not marked), or null (running, waiting, closed,
+ * removed in the mail). On the review tab it is its group's primary (worklist.js primaryOf),
+ * whatever `removed_at`, as its card had it; 'override' is the card's link field, so no button.
+ */
+export function nextStep(job, opts) {
+  if (opts.ctx === 'review') {
+    if (job.status === 'MANUAL_DOWNLOAD' || opts.primary === 'markdone') return offers('finish', job, opts) ? 'finish' : null;
+    if (opts.primary === 'override') return null;
+    return offers('retry', job, opts) ? 'retry' : null;
+  }
+  if (job.status === 'MANUAL_DOWNLOAD') return offers('finish', job, opts) ? 'finish' : null;
+  if (isDelivered(job)) return offers('ingest', job, opts) ? 'ingest' : null;
+  return offers('retry', job, opts) ? 'retry' : null;
+}
+
+/** The lines of «Περισσότερα ▾» a job has, in MORE_ORDER: the gates, less what the card shows. */
+export function moreActs(job, opts) {
+  const next = nextStep(job, opts);
+  return MORE_ORDER.filter((act) => offers(act, job, opts) && !(act === 'retry' && next === 'retry'));
+}
+
+/** The words of an action: its label and the line of explanation under it in the menu. */
+const ACT_WORDS = {
+  retry: () => [t('action.retry'), t('card.note.retry')],
+  rename: () => [t('action.rename'), t('queue.rename.title')],
+  redownload: () => [t('action.redownload'), t('card.note.redownload')],
+  'undo-done': () => [t('card.undo_done'), t('card.note.undo_done')],
+  'undo-ingest': () => [t('card.undo_ingest'), t('card.note.undo_ingest')],
+  history: () => [t('action.history'), t('card.note.history')],
+  archive: () => [t('action.archive'), t('card.note.archive')],
+  cancel: () => [t('action.cancel'), t('card.note.cancel')],
+  // A video with nothing running has nothing to stop: the line says only what it does.
+  remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],
+};
+
+/**
+ * The actions of a video card: a `.jc-actions` node, or null when the card has none (a held
+ * video: its actions are on its approval card). `opts`:
+ *   ctx         'mail' | 'queue' | 'review' | 'completed' (the tab; for the styles)
+ *   after       the list's refresh, called by every action
+ *   live        () => the job as the newest data has it, or null once it left the list
+ *   primary     the review card's primaryOf(job), or null
+ *   rename      (job) => opens the card's rename field; null where there is none
+ *   otherLink   { open, toggle() }: the card's «Άλλος σύνδεσμος…» field; null where there is none
+ *   history     () => shows or hides the card's history; null where there is none
+ * What each tab offers is GATES's data, never a flag of the caller.
+ */
+export function jobActions(job, opts) {
+  if (job.status === 'AWAITING_APPROVAL' && !isGone(job)) return null;
+  const after = opts.after;
+  const box = el('div', { class: 'jc-actions', 'data-ctx': opts.ctx });
+  const current = () => (opts.live ? opts.live() : job);
+  // One request per press: while an action of the card runs, its other controls do nothing and
+  // «Περισσότερα ▾» does not open (menuButton reads aria-busy). Never `disabled`: a dialog gives the
+  // focus back to the button it was opened from.
+  const busy = (on) => {
+    if (on) box.setAttribute('aria-busy', 'true'); else box.removeAttribute('aria-busy');
+    for (const b of box.querySelectorAll('[aria-haspopup]')) {
+      if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy');
+    }
+  };
+  /** Act `act` from `node` on the job as it is now; refused (and redrawn) when its gate no longer holds. */
+  const perform = async (act, node, fn) => {
+    if (box.getAttribute('aria-busy') === 'true') return;
+    const now = current();
+    if (!now || !offers(act, now, opts)) {
+      after();
+      return;
+    }
+    const anchor = rowOf(node);
+    busy(true);
+    try {
+      await fn(now, anchor);
+    } finally {
+      busy(false);
+    }
+  };
+  const RUN = {
+    retry: (j) => retryJob(j, after),
+    finish: (j, anchor) => finishJob(j, after, anchor),
+    ingest: (j, anchor) => ingestJob(j, after, anchor),
+    redownload: (j) => redownloadJob(j, after),
+    'undo-done': (j) => unfinishJob(j, after),
+    'undo-ingest': (j) => uningestJob(j, after),
+    archive: (j, anchor) => archiveJob(j, after, anchor),
+    cancel: (j, anchor) => cancelJob(j, after, anchor),
+    remove: (j, anchor) => removeJob(j, after, anchor),
+    restore: (j) => restoreJob(j, after),
+    // On the card only, nothing sent: its own field or panel.
+    rename: (j) => opts.rename(j),
+    history: () => opts.history(),
+  };
+  const button = (act, cls, label, title = null) => el('button', {
+    class: cls, type: 'button', title, 'data-act': act,
+    onClick: (ev) => perform(act, ev.currentTarget, RUN[act]),
+  }, label);
+
+  // 1. The next step: an outline in the card's state colour (amber: MCR's turn; green: delivered).
+  const next = nextStep(job, opts);
+  let first = null;
+  if (next === 'retry') first = button('retry', 'btn btn-state warn', t('action.retry'));
+  else if (next === 'finish') first = button('finish', 'btn btn-state warn', t('action.done'), finishTitle(job));
+  else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));
+
+  // 2. The helpers: quiet text buttons.
+  const helpers = [];
+  if (offers('other-link', job, opts)) {
+    helpers.push(el('button', {
+      class: 'btn btn-quiet', type: 'button', 'data-act': 'other-link', 'aria-expanded': String(!!opts.otherLink.open),
+      onClick: () => opts.otherLink.toggle(),
+    }, t('mail.other_link')));
+  }
+  const href = safeHref(job.url);
+  if (href) {
+    helpers.push(el('a', {
+      class: 'btn btn-quiet', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(job.url), 'data-act': 'open-link',
+    }, icon('external-link'), t('action.open_link')));
+  }
+
+  // 3. At the right edge: «Ολοκληρώθηκε» (when it is not the next step), «Επαναφορά», «Περισσότερα ▾».
+  /** The menu's lines, made when it opens, from the job as it is then: MORE_ORDER, a separator
+   *  before what throws work away (red), so the first line, where the focus starts, never does. */
+  const moreItems = (j) => {
+    const lines = [];
+    for (const act of moreActs(j, opts)) {
+      const danger = DANGER.includes(act);
+      if (danger && lines.length && !lines.some((l) => l !== 'sep' && l.danger)) lines.push('sep');
+      const [label, note] = ACT_WORDS[act](j);
+      lines.push({ act, label, note, danger, run: (b) => perform(act, b, RUN[act]) });
+    }
+    return lines;
+  };
+  const end = [];
+  if (next !== 'finish' && offers('finish', job, opts)) end.push(button('finish', 'btn', t('action.done'), finishTitle(job)));
+  if (offers('restore', job, opts)) end.push(button('restore', 'btn', t('action.restore')));
+  if (moreActs(job, opts).length) {
+    end.push(el('div', { class: 'menu-wrap' }, menuButton(
+      { class: 'btn btn-more-text', 'aria-label': t('action.more'), title: t('card.more.title'), 'data-act': 'more' },
+      [t('action.more'), el('span', { class: 'caret', 'aria-hidden': 'true' }, '▾')],
+      () => moreItems(current() || job),
+    )));
+  }
+
+  const groups = [
+    first ? el('div', { class: 'act-next' }, first) : null,
+    helpers.length ? el('div', { class: 'act-help' }, helpers) : null,
+    end.length ? el('div', { class: 'act-end' }, end) : null,
+  ].filter(Boolean);
+  if (!groups.length) return null;
+  box.append(...groups);
+  return box;
+}
+
+/** «Ολοκληρώθηκε»'s tooltip: what it does to this job. */
+function finishTitle(job) {
+  return t(finishKind(job) === 'manual_delivery' ? 'desk.done.title_manual' : 'desk.done.title_closed');
 }
 
 /* ------------------------------------------------------------------ *

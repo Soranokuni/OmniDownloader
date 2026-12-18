@@ -18,10 +18,10 @@ import {
 import { toast } from '/static/toast.js?v=23';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
-  retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
-  redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
+  retryJob as deskRetry, overrideJob as deskOverride,
+  applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus, rowOf, closeMenu, showOlder,
+  sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
 } from '/static/desk.js?v=40';
 import { deferAction, visible, withReceipts } from '/static/undo.js?v=24';
 import { infoDialog } from '/static/dialog.js?v=23';
@@ -542,6 +542,7 @@ async function loadQueue() {
   showCounts(data.counts);
   // What waits for its «Αναίρεση» to run out is already gone from the list.
   const jobs = visible('live', data.jobs || []);
+  jobsNow.live = new Map(jobs.map((j) => [j.id, j]));
   renderOffers('article-offers', jobs);
   if (jobs.length === 0) {
     liveCards.clear();
@@ -578,40 +579,39 @@ function queueSig(job) {
   return JSON.stringify([job, wait, step ? step.className : '', step ? step.textContent : '', groupGen, renameOpen.has(job.id)]);
 }
 
+/** The job's number, muted at the end of its card's first line: operators quote it to the
+ *  administrator, but it is never the first thing read (P19.6). */
+function jobNumber(job) {
+  return el('span', { class: 'job-num', title: t('card.id.title') }, `#${job.id}`);
+}
+
+/** «Επείγον», as on the late strip: only for a job whose priority says so. */
+function urgentBadge(job) {
+  return Number(job.priority) >= URGENT_PRIORITY ? el('span', { class: 'badge warn' }, t('mail.urgent')) : null;
+}
+
+/** The jobs each list drew last, by id: a card's action reads its job from here at the click (P19.6). */
+const jobsNow = { live: new Map(), review: new Map(), completed: new Map() };
+const liveJob = (view, id) => () => jobsNow[view].get(id) || null;
+
 function activeCard(job) {
   const progress = Number(job.progress) || 0;
   const running = job.status === 'RUNNING';
-  // J/K reach it (P12.8); its actions are its own buttons. The tint of its state (P18.17).
+  // J/K reach it (P12.8); its actions are desk.js's, as on every tab (P19.6): «Άνοιγμα συνδέσμου»,
+  // «Ολοκληρώθηκε» (P18.17: closed, the system sends no file), and «Περισσότερα ▾» with
+  // «Μετονομασία…», «Ακύρωση» and «Αφαίρεση» (P18.12: cancel and hide). The tint of its state (P18.17).
   // `data-job`: its address for the focus kept across redraws (P19.10).
   return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
-      el('div', { class: 'row head-row' },
-        el('span', { class: 'job-id' }, String(job.id)),
-        el('div', {},
-          el('h3', { class: 'job-name' }, fileName(job)),
-          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
-          mailLink(job),
-          sameVideoNode(job),
-        ),
+      el('div', { class: 'head-main' },
+        el('h3', { class: 'job-name' }, fileName(job), jobNumber(job)),
+        el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
+        mailLink(job),
+        sameVideoNode(job),
       ),
       el('div', { class: 'row tight' },
+        urgentBadge(job),
         statusBadge(job),
-        canRename(job) ? el('button', {
-          class: 'btn',
-          type: 'button',
-          title: t('queue.rename.title'),
-          onClick: () => renameJob(job),
-        }, t('action.rename')) : null,
-        el('button', {
-          class: 'btn btn-danger',
-          type: 'button',
-          title: t('queue.cancel.title'),
-          onClick: (ev) => cancelJob(job, rowOf(ev.currentTarget)),
-        }, t('action.cancel')),
-        // P18.17: closed, the system sends no file; it stays on the desk with «Αναίρεση».
-        canFinish(job) ? finishButton(job, refresh) : null,
-        // P18.12: cancel and hide; it stays in its mail behind «Εμφάνιση αφαιρεμένων».
-        el('button', { class: 'btn', type: 'button', onClick: (ev) => removeJob(job, rowOf(ev.currentTarget)) }, t('action.remove')),
       ),
     ),
     canRename(job) ? renameFormFor(job) : null,
@@ -634,29 +634,29 @@ function activeCard(job) {
         el('span', {}, running && job.eta && job.eta !== '--:--' ? t('queue.eta', { eta: job.eta }) : ''),
       ),
     ),
+    jobActions(job, { ctx: 'queue', after: refresh, live: liveJob('live', job.id), rename: renameJob }),
   ));
 }
 
+/** A delivered video still on «Σε εξέλιξη»: «Έγινε ingest» its next step, «Νέα λήψη…» and
+ *  «Αρχειοθέτηση» under «Περισσότερα ▾» (P19.6). */
 function deliveredCard(job) {
-  return navCard(el('div', { class: `card ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
+  return navCard(el('div', { class: `card stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
-      el('div', { class: 'row head-row' },
-        el('span', { class: 'job-id' }, String(job.id)),
-        el('div', {},
-          el('h3', { class: 'job-name' }, deliveredName(job)),
-          el('p', { class: 'job-meta under-name' },
-            t('queue.delivered_line', { at: fmtTime(job.completed_at || job.updated_at), length: fmtDuration(job.duration_secs), name: job.journalist }),
-            limitNote(job)),
-          mailLink(job),
-          sameVideoNode(job),
-        ),
+      el('div', { class: 'head-main' },
+        el('h3', { class: 'job-name' }, deliveredName(job), jobNumber(job)),
+        el('p', { class: 'job-meta under-name' },
+          t('queue.delivered_line', { at: fmtTime(job.completed_at || job.updated_at), length: fmtDuration(job.duration_secs), name: job.journalist }),
+          limitNote(job)),
+        mailLink(job),
+        sameVideoNode(job),
       ),
       el('div', { class: 'row tight' },
         statusBadge(job),
-        el('button', { class: 'btn', type: 'button', onClick: () => redownload(job) }, t('desk.redownload.button')),
       ),
     ),
     autoDeliveredNode(job, refresh),
+    jobActions(job, { ctx: 'queue', after: refresh, live: liveJob('live', job.id) }),
   ));
 }
 
@@ -861,8 +861,9 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
     const s = sig(job);
     const prev = list.cards.get(job.id);
     let node;
-    if (prev && prev.node.parentNode === host && (prev.sig === s || underPress(prev.node))) {
-      // Unchanged, or under a pressed pointer (its old signature stays, so the next refresh redraws it).
+    if (prev && prev.node.parentNode === host && ((prev.sig === s || underPress(prev.node)) || menuOpenIn(prev.node))) {
+      // Unchanged, under a pressed pointer, or holding its open «Περισσότερα ▾» (P19.6): its old
+      // signature stays, so the next refresh redraws it. A line of that menu reads the job anew.
       node = prev.node;
     } else {
       node = build(job);
@@ -878,6 +879,8 @@ function syncKeyedList(list, host, jobs, { build, sig, heading = null, headingTe
   reconcileChildren(host, withReceipts(wanted, host));
   for (const restore of restores) restore();
   restoreFocus(host, focused);
+  // A card that left the list took its open menu with it: no menu is left behind (P19.6).
+  reapMenu();
   if (focusAfterSync) {
     const target = document.getElementById(focusAfterSync);
     if (target && host.contains(target)) {
@@ -914,12 +917,13 @@ async function loadReview() {
   // Grouped by what the operator has to do (P12.2); a job that will retry by
   // itself is not in this list.
   const jobs = inGroupOrder(visible('review', data.jobs || []));
+  jobsNow.review = new Map(jobs.map((j) => [j.id, j]));
   // Forget the history and the open panels of jobs that left the page; keep the rest.
   const here = new Set([...jobs.map((j) => j.id), ...approvalIds()]);
-  for (const id of [...historyState.keys(), ...historyBox.keys(), ...historyOpen, ...historyTech, ...moreOpen, ...techOpen]) {
+  for (const id of [...historyState.keys(), ...historyBox.keys(), ...historyOpen, ...historyTech, ...overrideShown, ...techOpen]) {
     if (here.has(id)) continue;
     historyState.delete(id); historyBox.delete(id); historyOpen.delete(id); historyTech.delete(id);
-    moreOpen.delete(id); techOpen.delete(id);
+    overrideShown.delete(id); techOpen.delete(id);
   }
   if (jobs.length === 0) {
     const filtered = reviewSearch.value.trim() || reviewJournalist.value;
@@ -931,7 +935,7 @@ async function loadReview() {
     await loadCookieWaits();
     syncKeyedList(reviewList, document.getElementById('review-cards'), jobs, {
       build: reviewCard,
-      sig: (job) => JSON.stringify([job, renameOpen.has(job.id)]),
+      sig: (job) => JSON.stringify([job, renameOpen.has(job.id), overrideShown.has(job.id)]),
       heading: (job) => groupLabel(groupOf(job)) || null,
       headingText: (label, n) => `${label} · ${n}`,
       afterHeading: (label) => (label === groupLabel('cookies') && cookieWaits.childElementCount ? cookieWaits : null),
@@ -1045,32 +1049,40 @@ async function loadHistory(id, at) {
   paintHistory(id);
 }
 
-function historyPanel(job) {
+/** A job's history panel and what shows or hides it (`toggle(button)`: the button, if any, says so). */
+function historyParts(job) {
   const box = el('div', { class: 'jc-history-panel' });
   box.hidden = !historyOpen.has(job.id);
   historyBox.set(job.id, box);
-  const toggle = el('button', {
-    class: 'btn', type: 'button', 'aria-expanded': String(historyOpen.has(job.id)),
-    onClick: () => {
-      const open = !historyOpen.has(job.id);
-      if (open) historyOpen.add(job.id); else historyOpen.delete(job.id);
-      toggle.setAttribute('aria-expanded', String(open));
-      box.hidden = !open;
-      const st = historyState.get(job.id);
-      if (open && (!st || (st.at !== job.updated_at && !st.loading))) loadHistory(job.id, job.updated_at);
-    },
-  }, t('action.history'));
+  const toggle = (button = null) => {
+    const open = !historyOpen.has(job.id);
+    if (open) historyOpen.add(job.id); else historyOpen.delete(job.id);
+    if (button) button.setAttribute('aria-expanded', String(open));
+    box.hidden = !open;
+    const st = historyState.get(job.id);
+    if (open && (!st || (st.at !== job.updated_at && !st.loading))) loadHistory(job.id, job.updated_at);
+  };
   if (historyOpen.has(job.id)) {
     const st = historyState.get(job.id);
     if (!st || (st.at !== job.updated_at && !st.loading)) loadHistory(job.id, job.updated_at);
     else paintHistory(job.id);
   }
-  return [toggle, box];
+  return { box, toggle };
 }
 
-/* The «Περισσότερα» and «Τεχνικές λεπτομέρειες» panels a person opened, by
- * job id: a card rebuilt by the 5 s refresh opens them again (P12.3). */
-const moreOpen = new Set();
+/** «Ιστορικό» as a button and its panel: the held video's card (approval.js). */
+function historyPanel(job) {
+  const { box, toggle } = historyParts(job);
+  const button = el('button', {
+    class: 'btn', type: 'button', 'aria-expanded': String(historyOpen.has(job.id)),
+    onClick: () => toggle(button),
+  }, t('action.history'));
+  return [button, box];
+}
+
+/* The «Άλλος σύνδεσμος…» fields and «Τεχνικές λεπτομέρειες» panels a person
+ * opened, by job id: a card rebuilt by the 5 s refresh opens them again (P12.3). */
+const overrideShown = new Set();
 const techOpen = new Set();
 
 /** A `<details>` whose open state lives in `set` under the job's id. */
@@ -1082,18 +1094,19 @@ function keptDetails(set, id, cls, summary, ...body) {
 }
 
 /**
- * A card of the work list (P12.2): why it waits, in one sentence; one
- * primary action; everything else under «Περισσότερα»; the code and the
+ * A card of the work list (P12.2): why it waits, in one sentence; its
+ * actions as on every tab (P19.6, desk.js jobActions): the primary of its
+ * group is the next step, the rest under «Περισσότερα ▾»; the code and the
  * tool's own (English) words under «Τεχνικές λεπτομέρειες».
  */
 function reviewCard(job) {
-  const href = safeHref(job.url);
   const locker = job.status === 'MANUAL_DOWNLOAD';
   const primary = primaryOf(job);
-  const history = historyPanel(job);
+  const history = historyParts(job);
 
   // Another link for the same video: the primary action of the cookies and
-  // no-video groups, otherwise under «Περισσότερα». A file-locker link has none.
+  // no-video groups (its field on the card), otherwise «Άλλος σύνδεσμος…»
+  // opens it. A file-locker link has none.
   const overrideForm = () => {
     const input = el('input', { type: 'url', class: 'mono', id: `override-${job.id}`, value: job.url });
     // Enter in the field does what the button beside it does.
@@ -1113,28 +1126,19 @@ function reviewCard(job) {
           onClick: () => overrideJob(job, input.value),
         }, t('review.override.use'))));
   };
-  const retry = (cls) => el('button', { class: cls, type: 'button', onClick: () => retryJob(job) }, t('action.retry'));
-  // «Ολοκληρώθηκε» (P18.17): for a job waiting for a person, put into Dalet by hand.
-  const markDone = (cls) => finishButton(job, refresh, cls);
-
-  let main;
-  if (primary === 'override' && !locker) main = overrideForm();
-  else if (primary === 'markdone' || locker) main = el('div', { class: 'row' }, markDone('btn btn-primary'));
-  else main = el('div', { class: 'row' }, retry('btn btn-primary'));
-
-  const more = keptDetails(moreOpen, job.id, 'wl-more', t('review.more'),
-    el('div', { class: 'row' },
-      href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer' }, t('action.open_link')) : null,
-      !locker && primary !== 'retry' ? retry('btn') : null,
-      primary !== 'markdone' && !locker ? markDone('btn') : null,
-      canRename(job) ? el('button', { class: 'btn', type: 'button', onClick: () => renameJob(job) }, t('action.rename')) : null,
-      canArchive(job) ? archiveButton(job, refresh) : null,
-      job.removed_at
-        ? el('button', { class: 'btn', type: 'button', onClick: () => restoreJob(job) }, t('action.restore'))
-        : el('button', { class: 'btn btn-danger', type: 'button', onClick: (ev) => removeJob(job, rowOf(ev.currentTarget)) }, t('action.remove')),
-      history[0]),
-    history[1],
-    !locker && primary !== 'override' ? overrideForm() : null);
+  const fieldFirst = primary === 'override' && !locker;
+  // The next step is its group's primary (worklist.js): «Δοκιμή ξανά», or «Ολοκληρώθηκε» (a file to
+  // put into Dalet by hand, an unconfirmed delivery: never a retry first). «Ολοκληρώθηκε» puts a
+  // video into Dalet by hand: it asks first (P18.17).
+  const actions = jobActions(job, {
+    ctx: 'review',
+    after: refresh,
+    live: liveJob('review', job.id),
+    primary,
+    rename: renameJob,
+    otherLink: fieldFirst ? null : { open: overrideShown.has(job.id), toggle: () => toggleOverride(job) },
+    history: () => history.toggle(),
+  });
 
   const tech = job.error_code || (job.error_message && job.error_message !== job.error_code)
     ? keptDetails(techOpen, job.id, 'tech', t('card.tech'),
@@ -1146,16 +1150,13 @@ function reviewCard(job) {
 
   const card = el('div', { class: `card attention stack ${rowClass(rowState(job))}`, 'data-job': String(job.id) },
     el('div', { class: 'job-head' },
-      el('div', { class: 'row head-row' },
-        el('span', { class: 'job-id' }, String(job.id)),
-        el('div', {},
-          el('h3', { class: 'job-name' }, fileName(job)),
-          el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
-          el('p', { class: 'job-meta under-name' },
-            t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
-          mailLink(job),
-          sameVideoNode(job),
-        ),
+      el('div', { class: 'head-main' },
+        el('h3', { class: 'job-name' }, fileName(job), jobNumber(job)),
+        el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
+        el('p', { class: 'job-meta under-name' },
+          t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
+        mailLink(job),
+        sameVideoNode(job),
       ),
       el('div', { class: 'row tight' },
         job.cleared_at ? el('span', { class: 'badge', title: t('card.hidden.title') }, t('card.hidden')) : null,
@@ -1163,23 +1164,33 @@ function reviewCard(job) {
       ),
     ),
     el('p', { class: 'wl-why' }, whyText(job)),
-    main,
+    fieldFirst ? overrideForm() : null,
+    actions,
     canRename(job) ? renameFormFor(job) : null,
-    more,
+    !fieldFirst && !locker && overrideShown.has(job.id) ? overrideForm() : null,
+    history.box,
     tech,
   );
-  // J/K reach the card; Enter opens «Περισσότερα»; R retries (not a file-locker link) (P12.8).
+  // J/K reach the card; Enter opens «Περισσότερα ▾»; R retries (not a file-locker link) (P12.8).
   return navCard(card, {
-    open: () => { more.open = !more.open; },
+    open: () => card.querySelector('[data-act="more"]')?.click(),
     retry: locker ? null : () => retryJob(job),
   });
 }
 
+/** «Άλλος σύνδεσμος…» of a review card: its field opens (focused) or shuts; the refresh redraws the card. */
+function toggleOverride(job) {
+  if (overrideShown.has(job.id)) {
+    overrideShown.delete(job.id);
+  } else {
+    overrideShown.add(job.id);
+    focusAfterSync = `override-${job.id}`;
+  }
+  refresh();
+}
+
 const retryJob = (job) => deskRetry(job, refresh);
 const overrideJob = (job, url) => deskOverride(job, url, refresh);
-const removeJob = (job, anchor) => deskRemove(job, refresh, anchor);
-const restoreJob = (job) => deskRestore(job, refresh);
-const cancelJob = (job, anchor) => deskCancel(job, refresh, anchor);
 /** «Μετονομασία…»: open (or close) the card's own field (P12.4); the
  *  refresh redraws the card with it, and the field takes the focus. */
 let focusAfterSync = null;
@@ -1256,6 +1267,7 @@ async function loadCompleted() {
   } catch (e) { failed(e); return; }
   showCounts(data.counts);
   const jobs = visible('completed', data.jobs || []);
+  jobsNow.completed = new Map(jobs.map((j) => [j.id, j]));
   renderOffers('completed-offers', jobs);
   if (jobs.length === 0) {
     const filtered = searchInput.value.trim() || filterSelect.value || groupSelect.value;
@@ -1271,8 +1283,9 @@ async function loadCompleted() {
   pager('completed-pager', pages.completed, data.total || 0, loadCompleted);
 }
 
+/** A delivered video's row: its actions as on every tab (P19.6): «Έγινε ingest» its next step,
+ *  «Άνοιγμα συνδέσμου», and «Νέα λήψη…» (asked first) and «Αρχειοθέτηση» under «Περισσότερα ▾». */
 function completedRow(job) {
-  const href = safeHref(job.url);
   return el('tr', { 'data-job': String(job.id) },
     el('td', {},
       el('div', { class: 'strong' }, deliveredName(job), limitNote(job),
@@ -1291,15 +1304,10 @@ function completedRow(job) {
     el('td', { class: 'num' }, fmtTime(job.completed_at || job.delivered_at)),
     el('td', {}, fmtDuration(job.duration_secs)),
     el('td', { class: 'right' },
-      el('div', { class: 'row tight row-end' },
-        href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', title: t('completed.open.title') }, t('mail.open')) : null,
-        el('button', { class: 'btn btn-primary', type: 'button', onClick: () => redownload(job) }, t('desk.redownload.button')),
-      ),
+      jobActions(job, { ctx: 'completed', after: refresh, live: liveJob('completed', job.id) }),
     ),
   );
 }
-
-const redownload = (job) => deskRedownload(job, refresh);
 
 /* ------------------------------------------------------------------ *
  * Add a link: a side panel opened by «+ Προσθήκη συνδέσμου» (P12.10).
@@ -1552,6 +1560,8 @@ function onLiveMessage(message) {
   if (entry && entry.node.isConnected && applyJobEvent(entry.job, ev)) {
     // Not under a pressed pointer (the click would be lost); the poll draws it next.
     if (underPress(entry.node)) return;
+    // Nor under its open «Περισσότερα ▾» (P19.6): a progress tick would shut it.
+    if (menuOpenIn(entry.node)) return;
     const node = activeCard(entry.job);
     // A focused button of the card keeps the focus (P19.10).
     keepFocus(entry.node.parentNode, () => entry.node.replaceWith(node));

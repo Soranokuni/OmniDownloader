@@ -813,10 +813,13 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
     let card = mcr.split("function reviewCard(job)").nth(1).and_then(|s| s.split("\n}\n").next()).expect("reviewCard");
     assert!(card.contains("whyText(job)") && !card.contains("job.hint"), "the card does not use the one why-sentence");
     assert!(card.contains("primaryOf(job)"), "the card has no primary action");
+    // P19.6: the card's actions are the one builder's (its primary is the next step), and
+    // «Περισσότερα» is the shared «Περισσότερα ▾» menu, no longer a `<details>` of its own.
     assert!(
-        card.contains("keptDetails(moreOpen, job.id, 'wl-more', t('review.more')") && words["review.more"] == "Περισσότερα",
-        "no «Περισσότερα» that stays open"
+        card.contains("const actions = jobActions(job, {") && card.contains("ctx: 'review',") && card.contains("    primary,\n"),
+        "the review card does not draw its actions with jobActions and its primary:\n{card}"
     );
+    assert!(!card.contains("t('review.more')") && !card.contains("'wl-more'") && words["action.more"] == "Περισσότερα", "the review card keeps a «Περισσότερα» of its own");
     assert_eq!(words["card.tech"], "Τεχνικές λεπτομέρειες");
     let tech = card
         .split("keptDetails(techOpen, job.id, 'tech', t('card.tech'),")
@@ -828,21 +831,39 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
         assert_eq!(card.matches(shown).count(), 1, "{shown} is shown outside «Τεχνικές λεπτομέρειες»");
     }
 
-    // Every button a hint names by «…» is on the card (or its history panel).
+    // Every button a hint names by «…» is on the review card or in its «Περισσότερα ▾» (P19.6): the
+    // words of the card and its history panel, plus the label of every action GATES offers on the
+    // review tab (`review:` other than `never`), whatever removed_at says (the hidden ones shown).
     let history = mcr.split("function historyPanel(job)").nth(1).and_then(|s| s.split("\n}\n").next()).expect("historyPanel");
-    let panel = format!("{history}\n{card}");
-    // The words the card and its history panel show: the texts of the keys they look up.
-    let mut shown: Vec<&str> = panel
+    let desk = &assets["static/desk.js"];
+    let menu_words = desk.split("const ACT_WORDS = {").nth(1).and_then(|s| s.split("\n};").next()).expect("ACT_WORDS");
+    let label_key = |act: &str| -> String {
+        match act {
+            "finish" => "action.done".into(),
+            "restore" => "action.restore".into(),
+            "other-link" => "mail.other_link".into(),
+            _ => {
+                let key = if act.contains('-') { format!("'{act}': ") } else { format!("{act}: ") };
+                let line = menu_words.lines().find(|l| l.trim_start().starts_with(&key)).unwrap_or_else(|| panic!("no words for {act}"));
+                line.split("t('").nth(1).and_then(|s| s.split('\'').next()).unwrap().to_string()
+            }
+        }
+    };
+    let mut panel = format!("{history}\n{card}");
+    for act in ["retry", "finish", "other-link", "rename", "redownload", "undo-done", "undo-ingest", "history", "archive", "cancel", "remove", "restore"] {
+        if gate(desk, act, "review") != "never" {
+            panel.push_str(&format!("\nt('{}')", label_key(act)));
+        }
+    }
+    // The review card passes the hooks its gates need.
+    assert!(card.contains("history: () => history.toggle(),") && card.contains("rename: renameJob,"), "the review card's menu has no «Ιστορικό» / «Μετονομασία…»");
+    // The words the card, its history panel and its actions show: the texts of the keys they look up.
+    let shown: Vec<&str> = panel
         .split("t('")
         .skip(1)
         .filter_map(|s| s.split('\'').next())
         .filter_map(|key| words.get(key).map(String::as_str))
         .collect();
-    // P18.17: «Ολοκληρώθηκε» is desk.js's one button, drawn by the card.
-    if card.contains("finishButton(job, refresh, cls)") {
-        assert!(function_body(&assets["static/desk.js"], "finishButton").contains("t('action.done')"));
-        shown.push(words["action.done"].as_str());
-    }
     let quoted = |text: &str| -> Vec<String> {
         text.split('«').skip(1).filter_map(|s| s.split('»').next()).map(str::to_string).collect()
     };
@@ -858,6 +879,18 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
             assert!(shown.iter().any(|w| w.contains(name.as_str())), "a hint names «{name}», which the review card does not have:\n{hint}");
         }
     }
+}
+
+/// P19.6: the predicate desk.js's `GATES` gives action `act` on tab `ctx` (`mail`, `queue`, `review`,
+/// `completed`), as its source text: `GATES[act][ctx]`.
+fn gate(desk: &str, act: &str, ctx: &str) -> String {
+    let table = desk.split("const GATES = {").nth(1).and_then(|s| s.split("\n};").next()).expect("GATES");
+    let key = if act.contains('-') { format!("\n  '{act}': {{\n") } else { format!("\n  {act}: {{\n") };
+    let block = table.split(key.as_str()).nth(1).and_then(|s| s.split("\n  },").next()).unwrap_or_else(|| panic!("GATES has no {act}"));
+    block
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(&format!("{ctx}: ")).map(|p| p.trim_end_matches(',').to_string()))
+        .unwrap_or_else(|| panic!("GATES.{act} has no {ctx}"))
 }
 
 /// The body of `function name(` in `src`, up to the next top-level `}`.
@@ -935,18 +968,19 @@ fn the_desk_uses_no_native_dialogs() {
         assert!(desk.contains(&format!("export async function {name}(job, after, anchor = null) {{")), "{name} takes no anchor");
         assert!(function_body(&desk, name).contains("{ anchor });"), "{name} does not answer in its card");
     }
-    for (name, call) in [("finishButton", "finishJob"), ("archiveButton", "archiveJob"), ("ingestButton", "ingestJob")] {
-        assert!(function_body(&desk, name).contains(&format!("onClick: (ev) => {call}(job, after, rowOf(ev.currentTarget))")), "{name} does not pass its card");
+    // P19.6: every card button and menu line of a video acts through the one builder, which takes the
+    // anchor from the pressed control (a menu line: its «Περισσότερα ▾», in the card).
+    let builder = function_body(&desk, "jobActions");
+    assert!(builder.contains("const anchor = rowOf(node);") && builder.contains("await fn(now, anchor);"), "the card's actions do not pass their card:\n{builder}");
+    assert!(builder.contains("onClick: (ev) => perform(act, ev.currentTarget, RUN[act]),") && builder.contains("run: (b) => perform(act, b, RUN[act])"), "a card button or menu line does not pass its control");
+    for call in ["finishJob(j, after, anchor)", "ingestJob(j, after, anchor)", "archiveJob(j, after, anchor)", "cancelJob(j, after, anchor)", "removeJob(j, after, anchor)"] {
+        assert!(builder.contains(call), "the card does not pass its card: {call}");
     }
     // «Ολοκληρώθηκε» of a video put into Dalet by hand keeps its question and has no «Αναίρεση».
     let finish = function_body(&desk, "finishJob");
     let manual = finish.find("if (r?.kind !== 'closed') {\n    toast(t('desk.markdone.done', { name }), 'ok');\n    return;\n  }").expect("the manual delivery has an undo");
     assert!(manual < finish.find("undoToast(").unwrap(), "the manual delivery reaches the undo");
     let inbox = code("inbox.js");
-    let more = function_body(&inbox, "moreNode");
-    for call in ["removeJob(j, afterAction, rowOf(ev.currentTarget))", "cancelJob(j, afterAction, rowOf(ev.currentTarget))"] {
-        assert!(more.contains(call), "a video card of the Email tab does not pass its card: {call}");
-    }
     // P19.5b: «Απόρριψη» also carries the second-reject offer beside «Αναίρεση».
     for (name, tail) in [("archiveMail", "}, { ...answerAt(row), extra: offer });"), ("archiveDoneMail", "}, answerAt(row));"), ("ingestMail", "}, answerAt(row));")] {
         assert!(function_body(&inbox, name).contains(tail), "{name} does not answer in its row");
@@ -954,10 +988,14 @@ fn the_desk_uses_no_native_dialogs() {
     let answer = function_body(&inbox, "answerAt");
     assert!(answer.contains("anchor: c ? c.card : null") && answer.contains("c.entry.subject"), "a mail answers away from its row:\n{answer}");
     assert!(!function_body(&inbox, "cleanList").contains("answerAt("), "«Καθαρισμός λίστας» is a batch: it answers in the strip");
-    for call in ["onClick: (ev) => cancelJob(job, rowOf(ev.currentTarget))", "const removeJob = (job, anchor) => deskRemove(job, refresh, anchor);", "const cancelJob = (job, anchor) => deskCancel(job, refresh, anchor);"] {
-        assert!(mcr.contains(call), "the queue or review card does not pass its card: {call}");
+    // The four places draw a video's actions with the builder, never with their own buttons.
+    assert!(function_body(&inbox, "moreNode").contains("jobActions(j, {"), "the Email tab's card has buttons of its own");
+    for card in ["activeCard", "deliveredCard", "reviewCard", "completedRow"] {
+        assert!(function_body(&mcr, card).contains("jobActions(job, {"), "{card} has buttons of its own");
     }
-    assert_eq!(mcr.matches("onClick: (ev) => removeJob(job, rowOf(ev.currentTarget))").count(), 2, "a queue or review «Αφαίρεση» does not pass its card");
+    for own in ["deskRemove", "deskCancel", "rowOf(ev.currentTarget)"] {
+        assert!(!mcr.contains(own), "mcr.js acts on a job outside the builder: {own}");
+    }
     // The receipt is a status line; the clock pauses on the pointer, the focus and a hidden tab;
     // `undoLast()` is there for the Z key (P19.8).
     let receipt = function_body(&undo, "toReceipt");
@@ -1006,11 +1044,18 @@ fn the_desk_uses_no_native_dialogs() {
     assert!(rename.contains("slugPreview({ index: job.index_str, journalist: job.journalist, keyword: input.value, for: 'rename' })"), "the rename field has no live preview");
     assert!(rename.contains("ev.key === 'Escape'") && rename.contains("ev.key === 'Enter'"), "the rename field lacks Enter/Escape");
 
-    // Every action of an Email-tab card shows without selecting it first.
+    // Owner decision 7 (P19.6, replaces "every action always visible on the card"): the next step and
+    // «Ολοκληρώθηκε» are on an Email-tab card without selecting it, and «Περισσότερα ▾» is a real
+    // button (the menu helper) that opens on an unselected card: a press in it never selects the card.
     let more = function_body(&code("inbox.js"), "moreNode").to_string();
+    let actions = more.split("const actions = jobActions(j, {").nth(1).and_then(|s| s.split("});").next()).expect("moreNode draws the builder's actions");
+    assert!(!actions.contains("sel") && !more.contains("if (sel) box.append(actions)") && more.contains("if (actions) box.append(actions);"), "an Email-tab card hides its actions until selected:\n{more}");
     for gate in ["sel ||", "sel &&", "else if (sel)"] {
         assert!(!more.contains(gate), "an Email-tab card still hides actions until selected: {gate}");
     }
+    assert!(builder.contains("let first = null;\n  if (next === 'retry') first = button('retry',") && builder.contains("end.push(button('finish', 'btn', t('action.done'), finishTitle(job)))"), "the next step or «Ολοκληρώθηκε» is not on the card:\n{builder}");
+    assert!(builder.contains("end.push(el('div', { class: 'menu-wrap' }, menuButton("), "«Περισσότερα ▾» is not the menu helper's button");
+    assert!(function_body(&code("inbox.js"), "jobCard").contains("if (ev.target.closest('button, input, a, summary, details, .menu')) return;"), "a press in a card's menu selects the card");
 }
 
 /// P19.3: the answer where the click was. The acted row becomes a one-line receipt (`.row-receipt`,
@@ -1580,7 +1625,9 @@ fn the_desk_works_from_the_keyboard() {
     let mcr = code("mcr.js");
     assert!(mcr.contains("initKeys({"), "the desk never listens to the keyboard");
     let card = function_body(&mcr, "reviewCard");
-    assert!(card.contains("return navCard(card, {") && card.contains("retry: locker ? null :"), "a review card is not on the keyboard");
+    assert!(card.contains("return navCard(card, {") && card.contains("retry: locker ? null : () => retryJob(job),"), "a review card is not on the keyboard");
+    // P19.6: Enter on a review card opens its «Περισσότερα ▾» (the menu helper: focus on its first line).
+    assert!(card.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"), "Enter does not open the review card's menu");
     let approval = code("approval.js");
     assert!(approval.contains("navCard(node, {") && approval.contains("approve: () => { if (!approve.disabled) approve.click(); }"), "A does not go through the approve button (and its dialog)");
     assert!(code("inbox.js").contains("navCard(head)"), "J/K do not walk the mails");
@@ -2531,7 +2578,12 @@ fn post_item_fragment_is_not_shown_to_people() {
     assert!(!function_body(&inbox, "originLine").contains("title: j.url"), "originLine's hover shows #omni-item");
     let review = function_body(&mcr, "reviewCard");
     assert!(review.contains("value: job.url"), "the «Άλλος σύνδεσμος» field lost the stored URL");
-    assert!(review.contains("safeHref(job.url)"), "the review card's link target lost the stored URL");
+    // P19.6: every card's «Άνοιγμα συνδέσμου» is the builder's: the stored URL as its target, the
+    // shown one as its hover.
+    let desk = get("desk.js");
+    let builder = function_body(&desk, "jobActions");
+    assert!(builder.contains("const href = safeHref(job.url);") && builder.contains("title: shownUrl(job.url),"), "the card's link target or hover lost the URL rule:\n{builder}");
+    assert!(desk.contains(r"const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');"), "desk.js has no shownUrl helper");
 }
 
 /// P17.64: /user has «Αποσύνδεση από όλες τις συσκευές»: the dictionary's words, asked first in
@@ -3019,9 +3071,21 @@ fn a_photo_card_takes_another_link() {
     let assets = all_assets();
     let inbox = &assets["static/inbox.js"];
     let more = function_body(inbox, "moreNode");
-    let photo = more.split("if (isPhoto(j)) {").nth(1).and_then(|s| s.split("} else if (needsAttention(j)) {").next()).expect("moreNode has a photo branch before the review branch");
-    assert!(photo.contains("otherLinkButton()") && photo.contains("otherLinkForm()"), "the photo card does not take another link");
-    assert!(photo.contains("retryJob(j, afterAction)"), "the photo card does not offer a retry");
+    // P19.6: the card's actions are desk.js's builder; its gates give a photo (CANCELLED + IS_PHOTO)
+    // «Άλλος σύνδεσμος…» and «Δοκιμή ξανά» as its next step, and the Email tab passes the field.
+    let desk = &assets["static/desk.js"];
+    assert_eq!(
+        gate(desk, "other-link", "mail"),
+        "(j, o) => !!o.otherLink && working(j) && (isPhoto(j) || j.status === 'REQUIRES_REVIEW' || j.status === 'FAILED')",
+        "the photo card does not take another link"
+    );
+    assert!(
+        desk.contains("const RETRYABLE = ['REQUIRES_REVIEW', 'FAILED', 'CANCELLED'];")
+            && gate(desk, "retry", "mail") == "(j) => working(j) && RETRYABLE.includes(j.status)"
+            && function_body(desk, "nextStep").ends_with("return offers('retry', job, opts) ? 'retry' : null;"),
+        "the photo card does not offer a retry"
+    );
+    assert!(more.contains("otherLink: { open: overrideOpen.has(j.id), toggle: () => toggleOtherLink(j.id) },") && more.contains("actions.querySelector('[data-act=\"other-link\"]')"), "the Email tab's card has no «Άλλος σύνδεσμος…» field");
     assert!(more.contains("overrideJob(j, input.value, afterAction)"), "the field does not override");
     let status = &assets["static/status.js"];
     assert_eq!(
@@ -3109,9 +3173,18 @@ fn the_desk_removes_jobs_without_deleting_them() {
     for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
         assert!(dictionary(&assets, dict).contains_key("admin.touch.remove"), "{dict} has no admin.touch.remove");
     }
+    // P19.6: both lists act through desk.js's card builder, whose «Αφαίρεση» is removeJob and whose
+    // «Επαναφορά» (a removed video's) is restoreJob.
+    let builder = function_body(desk, "jobActions");
+    assert!(builder.contains("remove: (j, anchor) => removeJob(j, after, anchor),") && builder.contains("restore: (j) => restoreJob(j, after),"), "the card's «Αφαίρεση» / «Επαναφορά» are not removeJob / restoreJob");
+    assert!(builder.contains("if (offers('restore', job, opts)) end.push(button('restore', 'btn', t('action.restore')));"), "a removed video has no «Επαναφορά»");
+    // Where each tab restored a removed video before: the opened mail and the review card.
+    assert_eq!(gate(desk, "restore", "mail"), "(j) => isGone(j)");
+    assert_eq!(gate(desk, "restore", "review"), "(j) => isGone(j)");
+    assert_eq!(gate(desk, "remove", "review"), "(j) => !isGone(j)");
     for module in ["static/inbox.js", "static/mcr.js"] {
         let src = assets.get(module).expect("shipped");
-        assert!(src.contains("removeJob") && src.contains("restoreJob"), "{module} does not use removeJob and restoreJob");
+        assert!(src.contains("jobActions("), "{module} does not use the card builder");
         assert!(!src.contains("discardJob"), "{module} still uses discardJob");
     }
     let words = desk_dictionary(&assets);
@@ -3295,17 +3368,76 @@ fn clearing_the_mail_list_is_wired_and_worded() {
 /// P18.17: «Ολοκληρώθηκε» and «Αρχειοθέτηση» beside «Αφαίρεση» on the Email
 /// tab's cards; archive is never offered for a job in work; the polled
 /// signatures carry the new fields (P12.3); the one-line rules are in app.css;
-/// the admin report has words for the new touch reasons.
+/// the admin report has words for the new touch reasons. P19.6: the same gates
+/// in the one builder; «Αρχειοθέτηση» and «Αφαίρεση» in «Περισσότερα ▾», in its
+/// one order (MORE_ORDER), each with its line of explanation; one button size.
+/// Negative control: two lines of MORE_ORDER swapped → fails.
 #[test]
 fn job_cards_offer_done_and_archive_beside_remove() {
     let assets = all_assets();
     let inbox = &assets["static/inbox.js"];
     let desk = &assets["static/desk.js"];
     let more = function_body(inbox, "moreNode");
-    assert!(more.contains("finishButton(") && more.contains("archiveButton("), "the card has no «Ολοκληρώθηκε» / «Αρχειοθέτηση»");
-    // P19.3: the button's card is the anchor of the answer.
-    assert!(function_body(desk, "finishButton").contains("finishJob(job, after, rowOf(ev.currentTarget))"));
-    assert!(function_body(desk, "archiveButton").contains("archiveJob(job, after, rowOf(ev.currentTarget))"));
+    assert!(more.contains("jobActions(j, {"), "the card does not draw the builder's actions");
+    // P19.6: «Ολοκληρώθηκε» and «Αρχειοθέτηση» are offered for the same states as before (the gates
+    // canFinish / canArchive); «Ολοκληρώθηκε» on the card, «Αρχειοθέτηση» and «Αφαίρεση» in
+    // «Περισσότερα ▾», in its one order, «Αφαίρεση» last after a separator, each with its line.
+    assert_eq!(gate(desk, "finish", "mail"), "(j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL'", "finish has another gate");
+    for ctx in ["mail", "queue", "review", "completed"] {
+        assert_eq!(gate(desk, "archive", ctx), "(j) => canArchive(j)", "archive has another gate on {ctx}");
+    }
+    let order = desk.split("export const MORE_ORDER = [").nth(1).and_then(|s| s.split("];").next()).expect("MORE_ORDER");
+    assert_eq!(
+        order,
+        "'retry', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'",
+        "the menu's lines are not in the agreed order"
+    );
+    assert!(desk.contains("const DANGER = ['cancel', 'remove'];"), "«Ακύρωση» / «Αφαίρεση» are not the red lines");
+    let builder = function_body(desk, "jobActions");
+    assert!(
+        builder.contains("if (danger && lines.length && !lines.some((l) => l !== 'sep' && l.danger)) lines.push('sep');")
+            && builder.contains("for (const act of moreActs(j, opts)) {"),
+        "the menu has no separator before what throws work away, or is not in MORE_ORDER:\n{builder}"
+    );
+    assert!(function_body(desk, "moreActs").contains("return MORE_ORDER.filter((act) => offers(act, job, opts) &&"), "the menu's lines are not taken in MORE_ORDER");
+    // P19.3: the pressed control's card is the anchor of the answer.
+    assert!(builder.contains("finish: (j, anchor) => finishJob(j, after, anchor),") && builder.contains("archive: (j, anchor) => archiveJob(j, after, anchor),"));
+    let words = desk_dictionary(&assets);
+    for (key, text) in [
+        ("card.note.archive", "Κρύβει το βίντεο. Δεν σταματά και δεν διαγράφει τίποτα."),
+        ("card.note.cancel", "Η λήψη σταματά και δεν ξαναρχίζει μόνη της. Το βίντεο μένει στη λίστα ως ακυρωμένο."),
+        ("card.note.remove_live", "Σταματά τη λήψη και κρύβει το βίντεο. Τα ημιτελή αρχεία του σβήνονται."),
+        ("card.note.remove", "Κρύβει το βίντεο. Τα ημιτελή αρχεία του σβήνονται."),
+        ("card.note.redownload", "Κατεβάζει ξανά το ίδιο βίντεο."),
+        ("action.redownload", "Νέα λήψη…"),
+        ("card.undo_done", "Αναίρεση ολοκλήρωσης"),
+        ("card.undo_ingest", "Αναίρεση ingest"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    let menu_words = desk.split("const ACT_WORDS = {").nth(1).and_then(|s| s.split("\n};").next()).expect("ACT_WORDS");
+    for act in ["retry", "rename", "redownload", "'undo-done'", "'undo-ingest'", "history", "archive", "cancel"] {
+        let line = menu_words.lines().find(|l| l.trim_start().starts_with(&format!("{act}: () => ["))).unwrap_or_else(|| panic!("no words for {act}"));
+        assert!(line.matches("t('").count() == 2, "the line {act} has no explanation: {line}");
+    }
+    // «Αφαίρεση» says «Σταματά τη λήψη» only for a video that waits or runs (the gates' isLive).
+    assert!(
+        menu_words.contains("  remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],")
+            && function_body(desk, "jobActions").contains("const [label, note] = ACT_WORDS[act](j);"),
+        "«Αφαίρεση»'s explanation does not follow the video's state:\n{menu_words}"
+    );
+    // One small size on a card, 24 px on a one-line card; groups 16 px apart, 8 px inside.
+    let app = &assets["static/app.css"];
+    for rule in [
+        ".jc-actions { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }",
+        ".act-next, .act-help, .act-end { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }",
+        ".act-end { margin-left: auto; }",
+        ".jc-actions .btn { min-height: 28px; padding: 4px 10px; font-size: 12.5px;",
+        ".jcard.compact .jc-actions .btn { min-height: 24px; padding: 2px 8px; }",
+        ".menu .menu-item.danger { color: var(--bad); }",
+    ] {
+        assert!(app.contains(rule), "app.css lacks {rule}");
+    }
     assert!(function_body(desk, "finishJob").contains("`/api/jobs/${job.id}/done`"), "«Ολοκληρώθηκε» does not call /done");
     assert!(function_body(desk, "archiveJob").contains("`/api/jobs/${job.id}/archive`"));
     assert!(!desk.contains("/mark-done") && !inbox.contains("/mark-done") && !assets["static/mcr.js"].contains("/mark-done"), "the desk still calls /mark-done");
@@ -3423,8 +3555,8 @@ fn the_assist_journal_is_wired_and_worded() {
 
 /// P18.28 «Έγινε ingest»: the button on a delivered card and on a mail's
 /// line, its undo, the blue state (one line like done), the polled
-/// signatures, and the words. Negative control: drop `ingestButton(` from
-/// `moreNode` → the first assertion fails.
+/// signatures, and the words. Negative control: drop the `ingest` next step
+/// from `jobActions` → the first assertion fails.
 #[test]
 fn ingest_done_is_wired_coloured_and_worded() {
     let assets = all_assets();
@@ -3432,10 +3564,19 @@ fn ingest_done_is_wired_coloured_and_worded() {
     let desk = &assets["static/desk.js"];
     let status = &assets["static/status.js"];
     let more = function_body(inbox, "moreNode");
-    assert!(more.contains("ingestButton(") && more.contains("canIngest(j)"), "the delivered card has no «Έγινε ingest»");
-    assert!(more.contains("uningestJob(j, afterAction)") && more.contains("t('action.undo_ingest')"), "an ingested card has no «Αναίρεση»");
-    // P19.3: the button's card is the anchor of the answer.
-    assert!(function_body(desk, "ingestButton").contains("ingestJob(job, after, rowOf(ev.currentTarget))"));
+    // P19.6: «Έγινε ingest» is a delivered card's next step on every tab, a state outline in its done
+    // colour; «Αναίρεση ingest» (the lasting undo) is in the Email tab card's «Περισσότερα ▾».
+    let builder = function_body(desk, "jobActions");
+    assert!(
+        function_body(desk, "nextStep").contains("if (isDelivered(job)) return offers('ingest', job, opts) ? 'ingest' : null;")
+            && ["mail", "queue", "completed"].iter().all(|ctx| gate(desk, "ingest", ctx) == "(j) => !isGone(j) && canIngest(j)")
+            && builder.contains("else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));"),
+        "the delivered card has no «Έγινε ingest» as its next step:\n{builder}"
+    );
+    assert!(more.contains("ctx: 'mail',") && gate(desk, "undo-ingest", "mail") == "(j) => !isGone(j) && !!j.ingested_at", "an ingested card has no «Αναίρεση ingest»");
+    assert!(builder.contains("'undo-ingest': (j) => uningestJob(j, after),"), "«Αναίρεση ingest» does not take the mark back");
+    // P19.3: the pressed control's card is the anchor of the answer.
+    assert!(builder.contains("ingest: (j, anchor) => ingestJob(j, after, anchor),"));
     assert!(function_body(desk, "ingestJob").contains("`/api/jobs/${job.id}/ingested`"));
     assert!(function_body(desk, "ingestJob").contains("undoToast(") && function_body(desk, "ingestJob").contains("uningestJob(job, after)"));
     assert!(function_body(desk, "uningestJob").contains("`/api/jobs/${job.id}/uningested`"));
@@ -3926,4 +4067,200 @@ fn only_todays_videos_ring() {
         assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
     }
     assert!(words.contains_key("counts.older.title.videos.one") && words.contains_key("counts.older.title.mails.one"));
+}
+
+/// P19.6: one video card, one order, one word, on every tab (owner decision 7). The opened mail, the
+/// queue, the review tab and the completed table draw a video's actions with desk.js's one builder:
+/// the next step (a state outline, never filled cyan), the helpers (quiet, «Άνοιγμα συνδέσμου»), and
+/// at the right edge «Ολοκληρώθηκε» and «Περισσότερα ▾», whose lines come in MORE_ORDER with their
+/// explanations, «Ακύρωση» / «Αφαίρεση» last after a separator, in red. No action is lost: the gates
+/// are those of the buttons before. A card holding an open menu is not rebuilt (a tick would shut it),
+/// a card that leaves takes its menu along (no orphan), a line acts on the job as it is at the click.
+/// The queue card says «Επείγον» as the late strip does; no card starts with the raw id.
+/// Negative controls: a narrowed `remove` gate → fails (no action lost); `menuOpenIn` dropped from
+/// syncKeyedList → fails; MORE_ORDER's lines swapped → job_cards_offer_done_and_archive_beside_remove fails.
+/// Review round 1: `!isGone(j)` back on completed `redownload` or on review `retry` → fails; the
+/// focus put on the first line when it is red → fails.
+#[test]
+fn a_video_card_reads_the_same_on_every_tab() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let desk = src("desk.js");
+    let mcr = src("mcr.js");
+    let inbox = src("inbox.js");
+    let css = assets.get("static/app.css").expect("app.css shipped");
+    let words = desk_dictionary(&assets);
+
+    // The four places use the one builder, each with its tab.
+    let more = function_body(&inbox, "moreNode");
+    assert!(more.contains("const actions = jobActions(j, {\n    ctx: 'mail',"), "the opened mail draws its own actions:\n{more}");
+    for (card, ctx) in [("activeCard", "queue"), ("deliveredCard", "queue"), ("reviewCard", "review"), ("completedRow", "completed")] {
+        let body = function_body(&mcr, card);
+        assert!(body.contains("jobActions(job, {") && body.contains(&format!("ctx: '{ctx}',")), "{card} draws its own actions:\n{body}");
+    }
+    assert_eq!(desk.matches("export function jobActions(job, opts) {").count(), 1);
+
+    // One colour logic: no filled cyan and no plain «Αφαίρεση» in any card's action code. The review
+    // card's link field keeps its own submit (the owner's exception); nothing after it is filled.
+    let builder = function_body(&desk, "jobActions");
+    let review = function_body(&mcr, "reviewCard");
+    let review_actions = review.split("const fieldFirst = ").nth(1).expect("the review card's actions after its link field");
+    for (name, body) in [
+        ("jobActions", builder),
+        ("moreNode", more),
+        ("activeCard", function_body(&mcr, "activeCard")),
+        ("deliveredCard", function_body(&mcr, "deliveredCard")),
+        ("completedRow", function_body(&mcr, "completedRow")),
+        ("reviewCard", review_actions),
+    ] {
+        assert!(!body.contains("btn-primary"), "{name} has a filled cyan button:\n{body}");
+        assert!(!body.contains("btn-danger"), "{name} has a red button on the card:\n{body}");
+        assert!(!body.contains("t('action.remove')") && !body.contains("t('action.cancel')"), "{name} draws «Αφαίρεση» / «Ακύρωση» outside the menu");
+    }
+    assert!(!mcr.contains("t('action.remove')") && !inbox.contains("t('action.remove')"), "a list draws «Αφαίρεση» of its own");
+    assert_eq!(desk.matches("t('action.remove')").count(), 1, "«Αφαίρεση» is drawn in more than the menu's line");
+    assert!(desk.contains("  remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],") && desk.contains("const DANGER = ['cancel', 'remove'];"), "«Αφαίρεση» is not a red menu line");
+    assert!(builder.contains("lines.push({ act, label, note, danger, run: (b) => perform(act, b, RUN[act]) });"), "the menu's lines do not say which are red");
+    let open = function_body(&desk, "openMenu");
+    assert!(open.contains("if (line.danger) item.classList.add('danger');"), "a red line is drawn plain:\n{open}");
+    // The next step is an outline in the card's state colour.
+    for (next, cls) in [("retry", "'btn btn-state warn'"), ("finish", "'btn btn-state warn'"), ("ingest", "'btn btn-state'")] {
+        assert!(builder.contains(&format!("if (next === '{next}') first = button('{next}', {cls},")), "the next step {next} is not a state outline:\n{builder}");
+    }
+    assert!(css.contains(".btn.btn-state.warn { color: var(--warn); border-color: var(--warn); }") && css.contains(".btn.btn-quiet { background: none; border-color: transparent; }"), "no amber outline or quiet button");
+
+    // One word to open the link; the helpers are quiet.
+    assert_eq!(words["action.open_link"], "Άνοιγμα συνδέσμου");
+    assert!(builder.contains("class: 'btn btn-quiet', href, target: '_blank', rel: 'noopener noreferrer', title: shownUrl(job.url), 'data-act': 'open-link',") && builder.contains("}, icon('external-link'), t('action.open_link')));"), "the open-link helper is not the one word, quiet");
+    for (name, body) in [("moreNode", more), ("completedRow", function_body(&mcr, "completedRow")), ("reviewCard", review)] {
+        assert!(!body.contains("t('mail.open')") && !body.contains("t('action.open_link')"), "{name} opens the link with words of its own");
+    }
+
+    // (a) No action lost: per tab, exactly the predicate that gives what that tab's buttons offered
+    // at HEAD 60526b3 (inbox.js moreNode; mcr.js activeCard, deliveredCard, reviewCard, the completed
+    // rows), plus the brief's additions for a video that is not removed. Review: whatever removed_at
+    // (the hidden ones shown); completed and queue: «Νέα λήψη…» on an archived delivered row too;
+    // the mail rail: a removed video has «Επαναφορά» and its link only.
+    let expected: [(&str, [&str; 4]); 13] = [
+        ("retry", ["(j) => working(j) && RETRYABLE.includes(j.status)", "never", "(j) => RETRYABLE.includes(j.status)", "never"]),
+        ("finish", ["(j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL'", "(j) => canFinish(j)", "always", "never"]),
+        ("ingest", ["(j) => !isGone(j) && canIngest(j)", "(j) => !isGone(j) && canIngest(j)", "never", "(j) => !isGone(j) && canIngest(j)"]),
+        (
+            "other-link",
+            [
+                "(j, o) => !!o.otherLink && working(j) && (isPhoto(j) || j.status === 'REQUIRES_REVIEW' || j.status === 'FAILED')",
+                "never",
+                "(j, o) => !!o.otherLink && j.status !== 'MANUAL_DOWNLOAD'",
+                "never",
+            ],
+        ),
+        ("rename", ["(j, o) => !!o.rename && working(j) && canRename(j)", "(j, o) => !!o.rename && canRename(j)", "(j, o) => !!o.rename && canRename(j)", "never"]),
+        ("redownload", ["(j) => !isGone(j) && isDelivered(j)", "(j) => isDelivered(j)", "never", "(j) => isDelivered(j)"]),
+        ("undo-done", ["(j) => !isGone(j) && !!j.done_at", "never", "never", "never"]),
+        ("undo-ingest", ["(j) => !isGone(j) && !!j.ingested_at", "never", "never", "never"]),
+        ("history", ["never", "never", "(j, o) => !!o.history", "never"]),
+        ("archive", ["(j) => canArchive(j)", "(j) => canArchive(j)", "(j) => canArchive(j)", "(j) => canArchive(j)"]),
+        ("cancel", ["(j) => working(j) && isLive(j)", "(j) => isLive(j)", "never", "never"]),
+        ("remove", ["(j) => !isGone(j) && !isDelivered(j) && j.status !== 'AWAITING_APPROVAL'", "(j) => isLive(j)", "(j) => !isGone(j)", "never"]),
+        ("restore", ["(j) => isGone(j)", "never", "(j) => isGone(j)", "never"]),
+    ];
+    for (act, by_tab) in expected {
+        for (ctx, want) in ["mail", "queue", "review", "completed"].into_iter().zip(by_tab) {
+            assert_eq!(gate(&desk, act, ctx), want, "«{act}» on the {ctx} tab is offered for other states than before P19.6");
+        }
+    }
+    assert!(desk.contains("const working = (j) => !isGone(j) && !j.done_at;") && desk.contains("const never = () => false;") && desk.contains("const always = () => true;"));
+    assert!(function_body(&desk, "offers").contains("const gate = GATES[act] && GATES[act][opts.ctx];\n  return !!gate && gate(job, opts);"), "a gate is read without its tab");
+    // Only a held video has no actions in the mail (its approval card has them).
+    assert!(builder.starts_with("job, opts) {\n  if (job.status === 'AWAITING_APPROVAL' && !isGone(job)) return null;"), "a card loses its actions:\n{builder}");
+    // The next step: the review card's primary whatever removed_at; elsewhere by state.
+    let next = function_body(&desk, "nextStep");
+    for line in [
+        "if (opts.ctx === 'review') {\n    if (job.status === 'MANUAL_DOWNLOAD' || opts.primary === 'markdone') return offers('finish', job, opts) ? 'finish' : null;\n    if (opts.primary === 'override') return null;\n    return offers('retry', job, opts) ? 'retry' : null;\n  }",
+        "if (job.status === 'MANUAL_DOWNLOAD') return offers('finish', job, opts) ? 'finish' : null;",
+    ] {
+        assert!(next.contains(line), "the next step lost: {line}\n{next}");
+    }
+    // What is not the next step is still on the card or in the menu: «Δοκιμή ξανά» in the menu when it
+    // is not the next step, «Ολοκληρώθηκε» at the right edge when it is not, beside «Επαναφορά».
+    assert!(function_body(&desk, "moreActs").contains("&& !(act === 'retry' && next === 'retry'));"), "«Δοκιμή ξανά» is lost when it is not the next step");
+    assert!(builder.contains("if (next !== 'finish' && offers('finish', job, opts)) end.push(button('finish', 'btn', t('action.done'), finishTitle(job)));\n  if (offers('restore', job, opts))"), "«Ολοκληρώθηκε» is lost when it is not the next step, or beside «Επαναφορά»");
+    // Each tab passes the hooks its gates need: the mail its rename and link field; the queue its
+    // rename; the review card its rename, link field and history.
+    assert!(more.contains("rename: (now) => toggleRename(now.id),") && more.contains("ctx: 'mail',"), "the opened mail lost «Μετονομασία…»");
+    assert!(function_body(&mcr, "activeCard").contains("rename: renameJob })"), "the queue card lost «Μετονομασία…»");
+    assert!(review.contains("otherLink: fieldFirst ? null : { open: overrideShown.has(job.id), toggle: () => toggleOverride(job) },"), "the review card lost «Άλλος σύνδεσμος…»");
+    assert!(review.contains("!fieldFirst && !locker && overrideShown.has(job.id) ? overrideForm() : null,") && review.contains("fieldFirst ? overrideForm() : null,"), "the review card's link field is lost");
+
+    // (b) Cards rebuilt by a refresh or an event: never under an open menu; a card that leaves takes
+    // its menu along; a redraw that must happen shuts the menu first, focus back to its button.
+    let sync = function_body(&mcr, "syncKeyedList");
+    assert!(sync.contains("((prev.sig === s || underPress(prev.node)) || menuOpenIn(prev.node))"), "a card is rebuilt under its open menu:\n{sync}");
+    assert!(sync.contains("restoreFocus(host, focused);\n  reapMenu();"), "a card that left the list leaves its menu behind:\n{sync}");
+    assert!(function_body(&mcr, "onLiveMessage").contains("if (menuOpenIn(entry.node)) return;"), "a progress event shuts an open menu");
+    let paint = function_body(&inbox, "paintJob");
+    assert!(paint.contains("if (!force && menuOpenIn(card)) return;\n  closeMenuIn(card);"), "the opened mail rebuilds a card under its menu:\n{paint}");
+    assert!(function_body(&inbox, "paintRail").contains("closeMenuIn(rail);\n  keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));\n  reapMenu();"), "the rail leaves a card's menu behind");
+    // (c) A line or button acts on the job as it is at the click; the gate is checked again there.
+    assert!(builder.contains("const now = current();\n    if (!now || !offers(act, now, opts)) {\n      after();\n      return;\n    }"), "a stale card acts:\n{builder}");
+    assert!(builder.contains("() => moreItems(current() || job),"), "the menu is made from the job the card was drawn with");
+    assert!(more.contains("live: () => (index && index.jobById.get(j.id)) || null,"), "the opened mail's card reads no newer job");
+    assert!(mcr.contains("const liveJob = (view, id) => () => jobsNow[view].get(id) || null;"));
+    for (view, at) in [("live", "loadQueue"), ("review", "loadReview"), ("completed", "loadCompleted")] {
+        assert!(function_body(&mcr, at).contains(&format!("jobsNow.{view} = new Map(jobs.map((j) => [j.id, j]));")), "{at} does not keep its jobs for the click");
+    }
+    // One request per press: while an action runs, the others do nothing and the menu does not open.
+    assert!(builder.contains("if (box.getAttribute('aria-busy') === 'true') return;") && builder.contains("busy(true);\n    try {\n      await fn(now, anchor);\n    } finally {\n      busy(false);\n    }"), "a card sends two requests:\n{builder}");
+    // (d) Nothing destructive one key away: separator and last; opening (a click, Enter, ↓ or ↑)
+    // never puts the focus on a red line: when the first line is red the focus stays on the button
+    // (the menu open), and ↓ there goes into the menu, Escape shuts it.
+    assert!(
+        open.contains("const safe = safeLines(all);\n  const first = last ? safe[safe.length - 1] : (all[0] && safe[0] === all[0] ? all[0] : null);\n  if (first) first.focus({ preventScroll: true });\n  else button.focus({ preventScroll: true });"),
+        "a menu opens with the focus on a red line:\n{open}"
+    );
+    assert!(desk.contains("const safeLines = (all) => all.filter((n) => !n.classList.contains('danger'));"));
+    let mbutton = function_body(&desk, "menuButton");
+    assert!(
+        mbutton.contains("const mine = !!shownMenu && shownMenu.button === button;")
+            && mbutton.contains("if (mine && ev.key === 'Escape') {\n      ev.preventDefault();\n      ev.stopPropagation();\n      closeMenu(true);")
+            && mbutton.contains("const to = ev.key === 'ArrowDown' ? all[0] : safeLines(all).pop() || all[all.length - 1];"),
+        "the focus on the button of an open menu cannot go in or shut it:\n{mbutton}"
+    );
+    // (b') A menu left open does not hold its card for ever: 30 s without a pointer or a key in it, or
+    // the window losing the focus, shut it (its card is drawn at the next refresh).
+    assert!(desk.contains("export const MENU_IDLE_MS = 30000;") && desk.contains("const MENU_ACTIVITY = ['pointermove', 'pointerdown', 'keydown'];"));
+    assert!(function_body(&desk, "menuActive").contains("clearTimeout(menuIdle);\n  menuIdle = setTimeout(() => {\n    if (shownMenu) closeMenu(shownMenu.menu.contains(document.activeElement));\n  }, MENU_IDLE_MS);"));
+    assert!(open.contains("for (const type of MENU_ACTIVITY) wrap.addEventListener(type, menuActive);\n  menuActive();"), "an open menu has no idle limit:\n{open}");
+    let close = function_body(&desk, "closeMenu");
+    assert!(close.contains("clearTimeout(menuIdle);\n  for (const type of MENU_ACTIVITY) wrap.removeEventListener(type, menuActive);"), "a shut menu keeps its timer:\n{close}");
+    assert!(desk.contains("window.addEventListener('blur', () => closeMenu(false));"), "a window switch leaves the menu open");
+    let order = desk.split("export const MORE_ORDER = [").nth(1).and_then(|s| s.split("];").next()).unwrap();
+    assert!(order.ends_with("'cancel', 'remove'"), "«Ακύρωση» / «Αφαίρεση» are not last: {order}");
+
+    // (e) R and Enter on a review card: retry, and its «Περισσότερα ▾».
+    assert!(review.contains("retry: locker ? null : () => retryJob(job),") && review.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"));
+    // (f) The completed table, the opened mail and a queue card do not clip or cover an open menu.
+    for rule in [
+        ".card.flush:has(tr.menu-open) { overflow: visible; }",
+        ".mail.menu-open .mail-x-inner { overflow: visible; }",
+        ".card.menu-open { position: relative; z-index: 30; }",
+        ".jcard.menu-open { z-index: 30; }",
+        ".jcard.compact .jc-more { flex: 0 1 auto; margin-left: auto; }",
+    ] {
+        assert!(css.contains(rule), "app.css lacks {rule}");
+    }
+    // (h) «Επείγον» only for an urgent job, as the late strip; (j) no raw id first: a muted #N at the end.
+    assert!(function_body(&mcr, "urgentBadge").contains("return Number(job.priority) >= URGENT_PRIORITY ? el('span', { class: 'badge warn' }, t('mail.urgent')) : null;"));
+    assert!(function_body(&mcr, "activeCard").contains("urgentBadge(job),"), "the queue card has no «Επείγον»");
+    assert!(function_body(&mcr, "lateRow").contains("Number(job.priority) >= URGENT_PRIORITY"), "the late strip and the card read urgency differently");
+    assert!(function_body(&mcr, "jobNumber").contains("el('span', { class: 'job-num', title: t('card.id.title') }, `#${job.id}`)"));
+    for (card, name) in [("activeCard", "fileName(job)"), ("deliveredCard", "deliveredName(job)"), ("reviewCard", "fileName(job)")] {
+        let body = function_body(&mcr, card);
+        assert!(!body.contains("class: 'job-id'") && body.contains(&format!("el('h3', {{ class: 'job-name' }}, {name}, jobNumber(job))")), "{card} starts with the raw id:\n{body}");
+    }
+    // (i) The held video's card (approval.js) keeps «Ιστορικό» as its button.
+    assert!(function_body(&mcr, "historyPanel").contains("return [button, box];") && !src("approval.js").contains("jobActions"));
 }
