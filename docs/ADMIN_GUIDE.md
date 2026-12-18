@@ -1886,6 +1886,24 @@ only if the rule gives the exact address of that journalist.
 
 The audit log records each new, changed, switched-off and deleted rule.
 
+**A rule that MCR takes back.** MCR can make a rule from the desk: with the
+rule window, or with «Απόρριψη και αγνόηση…» in the menu of «Απόρριψη ▾»
+(User Guide §4.3). «Αναίρεση» on the desk can then delete that rule again.
+The service deletes it only when all these conditions are true:
+
+- the same user made the rule;
+- it is not a built-in rule;
+- nobody changed the rule after it was made;
+- the rule is not older than 10 minutes.
+
+In all other cases the service refuses, and the rule stays. Delete it here.
+The mails that the rule ignored in the meantime stay in «Αγνοημένα». The
+audit log records the action as «Mail rule #N '<name>' taken back».
+
+The service does not make a rule from «Απόρριψη και αγνόηση…» for a
+journalist of the roster or for an address of the station. For these
+senders, MCR must use the rule window.
+
 ---
 
 ## 7. Scheduled maintenance
