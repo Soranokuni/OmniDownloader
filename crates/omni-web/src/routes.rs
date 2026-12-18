@@ -3964,6 +3964,48 @@ pub async fn api_mail_ignore_rule(
     Ok(Json(serde_json::json!({ "status": "ok", "rule": saved })))
 }
 
+#[derive(Deserialize)]
+pub struct RuleUndoPayload {
+    id: i64,
+}
+
+/// «Αναίρεση» of the ignore rule this desk has just made (P19.5a): only its
+/// maker, only while nobody changed it, only in its first minutes; older
+/// rules are deleted in /admin. Mail it ignored meanwhile stays ignored
+/// (`matched` says how many); nothing is read again.
+pub async fn api_mail_ignore_rule_undo(
+    RequireMcr(principal): RequireMcr,
+    State(state): State<AppState>,
+    Json(p): Json<RuleUndoPayload>,
+) -> JsonResult {
+    use omni_core::repository::RuleUndo;
+    let id = p.id;
+    let outcome = state
+        .repo
+        .undo_mail_ignore_rule(id, &principal.audit_label(), chrono::Utc::now())
+        .map_err(internal_error("Could not take the rule back."))?;
+    let refuse = |code: &'static str, msg: &str| Err(ApiError::new(StatusCode::CONFLICT, code, msg));
+    match outcome {
+        RuleUndo::Done { name, matched } => {
+            audit_action(&state, &principal, &format!("Mail rule #{id} '{name}' taken back"));
+            Ok(Json(serde_json::json!({ "status": "ok", "id": id, "name": name, "matched": matched })))
+        }
+        RuleUndo::Missing => Err(ApiError::not_found()),
+        RuleUndo::BuiltIn => refuse("BUILT_IN", "Ένας ενσωματωμένος κανόνας δεν διαγράφεται."),
+        RuleUndo::NotYours => {
+            refuse("NOT_YOURS", "Αυτόν τον κανόνα τον έφτιαξε άλλος χρήστης. Μόνο ο διαχειριστής μπορεί να τον διαγράψει.")
+        }
+        RuleUndo::Changed => refuse(
+            "CHANGED",
+            "Ο διαχειριστής άλλαξε τον κανόνα μετά τη δημιουργία του. Μόνο ο διαχειριστής μπορεί να τον διαγράψει τώρα.",
+        ),
+        RuleUndo::TooOld => refuse(
+            "TOO_LATE",
+            "Η αναίρεση γίνεται μόνο στα πρώτα 10 λεπτά. Ο διαχειριστής μπορεί να διαγράψει τον κανόνα στη σελίδα διαχείρισης.",
+        ),
+    }
+}
+
 // ==========================================
 // Handled mail and reprocess (plan P4.25)
 // ==========================================

@@ -2664,6 +2664,79 @@ async fn mcr_makes_an_ignore_rule_from_a_mail_with_its_own_sender() -> Result<()
     Ok(())
 }
 
+/// P19.5a: «Αναίρεση» of the rule the desk has just made. Only its maker
+/// (not another MCR user, not the administrator, who uses /admin), never a
+/// built-in, only in the first minutes; a journalist and a cross-site post
+/// are refused and the rule stays.
+#[tokio::test]
+async fn mcr_takes_back_the_ignore_rule_it_just_made() -> Result<()> {
+    let app = App::new()?;
+    stored_mail(&app, "<u1@example.gr>", "promo@letter.example", "Προσφορές", "NO_LINKS", "[]", "Προσφορές.")?;
+    stored_mail(&app, "<u2@example.gr>", "bulletin@other.example", "Δελτίο", "NO_LINKS", "[]", "Δελτίο.")?;
+    let make = |key: &'static str| {
+        let app = &app;
+        async move {
+            let (status, body) =
+                app.send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": key, "whole_domain": false }))).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            anyhow::Ok(body["rule"]["id"].as_i64().expect("rule id"))
+        }
+    };
+    let undo = |token: String, id: i64| {
+        let app = &app;
+        async move { app.send("POST", "/api/mails/ignore-rule/undo", &token, Some(json!({ "id": id }))).await }
+    };
+
+    // Taken back by its maker.
+    let id = make("<u1@example.gr>").await?;
+    let (status, body) = undo(app.mcr_token.clone(), id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["id"].as_i64(), body["name"].as_str(), body["matched"].as_i64()), (Some(id), Some("promo@letter.example"), Some(0)), "{body}");
+    assert!(app.repo.get_mail_ignore_rule(id)?.is_none());
+    assert!(app.repo.get_recent_audit_logs(20)?.iter().any(|a| a.message.contains("taken back")));
+    let (status, _) = undo(app.mcr_token.clone(), id).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a second undo finds nothing");
+
+    // Another MCR account and the administrator may not.
+    let id = make("<u2@example.gr>").await?;
+    let other = app.repo.create_user("desk2@example.gr", "correct-horse-battery", UserRole::OpenMcr, "MCR Desk 2", None)?;
+    let other_token = omni_core::auth::generate_session_token();
+    app.repo.create_session(other, &other_token, 1)?;
+    for token in [other_token, app.admin_token.clone()] {
+        let (status, body) = undo(token, id).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "NOT_YOURS", "{body}");
+    }
+    // Never a built-in.
+    let (status, body) = undo(app.mcr_token.clone(), 2).await?;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("BUILT_IN")), "{body}");
+    // A journalist: refused by role.
+    let (status, _) = undo(app.user_token.clone(), id).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Without the panel's marker (a cross-site form post): refused by the CSRF guard.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/mails/ignore-rule/undo")
+        .header("cookie", format!("omni_session={}", app.mcr_token))
+        .header("host", "mcr.local")
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "id": id }).to_string()))?;
+    let res = app.router.clone().layer(MockConnectInfo(PEER.parse::<SocketAddr>().unwrap())).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(app.repo.get_mail_ignore_rule(id)?.is_some(), "a refused undo deleted the rule");
+
+    // Past the first minutes: the administrator's page, not the desk.
+    let conn = rusqlite::Connection::open(app._dir.path().join("omni.db"))?;
+    let old = omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::minutes(11));
+    conn.execute("UPDATE mail_ignore_rules SET created_at = ? WHERE id = ?", rusqlite::params![old, id])?;
+    let (status, body) = undo(app.mcr_token.clone(), id).await?;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("TOO_LATE")), "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("10 λεπτά"), "{body}");
+    assert!(app.repo.get_mail_ignore_rule(id)?.is_some());
+    Ok(())
+}
+
 /// An ignored mail: its view names the rule and may be processed normally;
 /// MCR can still queue one of its links by hand. A handled mail still cannot
 /// be read again from the desk.

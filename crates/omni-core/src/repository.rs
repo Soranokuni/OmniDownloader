@@ -82,6 +82,25 @@ pub enum RuleChange {
     BuiltIn,
 }
 
+/// How long after making it the desk may take back its own ignore rule (P19.5a).
+pub const DESK_RULE_UNDO_MINS: i64 = 10;
+
+/// What [`Repository::undo_mail_ignore_rule`] did (P19.5a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleUndo {
+    /// Deleted; `matched` mails it ignored before keep their record.
+    Done { name: String, matched: i64 },
+    /// No rule with that id (already taken back or deleted).
+    Missing,
+    BuiltIn,
+    /// Another user, or another desk address, made it.
+    NotYours,
+    /// The administrator edited it or switched it on or off since.
+    Changed,
+    /// Older than [`DESK_RULE_UNDO_MINS`], or its creation time is unreadable.
+    TooOld,
+}
+
 /// What [`Repository::add_journalist_email`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressAdded {
@@ -7767,6 +7786,57 @@ impl Repository {
         drop(conn);
         self.log_audit("INFO", "MAIL_RULES", &format!("Mail rule #{id} '{name}' deleted by {by}"))?;
         Ok(RuleChange::Done)
+    }
+
+    /// The desk takes back an ignore rule it has just made (P19.5a): only
+    /// the maker `by` (its audit label), only a rule nobody changed since, and
+    /// only within [`DESK_RULE_UNDO_MINS`] of `created_at`. The mails it
+    /// ignored keep their record; nothing is read again. One IMMEDIATE
+    /// transaction with its audit row, so two undos or an administrator's
+    /// edit at the same moment cannot both win.
+    pub fn undo_mail_ignore_rule(&self, id: i64, by: &str, now: DateTime<Utc>) -> Result<RuleUndo> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        type Row = (Option<String>, String, Option<String>, Option<String>, Option<String>, i64);
+        let row: Option<Row> = tx
+            .query_row(
+                "SELECT builtin, name, created_by, created_at, updated_at, match_count FROM mail_ignore_rules WHERE id = ?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((builtin, name, created_by, created_at, updated_at, matched)) = row else {
+            return Ok(RuleUndo::Missing);
+        };
+        if builtin.is_some() {
+            return Ok(RuleUndo::BuiltIn);
+        }
+        if created_by.as_deref() != Some(by) {
+            return Ok(RuleUndo::NotYours);
+        }
+        if updated_at.is_some() {
+            return Ok(RuleUndo::Changed);
+        }
+        // An unreadable time is too old, never "now"; a clock set back is allowed.
+        match timestamps::parse_opt(created_at) {
+            Some(at) if now - at <= Duration::minutes(DESK_RULE_UNDO_MINS) => {}
+            _ => return Ok(RuleUndo::TooOld),
+        }
+        let n = tx.execute(
+            "DELETE FROM mail_ignore_rules WHERE id = ? AND builtin IS NULL AND created_by = ? AND updated_at IS NULL",
+            params![id, by],
+        )?;
+        if n != 1 {
+            // Cannot happen inside the IMMEDIATE transaction; never report a delete that did not happen.
+            return Ok(RuleUndo::Missing);
+        }
+        // In this transaction: `log_audit` would take a second connection and wait on our lock.
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('INFO', 'MAIL_RULES', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![format!("Mail rule #{id} '{name}' taken back by {by}")],
+        )?;
+        tx.commit()?;
+        Ok(RuleUndo::Done { name, matched })
     }
 
     /// A rule ignored one more mail, at `at`.

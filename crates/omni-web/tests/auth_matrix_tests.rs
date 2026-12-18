@@ -691,6 +691,12 @@ const MATRIX: &[Row] = &[
         "/api/mails/ignore-rule/preview",
         &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
     ),
+    // P19.5a: the desk takes back its own fresh rule; the matrix's `{}` is a 422 (no id).
+    (
+        "POST",
+        "/api/mails/ignore-rule/undo",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
     // ---- Logged in ----
     (
         "GET",

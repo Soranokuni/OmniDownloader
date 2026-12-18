@@ -157,3 +157,126 @@ fn the_senders_of_a_domain_are_counted_once_each() {
     assert_eq!(repo.mail_senders_in_domain("Other.Example").unwrap(), 1);
     assert_eq!(repo.mail_senders_in_domain("none.example").unwrap(), 0);
 }
+
+// ---- P19.5a: the desk takes back the rule it has just made ----
+
+fn taken_back(repo: &Repository) -> usize {
+    repo.get_recent_audit_logs(200).unwrap().iter().filter(|a| a.category == "MAIL_RULES" && a.message.contains("taken back")).count()
+}
+
+/// Only the maker (its audit label, an IP for a desk without a session), and
+/// only within the limit; a second undo finds nothing.
+/// Negative control: dropping the `created_by` check fails the first assertion.
+#[test]
+fn the_desk_takes_back_only_its_own_fresh_rule() {
+    use chrono::{Duration, Utc};
+    use omni_core::repository::{RuleUndo, DESK_RULE_UNDO_MINS};
+    let (_dir, repo) = repo();
+    let me = "desk@example.gr (#1)";
+    let id = repo.create_mail_ignore_rule(&new_rule("Διαφημίσεις", "ads@letter.example"), me).unwrap();
+    let now = Utc::now();
+
+    assert_eq!(repo.undo_mail_ignore_rule(id, "other@example.gr (#2)", now).unwrap(), RuleUndo::NotYours);
+    assert!(repo.get_mail_ignore_rule(id).unwrap().is_some(), "another user's undo deleted it");
+    let by_ip = repo.create_mail_ignore_rule(&new_rule("Δελτία", "news@letter.example"), "open-mcr 10.0.0.8").unwrap();
+    assert_eq!(repo.undo_mail_ignore_rule(by_ip, "open-mcr 10.0.0.9", now).unwrap(), RuleUndo::NotYours);
+    assert!(repo.get_mail_ignore_rule(by_ip).unwrap().is_some());
+
+    let late = now + Duration::minutes(DESK_RULE_UNDO_MINS + 1);
+    assert_eq!(repo.undo_mail_ignore_rule(id, me, late).unwrap(), RuleUndo::TooOld);
+    assert!(repo.get_mail_ignore_rule(id).unwrap().is_some());
+    assert_eq!(taken_back(&repo), 0);
+
+    let got = repo.undo_mail_ignore_rule(id, me, now + Duration::minutes(1)).unwrap();
+    assert_eq!(got, RuleUndo::Done { name: "Διαφημίσεις".into(), matched: 0 });
+    assert!(repo.get_mail_ignore_rule(id).unwrap().is_none());
+    assert!(audit_mentions(&repo, &format!("Mail rule #{id} 'Διαφημίσεις' taken back by {me}")));
+    assert_eq!(repo.undo_mail_ignore_rule(id, me, now).unwrap(), RuleUndo::Missing);
+    assert_eq!(taken_back(&repo), 1);
+}
+
+/// A built-in, a rule the administrator switched since, an unreadable
+/// creation time (too old, never "now"); a rule that already matched is
+/// taken back and says how many mails it ignored.
+#[test]
+fn the_desk_cannot_take_back_a_builtin_or_a_rule_the_administrator_changed() {
+    use chrono::Utc;
+    use omni_core::repository::RuleUndo;
+    let (dir, repo) = repo();
+    let me = "desk@example.gr (#1)";
+    let now = Utc::now();
+    assert_eq!(repo.undo_mail_ignore_rule(1, "system", now).unwrap(), RuleUndo::BuiltIn);
+    assert_eq!(repo.undo_mail_ignore_rule(1, me, now).unwrap(), RuleUndo::BuiltIn);
+
+    let switched = repo.create_mail_ignore_rule(&new_rule("Α", "a@letter.example"), me).unwrap();
+    assert!(repo.set_mail_ignore_rule_enabled(switched, false, "it@example.gr").unwrap());
+    assert!(repo.set_mail_ignore_rule_enabled(switched, true, "it@example.gr").unwrap());
+    assert_eq!(repo.undo_mail_ignore_rule(switched, me, now).unwrap(), RuleUndo::Changed);
+    assert!(repo.get_mail_ignore_rule(switched).unwrap().is_some());
+
+    let unreadable = repo.create_mail_ignore_rule(&new_rule("Β", "b@letter.example"), me).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    conn.execute("UPDATE mail_ignore_rules SET created_at = 'x' WHERE id = ?", [unreadable]).unwrap();
+    assert_eq!(repo.undo_mail_ignore_rule(unreadable, me, now).unwrap(), RuleUndo::TooOld);
+    assert!(repo.get_mail_ignore_rule(unreadable).unwrap().is_some());
+
+    let matched = repo.create_mail_ignore_rule(&new_rule("Γ", "c@letter.example"), me).unwrap();
+    repo.note_mail_ignore_rule_match(matched, now).unwrap();
+    assert_eq!(repo.undo_mail_ignore_rule(matched, me, now).unwrap(), RuleUndo::Done { name: "Γ".into(), matched: 1 });
+    assert_eq!(taken_back(&repo), 1);
+}
+
+/// Two undo clicks at once: one takes the rule back, the other finds nothing;
+/// one audit row. An administrator's switch at the same moment: either the
+/// undo wins (the switch finds no rule) or the switch does (the undo is `Changed`).
+#[test]
+fn racing_undos_and_an_administrator_edit_never_both_win() {
+    use omni_core::repository::RuleUndo;
+    use std::sync::{Arc, Barrier};
+    let (_dir, repo) = repo();
+    const ME: &str = "desk@example.gr (#1)";
+    // Both threads start together; each runs `f` on its own clone of the repository.
+    fn race<A: Send + 'static, B: Send + 'static>(
+        repo: &Repository,
+        a: impl FnOnce(Repository) -> A + Send + 'static,
+        b: impl FnOnce(Repository) -> B + Send + 'static,
+    ) -> (A, B) {
+        let barrier = Arc::new(Barrier::new(2));
+        let (ra, ba) = (repo.clone(), barrier.clone());
+        let ta = std::thread::spawn(move || {
+            ba.wait();
+            a(ra)
+        });
+        let (rb, bb) = (repo.clone(), barrier);
+        let tb = std::thread::spawn(move || {
+            bb.wait();
+            b(rb)
+        });
+        (ta.join().unwrap(), tb.join().unwrap())
+    }
+    let undo = |id: i64| move |r: Repository| r.undo_mail_ignore_rule(id, ME, chrono::Utc::now()).unwrap();
+
+    let mut audit_rows = 0;
+    for round in 0..10 {
+        let id = repo.create_mail_ignore_rule(&new_rule("Δ", &format!("d{round}@letter.example")), ME).unwrap();
+        let (x, y) = race(&repo, undo(id), undo(id));
+        let mut got = [x, y];
+        got.sort_by_key(|o| matches!(o, RuleUndo::Missing));
+        assert_eq!(got, [RuleUndo::Done { name: "Δ".into(), matched: 0 }, RuleUndo::Missing], "round {round}");
+        audit_rows += 1;
+        assert_eq!(taken_back(&repo), audit_rows, "round {round}: one audit row per rule taken back");
+
+        let id = repo.create_mail_ignore_rule(&new_rule("Δ", &format!("e{round}@letter.example")), ME).unwrap();
+        let switch = move |r: Repository| r.set_mail_ignore_rule_enabled(id, false, "it@example.gr").unwrap();
+        let (undone, switched) = race(&repo, undo(id), switch);
+        match undone {
+            RuleUndo::Done { .. } => {
+                assert!(!switched && repo.get_mail_ignore_rule(id).unwrap().is_none(), "round {round}");
+                audit_rows += 1;
+            }
+            RuleUndo::Changed => assert!(switched && repo.get_mail_ignore_rule(id).unwrap().is_some(), "round {round}"),
+            other => panic!("round {round}: {other:?}"),
+        }
+        assert_eq!(taken_back(&repo), audit_rows, "round {round}");
+    }
+}

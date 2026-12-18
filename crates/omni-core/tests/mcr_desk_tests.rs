@@ -550,9 +550,11 @@ fn oldest_today_at_is_none_when_nothing_waits_today() {
     set_col(&d, old, "created_at", Some(since - Duration::hours(1)));
     let s = repo.queue_summary_at(LateAfter::default(), since).unwrap();
     assert_eq!((s.waiting_today, s.waiting_older, s.oldest_today_at, s.today_since), (0, 1, None, Some(since)));
-    // The summary the status panel reads carries its start.
+    // The summary the status panel reads carries the desk's start for the moment it was asked.
+    let first = omni_core::timestamps::desk_today_since(Utc::now());
     let s = repo.queue_summary(LateAfter::default()).unwrap();
-    assert!(s.today_since.is_some_and(|t| t <= Utc::now() - Duration::hours(2)), "{s:?}");
+    let last = omni_core::timestamps::desk_today_since(Utc::now());
+    assert!(s.today_since.is_some_and(|t| first <= t && t <= last), "{s:?} not in [{first}, {last}]");
 }
 
 /// P17.33 fixture: 48 jobs, six per status, with deliberate ties. Every
