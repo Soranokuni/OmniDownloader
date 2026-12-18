@@ -16,24 +16,24 @@
  * half-typed link is never lost.
  */
 
-import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=23';
+import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=9';
+import { toast } from '/static/toast.js?v=24';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, pager, overrideJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, sameVideoNode, jobActions,
   keepFocus, focusAddress, restoreFocus,
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder,
-} from '/static/desk.js?v=40';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=24';
+} from '/static/desk.js?v=41';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=25';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=23';
-import { whyText } from '/static/worklist.js?v=22';
-import { t, tn } from '/static/text.js?v=21';
-import { navCard } from '/static/keys.js?v=21';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=23';
+} from '/static/status.js?v=24';
+import { whyText } from '/static/worklist.js?v=23';
+import { t, tn } from '/static/text.js?v=22';
+import { navCard } from '/static/keys.js?v=22';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=24';
 
 /* ------------------------------------------------------------------ *
  * State

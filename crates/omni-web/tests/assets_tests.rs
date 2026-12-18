@@ -378,23 +378,23 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 40),
-        ("inbox.js", 49),
-        ("approval.js", 35),
-        ("notify.js", 35),
-        ("mcr.js", 79),
-        ("status.js", 23),
-        ("status.css", 13),
-        ("worklist.js", 22),
-        ("undo.js", 24),
-        ("dialog.js", 23),
-        ("keys.js", 21),
-        ("sound.js", 20),
-        ("board.js", 18),
-        ("user.js", 35),
-        ("toast.js", 23),
-        ("text.js", 21),
-        ("text.el.js", 21),
+        ("desk.js", 41),
+        ("inbox.js", 50),
+        ("approval.js", 36),
+        ("notify.js", 36),
+        ("mcr.js", 80),
+        ("status.js", 24),
+        ("status.css", 14),
+        ("worklist.js", 23),
+        ("undo.js", 25),
+        ("dialog.js", 24),
+        ("keys.js", 22),
+        ("sound.js", 21),
+        ("board.js", 19),
+        ("user.js", 36),
+        ("toast.js", 24),
+        ("text.js", 22),
+        ("text.el.js", 22),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -439,6 +439,67 @@ fn every_page_links_the_same_app_css_version() {
         })
         .collect();
     assert_eq!(versions.len(), 1, "pages link different app.css versions: {versions:?}");
+}
+
+/// P19.13: static files are cached for a day, so a changed module needs a new `?v=`, and so
+/// does every module that imports it, up to the pages. Git is not here at test time, so this
+/// pins the rules that make a forgotten bump visible: every import, `<script src>` and
+/// `<link href>` to `/static/` carries a `?v=`, and each module has exactly one URL across all
+/// its importers and pages (an importer left behind loads a second, stale copy).
+#[test]
+fn a_changed_asset_never_keeps_its_old_url() {
+    let assets = all_assets();
+    let mut urls: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut unversioned = Vec::new();
+    for (path, body) in &assets {
+        if !(path.ends_with(".js") || path.ends_with(".html")) {
+            continue;
+        }
+        for (i, _) in body.match_indices("/static/") {
+            let rest = &body[i..];
+            let end = rest.find(['\'', '"', '`', ' ', '\r', '\n', ')']).unwrap_or(rest.len());
+            let url = &rest[..end];
+            let (file, version) = match url.split_once("?v=") {
+                Some((file, version)) => (file, Some(version)),
+                None => (url, None),
+            };
+            if !(file.ends_with(".js") || file.ends_with(".css")) {
+                continue;
+            }
+            let before = body[..i].trim_end_matches(['\'', '"']);
+            let reference = ["from ", "import(", "src=", "href="].iter().any(|p| before.ends_with(p));
+            match version {
+                Some(v) => {
+                    assert!(!v.is_empty() && v.chars().all(|c| c.is_ascii_digit()), "{path}: {url} has no plain ?v=N");
+                    urls.entry(file.to_string()).or_default().insert(v.to_string());
+                }
+                None if reference => unversioned.push(format!("{path}: {url}")),
+                None => {}
+            }
+        }
+    }
+    assert!(unversioned.is_empty(), "a /static/ reference without ?v= is cached for a day:\n  {}", unversioned.join("\n  "));
+    // The scan saw the module graph, not nothing.
+    for module in ["/static/app.js", "/static/text.el.js", "/static/toast.js", "/static/mcr.js", "/static/app.css"] {
+        assert!(urls.contains_key(module), "{module} is never referenced with a ?v=");
+    }
+    let split: Vec<String> = urls
+        .iter()
+        .filter(|(_, versions)| versions.len() != 1)
+        .map(|(file, versions)| format!("{file} as ?v={versions:?}"))
+        .collect();
+    assert!(split.is_empty(), "a module has two URLs (an importer was not bumped):\n  {}", split.join("\n  "));
+    // The stylesheets: every page links app.css, the three list pages status.css, all at one version.
+    for (sheet, pages) in [
+        ("app.css", &["mcr.html", "user.html", "board.html", "admin.html", "login.html"][..]),
+        ("status.css", &["mcr.html", "user.html", "board.html"][..]),
+    ] {
+        let v = urls[&format!("/static/{sheet}")].iter().next().expect("one version");
+        for page in pages {
+            let html = assets.get(*page).unwrap_or_else(|| panic!("{page} shipped"));
+            assert!(html.contains(&format!("href=\"/static/{sheet}?v={v}\"")), "{page} does not link {sheet}?v={v}");
+        }
+    }
 }
 
 /// P11.3b: the late strip is loaded on every refresh and reconciled by job id, the chime reads
@@ -1443,10 +1504,10 @@ fn a_refused_secret_save_is_told_in_greek_on_a_greek_page() {
     );
     // The server sends that code.
     assert!(include_str!("../src/routes.rs").contains("\"SECRET_STORE_UNREADABLE\""), "the server never sends the code");
-    // app.js changed in P17.50: every page imports it at v=8.
+    // app.js changed in P17.50 and again in P19: every page imports it at v=9.
     for (name, src) in &assets {
         for (i, _) in src.match_indices("/static/app.js?v=") {
-            assert!(src[i..].starts_with("/static/app.js?v=8'"), "{name} imports an old app.js");
+            assert!(src[i..].starts_with("/static/app.js?v=9'"), "{name} imports an old app.js");
         }
     }
 }
@@ -1802,7 +1863,7 @@ fn the_desk_works_from_the_keyboard() {
     assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
     // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
     let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
-    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=24';"), "keys.js does not reach undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=25';"), "keys.js does not reach undoLast");
     assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
     // E: only on the focused card itself (not a button in its row), through the card's declared act.
     let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
@@ -2785,8 +2846,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=35"), "user.html does not import user.js?v=35");
-    assert!(!page.contains("/static/user.js?v=34"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=36"), "user.html does not import user.js?v=36");
+    assert!(!page.contains("/static/user.js?v=35"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -2863,11 +2924,11 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=62"), "admin.html does not import admin.js?v=62");
-    assert!(!admin.contains("/static/admin.js?v=61"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=63"), "admin.html does not import admin.js?v=63");
+    assert!(!admin.contains("/static/admin.js?v=62"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
-    assert!(login.contains("/static/login.js?v=9"), "login.html does not import login.js?v=9");
-    assert!(!login.contains("/static/login.js?v=8"), "login.html still imports the old login.js");
+    assert!(login.contains("/static/login.js?v=10"), "login.html does not import login.js?v=10");
+    assert!(!login.contains("/static/login.js?v=9\""), "login.html still imports the old login.js");
 
     let js = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(js.contains("password_change_required"), "admin.js ignores the first-run flag");
@@ -2989,7 +3050,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["31".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["32".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");

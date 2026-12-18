@@ -14,28 +14,28 @@
 
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
-} from '/static/app.js?v=8';
-import { toast } from '/static/toast.js?v=23';
-import { clearNews } from '/static/toast.js?v=23';
+} from '/static/app.js?v=9';
+import { toast } from '/static/toast.js?v=24';
+import { clearNews } from '/static/toast.js?v=24';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride,
   applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
-} from '/static/desk.js?v=40';
-import { deferAction, visible, withReceipts } from '/static/undo.js?v=24';
-import { infoDialog } from '/static/dialog.js?v=23';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=23';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=22';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=49';
+} from '/static/desk.js?v=41';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=25';
+import { infoDialog } from '/static/dialog.js?v=24';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=24';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=23';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=50';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO, forMcr, stopsVideos,
-} from '/static/notify.js?v=35';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=35';
-import { t, tn, applyText } from '/static/text.js?v=21';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=21';
+} from '/static/notify.js?v=36';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=36';
+import { t, tn, applyText } from '/static/text.js?v=22';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=22';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
