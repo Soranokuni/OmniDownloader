@@ -14,6 +14,7 @@
  * person, one held for approval, one running late, a health check that got
  * worse; and, while something has waited for a person longer than the
  * reminder's minutes, the reminder, again every so many minutes (P12.9).
+ * A video that needs a person rings only when it is today's (P19.7).
  * The sounds, their switches and the volume are in sound.js.
  *
  * Only a change seen happening is announced: an email already finished
@@ -149,10 +150,17 @@ function sev(check) {
 }
 
 /** Waits for a person to fix or decide: review, file-locker links, failures
- *  (a held video is its own news, with its own reminder). */
+ *  (a held video is its own news, with its own reminder). Today's only
+ *  (P19.7): made or retried by MCR since the desk's today, on the server's
+ *  clock; older ones are counted apart (`waiting_older`) and never ring. An
+ *  older server without the field (an upgrade): every day, as before. */
 function personCount(q) {
+  if (typeof q.waiting_today === 'number') return q.waiting_today;
   return (q.review || 0) + (q.manual || 0) + (q.failed || 0);
 }
+
+/** Older ones still waiting, for the quiet second line; 0 from an older server. */
+const olderCount = (q) => (q && typeof q.waiting_older === 'number' ? q.waiting_older : 0);
 
 /**
  * Pure: what changed between two /api/system/status payloads. `prev` null
@@ -216,7 +224,9 @@ export function watchStatus(data) {
     const covered = Date.now() - lastBadNews <= SAME_NEWS_MS;
     lastBadNews = Date.now();
     if (!covered) play('person');
-    toast(text, 'bad');
+    // Older ones still waiting: a quiet second line, no sound of their own.
+    const older = olderCount(data.queue);
+    toast(text, 'bad', older > 0 ? t('notify.review.older', { n: older }) : null);
     plainNotification(text, 'omni-review');
     if (!covered) count(n, true);
   }
@@ -248,17 +258,14 @@ export function watchStatus(data) {
 /* ------------------------------------------------------------------ *
  * The reminder (P12.9): while something has waited for a person longer
  * than `remindMins`, the «remind» sound and a message, again every
- * `remindMins`. «Waited» is from the job's last change (updated_at), read
- * from the review list once a minute at most, and only while the status
- * says something waits. A video hidden from the review list («Απόκρυψη») is
- * not in that list, so it does not remind. A held video has a reminder of
- * its own (P12.14, below), so it is not counted here twice.
+ * `remindMins`. «Waited» is from the last change of today's longest waiting
+ * video (`queue.oldest_today_at`, P19.7), in the same status answer: no list
+ * is fetched. Older videos never make it due; a hidden one is not counted by
+ * the server. A held video has a reminder of its own (P12.14, below), so it
+ * is not counted here twice.
  * ------------------------------------------------------------------ */
 
-const REMIND_CHECK_MS = 60000;
 let lastRemind = 0;
-let lastRemindCheck = 0;
-let reminding = false;
 
 /**
  * Pure: whether the reminder is due. `oldestAt` is the time (ms) the longest
@@ -270,39 +277,23 @@ export function remindDue({ now, oldestAt, lastRemind: last, mins }) {
   return now - oldestAt >= span && (!last || now - last >= span);
 }
 
-/** The time (ms) of the longest wait, from the review list; null if none. */
-async function oldestWaitAt() {
-  const data = await api('/api/jobs?view=review&page=1&per_page=100');
-  let oldest = null;
-  for (const job of data.jobs || []) {
-    // A missing or unreadable time is skipped, never taken as "now".
-    const at = job.updated_at ? Date.parse(job.updated_at) : NaN;
-    if (Number.isFinite(at) && (oldest === null || at < oldest)) oldest = at;
-  }
-  return oldest;
+/** Pure: the time (ms) today's longest wait began, from `q.oldest_today_at`; null when it is
+ *  absent, null or unreadable (never taken as "now", nor as long ago). */
+export function oldestTodayAt(q) {
+  const at = q && typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN;
+  return Number.isFinite(at) ? at : null;
 }
 
-async function remind(data) {
+function remind(data) {
   const p = soundPrefs();
   const q = data && data.queue;
   if (!q) return; // could not count: change nothing
-  if (personCount(q) === 0) { lastRemind = 0; return; } // nothing waits: the next wait starts afresh
-  if (!p.on || !p.remind || reminding) return;
-  const now = Date.now();
-  if (now - lastRemindCheck < REMIND_CHECK_MS) return;
-  lastRemindCheck = now;
-  reminding = true;
-  try {
-    const oldestAt = await oldestWaitAt();
-    if (!remindDue({ now: Date.now(), oldestAt, lastRemind, mins: p.remindMins })) return;
-    lastRemind = Date.now();
-    play('remind');
-    toast(tn('notify.remind', p.remindMins), 'warn');
-  } catch {
-    // The status line and the outage banner say when the server is gone.
-  } finally {
-    reminding = false;
-  }
+  if (personCount(q) === 0) { lastRemind = 0; return; } // nothing waits today: the next wait starts afresh
+  if (!p.on || !p.remind) return;
+  if (!remindDue({ now: Date.now(), oldestAt: oldestTodayAt(q), lastRemind, mins: p.remindMins })) return;
+  lastRemind = Date.now();
+  play('remind');
+  toast(tn('notify.remind', p.remindMins), 'warn');
 }
 
 /* ------------------------------------------------------------------ *
@@ -425,7 +416,9 @@ async function poll() {
   }
   const now = new Map((data.entries || []).map((s) => [s.id, s]));
   if (previous) {
-    const done = [...now.values()].filter((s) => s.settled && previous.get(s.id) === false);
+    // «Videos ready» for every mail that settled, as before; «this mail needs you» only for
+    // today's (P19.7: `today` false is in its day bar with its number; absent counts as today).
+    const done = [...now.values()].filter((s) => s.settled && previous.get(s.id) === false && (s.ok || s.today !== false));
     if (done.length) announce(done);
   }
   previous = new Map([...now.values()].map((s) => [s.id, s.settled]));

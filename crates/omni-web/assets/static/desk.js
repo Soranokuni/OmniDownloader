@@ -306,6 +306,23 @@ export function keepFocus(container, redraw) {
  * header: a scroll that would take it there turns it, or shuts it.
  * ------------------------------------------------------------------ */
 
+/**
+ * The muted «+N παλαιότερα» beside a number that counts today's only (P19.7): the review tab's
+ * badge, the «Θέλουν προσοχή» chip. `node` is kept and changed in place (never rebuilt); hidden
+ * at 0. `titleKey`: the plural key of its tooltip (`counts.older.title.videos` / `.mails`).
+ */
+export function showOlder(node, n, titleKey) {
+  if (!node) return;
+  const m = Number(n) || 0;
+  const hide = m <= 0;
+  if (node.hidden !== hide) node.hidden = hide;
+  if (hide) return;
+  const text = t('counts.older', { n: m });
+  if (node.textContent !== text) node.textContent = text;
+  const title = tn(titleKey, m);
+  if (node.title !== title) node.title = title;
+}
+
 /** The open menu: { button, menu, rows, onClose }. */
 let shownMenu = null;
 let menuSeq = 0;

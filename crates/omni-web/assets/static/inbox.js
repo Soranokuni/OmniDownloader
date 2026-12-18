@@ -23,7 +23,7 @@ import {
   waitLine, stepTimeNode, stepIsLong, pager, retryJob, overrideJob, removeJob, restoreJob, cancelJob, redownloadJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, finishButton, unfinishJob, archiveButton, canArchive, canFinish, sameVideoNode,
   ingestButton, uningestJob, canIngest, keepFocus, focusAddress, restoreFocus, rowOf,
-  menuButton, menuOpenIn, closeMenuIn, reapMenu,
+  menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder,
 } from '/static/desk.js?v=40';
 import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=24';
 import {
@@ -556,6 +556,8 @@ function renderFilters(counts) {
     chips.clear();
     render('inbox-filters', FILTERS.map(([key, color]) => {
       const count = el('span', { class: 'n' });
+      // «Θέλουν προσοχή»: today's number, and the older ones beside it, muted (P19.7).
+      const older = key === 'attention' ? el('span', { class: 'tab-older', hidden: true }) : null;
       const chip = el('button', {
         class: 'fchip',
         type: 'button',
@@ -566,14 +568,26 @@ function renderFilters(counts) {
           list.page = 1;
           operatorLoad();
         },
-      }, color ? el('span', { class: `pip ${color}`, 'aria-hidden': 'true' }) : null, t(`filter.${key}`), count);
-      chips.set(key, { chip, count });
+      }, color ? el('span', { class: `pip ${color}`, 'aria-hidden': 'true' }) : null, t(`filter.${key}`), count, older);
+      chips.set(key, { chip, count, older });
       return chip;
     }));
   }
-  for (const [key, { chip, count }] of chips) {
+  for (const [key, { chip, count, older }] of chips) {
     const pressed = String(list.filter === key);
     if (chip.getAttribute('aria-pressed') !== pressed) chip.setAttribute('aria-pressed', pressed);
+    if (older) {
+      // The chip still filters every attention mail; only its number is today's. An older server: all.
+      const split = typeof counts.attention_today === 'number';
+      const today = split ? counts.attention_today : (counts.attention ?? 0);
+      const before = split ? counts.attention_older || 0 : 0;
+      // Only older ones: only the muted part, as the review tab.
+      const hide = today === 0 && before > 0;
+      if (count.hidden !== hide) count.hidden = hide;
+      setText(count, String(today));
+      showOlder(older, before, 'counts.older.title.mails');
+      continue;
+    }
     setText(count, String(counts[key] ?? 0));
   }
 }

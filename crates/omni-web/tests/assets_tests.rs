@@ -2149,12 +2149,12 @@ fn the_desk_sounds_are_chosen_per_browser() {
     assert!(due.contains("return now - oldestAt >= span && (!last || now - last >= span);"), "the reminder does not wait N minutes, or repeats faster");
     let remind = function_body(&notify, "remind");
     assert!(remind.contains("if (personCount(q) === 0) { lastRemind = 0; return; }"), "the reminder does not start afresh when nothing waits");
-    assert!(remind.contains("if (!p.on || !p.remind || reminding) return;"), "the reminder ignores its switch");
-    assert!(remind.contains("now - lastRemindCheck < REMIND_CHECK_MS"), "the lists are fetched on every status poll");
-    let oldest = function_body(&notify, "oldestWaitAt");
-    // P12.14: held videos have their own reminder (`checkHeld`), so this one reads the review list only.
-    assert!(oldest.contains("view=review") && !oldest.contains("view=approval"), "a held video is reminded twice");
-    assert!(oldest.contains("Number.isFinite(at) && (oldest === null || at < oldest)"), "a missing time is taken as some time");
+    assert!(remind.contains("if (!p.on || !p.remind) return;"), "the reminder ignores its switch");
+    // P19.7b (rewritten): no list is fetched any more; the wait is today's, from the status answer
+    // (`oldest_today_at`, which leaves out held videos: P12.14 gives them their own reminder).
+    assert!(remind.contains("oldestAt: oldestTodayAt(q)") && !remind.contains("api("), "the reminder fetches a list:\n{remind}");
+    let oldest = function_body(&notify, "oldestTodayAt");
+    assert!(oldest.contains("typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN") && oldest.contains("return Number.isFinite(at) ? at : null;"), "a missing time is taken as some time");
     assert!(words["notify.remind.other"].contains("{n} λεπτά"), "the reminder does not say how long");
 }
 
@@ -3818,4 +3818,112 @@ fn a_sender_is_rejected_and_ignored_in_one_click() {
     for key in ["mail.reject.undone_matched.one", "mail.reject.rule_kept", "mail.reject.rule_back", "mail.reject.rule_stuck", "mail.reject.offer_rule.title", "mail.rule.undone", "mail.rule.holds"] {
         assert!(words.contains_key(key), "text.el.js has no `{key}`");
     }
+}
+
+/// P19.7b: the sound, the reminder and the numbers are for today only. `personCount` reads the
+/// server's `waiting_today` (an older server: the old sum); the reminder reads `oldest_today_at` from
+/// the same answer and fetches no list; the review badge and the «Θέλουν προσοχή» chip show today's
+/// number with the older ones muted beside it; the «needs you» chime of a settled mail is today's only.
+/// Negative controls: `personCount` back to the old sum → fails; the `today` check dropped from the
+/// settled chimes → fails.
+#[test]
+fn only_todays_videos_ring() {
+    let assets = all_assets();
+    let src = |name: &str| -> String {
+        let s = assets.get(&format!("static/{name}")).unwrap_or_else(|| panic!("{name} shipped"));
+        s.lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let notify = src("notify.js");
+    let words = desk_dictionary(&assets);
+
+    // (b) Today's from the server; an older server's answer (no field) behaves as before, never as "nothing waits".
+    let person = function_body(&notify, "personCount");
+    let today = person.find("if (typeof q.waiting_today === 'number') return q.waiting_today;").expect("the sound counts every day");
+    let fallback = person.find("return (q.review || 0) + (q.manual || 0) + (q.failed || 0);").expect("an older server's answer counts nothing");
+    assert!(today < fallback && !person.contains("approval") && !person.contains("waiting_older"), "{person}");
+    // (a) The diff compares today's counts, and the first answer after a load is silent.
+    let diff = function_body(&notify, "diffStatus");
+    assert!(diff.contains("if (!prev || !next) return out;") && diff.contains("out.needsPerson = Math.max(0, personCount(next.queue) - personCount(prev.queue));"), "{diff}");
+    let watch = function_body(&notify, "watchStatus");
+    assert!(watch.starts_with("data) {\n  const diff = diffStatus(lastStatus, data);\n  lastStatus = data;"), "a reload rings:\n{watch}");
+    // The message counts today's; the older ones are a quiet second line, with no sound of their own.
+    assert!(watch.contains("const older = olderCount(data.queue);") && watch.contains("toast(text, 'bad', older > 0 ? t('notify.review.older', { n: older }) : null);"), "{watch}");
+    assert_eq!(watch.matches("play('person')").count(), 2, "the older ones ring (one for today's, one for late videos)");
+    assert!(notify.contains("const olderCount = (q) => (q && typeof q.waiting_older === 'number' ? q.waiting_older : 0);"));
+    let toast = src("toast.js");
+    assert!(toast.contains("export function toast(message, kind = '', sub = null)") && toast.contains("el('span', { class: 'toast-sub' }, String(sub))"), "no quiet second line");
+
+    // (c) The reminder: today's oldest wait from the status answer; null or unreadable is never due;
+    // nothing today resets it; (d) no list fetched any more, and nothing else wanted it.
+    let remind = function_body(&notify, "remind");
+    assert!(remind.contains("if (personCount(q) === 0) { lastRemind = 0; return; }") && remind.contains("remindDue({ now: Date.now(), oldestAt: oldestTodayAt(q), lastRemind, mins: p.remindMins })"), "{remind}");
+    assert!(!notify.contains("view=review") && !notify.contains("oldestWaitAt") && !notify.contains("REMIND_CHECK_MS") && !notify.contains("per_page=100"), "the per-minute review list fetch is still there");
+    let oldest = function_body(&notify, "oldestTodayAt");
+    assert!(oldest.contains("typeof q.oldest_today_at === 'string' ? Date.parse(q.oldest_today_at) : NaN") && oldest.contains("return Number.isFinite(at) ? at : null;"), "{oldest}");
+    assert!(function_body(&notify, "remindDue").contains("if (oldestAt === null || !Number.isFinite(oldestAt)) return false;"), "an unknown time reminds");
+    assert!(!notify.contains("today_since"), "the browser decides with its own clock");
+
+    // (g) Settled mail: «videos ready» for all as before; «needs you» only when `today` (absent = today).
+    let poll = function_body(&notify, "poll");
+    assert!(poll.contains("filter((s) => s.settled && previous.get(s.id) === false && (s.ok || s.today !== false))"), "a mail of an older day rings «needs you»:\n{poll}");
+    assert!(function_body(&notify, "announce").contains("play(allOk ? 'delivered' : 'person')"));
+
+    // (e) The review tab: today's number, the older ones muted beside it, in place; an older server: the old sum.
+    let mcr = src("mcr.js");
+    let counts = function_body(&mcr, "showCounts");
+    assert!(counts.contains("const split = typeof counts.review_today === 'number';") && counts.contains("set('review-count', split ? counts.review_today : (counts.review || 0) + (counts.approval || 0));"), "{counts}");
+    assert!(counts.contains("showOlder(document.getElementById('review-older'), split ? counts.review_older : 0, 'counts.older.title.videos');"), "{counts}");
+    let page = assets.get("mcr.html").unwrap();
+    assert!(page.contains("<span id=\"review-count\" class=\"badge warn\" hidden>0</span> <span id=\"review-older\" class=\"tab-older\" hidden></span>"), "no muted part on the review tab");
+    let older = function_body(&src("desk.js"), "showOlder").to_string();
+    for needle in ["const hide = m <= 0;", "if (node.hidden !== hide) node.hidden = hide;", "t('counts.older', { n: m })", "const title = tn(titleKey, m);", "if (node.textContent !== text) node.textContent = text;"] {
+        assert!(older.contains(needle), "showOlder lacks {needle}:\n{older}");
+    }
+    assert!(!older.contains("el(") && !older.contains("replaceChildren"), "the muted part is rebuilt");
+    // (f) The chip: today's number, the older ones muted; it still filters every attention mail.
+    let inbox = src("inbox.js");
+    let chips = function_body(&inbox, "renderFilters");
+    for needle in [
+        "const older = key === 'attention' ? el('span', { class: 'tab-older', hidden: true }) : null;",
+        "const split = typeof counts.attention_today === 'number';",
+        "const today = split ? counts.attention_today : (counts.attention ?? 0);",
+        "const before = split ? counts.attention_older || 0 : 0;",
+        "showOlder(older, before, 'counts.older.title.mails');",
+        "list.filter = key;",
+    ] {
+        assert!(chips.contains(needle), "renderFilters lacks {needle}:\n{chips}");
+    }
+    assert!(inbox.contains("['attention', 'warn'],"), "the chip no longer filters attention mail");
+
+    // (i) The look: 12 px, no pill, the faint grey that reads at 4.5:1 on the page, the chip and its hover; one line.
+    let app_css = assets.get("static/app.css").unwrap();
+    assert!(app_css.contains(".tab-older { font-size: 12px; font-weight: 600; color: var(--text-faint); line-height: 1; white-space: nowrap; }"), "no muted style");
+    let both = format!("{app_css}\n{}", assets.get("static/status.css").unwrap());
+    let faint = css_var(&both, "text-faint");
+    let page_bg = css_var(&both, "bg");
+    // The page is also the tabs' background (a tab, active or not, has none of its own).
+    for bg in [page_bg.as_str(), "#0e1220", "#141a2b"] {
+        assert!(contrast(&faint, bg) >= 4.5, "the muted part is {:.2}:1 on {bg}", contrast(&faint, bg));
+    }
+    // Review: the pressed chip is the cyan tint over the chip, where the faint grey is too weak; the
+    // dim grey there. The tint is read from app.css and blended here.
+    let tint = app_css.split(".fchip[aria-pressed=\"true\"] { background: rgba(").nth(1).and_then(|s| s.split(')').next()).expect("the pressed chip's tint");
+    let parts: Vec<f64> = tint.split(',').map(|p| p.trim().parse().unwrap()).collect();
+    let chip = [0x0e, 0x12, 0x20];
+    let pressed: String = format!(
+        "#{}",
+        (0..3).map(|i| format!("{:02x}", (f64::from(chip[i]) + parts[3] * (parts[i] - f64::from(chip[i]))).round() as u8)).collect::<String>()
+    );
+    let colour = if app_css.contains(".fchip[aria-pressed=\"true\"] .tab-older { color: var(--text-dim); }") { css_var(&both, "text-dim") } else { faint.clone() };
+    assert!(contrast(&colour, &pressed) >= 4.5, "the muted part is {:.2}:1 on the pressed chip ({pressed})", contrast(&colour, &pressed));
+
+    for (key, text) in [
+        ("counts.older", "+{n} παλαιότερα"),
+        ("counts.older.title.videos.other", "{n} βίντεο από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν."),
+        ("counts.older.title.mails.other", "{n} email από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν."),
+        ("notify.review.older", "+{n} από προηγούμενες ημέρες"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    assert!(words.contains_key("counts.older.title.videos.one") && words.contains_key("counts.older.title.mails.one"));
 }

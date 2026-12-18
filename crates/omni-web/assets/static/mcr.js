@@ -21,7 +21,7 @@ import {
   retryJob as deskRetry, overrideJob as deskOverride, removeJob as deskRemove, restoreJob as deskRestore, cancelJob as deskCancel,
   redownloadJob as deskRedownload, applyJobEvent, finishJob as deskFinish, finishButton, archiveButton, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
-  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus, rowOf, closeMenu,
+  canFinish, canArchive, sameVideoNode, keepFocus, focusAddress, restoreFocus, rowOf, closeMenu, showOlder,
 } from '/static/desk.js?v=40';
 import { deferAction, visible, withReceipts } from '/static/undo.js?v=24';
 import { infoDialog } from '/static/dialog.js?v=23';
@@ -393,8 +393,11 @@ function showCounts(counts) {
     b.textContent = String(n || 0);
   };
   set('queue-count', counts.active);
-  // Held videos wait for a person too, so they count on the same tab.
-  set('review-count', (counts.review || 0) + (counts.approval || 0));
+  // Held videos wait for a person too, so they count on the same tab. The big number is today's
+  // (P19.7); the older ones beside it, muted. An older server: every day, as before.
+  const split = typeof counts.review_today === 'number';
+  set('review-count', split ? counts.review_today : (counts.review || 0) + (counts.approval || 0));
+  showOlder(document.getElementById('review-older'), split ? counts.review_older : 0, 'counts.older.title.videos');
   // The Completed badge is today's deliveries; the total is in the tooltip.
   set('completed-count', counts.completed_today);
   document.getElementById('completed-count').title = t('counts.completed.title', { n: counts.completed || 0 });

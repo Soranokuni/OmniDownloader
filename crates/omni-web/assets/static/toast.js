@@ -31,21 +31,22 @@ function regions() {
 }
 regions();
 
-/** A message. `kind` is 'ok' | 'warn' | 'bad' | ''. */
-export function toast(message, kind = '') {
+/** A message. `kind` is 'ok' | 'warn' | 'bad' | ''; `sub`: a quiet second line (P19.7), or null. */
+export function toast(message, kind = '', sub = null) {
   regions();
   const text = String(message);
+  const second = sub ? el('span', { class: 'toast-sub' }, String(sub)) : null;
   if (kind === 'bad') {
     const same = [...errors.children].find((n) => n.dataset.text === text);
     if (same) same.remove();
     const close = el('button', { class: 'toast-close', type: 'button', 'aria-label': t('toast.close') }, '✕');
-    const node = el('div', { class: 'toast bad sticky', 'data-text': text }, el('span', { class: 'toast-text' }, text), close);
+    const node = el('div', { class: 'toast bad sticky', 'data-text': text }, el('span', { class: 'toast-text' }, text, second), close);
     close.addEventListener('click', () => node.remove());
     errors.append(node);
     while (errors.children.length > MAX_ERRORS) errors.firstElementChild.remove();
     return;
   }
-  const node = el('div', { class: `toast ${kind}`.trim() }, text);
+  const node = el('div', { class: `toast ${kind}`.trim() }, text, second);
   notes.append(node);
   setTimeout(() => node.remove(), PASSING_MS);
 }

@@ -194,6 +194,10 @@ main {
 
 .tab:hover { color: var(--text); }
 .tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+/* The older ones (P19.7), counted apart and quiet: beside a tab's number and the «Θέλουν προσοχή»
+ * chip's. No pill; one line, no taller than the label, so the strip does not move up or down. */
+.tab-older { font-size: 12px; font-weight: 600; color: var(--text-faint); line-height: 1; white-space: nowrap; }
+.toast .toast-sub { display: block; margin-top: 2px; font-size: 12px; color: var(--text-dim); }
 
 /* ---------- controls ---------- */
 
@@ -559,6 +563,8 @@ body.desk-wide main { max-width: 1480px; }
 .fchip .pip { width: 7px; height: 7px; border-radius: 50%; }
 .fchip[aria-pressed="true"] { background: rgba(34, 211, 238, 0.12); border-color: rgba(34, 211, 238, 0.45); color: var(--accent); }
 .fchip[aria-pressed="true"] .n { color: var(--accent); }
+/* The faint grey is under 4.5:1 on the pressed chip's cyan tint: the dim one there (P19.7). */
+.fchip[aria-pressed="true"] .tab-older { color: var(--text-dim); }
 
 .ib-day {
   font-size: 10px;

@@ -237,6 +237,7 @@ export default {
   // ---- Sounds and announcements (notify.js) ----
   'notify.needs.one': '1 βίντεο χρειάζεται έλεγχο',
   'notify.needs.other': '{n} βίντεο χρειάζονται έλεγχο',
+  'notify.review.older': '+{n} από προηγούμενες ημέρες',
   'notify.late.one': 'Ένα βίντεο καθυστερεί',
   'notify.late.other': '{n} βίντεο καθυστερούν',
   'notify.problem': 'Πρόβλημα: {name} — {happened} {todo}',
@@ -719,6 +720,12 @@ export default {
   'card.tech': 'Τεχνικές λεπτομέρειες',
   'selfheal.found': '{domain}: η σελίδα άλλαξε· βρέθηκε νέος τρόπος (θα ζητηθεί έγκριση)',
   'counts.completed.title': 'Σήμερα · σύνολο {n}',
+  // The older ones beside a number that counts today's only (P19.7).
+  'counts.older': '+{n} παλαιότερα',
+  'counts.older.title.videos.one': '{n} βίντεο από προηγούμενες ημέρες περιμένει ακόμη. Δεν χτυπά.',
+  'counts.older.title.videos.other': '{n} βίντεο από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν.',
+  'counts.older.title.mails.one': '{n} email από προηγούμενες ημέρες περιμένει ακόμη. Δεν χτυπά.',
+  'counts.older.title.mails.other': '{n} email από προηγούμενες ημέρες περιμένουν ακόμη. Δεν χτυπούν.',
   'queue.clear': 'Αφαίρεση παραδοθέντων από τη λίστα',
   'queue.clear.count': 'Αφαίρεση παραδοθέντων από τη λίστα ({n})',
   'queue.cleared.one': 'Το 1 παραδοθέν βίντεο έφυγε από τη λίστα· είναι στα «Ολοκληρωμένα».',
