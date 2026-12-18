@@ -1443,6 +1443,8 @@ function showSpecs() {
 
 document.getElementById('help-specs').addEventListener('click', () => { closeHelp(true); showSpecs(); });
 document.getElementById('help-keys').addEventListener('click', () => { closeHelp(true); showShortcuts(); });
+// «?» at the end of the Email tab's filters (P19.8): the same window.
+document.getElementById('inbox-keys').addEventListener('click', () => showShortcuts());
 // The board opens in a tab of its own; the menu closes behind it.
 document.getElementById('help-board').addEventListener('click', () => closeHelp(false));
 

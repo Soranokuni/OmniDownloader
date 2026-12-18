@@ -540,6 +540,8 @@ body.desk-wide main { max-width: 1480px; }
 .ib-toolbar input[type="search"]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.12); }
 
 .ib-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+/* The filter chips and, at their end, «?» (the keyboard's shortcuts, P19.8). */
+.ib-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .fchip {
   appearance: none;

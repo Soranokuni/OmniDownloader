@@ -80,7 +80,11 @@
   <!-- Every mail and every link added by hand, each with its videos (plan P7.10) -->
   <section id="tab-email" class="stack" role="tabpanel" aria-labelledby="tabbtn-email">
     <div class="ib-toolbar">
-      <div class="ib-filters" id="inbox-filters" role="group" data-t-aria-label="inbox.filter.label"></div>
+      <div class="ib-chips">
+        <div class="ib-filters" id="inbox-filters" role="group" data-t-aria-label="inbox.filter.label"></div>
+        <!-- The keyboard's shortcuts (P19.8), the same window as «Βοήθεια» → «Συντομεύσεις πληκτρολογίου». -->
+        <button class="btn btn-icon btn-more" type="button" id="inbox-keys" data-act="keys" data-t-aria-label="keys.title" data-t-title="keys.title">?</button>
+      </div>
       <input type="search" id="inbox-search" data-t-placeholder="inbox.search" data-t-aria-label="search.label">
     </div>
     <p class="note flat" data-t="inbox.intro"></p>

@@ -1062,11 +1062,13 @@ function createCard(id) {
   const head = el('button', { class: 'mail-head', type: 'button', 'aria-expanded': 'false' });
   head.addEventListener('click', () => toggle(id));
   head.addEventListener('keydown', moveFocus);
-  // J/K walk the mails too (keys.js); Enter on the head opens it, as a button does.
-  navCard(head);
-  const inner = el('div', { class: 'mail-x-inner' });
   // «Απόρριψη» / «Επαναφορά» (P18.14) beside the head, not in it: a button holds no button.
   const quick = el('div', { class: 'mail-quick' });
+  // J/K walk the mails too (keys.js); Enter on the head opens it, as a button does. E (P19.8)
+  // presses the slot's own «Απόρριψη», only on this focused head. «Έγινε ingest (n)» has no key:
+  // it moves delivered files, so it stays a deliberate click.
+  navCard(head, { reject: () => pressKeyed(quick, 'E') });
+  const inner = el('div', { class: 'mail-x-inner' });
   card.append(el('div', { class: 'mail-top' }, head, quick), el('div', { class: 'mail-x' }, inner));
   return { card, head, quick, inner, entry: null, sig: '', quickSig: '' };
 }
@@ -1486,6 +1488,20 @@ function quickButtons(e) {
   return mailButtons(e.kind, e.key, false);
 }
 
+/** The `title` of a slot button that has a key (P19.8): «Απόρριψη (E): …», so the key can be found. */
+function keyTitle(labelKey, key, noteKey) {
+  return t('keys.button_title', { label: t(labelKey), key, note: t(noteKey) });
+}
+
+/** E on a mail's head (P19.8): the button of `slot` that carries the key (`aria-keyshortcuts`),
+ *  pressed. The act, its receipt and the focus on its «Αναίρεση» are the button's own (undo.js takes
+ *  a press with no pointer as one from the keyboard). Nothing when the slot does not show that
+ *  button now (a finished or archived mail, «Απόρριψη» under «⋯») or it is busy. */
+function pressKeyed(slot, key) {
+  const button = [...slot.querySelectorAll('button[aria-keyshortcuts]')].find((b) => b.getAttribute('aria-keyshortcuts') === key);
+  if (button && !button.disabled && button.offsetParent !== null) button.click();
+}
+
 /** A mail «Απόρριψη» applies to: not a link added by hand, not finished, not archived. */
 const rejectable = (e) => e.kind !== 'manual' && e.state !== 'archived' && e.state !== 'done';
 
@@ -1722,7 +1738,8 @@ function mailButtons(kind, key, archived) {
   const id = `${kind}:${key}`;
   return [el('div', { class: 'split menu-wrap' },
     el('button', {
-      class: 'btn btn-split', type: 'button', title: t('mail.archive.title'), 'data-act': 'reject',
+      class: 'btn btn-split', type: 'button', title: keyTitle('mail.archive.button', 'E', 'mail.archive.title'), 'data-act': 'reject',
+      'aria-keyshortcuts': 'E',
       onClick: (ev) => archiveMail(ev.currentTarget, key),
     }, t('mail.archive.button')),
     menuButton(

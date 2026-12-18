@@ -1068,7 +1068,8 @@ const ACT_WORDS = {
   'undo-ingest': () => [t('card.undo_ingest'), t('card.note.undo_ingest')],
   history: () => [t('action.history'), t('card.note.history')],
   archive: () => [t('action.archive'), t('card.note.archive')],
-  cancel: () => [t('action.cancel'), t('card.note.cancel')],
+  // On the queue tab a cancelled video leaves the list; its mail (Email tab) still shows it.
+  cancel: (j, o) => [t('action.cancel'), t(o.ctx === 'queue' ? 'card.note.cancel_queue' : 'card.note.cancel')],
   // A video with nothing running has nothing to stop: the line says only what it does.
   remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],
 };
@@ -1165,7 +1166,7 @@ export function jobActions(job, opts) {
     for (const act of moreActs(j, opts)) {
       const danger = DANGER.includes(act);
       if (danger && lines.length && !lines.some((l) => l !== 'sep' && l.danger)) lines.push('sep');
-      const [label, note] = ACT_WORDS[act](j);
+      const [label, note] = ACT_WORDS[act](j, opts);
       lines.push({ act, label, note, danger, run: (b) => perform(act, b, RUN[act]) });
     }
     return lines;

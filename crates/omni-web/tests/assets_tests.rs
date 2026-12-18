@@ -1630,7 +1630,84 @@ fn the_desk_works_from_the_keyboard() {
     assert!(card.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"), "Enter does not open the review card's menu");
     let approval = code("approval.js");
     assert!(approval.contains("navCard(node, {") && approval.contains("approve: () => { if (!approve.disabled) approve.click(); }"), "A does not go through the approve button (and its dialog)");
-    assert!(code("inbox.js").contains("navCard(head)"), "J/K do not walk the mails");
+    assert!(code("inbox.js").contains("navCard(head, {"), "J/K do not walk the mails");
+
+    // P19.8: E «Απόρριψη» on the focused mail head, Z «Αναίρεση» on any tab.
+    // Every key after the guard (typing, Ctrl/Alt/⌘, a dialog): the guard is the handler's first line.
+    // Negative control: an E line put before the guard fails here.
+    let guard = "if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || dialogOpen() || typing(ev.target)) return;";
+    assert!(handler.starts_with(&format!("ev) {{\n  {guard}\n")), "a shortcut is bound before the guard:\n{handler}");
+    assert_eq!(handler.matches("key === 'e'").count(), 2, "E is bound more than at its two places:\n{handler}");
+    // One act per press: not the repeat of a held key, not with a menu open (it has the keys).
+    let ez = handler.find("if (key === 'e' || key === 'z') {\n    if (ev.repeat || menuOpen()) return;").expect("E/Z fire on a held key's repeat or past an open menu");
+    assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
+    // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
+    let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=24';"), "keys.js does not reach undoLast");
+    assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
+    // E: only on the focused card itself (not a button in its row), through the card's declared act.
+    let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
+    let e = handler.find("if (key === 'e' && here.acts.reject) { ev.preventDefault(); here.acts.reject(); }").expect("E is not the card's declared reject");
+    assert!(ez < z && z < own && own < e, "E acts past the focused-card check, or Z past the menu and repeat check:\n{handler}");
+    // No key for «Έγινε ingest»: it moves delivered files into Ingested\, so a stray key (a Greek
+    // word typed on a focused head) must never do it; it stays a deliberate click (P19.8 review).
+    // Negative control: bind `key === 'i'` to an ingest act again → fails here.
+    for bound in ["key === 'i'", "ingest"] {
+        assert!(!handler.contains(bound), "a key is bound to «Έγινε ingest» ({bound}):\n{handler}");
+    }
+    assert!(!keys.contains("'keys.ingest'") && !words.contains_key("keys.ingest"), "the sheet offers a key for «Έγινε ingest»");
+    assert!(!handler.contains("querySelector") && !handler.contains("getElementById"), "the handler looks for a button itself:\n{handler}");
+    // Letters by their place: a Greek layout gives «ε», «ι», «ζ», «ξ», «κ», «ρ», «α» as `event.key`.
+    assert!(handler.contains("const key = keyName(ev);") && !handler.contains("const key = ev.key;"), "the letters follow the layout");
+    let name = function_body(&keys, "keyName");
+    assert!(name.contains("/^Key([A-Z])$/.exec(ev.code || '')") && name.contains("return letter[1].toLowerCase();"), "a letter is not read by its place:\n{name}");
+    // The mail's head declares E only: the slot's own button (the same click, so the same receipt
+    // with «Αναίρεση», the focus on it), only when the slot shows it and it is not busy.
+    let inbox_code = code("inbox.js");
+    assert!(
+        function_body(&inbox_code, "createCard").contains("navCard(head, { reject: () => pressKeyed(quick, 'E') });"),
+        "the mail head does not declare E, or declares more"
+    );
+    let press = function_body(&inbox_code, "pressKeyed");
+    assert!(
+        press.contains("slot.querySelectorAll('button[aria-keyshortcuts]')")
+            && press.contains("if (button && !button.disabled && button.offsetParent !== null) button.click();"),
+        "E presses a busy, hidden or absent button:\n{press}"
+    );
+    let reject = function_body(&inbox_code, "mailButtons");
+    assert!(
+        reject.contains("title: keyTitle('mail.archive.button', 'E', 'mail.archive.title'), 'data-act': 'reject',\n      'aria-keyshortcuts': 'E',\n      onClick: (ev) => archiveMail(ev.currentTarget, key),"),
+        "E is not «Απόρριψη»'s own button, or its title does not name the key:\n{reject}"
+    );
+    assert_eq!(inbox_code.matches("'aria-keyshortcuts': 'E'").count(), 1, "E is on another button than «Απόρριψη»");
+    let ingest = function_body(&inbox_code, "ingestMailButton");
+    assert!(
+        ingest.contains("title: t('desk.ingest.title'), 'data-act': 'ingest',") && !ingest.contains("aria-keyshortcuts") && !ingest.contains("keyTitle("),
+        "«Έγινε ingest (n)» carries a key:\n{ingest}"
+    );
+    assert_eq!(inbox_code.matches("'aria-keyshortcuts':").count(), 1, "a slot button other than «Απόρριψη» carries a key");
+    assert!(function_body(&inbox_code, "keyTitle").contains("t('keys.button_title', { label: t(labelKey), key, note: t(noteKey) })"));
+    // The receipt takes the focus for a press with no pointer (a script's click is one: `detail` 0).
+    let undo_code = code("undo.js");
+    assert!(undo_code.contains("lastPress = { key: keyOf(row), keys: ev.detail === 0, at: Date.now() };") && undo_code.contains("if (fromKeys) line.button.focus({ preventScroll: true });"), "E's receipt does not take the focus");
+    // The sheet: move, open, act, undo, search, help.
+    let order: Vec<&str> = sheet.lines().filter_map(|l| l.trim().strip_prefix("['").and_then(|s| s.split('\'').next())).collect();
+    assert_eq!(order, ["J / ↓", "K / ↑", "Enter", "R", "A", "E", "Z", "/", "?", "Esc"], "the sheet's order");
+    for (key, text) in [
+        ("keys.reject", "Απόρριψη του email (στα Εισερχόμενα)"),
+        // Z is a stack (undo.js `settle` takes the undone line off): a second Z, the one before.
+        ("keys.undo", "Αναίρεση της πιο πρόσφατης ενέργειας (ξανά για την προηγούμενη, όσο φαίνεται το «Αναίρεση» της)"),
+        ("keys.button_title", "{label} ({key}): {note}"),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    // «?» at the end of the filter chips opens the same sheet.
+    let page = &assets["mcr.html"];
+    assert!(
+        page.contains("<button class=\"btn btn-icon btn-more\" type=\"button\" id=\"inbox-keys\" data-act=\"keys\" data-t-aria-label=\"keys.title\" data-t-title=\"keys.title\">?</button>"),
+        "the Email tab has no «?» button"
+    );
+    assert!(mcr.contains("document.getElementById('inbox-keys').addEventListener('click', () => showShortcuts());"), "«?» opens nothing");
     // P19.1: the arrows on a mail's head skip the rows of a folded day (they are `hidden`, so
     // they have no offsetParent), as J/K in keys.js `cards()` already did, and stop on a day's bar.
     let arrows = function_body(&code("inbox.js"), "moveFocus").to_string();
@@ -3289,7 +3366,8 @@ fn the_mail_archive_is_wired_and_worded() {
     assert!(buttons.contains("t('mail.archive.button')") && buttons.contains("t('action.restore')"), "«Απόρριψη» / «Επαναφορά» missing");
     // The left half of «Απόρριψη ▾» is today's «Απόρριψη»: one click, the same call, its title; neutral.
     assert!(
-        buttons.contains("class: 'btn btn-split', type: 'button', title: t('mail.archive.title'), 'data-act': 'reject',\n      onClick: (ev) => archiveMail(ev.currentTarget, key),\n    }, t('mail.archive.button')),"),
+        // P19.8: its title also names its key («Απόρριψη (E): …»), with the same explanation.
+        buttons.contains("class: 'btn btn-split', type: 'button', title: keyTitle('mail.archive.button', 'E', 'mail.archive.title'), 'data-act': 'reject',\n      'aria-keyshortcuts': 'E',\n      onClick: (ev) => archiveMail(ev.currentTarget, key),\n    }, t('mail.archive.button')),"),
         "the word of «Απόρριψη ▾» no longer archives in one click:\n{buttons}"
     );
     assert!(!buttons.contains("btn-danger"), "«Απόρριψη» is red again");
@@ -3416,16 +3494,32 @@ fn job_cards_offer_done_and_archive_beside_remove() {
         assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
     }
     let menu_words = desk.split("const ACT_WORDS = {").nth(1).and_then(|s| s.split("\n};").next()).expect("ACT_WORDS");
-    for act in ["retry", "rename", "redownload", "'undo-done'", "'undo-ingest'", "history", "archive", "cancel"] {
+    for act in ["retry", "rename", "redownload", "'undo-done'", "'undo-ingest'", "history", "archive"] {
         let line = menu_words.lines().find(|l| l.trim_start().starts_with(&format!("{act}: () => ["))).unwrap_or_else(|| panic!("no words for {act}"));
         assert!(line.matches("t('").count() == 2, "the line {act} has no explanation: {line}");
     }
     // «Αφαίρεση» says «Σταματά τη λήψη» only for a video that waits or runs (the gates' isLive).
     assert!(
         menu_words.contains("  remove: (j) => [t('action.remove'), t(isLive(j) ? 'card.note.remove_live' : 'card.note.remove')],")
-            && function_body(desk, "jobActions").contains("const [label, note] = ACT_WORDS[act](j);"),
+            && function_body(desk, "jobActions").contains("const [label, note] = ACT_WORDS[act](j, opts);"),
         "«Αφαίρεση»'s explanation does not follow the video's state:\n{menu_words}"
     );
+    // P19.8 (from the P19.6 review): «Ακύρωση» says what is true on its tab, chosen by the context
+    // GATES uses. In the mail the cancelled video stays listed; the queue lists only what waits or
+    // runs (GATES.cancel.queue is isLive), and its mail in «Εισερχόμενα» still shows it.
+    assert!(
+        menu_words.contains("  cancel: (j, o) => [t('action.cancel'), t(o.ctx === 'queue' ? 'card.note.cancel_queue' : 'card.note.cancel')],"),
+        "«Ακύρωση» says the same on every tab:\n{menu_words}"
+    );
+    assert_eq!(gate(desk, "cancel", "queue"), "(j) => isLive(j)", "the queue offers «Ακύρωση» on another job");
+    assert_eq!(gate(desk, "cancel", "review"), "never");
+    assert_eq!(gate(desk, "cancel", "completed"), "never");
+    assert_eq!(
+        words.get("card.note.cancel_queue").map(String::as_str),
+        Some("Η λήψη σταματά και δεν ξαναρχίζει μόνη της. Το βίντεο φεύγει από το «Σε εξέλιξη»· το βρίσκετε στα «Εισερχόμενα»."),
+    );
+    assert_eq!(words.get("tab.queue").map(String::as_str), Some("Σε εξέλιξη"), "the note names a tab that is not there");
+    assert_eq!(words.get("tab.email").map(String::as_str), Some("Εισερχόμενα"), "the note names a tab that is not there");
     // One small size on a card, 24 px on a one-line card; groups 16 px apart, 8 px inside.
     let app = &assets["static/app.css"];
     for rule in [
