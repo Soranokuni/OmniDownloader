@@ -357,10 +357,12 @@ pub fn plan_article_videos_facts(
 
 /// The slug for a job at `index`, when the original is the house name of its
 /// stored fields ([`omni_core::slug::compose`], P12.11); `None` for a
-/// hand-set slug, which is left alone. Never read back out of the slug.
+/// hand-set slug, which is left alone. Never read back out of the slug. A
+/// slug from before P21.2 (`1_…`) is still the house name; the new one is
+/// padded (`01A_…`).
 pub fn house_slug(current_slug: &str, current_index: &str, journalist: &str, keyword: &str, index: &str) -> Option<String> {
-    use omni_core::slug::compose;
-    (current_slug == compose(current_index, journalist, keyword)).then(|| compose(index, journalist, keyword))
+    use omni_core::slug::{compose, is_house_slug};
+    is_house_slug(current_slug, current_index, journalist, keyword).then(|| compose(index, journalist, keyword))
 }
 
 /// The timeline line for one sibling. A retry of the article job plans the
@@ -1246,14 +1248,21 @@ mod tests {
 
     #[test]
     fn only_house_slugs_are_renamed() {
-        assert_eq!(house_slug("1_MCR_ASDC", "1", "MCR", "ASDC", "1A").as_deref(), Some("1A_MCR_ASDC"));
+        assert_eq!(house_slug("01_MCR_ASDC", "1", "MCR", "ASDC", "1A").as_deref(), Some("01A_MCR_ASDC"));
         assert_eq!(house_slug("CUSTOM_NAME", "1", "MCR", "ASDC", "1A"), None);
         // P12.11: the house name of a hyphenated identity is the composed one, never read back.
         assert_eq!(
-            house_slug("1_PAPA_DAKI_FIRE_IN_HILLS", "1", "PAPA-DAKI", "FIRE-IN-HILLS", "1A").as_deref(),
-            Some("1A_PAPA_DAKI_FIRE_IN_HILLS")
+            house_slug("01_PAPA_DAKI_FIRE_IN_HILLS", "1", "PAPA-DAKI", "FIRE-IN-HILLS", "1A").as_deref(),
+            Some("01A_PAPA_DAKI_FIRE_IN_HILLS")
         );
         // A job named before the rule (in flight at the upgrade) counts as hand-named.
         assert_eq!(house_slug("1_PAPA-DAKI_FIRE-IN-HILLS", "1", "PAPA-DAKI", "FIRE-IN-HILLS", "1A"), None);
+    }
+
+    /// P21.2: a job queued before the padded names (`1_…`) is still renamed when its
+    /// article has more videos, and the new name is padded.
+    #[test]
+    fn a_pre_upgrade_house_slug_is_still_renamed() {
+        assert_eq!(house_slug("1_ANNA_CLIP", "1", "ANNA", "CLIP", "1A").as_deref(), Some("01A_ANNA_CLIP"));
     }
 }

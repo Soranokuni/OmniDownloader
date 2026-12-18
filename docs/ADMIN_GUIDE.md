@@ -407,7 +407,7 @@ English (§6). This guide quotes the English screens.
     - A known-good link goes through all stages, as each video does. The screen
       shows the stages and the last lines of the job.
     - At the end, the screen shows the file name in the watchfolder:
-      `1_MCR_OMNIINGEST_TEST.mxf`, or `_2`, `_3`… if that name exists.
+      `01_MCR_OMNIINGEST_TEST.mxf`, or `_2`, `_3`… if that name exists.
     - Dalet imports the file as it imports all files. If you do not want to
       keep it, remove it in Dalet.
     - The link is `setup_test_url` in `config.json`. By default it is the first
@@ -985,7 +985,10 @@ NOTE: The log never contains a web address from a Graph error or from the yt-dlp
 update check. It does not contain the answer of the language model.
 
 **Delivered files.** Delivered files go into the watchfolder as
-`<index>_<JOURNALIST>_<KEYWORD>.mxf` (for example `1A_PAPADAKI_FOTIA.mxf`).
+`<index>_<JOURNALIST>_<KEYWORD>.mxf` (for example `01A_PAPADAKI_FOTIA.mxf`).
+
+- The index has a minimum of two digits: 1 becomes `01`. Files that a
+  version before this rule delivered keep their names (`1A_…`).
 
 - The service writes the file as a hidden `.…tmp` file. It renames the file
   when it is complete. Thus Dalet never sees a partial file.
@@ -1819,7 +1822,7 @@ Latin form.
 - The import refuses two surnames that are different only by `-` or `_`
   (`NEA-KRITI` and `NEA_KRITI`). The two names give the same file names.
   Keep one of the two.
-- File names and day folders use `_`: `1A_NEA_KRITI_FOTIA.mxf` and
+- File names and day folders use `_`: `01A_NEA_KRITI_FOTIA.mxf` and
   `NEA_KRITI_2026-12-10` (§2.1a).
 
 ### 6.4 Mail ignore rules
@@ -2329,7 +2332,7 @@ the file is already there. A retry of a delivered video puts a second copy on
 air.
 
 1. Get the file name of the job, from the card or the job history (for example
-   `3_PAPADAKI_FOTIA.mxf`).
+   `03_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
 3. If the file is there, click «Ολοκληρώθηκε».
 4. If the file is not there, click «Δοκιμή ξανά».

@@ -299,7 +299,7 @@ async fn a_parsed_message_queues_its_jobs_then_is_marked() {
     let mut jobs = repo.get_all_jobs().unwrap();
     jobs.sort_by_key(|j| j.id);
     let slugs: Vec<&str> = jobs.iter().map(|j| j.slug.as_str()).collect();
-    assert_eq!(slugs, vec!["1_PAPADAKI_PARELASIIRAKLEIO", "2_PAPADAKI_KAFSONAS"]);
+    assert_eq!(slugs, vec!["01_PAPADAKI_PARELASIIRAKLEIO", "02_PAPADAKI_KAFSONAS"]);
     assert_eq!(jobs[0].status, JobStatus::Pending);
     assert_eq!(jobs[1].status, JobStatus::ManualDownload);
     assert_eq!(jobs[1].extraction_method.as_deref(), Some("locker"));
@@ -412,7 +412,7 @@ async fn an_attached_video_is_saved_and_its_job_released_to_the_workers() {
     assert_eq!(job.status, JobStatus::Pending, "a saved attachment must be leasable");
     assert_eq!(job.extraction_method.as_deref(), Some("attachment"));
     assert_eq!(job.url, "attachment://m1@example.gr/att/1+x=");
-    assert_eq!(job.slug, "1_PAPADAKI_LIMANIKATAPLOUS");
+    assert_eq!(job.slug, "01_PAPADAKI_LIMANIKATAPLOUS");
     let saved = PathBuf::from(job.source_path.clone().expect("source_path recorded"));
     assert_eq!(saved, dir.path().join("attachments").join(job.id.to_string()).join("source.mp4"));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "video att/1+x=");
@@ -597,7 +597,7 @@ async fn a_queued_job_carries_its_group_label_and_the_same_slug() {
     let mut jobs = repo.get_all_jobs().unwrap();
     jobs.sort_by_key(|j| j.id);
     assert!(jobs.iter().all(|j| j.group_code.as_deref() == Some("MORNING")), "{jobs:?}");
-    assert_eq!(jobs[0].slug, "1_PAPADAKI_PARELASIIRAKLEIO", "the group must not change the slug");
+    assert_eq!(jobs[0].slug, "01_PAPADAKI_PARELASIIRAKLEIO", "the group must not change the slug");
 }
 
 
@@ -683,7 +683,7 @@ async fn a_suggested_recipient_reaches_the_job_notes_by_name() {
     watcher.poll_once().await.unwrap();
     let job = repo.get_all_jobs().unwrap().pop().unwrap();
     assert!(job.notes.as_deref().unwrap_or("").contains("JOURNALIST_SUGGESTED: ΕΥΗ"), "{:?}", job.notes);
-    assert_eq!(job.slug, "1_MCR_VIRAL", "the recipient's name leaked into the slug");
+    assert_eq!(job.slug, "01_MCR_VIRAL", "the recipient's name leaked into the slug");
 }
 
 /// Plan P7.6: what a handled mail said stays with it, for the MCR mail view.

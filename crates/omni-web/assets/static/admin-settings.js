@@ -4,9 +4,9 @@
  */
 
 import { api, el, render, toast } from '/static/app.js?v=9';
-import { runWizard } from '/static/wizard.js?v=32';
+import { runWizard } from '/static/wizard.js?v=33';
 import { confirmDialog } from '/static/dialog.js?v=24';
-import { t } from '/static/admin-text.js?v=21';
+import { t } from '/static/admin-text.js?v=22';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];

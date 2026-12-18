@@ -1089,14 +1089,14 @@ async fn a_post_with_three_videos_queues_the_other_two_once() {
     let all = r.repo.get_all_jobs().unwrap();
     assert_eq!(all.len(), 3, "{all:?}");
     let row = r.row(id);
-    assert_eq!((row.index_str.as_str(), row.slug.as_str()), ("1A", "1A_ANNA_TEST"));
+    assert_eq!((row.index_str.as_str(), row.slug.as_str()), ("1A", "01A_ANNA_TEST"));
     let mut kids: Vec<(String, String)> = all.iter().filter(|j| j.parent_job_id == Some(id)).map(|j| (j.url.clone(), j.slug.clone())).collect();
     kids.sort();
     assert_eq!(
         kids,
         [
-            ("https://x.com/i/status/1900000000000000001#omni-item=2".to_string(), "1B_ANNA_TEST".to_string()),
-            ("https://x.com/i/status/1900000000000000001#omni-item=3".to_string(), "1C_ANNA_TEST".to_string()),
+            ("https://x.com/i/status/1900000000000000001#omni-item=2".to_string(), "01B_ANNA_TEST".to_string()),
+            ("https://x.com/i/status/1900000000000000001#omni-item=3".to_string(), "01C_ANNA_TEST".to_string()),
         ]
     );
     assert_ne!(row.status, JobStatus::Pending, "job 1 ended its run");

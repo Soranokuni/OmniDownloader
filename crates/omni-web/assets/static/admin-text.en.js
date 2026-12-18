@@ -967,7 +967,7 @@ export default {
   'wizard.testdl.url': 'Test link',
   'wizard.testdl.url_help': 'Saved as setup_test_url. Change it if this computer cannot reach YouTube.',
   'wizard.testdl.url_default': 'YouTube’s first video, “Me at the zoo”, 19 seconds',
-  'wizard.testdl.dalet': 'The file is delivered into the watchfolder like any video: Dalet imports it as 1_MCR_OMNIINGEST_TEST. Remove it in Dalet afterwards if you do not want to keep it.',
+  'wizard.testdl.dalet': 'The file is delivered into the watchfolder like any video: Dalet imports it as 01_MCR_OMNIINGEST_TEST. Remove it in Dalet afterwards if you do not want to keep it.',
   'wizard.testdl.start': 'Start the test download',
   'wizard.testdl.starting': 'Starting…',
   'wizard.testdl.waiting': 'Waiting for its turn in the queue…',

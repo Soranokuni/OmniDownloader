@@ -97,7 +97,7 @@ async fn a_plain_user_submits_as_themselves_while_the_mcr_route_stays_closed_to_
     assert_eq!(job.submitted_by_user_id, Some(p.ann_id));
     assert_eq!(job.status, JobStatus::Pending);
     assert_eq!(job.priority, 0);
-    assert_eq!(job.slug, "1_ANNOU_SEISMOS");
+    assert_eq!(job.slug, "01_ANNOU_SEISMOS");
 
     // Negative control: the MCR route is still not theirs.
     let (status, _) = p
@@ -117,7 +117,7 @@ async fn many_links_get_index_suffixes_and_one_bad_link_queues_nothing() -> Resu
         .await?;
     assert_eq!(status, StatusCode::OK);
     let slugs: Vec<&str> = json.as_array().unwrap().iter().map(|r| r["slug"].as_str().unwrap()).collect();
-    assert_eq!(slugs, ["1A_ANNOU_FOTIA", "1B_ANNOU_FOTIA", "1C_ANNOU_FOTIA"]);
+    assert_eq!(slugs, ["01A_ANNOU_FOTIA", "01B_ANNOU_FOTIA", "01C_ANNOU_FOTIA"]);
     assert_eq!(p.job_count(), 3);
     // A journalist submitting links is the normal start of a job, not a touch (P11.0).
     assert!(p.repo.get_all_jobs()?.iter().all(|j| !j.human_touched && j.touch_reason.is_none()));
@@ -317,7 +317,7 @@ async fn a_duplicate_of_someone_elses_job_does_not_name_it() -> Result<()> {
     let (_, again) = p.send("POST", "/api/user/jobs", &p.ben, Some(body)).await?;
     assert_eq!(again[0]["duplicate"], true);
     assert_eq!(again[0]["job_id"].as_i64(), Some(ben_job));
-    assert_eq!(again[0]["slug"], "1_BENOU_SECRETKW");
+    assert_eq!(again[0]["slug"], "01_BENOU_SECRETKW");
     Ok(())
 }
 
@@ -333,7 +333,7 @@ async fn a_link_another_journalist_has_queued_gives_a_job_of_ones_own_that_names
     assert_eq!(ann_res[0]["duplicate"], false, "{ann_res}");
     let ann_job = ann_res[0]["job_id"].as_i64().unwrap();
     assert_ne!(ann_job, ben_job);
-    assert_eq!(ann_res[0]["slug"], "1_ANNOU_CAT");
+    assert_eq!(ann_res[0]["slug"], "01_ANNOU_CAT");
     assert_eq!(p.job_count(), 2);
     // MCR sees the mark; the user does not.
     assert_eq!(p.repo.get_job(ann_job)?.unwrap().same_video_as, Some(ben_job));
@@ -364,7 +364,7 @@ async fn a_roster_journalist_keeps_their_dash_in_the_identity_() -> Result<()> {
         .await?;
     assert_eq!(status, StatusCode::OK);
     // The file name follows the slug rule (P12.11: `-` becomes `_`); the identity below does not.
-    assert_eq!(r[0]["slug"], "1_PAPA_DAKI_FIRE_IN_HILLS");
+    assert_eq!(r[0]["slug"], "01_PAPA_DAKI_FIRE_IN_HILLS");
     let job = p.repo.get_job(r[0]["job_id"].as_i64().unwrap())?.unwrap();
     // The identity still matches the roster, so the journalist's default
     // priority (7) is applied by enqueue.

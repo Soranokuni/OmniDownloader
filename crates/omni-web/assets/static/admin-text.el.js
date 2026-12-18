@@ -964,7 +964,7 @@ export default {
   'wizard.testdl.url': 'Δοκιμαστικός σύνδεσμος',
   'wizard.testdl.url_help': 'Αποθηκεύεται ως setup_test_url. Αλλάξτε τον αν αυτός ο υπολογιστής δεν φτάνει στο YouTube.',
   'wizard.testdl.url_default': 'το πρώτο βίντεο του YouTube, «Me at the zoo», 19 δευτερόλεπτα',
-  'wizard.testdl.dalet': 'Το αρχείο παραδίδεται στο watchfolder όπως κάθε βίντεο: το Dalet το εισάγει ως 1_MCR_OMNIINGEST_TEST. Αφαιρέστε το από το Dalet μετά, αν δεν θέλετε να το κρατήσετε.',
+  'wizard.testdl.dalet': 'Το αρχείο παραδίδεται στο watchfolder όπως κάθε βίντεο: το Dalet το εισάγει ως 01_MCR_OMNIINGEST_TEST. Αφαιρέστε το από το Dalet μετά, αν δεν θέλετε να το κρατήσετε.',
   'wizard.testdl.start': 'Έναρξη της δοκιμαστικής λήψης',
   'wizard.testdl.starting': 'Έναρξη…',
   'wizard.testdl.waiting': 'Περιμένει τη σειρά του στην ουρά…',

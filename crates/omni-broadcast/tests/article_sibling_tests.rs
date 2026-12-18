@@ -32,9 +32,9 @@ fn platform_videos_become_sibling_jobs_and_raw_streams_are_offered() {
 
     // The job being processed is renamed 1 -> 1A, in the row and in memory
     // (the pipeline delivers under the in-memory slug).
-    assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "1A_MCR_SEISMOS"));
+    assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "01A_MCR_SEISMOS"));
     let row = repo.get_job(job.id).unwrap().unwrap();
-    assert_eq!(row.slug, "1A_MCR_SEISMOS");
+    assert_eq!(row.slug, "01A_MCR_SEISMOS");
 
     // Siblings: queued, same journalist/keyword/priority/mail, own URL.
     let mut jobs = repo.get_all_jobs().unwrap();
@@ -44,7 +44,7 @@ fn platform_videos_become_sibling_jobs_and_raw_streams_are_offered() {
         siblings.iter().map(|j| (j.url.as_str(), j.slug.as_str(), j.status)).collect();
     assert_eq!(
         summary,
-        vec![(X2, "1B_MCR_SEISMOS", JobStatus::Pending), (X3, "1C_MCR_SEISMOS", JobStatus::Pending)]
+        vec![(X2, "01B_MCR_SEISMOS", JobStatus::Pending), (X3, "01C_MCR_SEISMOS", JobStatus::Pending)]
     );
     assert!(siblings.iter().all(|j| j.priority == 3 && j.email_message_id.as_deref() == Some("<m1@example.gr>")));
     // The MCR mail view files them under the article's link (plan P7.6),

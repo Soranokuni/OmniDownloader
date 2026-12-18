@@ -34,7 +34,7 @@ fn the_report_names_slugs_links_statuses_and_what_was_left_out() {
     assert!(text.contains("Journalist: NIKOLAOU (found by Sender)"), "{text}");
     assert!(text.contains("[1] ΣΕΙΣΜΟΣ ΣΤΗ ΣΗΤΕΙΑ  → keyword SEISMOSSITEIA"), "{text}");
     assert!(
-        text.contains("1_NIKOLAOU_SEISMOSSITEIA  https://www.youtube.com/watch?v=fixture1701  [video platform, PENDING"),
+        text.contains("\n      01_NIKOLAOU_SEISMOSSITEIA  https://www.youtube.com/watch?v=fixture1701  [video platform, PENDING"),
         "{text}"
     );
     assert!(text.contains("Links seen but not queued:\n      https://www.example.gr/"), "{text}");

@@ -23,7 +23,7 @@ or attached files. OmniDownloader does these steps for each link:
    1080i50 MXF, 8 audio tracks, −23 LUFS.
 4. It checks the result.
 5. It puts the file into the Dalet watchfolder, with a name such as
-   `1A_PAPADAKI_FOTIA.mxf`.
+   `01A_PAPADAKI_FOTIA.mxf`.
 
 If a check fails, the system does **not** deliver the file. The job then waits
 on the MCR desk, and its card shows the reason.
@@ -38,6 +38,8 @@ on the MCR desk, and its card shows the reason.
   (`PAPA-DAKI` → `PAPA_DAKI`, `fire in the hills` → `FIRE_IN_THE_HILLS`).
 - If a name is too long, the system first removes letters from the end of the
   keyword. Then it removes letters from the end of the journalist's name.
+- The story number has a minimum of two digits: 1 becomes `01`, 3A becomes
+  `03A`. The number 12 stays `12`.
 - The story number that you type has a maximum of 9 characters. Thus the A,
   B, C of the other videos of a story always stay in their names.
 - If a file with the same name is already in the watchfolder, the new file
@@ -51,7 +53,7 @@ subfolder for each journalist and day. This setting is usually off. When it
 is on:
 
 - The file goes into `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`, for example
-  `PAPADAKI_2026-12-09\1A_PAPADAKI_FOTIA.mxf`.
+  `PAPADAKI_2026-12-09\01A_PAPADAKI_FOTIA.mxf`.
 - The date is the local date at delivery. A video that is delivered after
   midnight goes into the folder of the new day.
 - A video with no journalist goes into `MCR_<YYYY-MM-DD>`.
@@ -916,7 +918,7 @@ itself, because Dalet can have the file already. Only you can do the check.
 (`…_2.mxf`) on air. Do the check first.
 
 1. Get the file name of the job from the card or from «Ιστορικό» (for example
-   `3_PAPADAKI_FOTIA.mxf`).
+   `03_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
 3. If the video is in Dalet, push «Ολοκληρώθηκε».
 4. If the video is not in Dalet, push «Δοκιμή ξανά».
