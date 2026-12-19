@@ -677,6 +677,9 @@ fn the_triggers_give_the_old_wanted_truth_table() {
         (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", "1. ΠΑΡΕΛΑΣΗ\nhttps://youtu.be/as0004"), vec![], vec![]),
         (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", "1. ΠΑΡΕΛΑΣΗ\nhttps://youtu.be/as0004"), shows(), vec!["group"]),
         (mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", "no link at all"), shows(), vec![]),
+        // P21.3: a strict routing phrase the rules did not use; a plain «για» is none.
+        (mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &format!("Πλάνα για τον Κώστα\n{FOR_LINK}")), vec![], vec!["named_phrase"]),
+        (mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &format!("για αύριο\n{FOR_LINK}")), vec![], vec![]),
     ];
     for (m, groups, want) in cases {
         let mut p = parser::parse(&m, &r, &cfg);
@@ -704,4 +707,203 @@ async fn text_addressed_to_the_model_cannot_name_a_non_roster_journalist() {
     );
     let p = run(&a, &m).await;
     assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+}
+
+// ---------------------------------------------------------------------------
+// A routing phrase the rules did not use, over the sender (P21.3)
+// ---------------------------------------------------------------------------
+
+/// [`roster`] with an invented KALOGERAKI, called Ρούλα in the newsroom.
+fn phrase_roster() -> Vec<Journalist> {
+    let mut r = roster();
+    r.push(Journalist {
+        id: 0,
+        surname: "KALOGERAKI".into(),
+        full_name: "Charikleia Kalogeraki".into(),
+        emails: vec!["c.kalogeraki@example.gr".into()],
+        default_priority: 0,
+        aliases: vec!["ΚΑΛΟΓΕΡΑΚΗ".into(), "ΡΟΥΛΑ".into()],
+        groups: vec![],
+        created_at: None,
+    });
+    r
+}
+
+/// Anna Papadaki (on the roster) sends a video «στο όνομα της Rulas»: the
+/// rules do not read the greeklish nickname, so they leave it with her.
+fn phrase_mail() -> InboundMail {
+    mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &format!("Καλημέρα, στο όνομα της Rulas\n{FOR_LINK}"))
+}
+
+/// The model's answer for the phrase mail: the parsed mail, the journal
+/// row, the requests the model got.
+async fn phrase_run(content: &str, m: &InboundMail) -> (ParsedEmail, omni_core::models::AssistJournalEntry, Vec<Value>) {
+    let (mock, addr) = start(content).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let (p, record) =
+        omni_email::assist::interpret_with_record(m, &phrase_roster(), &[], &ParserConfig::default(), Some(&a)).await;
+    let requests = mock.lock().unwrap().requests.clone();
+    (p, record.expect("a journal row"), requests)
+}
+
+fn applied(p: &ParsedEmail) -> Option<String> {
+    p.warnings.iter().find(|w| w.code == warnings::LLM_ASSIST_APPLIED).and_then(|w| w.detail.clone())
+}
+
+#[tokio::test]
+async fn a_phrase_the_rules_could_not_place_lets_the_model_choose_from_the_roster() {
+    let m = phrase_mail();
+    let alone = parser::parse(&m, &phrase_roster(), &ParserConfig::default());
+    assert_eq!((alone.journalist.surname.as_str(), alone.journalist.how), ("PAPADAKI", Resolution::Sender));
+    assert!(alone.open_for.is_none(), "{:?}", alone.open_for);
+    assert_eq!(alone.routing_phrase.as_deref(), Some("στο όνομα της Rulas"));
+
+    let (p, r, requests) = phrase_run(&answer(r#""KALOGERAKI""#), &m).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("KALOGERAKI", Resolution::LlmAssist));
+    assert_eq!(applied(&p).as_deref(), Some("journalist KALOGERAKI (was PAPADAKI)"));
+    // Only the name moved: confidence and status as the parser made them.
+    assert_eq!(jobs(&p), jobs(&alone));
+    assert_eq!(r.triggers, vec!["named_phrase".to_string()]);
+    assert_eq!((r.rules_how.as_deref(), r.rules_journalist.as_deref()), (Some("sender"), Some("PAPADAKI")));
+    assert_eq!(r.journalist_outcome.as_deref(), Some("accepted"));
+    assert_eq!(r.llm_journalist.as_deref(), Some("KALOGERAKI"));
+    let user = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(user.contains("- KALOGERAKI: Charikleia Kalogeraki; ΚΑΛΟΓΕΡΑΚΗ, ΡΟΥΛΑ\n"), "{user}");
+    assert!(
+        user.contains(
+            "The email contains a phrase that says who the material is for: «στο όνομα της Rulas». The program's current answer is the sender; answer a different journalist only if this phrase names them.\n"
+        ),
+        "{user}"
+    );
+    // The phrase stands before the mail, with the instructions.
+    assert!(user.find("«στο όνομα της Rulas»").unwrap() < user.find("\n<<<EMAIL\n").unwrap());
+}
+
+/// Negative control: without the pointer check in
+/// `parser::adopt_phrase_journalist` the mail goes to NIKOLAOU.
+#[tokio::test]
+async fn the_model_cannot_pick_someone_the_phrase_does_not_point_at() {
+    let (p, r, requests) = phrase_run(&answer(r#""NIKOLAOU""#), &phrase_mail()).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+    assert_eq!(r.journalist_outcome.as_deref(), Some("not_a_candidate"));
+    assert_eq!(r.llm_journalist, None);
+    assert!(p.has_warning(warnings::LLM_ASSIST_SKIPPED) && !p.has_warning(warnings::LLM_ASSIST_APPLIED));
+    // Nor a name off the roster, nor nothing.
+    let (p, r, _) = phrase_run(&answer(r#""KONSTANTINOU""#), &phrase_mail()).await;
+    assert_eq!((p.journalist.surname.as_str(), r.journalist_outcome.as_deref()), ("PAPADAKI", Some("not_on_roster")));
+    let (p, r, _) = phrase_run(&answer("null"), &phrase_mail()).await;
+    assert_eq!((p.journalist.surname.as_str(), r.journalist_outcome.as_deref()), ("PAPADAKI", Some("empty")));
+}
+
+#[tokio::test]
+async fn the_model_answering_the_sender_changes_nothing() {
+    let m = phrase_mail();
+    let alone = parser::parse(&m, &phrase_roster(), &ParserConfig::default());
+    let (p, r, requests) = phrase_run(&answer(r#""PAPADAKI""#), &m).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+    assert_eq!(r.journalist_outcome.as_deref(), Some("sender"));
+    assert_eq!(jobs(&p), jobs(&alone));
+}
+
+#[tokio::test]
+async fn with_the_model_down_or_off_the_sender_stays() {
+    let m = phrase_mail();
+    let alone = parser::parse(&m, &phrase_roster(), &ParserConfig::default());
+    // Nobody listens on port 9.
+    let down = assist("http://127.0.0.1:9/v1");
+    let (p, r) =
+        omni_email::assist::interpret_with_record(&m, &phrase_roster(), &[], &ParserConfig::default(), Some(&down)).await;
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+    assert_eq!(jobs(&p), jobs(&alone));
+    assert!(p.has_warning(warnings::LLM_ASSIST_SKIPPED));
+    let r = r.expect("a journal row");
+    assert_eq!(r.triggers, vec!["named_phrase".to_string()]);
+    assert_ne!(r.call_outcome, "ok");
+
+    // Off: never called, and the journal says the model would have been asked.
+    let (mock, addr) = start(&answer(r#""KALOGERAKI""#)).await;
+    let off = Assist::new(&format!("http://{addr}/v1"), "test-model", LlmConfig { mode: LlmMode::Off, ..Default::default() });
+    let (p, r) =
+        omni_email::assist::interpret_with_record(&m, &phrase_roster(), &[], &ParserConfig::default(), Some(&off)).await;
+    assert_eq!(mock.lock().unwrap().requests.len(), 0);
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+    let r = r.expect("a disabled journal row");
+    assert_eq!((r.call_outcome.as_str(), r.triggers.clone()), ("disabled", vec!["named_phrase".to_string()]));
+}
+
+/// Negative control: with `named_phrase` firing for `BodyOverride` too the
+/// first mail calls the model once.
+#[tokio::test]
+async fn a_phrase_the_rules_matched_is_never_second_guessed() {
+    let (mock, addr) = start(&answer(r#""NIKOLAOU""#)).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let r = phrase_roster();
+    let m = mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &format!("ΣΤΟ ΟΝΟΜΑ ΤΗΣ ΚΑΛΟΓΕΡΑΚΗ\n{FOR_LINK}"));
+    let p = run_with(&a, &m, &r).await;
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("KALOGERAKI", Resolution::BodyOverride));
+    assert_eq!(mock.lock().unwrap().requests.len(), 0);
+
+    // A keyword is missing: the model is asked about it only.
+    let m = mail("a.papadaki@example.gr", "ΘΕΜΑΤΑ", &format!("ΣΤΟ ΟΝΟΜΑ ΤΗΣ ΚΑΛΟΓΕΡΑΚΗ\n{NO_KEYWORD}"));
+    let p = run_with(&a, &m, &r).await;
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("KALOGERAKI", Resolution::BodyOverride));
+    let requests = mock.lock().unwrap().requests.clone();
+    assert_eq!(requests.len(), 1);
+    let user = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(user.contains("The journalist is known; answer null for journalist_surname_latin."), "{user}");
+    assert!(!user.contains("says who the material is for"), "{user}");
+}
+
+/// [`phrase_roster`] with invented colleagues whose names start like
+/// everyday words or like another colleague's name (P21.3 review).
+fn lookalike_roster() -> Vec<Journalist> {
+    let mut r = phrase_roster();
+    for (surname, full) in [("PERISTERAKI", "Maria Peristeraki"), ("KRITSOTAKI", "Sofia Kritsotaki"), ("VARDAKIS", "Nikos Vardakis")] {
+        r.push(Journalist {
+            id: 0,
+            surname: surname.into(),
+            full_name: full.into(),
+            emails: vec![],
+            default_priority: 0,
+            aliases: vec![],
+            groups: vec![],
+            created_at: None,
+        });
+    }
+    r
+}
+
+/// Negative control: without the roster filter on `routing_phrase` in
+/// `parser::parse` each of these mails calls the model.
+#[tokio::test]
+async fn an_everyday_phrase_names_nobody_and_asks_nothing() {
+    let (mock, addr) = start(&answer(r#""PERISTERAKI""#)).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let r = lookalike_roster();
+    for body in ["Πλάνα για την Περιφέρεια", "Πλάνα για τον σεισμό", "Πλάνα για την Κρήτη", "Πλάνα για τις εξελίξεις"] {
+        let p = run_with(&a, &mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &format!("{body}\n{FOR_LINK}")), &r).await;
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender), "{body}");
+    }
+    assert_eq!(mock.lock().unwrap().requests.len(), 0);
+}
+
+/// Negative control: with the old 4-letter prefix pointer NIKOLAOU is taken.
+#[tokio::test]
+async fn a_name_that_only_starts_the_same_is_refused() {
+    let r = lookalike_roster();
+    let m = mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &format!("Πλάνα για τον Νίκο\n{FOR_LINK}"));
+    let (mock, addr) = start(&answer(r#""NIKOLAOU""#)).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let (p, rec) = omni_email::assist::interpret_with_record(&m, &r, &[], &ParserConfig::default(), Some(&a)).await;
+    assert_eq!(mock.lock().unwrap().requests.len(), 1, "Νίκος Βαρδάκης is on the roster: the model is asked");
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+    assert_eq!(rec.expect("a journal row").journalist_outcome.as_deref(), Some("not_a_candidate"));
+    // The one the phrase does name is taken.
+    let (_m, addr) = start(&answer(r#""VARDAKIS""#)).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let p = run_with(&a, &m, &r).await;
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("VARDAKIS", Resolution::LlmAssist));
 }

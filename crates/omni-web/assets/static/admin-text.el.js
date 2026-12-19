@@ -764,6 +764,7 @@ export default {
   'admin.assist.trigger.keyword_uncertain': 'Αβέβαιη λέξη-κλειδί βίντεο',
   'admin.assist.trigger.keyword_polish': 'Βελτίωση λέξεων-κλειδιών (ρύθμιση)',
   'admin.assist.trigger.desk': 'Αλλαγή ονόματος από το MCR',
+  'admin.assist.trigger.named_phrase': '«ΣΤΟ ΟΝΟΜΑ», «ΓΙΑ ΤΟΝ/ΤΗΝ», «εκ μέρους» ή «για λογαριασμό» σε email με γνωστό αποστολέα',
   'admin.assist.call.ok': 'Απάντησε',
   'admin.assist.call.timeout': 'Δεν απάντησε εγκαίρως',
   'admin.assist.call.unreachable': 'Δεν βρέθηκε',

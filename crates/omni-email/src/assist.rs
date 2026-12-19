@@ -240,6 +240,9 @@ impl Assist {
         if for_open(parsed) {
             t.push("open_for");
         }
+        if phrase_open(parsed) {
+            t.push("named_phrase");
+        }
         if parsed.group.is_none() && !groups.is_empty() {
             t.push("group");
         }
@@ -274,7 +277,10 @@ impl Assist {
         // A roster sender's mail with a «ΓΙΑ X» the rules could not place
         // (P18.27): the model may name X, from the roster only.
         let for_phrase = for_open(parsed);
-        let want_journalist = journalist_open(parsed) || for_phrase;
+        // A routing phrase the rules did not use, over a fallback (P21.3):
+        // the model may name whom it points at, from the roster only.
+        let named_phrase = phrase_open(parsed);
+        let want_journalist = journalist_open(parsed) || for_phrase || named_phrase;
         let want_group = parsed.group.is_none() && !groups.is_empty();
         let sections: Vec<(String, String)> = if self.cfg.keyword_polish {
             parsed
@@ -318,6 +324,7 @@ impl Assist {
             roster,
             want_journalist,
             parsed.open_for.as_ref(),
+            if named_phrase { parsed.routing_phrase.as_deref() } else { None },
             &sections,
             if want_group { groups } else { &[] },
             &uncertain,
@@ -354,7 +361,7 @@ impl Assist {
                 Some(Value::String(name)) if !name.trim().is_empty() => {
                     match parser::resolve_name(roster, name) {
                         // The sender himself: the parser's answer already.
-                        Some(surname) if for_phrase && surname == parsed.journalist.surname => "sender",
+                        Some(surname) if (for_phrase || named_phrase) && surname == parsed.journalist.surname => "sender",
                         Some(surname) if for_phrase => {
                             if parser::adopt_named_journalist(parsed, &surname) {
                                 info!("LLM assist: journalist {surname} for '{}'", mail.subject);
@@ -363,6 +370,18 @@ impl Assist {
                                 "accepted"
                             } else {
                                 rejected.push("journalist not one of the names the mail's «ΓΙΑ» can mean".to_string());
+                                "not_a_candidate"
+                            }
+                        }
+                        Some(surname) if named_phrase => {
+                            let was = parsed.journalist.surname.clone();
+                            if parser::adopt_phrase_journalist(parsed, roster, &surname) {
+                                info!("LLM assist: journalist {surname} for '{}'", mail.subject);
+                                applied.push(format!("journalist {surname} (was {was})"));
+                                record.llm_journalist = Some(surname);
+                                "accepted"
+                            } else {
+                                rejected.push("journalist not one the mail's routing phrase names".to_string());
                                 "not_a_candidate"
                             }
                         }
@@ -583,6 +602,17 @@ fn for_open(parsed: &ParsedEmail) -> bool {
     parsed.open_for.is_some() && parsed.journalist.how == Resolution::Sender
 }
 
+/// A mail whose journalist the rules took from a fallback (the roster
+/// sender, the forwarded author, the transfer service's sender) although it
+/// carries a strict routing phrase the rules did not use (P21.3). Not when a
+/// «ΓΙΑ X» is open ([`for_open`] covers it), nor for the MCR desk.
+fn phrase_open(parsed: &ParsedEmail) -> bool {
+    matches!(parsed.journalist.how, Resolution::Sender | Resolution::Forwarded | Resolution::LockerSender)
+        && parsed.journalist.surname != "MCR"
+        && parsed.open_for.is_none()
+        && parsed.routing_phrase.is_some()
+}
+
 fn skipped(parsed: &mut ParsedEmail, why: &str) {
     parsed
         .warnings
@@ -610,6 +640,7 @@ fn build_prompt(
     roster: &[Journalist],
     want_journalist: bool,
     open_for: Option<&parser::OpenFor>,
+    routing_phrase: Option<&str>,
     sections: &[(String, String)],
     groups: &[Group],
     uncertain: &[Uncertain],
@@ -635,6 +666,11 @@ fn build_prompt(
             if !open.candidates.is_empty() {
                 p.push_str(&format!("It can only be one of: {}.\n", open.candidates.join(", ")));
             }
+        }
+        if let Some(phrase) = routing_phrase {
+            p.push_str(&format!(
+                "The email contains a phrase that says who the material is for: «{phrase}». The program's current answer is the sender; answer a different journalist only if this phrase names them.\n"
+            ));
         }
     } else {
         p.push_str("The journalist is known; answer null for journalist_surname_latin.\n");
@@ -861,13 +897,13 @@ mod tests {
     fn an_online_prompt_carries_no_address_or_phone_and_a_local_one_is_unchanged() {
         let m = mail();
         let body = m.readable_body();
-        let online = build_prompt(&m, &body, &[], true, None, &[], &[], &[], &HashMap::new(), true);
+        let online = build_prompt(&m, &body, &[], true, None, None, &[], &[], &[], &HashMap::new(), true);
         for leaked in ["e.georgiou@example.gr", "papas@example.org", "6941234567", "2810 555 666"] {
             assert!(!online.contains(leaked), "{leaked} sent online:\n{online}");
         }
         assert!(online.contains("Eleni Georgiou") && online.contains("https://youtu.be/abc1234567890"), "{online}");
 
-        let local = build_prompt(&m, &body, &[], true, None, &[], &[], &[], &HashMap::new(), false);
+        let local = build_prompt(&m, &body, &[], true, None, None, &[], &[], &[], &HashMap::new(), false);
         assert!(local.contains("<e.georgiou@example.gr>") && local.contains("papas@example.org"), "{local}");
     }
 
@@ -887,7 +923,7 @@ mod tests {
             candidates: vec!["KALIVAKI".into(), "KALYVAKI".into()],
         };
         for redact in [true, false] {
-            let p = build_prompt(&m, &body, &[], true, Some(&open), &[], &[], &[], &HashMap::new(), redact);
+            let p = build_prompt(&m, &body, &[], true, Some(&open), None, &[], &[], &[], &HashMap::new(), redact);
             let lines: Vec<&str> = p.lines().collect();
             assert_eq!(lines.iter().filter(|l| **l == EMAIL_START).count(), 1, "{p}");
             assert_eq!(lines.iter().filter(|l| **l == EMAIL_END).count(), 1, "{p}");
@@ -910,7 +946,7 @@ mod tests {
             }
         }
         // Without a phrase, no hint.
-        let p = build_prompt(&m, &body, &[], true, None, &[], &[], &[], &HashMap::new(), true);
+        let p = build_prompt(&m, &body, &[], true, None, None, &[], &[], &[], &HashMap::new(), true);
         assert!(!p.contains("\"for\" phrase"), "{p}");
     }
 

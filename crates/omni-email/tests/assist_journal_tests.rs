@@ -419,3 +419,50 @@ async fn e12_a_mail_read_again_has_exactly_one_row() {
     // The jobs were not queued twice.
     assert_eq!(left(&repo, &m).0.len(), without_model(&m).await.0.len());
 }
+
+/// P21.3: the model's journalist is chosen before the jobs are queued, so the
+/// mail's folder is numbered in that journalist's day (after her own mail
+/// of the day: `02_`), and the sender's numbers are untouched (her next
+/// mail is still `01_`). Negative control: with the adoption skipped, the
+/// phrase mail's jobs are PAPADAKI's in `01_`.
+#[tokio::test]
+async fn a_journalist_the_model_chose_numbers_the_mail_folder_in_her_day() {
+    let (mock, endpoint) = start(&answer(r#""KALOGERAKI""#)).await;
+    let (dir, repo) = repo();
+    repo.save_journalist("KALOGERAKI", "Charikleia Kalogeraki", &["c.kalogeraki@example.gr".into()], 0).unwrap();
+    repo.set_journalist_aliases("KALOGERAKI", &["ΚΑΛΟΓΕΡΑΚΗ".into(), "ΡΟΥΛΑ".into()]).unwrap();
+    let w = watcher(&dir, &repo, assist(&endpoint));
+
+    let own = mail("p1", "c.kalogeraki@example.gr", "ΛΙΜΑΝΙ ΧΑΝΙΩΝ", "https://www.youtube.com/watch?v=aj3101");
+    let phrase = mail(
+        "p2",
+        "a.papadaki@example.gr",
+        "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ",
+        "Καλημέρα, στο όνομα της Rulas\nhttps://www.youtube.com/watch?v=aj3102",
+    );
+    let later = mail("p3", "a.papadaki@example.gr", "ΦΩΤΙΑ ΣΤΑ ΧΑΝΙΑ", "https://www.youtube.com/watch?v=aj3103");
+    for m in [&own, &phrase, &later] {
+        assert_eq!(w.ingest(m).await.unwrap(), Ingested::Processed);
+    }
+    assert_eq!(mock.lock().unwrap().requests, 1, "only the phrase mail asks the model");
+
+    let jobs = |m: &InboundMail| repo.jobs_of_mail(&omni_email::watcher::mail_key(m)).unwrap();
+    let folder = |m: &InboundMail| {
+        let js = jobs(m);
+        assert_eq!(js.len(), 1);
+        (js[0].journalist.clone(), js[0].mail_folder.clone().unwrap_or_default())
+    };
+    let (who, f) = folder(&own);
+    assert_eq!(who, "KALOGERAKI");
+    assert!(f.starts_with("01_"), "{f}");
+    let (who, f) = folder(&phrase);
+    assert_eq!(who, "KALOGERAKI", "the model's journalist is on the job");
+    assert!(f.starts_with("02_SEISMOS"), "numbered in KALOGERAKI's day: {f}");
+    let (who, f) = folder(&later);
+    assert_eq!(who, "PAPADAKI");
+    assert!(f.starts_with("01_"), "the sender's day has no number taken: {f}");
+    let r = rows(&repo);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].entry.triggers, vec!["named_phrase".to_string()]);
+    assert_eq!(r[0].entry.journalist_outcome.as_deref(), Some("accepted"));
+}

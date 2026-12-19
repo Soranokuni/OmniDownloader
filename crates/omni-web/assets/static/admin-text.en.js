@@ -767,6 +767,7 @@ export default {
   'admin.assist.trigger.keyword_uncertain': 'The keyword of a video is not certain',
   'admin.assist.trigger.keyword_polish': 'Keyword polish (setting)',
   'admin.assist.trigger.desk': 'MCR changed the name',
+  'admin.assist.trigger.named_phrase': '“STO ONOMA” (in the name of), “GIA TON/TIN” (for), “ek merous” (on behalf of) or “gia logariasmo” (for) in an email from a known sender',
   'admin.assist.call.ok': 'Answered',
   'admin.assist.call.timeout': 'No answer in time',
   'admin.assist.call.unreachable': 'Not reachable',

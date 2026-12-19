@@ -1069,6 +1069,7 @@ pub const ASSIST_TRIGGERS: &[&str] = &[
     "keyword_uncertain", // a video whose keyword scores low (uncertain_videos)
     "keyword_polish",    // llm.keyword_polish asks about every section
     "desk",              // the row was made by an MCR rename; the model was not asked
+    "named_phrase",      // a roster sender's (or forwarded) mail with a routing phrase the rules did not use (P21.3)
 ];
 /// What the call did (P18.30).
 pub const ASSIST_CALLS: &[&str] =

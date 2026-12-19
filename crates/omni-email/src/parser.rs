@@ -196,6 +196,13 @@ pub struct ParsedEmail {
     /// In memory only (the LLM assist reads it), like [`Self::held_urls`].
     #[serde(skip)]
     pub open_for: Option<OpenFor>,
+    /// A strict routing phrase of the mail («ΣΤΟ ΟΝΟΜΑ ΤΗΣ X», «ΓΙΑ ΤΟΝ X»,
+    /// «εκ μέρους», «για λογαριασμό»), as written, by [`routing_phrase`]
+    /// (P21.3), kept only when its name is a name of a roster journalist
+    /// other than [`Self::journalist`]. In memory only (the LLM assist reads
+    /// it), like [`Self::open_for`].
+    #[serde(skip)]
+    pub routing_phrase: Option<String>,
 }
 
 /// A «ΓΙΑ X» whose X looks like a surname but is not exactly one roster
@@ -982,17 +989,20 @@ static RE_OVERRIDE: LazyLock<Regex> = LazyLock::new(|| {
 /// neuter or plural article (ΤΟ, ΤΑ, ΤΟΥΣ, ΟΙ, ΕΝΑ, ΜΙΑ) is not in the
 /// article group, so it becomes W1, which [`never_a_person`] refuses. A
 /// «κ.», «κα», «κ.κ.», «κος», «κυρία», «κύριο(ς)» (group 2) marks someone
-/// outside the newsroom: «για τον κ. X» is about X, not for X.
+/// outside the newsroom: «για τον κ. X» is about X, not for X. «για
+/// λογαριασμό» and «εκ μέρους» lead the same way (P21.3).
 static RE_FOR_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\bGIA\s+(?:MONTAZ\s+)?(?:(TON|TIN|TI|TIS|TOU|THN|TH|THS)\s+)?(?:((?:K\.\s*K|KYRIOS|KYRIOU|KYRIO|KYRIAS|KYRIA|KOS|KOU|KO|KA|K)(?:\.\s*|\s+)))?([A-Z0-9]+)(?:[ \t]+([A-Z0-9]+))?",
+        r"\b(?:GIA(?:\s+LOGARIASMO)?|EK\s+MEROUS)\s+(?:MONTAZ\s+)?(?:(TON|TIN|TI|TIS|TOU|THN|TH|THS)\s+)?(?:((?:K\.\s*K|KYRIOS|KYRIOU|KYRIO|KYRIAS|KYRIA|KOS|KOU|KO|KA|K)(?:\.\s*|\s+)))?([A-Z0-9]+)(?:[ \t]+([A-Z0-9]+))?",
     )
     .unwrap()
 });
 
 /// What may stand between «ΓΙΑ» and its name (ELOT 743 Latin): «μοντάζ» and
-/// the articles of [`RE_FOR_PHRASE`].
-const FOR_SKIPPED: &[&str] = &["MONTAZ", "TON", "TIN", "TI", "TIS", "TOU", "THN", "TH", "THS"];
+/// the articles of [`RE_FOR_PHRASE`]; the rest of «για λογαριασμό» and «εκ
+/// μέρους» (P21.3).
+const FOR_SKIPPED: &[&str] =
+    &["MONTAZ", "TON", "TIN", "TI", "TIS", "TOU", "THN", "TH", "THS", "LOGARIASMO", "EK", "MEROUS"];
 
 /// One «ΓΙΑ X» of a subject or a mail-level line (P18.27).
 struct ForPhrase {
@@ -1047,8 +1057,8 @@ fn for_phrases(line: &str, roster: &Roster) -> Vec<ForPhrase> {
             && (looks_like_surname(w1, on_roster) || looks_like_surname(&name_skeleton(w1), on_roster));
         let open = (!decided && surname_like).then(|| {
             let span = words.iter().enumerate().find_map(|(i, (r, k))| {
-                (k == "GIA")
-                    .then(|| words[i + 1..].iter().take(4).find(|(_, k2)| k2 == w1).map(|(r2, _)| (r.start, r2.clone())))
+                (k == "GIA" || k == "EK")
+                    .then(|| words[i + 1..].iter().take(5).find(|(_, k2)| k2 == w1).map(|(r2, _)| (r.start, r2.clone())))
                     .flatten()
             });
             let as_written = span.as_ref().map(|(start, r2)| &text[*start..r2.end]);
@@ -1125,6 +1135,100 @@ fn mail_level_lines(mail: &InboundMail) -> Vec<String> {
         .filter(|(i, l)| *i < upto && !item(l.trim()))
         .map(|(_, l)| l.clone())
         .collect()
+}
+
+/// A strict routing phrase on a line of Latin keys joined by one space
+/// (P21.3): «ΣΤΟ ΟΝΟΜΑ ΤΟΥ/ΤΗΣ X», «ΓΙΑ ΛΟΓΑΡΙΑΣΜΟ (ΤΟΥ) X», «ΕΚ ΜΕΡΟΥΣ (ΤΗΣ) X», «ΓΙΑ
+/// ΤΟΝ/ΤΗΝ/ΤΗΣ/ΤΟΥ X». A bare «ΓΙΑ X» or «ΓΙΑ ΤΟ X» is not one.
+static RE_ROUTING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:STO\s+ONOMA\s+(?:TOU|TIS|THS)|(?:GIA\s+LOGARIASMO|EK\s+MEROUS)(?:\s+(?:TOU|TIS|THS|TON|TIN|THN))?|GIA\s+(?:TON|TIN|THN|TIS|TOU))\s+([A-Z][A-Z0-9]*)",
+    )
+    .unwrap()
+});
+
+/// The courtesy titles of [`RE_FOR_PHRASE`] (group 2), by Latin key: «για τον
+/// κ. X» is about X, not for X.
+const COURTESY: &[&str] = &["K", "KK", "KA", "KOS", "KOU", "KO", "KYRIOS", "KYRIOU", "KYRIO", "KYRIAS", "KYRIA"];
+
+/// Shows, bulletins and desks after «για την/τον» (ΠΡΩΙΝΗ, ΚΕΝΤΡΙΚΟ), by Latin
+/// key: never the person of a routing phrase (P21.3).
+const ROUTING_NOT_A_PERSON: &[&str] = &[
+    "PROINI", "PROINIS", "PROINO", "PROINOU", "MESIMERIANI", "MESIMERIANO", "VRADINI", "VRADINO", "VRADINOU",
+    "KENTRIKO", "KENTRIKOU", "KENTRIKI", "EKPOMPIS", "SYNTAXI", "SYNTAXIS", "ATHLITIKA", "ATHLITIKO",
+];
+
+/// The words of a strict routing phrase before its name (P21.3).
+const ROUTING_LEAD: &[&str] =
+    &["STO", "ONOMA", "GIA", "LOGARIASMO", "EK", "MEROUS", "TON", "TIN", "THN", "TIS", "TOU", "THS"];
+
+/// The mail's first strict routing phrase (P21.3), in the subject or on a
+/// mail-level line ([`mail_level_lines`]), as written: letters, spaces, dots
+/// and hyphens only, at most 60 characters, like [`OpenFor::phrase`]. Its
+/// name must not be a word that is never a person, nor a courtesy title.
+pub fn routing_phrase(mail: &InboundMail) -> Option<String> {
+    std::iter::once(mail.subject.clone()).chain(mail_level_lines(mail)).find_map(|line| routing_phrase_in(&line))
+}
+
+fn routing_phrase_in(line: &str) -> Option<String> {
+    let mut text = line.to_string();
+    for (r, _) in find_urls(line) {
+        text.replace_range(r.clone(), &" ".repeat(r.len()));
+    }
+    // Each word as written, and where its Latin key starts in `joined`.
+    let mut words: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    let mut joined = String::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        match (c.is_alphanumeric(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(b)) => {
+                start = None;
+                let key = latin_key(&text[b..i]);
+                if key.is_empty() {
+                    continue;
+                }
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                words.push((b..i, joined.len()));
+                joined.push_str(&key);
+            }
+            _ => {}
+        }
+    }
+    for c in RE_ROUTING.captures_iter(&joined) {
+        let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { continue };
+        if never_a_person(name.as_str())
+            || COURTESY.contains(&name.as_str())
+            || ROUTING_NOT_A_PERSON.contains(&name.as_str())
+        {
+            continue;
+        }
+        let (Some(first), Some(mut last)) = (
+            words.iter().position(|(_, at)| *at == all.start()),
+            words.iter().position(|(_, at)| *at == name.start()),
+        ) else {
+            continue;
+        };
+        // A second name right after it, with only a space between: «της
+        // Μαρίας Καλογεράκη».
+        if let Some((next, at)) = words.get(last + 1) {
+            let key = joined[*at..].split(' ').next().unwrap_or_default();
+            let gap = &text[words[last].0.end..next.start];
+            let capital = text[next.clone()].chars().next().is_some_and(char::is_uppercase);
+            if !gap.is_empty() && gap.chars().all(|c| c == ' ' || c == '\t') && capital && !never_a_person(key) {
+                last += 1;
+            }
+        }
+        let phrase: String = text[words[first].0.start..words[last].0.end]
+            .chars()
+            .filter(|c| c.is_alphabetic() || *c == ' ' || *c == '.' || *c == '-')
+            .take(60)
+            .collect();
+        return Some(phrase.trim().to_string());
+    }
+    None
 }
 
 static RE_SUBJECT_PREFIX: LazyLock<Regex> =
@@ -1221,6 +1325,35 @@ fn resolve_journalist(
                 .collect::<Vec<_>>()
                 .join(" ");
             warnings.push(Warning::new(warnings::JOURNALIST_OVERRIDE_UNKNOWN, Some(named)));
+        }
+    }
+
+    // a2. «ΣΤΟ ΟΝΟΜΑ ΤΟΥ/ΤΗΣ X» in the subject (P21.3), after the body. A
+    // subject is often a headline («Στο όνομα της Ελένης», «Στο όνομα του
+    // Νίκου Καζαντζάκη»), so X counts only as a surname or an alias, or a
+    // first name with that person's surname after it ([`Roster::for_whom`]),
+    // never a first name alone; a name the roster lacks is no warning.
+    let subject_latin = translit(&mail.subject);
+    if let Some(c) = RE_OVERRIDE.captures(&subject_latin).filter(|c| &c[1] != "MOU") {
+        if let Some(w1) = c.get(2) {
+            match roster.for_whom(w1.as_str(), c.get(3).map(|m| m.as_str())) {
+                Lookup::One(s) => {
+                    return ResolvedJournalist {
+                        surname: s,
+                        how: Resolution::BodyOverride,
+                    }
+                }
+                Lookup::Ambiguous(all) => match named_in_headers(&all, &quoted) {
+                    Some(s) => {
+                        return ResolvedJournalist {
+                            surname: s,
+                            how: Resolution::BodyOverride,
+                        }
+                    }
+                    None => ambiguous = true,
+                },
+                Lookup::None => {}
+            }
         }
     }
 
@@ -1579,6 +1712,8 @@ const TOPIC_WORDS: &[&str] = &[
     "DIMOU", "PLIMMYRES", "PLIMMYRA", "ASTYNOMIA", "ASTYNOMIAS", "FOTIA", "FOTIES", "PYRKAGIA", "PYRKAGIES",
     "PYROSVESTIKI", "PYROSVESTIKIS", "NOSOKOMEIO", "NOSOKOMEIOU", "TROCHAIO", "KAKOKAIRIA", "KYVERNISI", "VOULI",
     "LIMANI", "AERODROMIO", "SCHOLEIO", "PANEPISTIMIO", "MATS", "AGONAS", "AGONES",
+    // «για τις εξελίξεις» (P21.3 review).
+    "EXELIXI", "EXELIXIS", "EXELIXEIS",
 ];
 
 /// Greek articles and prepositions-with-article, in ELOT 743 Latin: after
@@ -3296,7 +3431,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         while j > 0 && FOR_SKIPPED.contains(&words[j - 1]) {
             j -= 1;
         }
-        j > 0 && words[j - 1] == "GIA"
+        (j > 0 && words[j - 1] == "GIA") || (j < i && words[j] == "EK" && words.get(j + 1) == Some(&"MEROUS"))
     };
     // Mail addresses ("<nikos.home@mail.example>"), dates and times are no
     // words of the story either.
@@ -3636,6 +3771,11 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         warnings.retain(|w| w.code != warnings::SECTION_WITHOUT_LINKS);
     }
 
+    // A strict routing phrase is worth the model's reading only when its name
+    // is a name of a roster journalist other than the one the rules chose
+    // (P21.3): «για την Περιφέρεια», «για τον σεισμό» name nobody.
+    let routing_phrase = routing_phrase(mail)
+        .filter(|p| roster.iter().any(|j| j.surname != journalist.surname && phrase_names(p, j)));
     ParsedEmail {
         journalist,
         group: None,
@@ -3647,6 +3787,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         over_limit,
         warnings,
         open_for,
+        routing_phrase,
     }
 }
 
@@ -3782,6 +3923,54 @@ pub fn adopt_named_journalist(parsed: &mut ParsedEmail, surname: &str) -> bool {
         };
     }
     allowed
+}
+
+/// Adopt the journalist the model read in the mail's routing phrase (P21.3)
+/// over the fallback the rules chose (the sender, the forwarded author, the
+/// transfer service's sender): never `MCR`, never the current journalist,
+/// and only one the phrase points at, so the answer is a pointer into the
+/// mail, never a name of its own. Whether it was adopted. The fallback had no
+/// confidence penalty, so the jobs stay as they are.
+pub fn adopt_phrase_journalist(parsed: &mut ParsedEmail, roster: &[Journalist], surname: &str) -> bool {
+    let allowed = matches!(parsed.journalist.how, Resolution::Sender | Resolution::Forwarded | Resolution::LockerSender)
+        && surname != "MCR"
+        && surname != parsed.journalist.surname
+        && parsed.routing_phrase.as_deref().is_some_and(|p| phrase_points_at(p, roster, surname));
+    if allowed {
+        parsed.journalist = ResolvedJournalist {
+            surname: surname.to_string(),
+            how: Resolution::LlmAssist,
+        };
+    }
+    allowed
+}
+
+/// Whether a name word of `phrase` (after its lead and article) is one of the
+/// names of roster journalist `surname` (P21.3), by [`phrase_names`].
+fn phrase_points_at(phrase: &str, roster: &[Journalist], surname: &str) -> bool {
+    roster.iter().find(|j| j.surname == surname).is_some_and(|j| phrase_names(phrase, j))
+}
+
+/// Whether a name word of `phrase` (after its lead and article) is one of
+/// `j`'s names (surname, a word of the full name, an alias) in any spelling
+/// and case (P21.3): their spelling skeletons are equal, or one is the other's
+/// genitive / nominative form ([`inflected`], [`same_spelling`]). Never a mere
+/// shared start: «Κρήτη» is not ΚΡΙΤΣΩΤΑΚΗ, «Νίκο» is not ΝΙΚΟΛΑΟΥ.
+fn phrase_names(phrase: &str, j: &Journalist) -> bool {
+    if j.surname == "MCR" {
+        return false;
+    }
+    let names: Vec<String> = std::iter::once(j.surname.as_str())
+        .chain(tokens(&j.full_name))
+        .chain(j.aliases.iter().flat_map(|a| tokens(a)))
+        .map(name_skeleton)
+        .filter(|n| n.len() >= 3)
+        .collect();
+    tokens(phrase)
+        .skip_while(|w| ROUTING_LEAD.contains(&latin_key(w).as_str()))
+        .map(name_skeleton)
+        .filter(|w| w.len() >= 3)
+        .any(|w| names.iter().any(|n| *n == w || inflected(n, &w) || same_spelling(n, &w)))
 }
 
 /// Sections whose title produced no keyword, so their jobs fell back to a
@@ -5919,6 +6108,161 @@ https://youtu.be/sent-on";
         ] {
             assert_eq!(open(subject, &body), None, "{subject} / {body}");
         }
+    }
+
+    /// [`for_roster`] with an invented KALOGERAKI, called Ρούλα in the newsroom.
+    fn phrase_roster() -> Vec<Journalist> {
+        let mut r = for_roster();
+        r.push(person("KALOGERAKI", "Charikleia Kalogeraki", &["c.kalogeraki@example.gr"], &["ΚΑΛΟΓΕΡΑΚΗ", "ΡΟΥΛΑ"]));
+        r
+    }
+
+    /// P21.3 (A1). Negative control: with the old `RE_FOR_PHRASE` lead
+    /// (`\bGIA\s+`) the first case is (PAPADAKI, Sender).
+    #[test]
+    fn ek_merous_and_gia_logariasmo_name_the_journalist() {
+        let r = phrase_roster();
+        assert_eq!(
+            who(&r, "ΒΙΝΤΕΟ", &format!("Το στέλνω εκ μέρους της Καλογεράκη\n{LINK}")),
+            ("KALOGERAKI".to_string(), Resolution::BodyFor)
+        );
+        assert_eq!(
+            who(&r, "ΒΙΝΤΕΟ", &format!("Πλάνα για λογαριασμό του Δημητρίου\n{LINK}")),
+            ("DIMITRIOU".to_string(), Resolution::BodyFor)
+        );
+        // In the subject too: «λογαριασμό» is skipped like an article.
+        assert_eq!(
+            who(&r, "ΓΙΑ ΛΟΓΑΡΙΑΣΜΟ ΤΟΥ DHMHTRIOY", LINK),
+            ("DIMITRIOU".to_string(), Resolution::Subject)
+        );
+        // A public body is no person, and «λογαριασμό» is never the name.
+        let body = format!("Πλάνα για λογαριασμό του δήμου\n{LINK}");
+        assert_eq!(who(&r, "ΒΙΝΤΕΟ", &body), ("PAPADAKI".to_string(), Resolution::Sender));
+        assert_eq!(open_for(&r, "ΒΙΝΤΕΟ", &body), None);
+        let body = format!("Πλάνα για λογαριασμό του Καλογερόπουλου\n{LINK}");
+        assert_eq!(open_for(&r, "ΒΙΝΤΕΟ", &body).map(|o| o.word), Some("Καλογερόπουλου".to_string()));
+    }
+
+    /// P21.3 (A2). Negative control: without the subject in the `RE_OVERRIDE`
+    /// loop the mail is (PAPADAKI, Sender).
+    #[test]
+    fn sto_onoma_in_the_subject_names_the_journalist() {
+        let r = phrase_roster();
+        assert_eq!(
+            who(&r, "ΣΤΟ ΟΝΟΜΑ ΤΗΣ ΚΑΛΟΓΕΡΑΚΗ", &format!("Καλημέρα\n{LINK}")),
+            ("KALOGERAKI".to_string(), Resolution::BodyOverride)
+        );
+        // The body wins over the subject.
+        assert_eq!(
+            who(&r, "ΣΤΟ ΟΝΟΜΑ ΤΗΣ ΚΑΛΟΓΕΡΑΚΗ", &format!("στο όνομα του Δημητρίου\n{LINK}")),
+            ("DIMITRIOU".to_string(), Resolution::BodyOverride)
+        );
+    }
+
+    /// P21.3 (B). Negative control: matching the assist's loose
+    /// `\b(GIA|STO\s+ONOMA)\b` instead of `RE_ROUTING` makes the first cases Some.
+    #[test]
+    fn routing_phrase_is_strict() {
+        let phrase = |subject: &str, body: &str| routing_phrase(&mail(subject, "a.papadaki@example.gr", body));
+        for (subject, body) in [
+            ("ΒΙΝΤΕΟ", format!("για το δελτίο\n{LINK}")),
+            ("ΓΙΑ ΠΛΑΝΑ", LINK.to_string()),
+            ("ΒΙΝΤΕΟ", format!("για τον κ. Παπαδόπουλο\n{LINK}")),
+            ("ΒΙΝΤΕΟ", format!("για την κυρία Παπαδοπούλου\n{LINK}")),
+            ("ΓΙΑ ΣΤΑΥΡΑΚΑΚΗ", LINK.to_string()),
+            ("ΒΙΝΤΕΟ", format!("για την εκπομπή\n{LINK}")),
+            ("Για την πρωινή εκπομπή", LINK.to_string()),
+            ("ΓΙΑ ΤΟ ΚΕΝΤΡΙΚΟ", LINK.to_string()),
+            ("ΒΙΝΤΕΟ", format!("για λογαριασμό του δήμου\n{LINK}")),
+            ("ΒΙΝΤΕΟ", format!("1. ΦΩΤΙΑ\n{LINK}\n2. ΣΕΙΣΜΟΣ για την Καλογεράκη\n{LINK2}")),
+        ] {
+            assert_eq!(phrase(subject, &body), None, "{subject} / {body}");
+        }
+        assert_eq!(phrase("ΒΙΝΤΕΟ", &format!("στο όνομα της Ρούλας\n{LINK}")).as_deref(), Some("στο όνομα της Ρούλας"));
+        assert_eq!(phrase("ΒΙΝΤΕΟ", &format!("Καλημέρα, εκ μέρους του Γιώργου. {LINK}")).as_deref(), Some("εκ μέρους του Γιώργου"));
+        assert_eq!(phrase("ΣΤΟ ΟΝΟΜΑ ΤΗΣ Μαρίας Κ.", LINK).as_deref(), Some("ΣΤΟ ΟΝΟΜΑ ΤΗΣ Μαρίας Κ"));
+        assert_eq!(phrase("gia ton Giorgo", LINK).as_deref(), Some("gia ton Giorgo"));
+        let long = format!("για την {}", "Ρ".repeat(80));
+        assert_eq!(phrase("ΒΙΝΤΕΟ", &format!("{long}\n{LINK}")).map(|p| p.chars().count()), Some(60));
+    }
+
+    /// P21.3 (D): the model's journalist is adopted only over a fallback and
+    /// only when the phrase points at them.
+    #[test]
+    fn a_phrase_journalist_must_be_pointed_at() {
+        let r = phrase_roster();
+        let parsed = || parse(&mail("ΒΙΝΤΕΟ", "a.papadaki@example.gr", &format!("στο όνομα της Rulas\n{LINK}")), &r, &ParserConfig::default());
+        let mut p = parsed();
+        assert!(!adopt_phrase_journalist(&mut p, &r, "STAVRAKAKI"), "not pointed at");
+        assert!(!adopt_phrase_journalist(&mut p, &r, "PAPADAKI"), "the sender");
+        assert!(!adopt_phrase_journalist(&mut p, &r, "MCR"));
+        assert_eq!(p.journalist.how, Resolution::Sender);
+        assert!(adopt_phrase_journalist(&mut p, &r, "KALOGERAKI"));
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("KALOGERAKI", Resolution::LlmAssist));
+        // A decided mail is never changed.
+        let mut p = parse(&mail("ΣΤΟ ΟΝΟΜΑ ΤΗΣ ΚΑΛΟΓΕΡΑΚΗ", "a.papadaki@example.gr", LINK), &r, &ParserConfig::default());
+        assert!(!adopt_phrase_journalist(&mut p, &r, "KALOGERAKI"));
+        assert_eq!(p.journalist.how, Resolution::BodyOverride);
+    }
+
+    /// P21.3 review: a subject is often a headline; there «ΣΤΟ ΟΝΟΜΑ» names a
+    /// journalist only by surname or alias, never by a first name alone, and
+    /// a name off the roster is no warning. Negative control: with
+    /// `roster.lookup` in the subject pass the first two are BodyOverride.
+    #[test]
+    fn a_headline_in_the_subject_never_names_a_journalist_by_first_name() {
+        let mut r = phrase_roster();
+        r.push(person("MARKAKI", "Eleni Markaki", &[], &[]));
+        r.push(person("VARDAKIS", "Nikos Vardakis", &[], &[]));
+        let sender = ("PAPADAKI".to_string(), Resolution::Sender);
+        for subject in ["Στο όνομα της Ελένης: ίδρυμα για παιδιά", "Στο όνομα του Νίκου Καζαντζάκη"] {
+            assert_eq!(who(&r, subject, LINK), sender, "{subject}");
+        }
+        let p = parse(&mail("Στο όνομα του νόμου", "a.papadaki@example.gr", LINK), &r, &ParserConfig::default());
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+        assert!(!p.has_warning(warnings::JOURNALIST_OVERRIDE_UNKNOWN), "{:?}", p.warnings);
+        // A surname still counts.
+        assert_eq!(who(&r, "Στο όνομα της Μαρκάκη", LINK), ("MARKAKI".to_string(), Resolution::BodyOverride));
+        assert_eq!(who(&r, "Στο όνομα του Βαρδάκη", LINK), ("VARDAKIS".to_string(), Resolution::BodyOverride));
+    }
+
+    /// P21.3 review: a strict phrase whose name is no roster journalist's
+    /// name is not kept, so the model is not asked. Negative control: without
+    /// the roster filter on `routing_phrase` in `parse` every case is Some.
+    #[test]
+    fn a_routing_phrase_is_kept_only_when_it_names_a_roster_journalist() {
+        let mut r = phrase_roster();
+        r.push(person("PERISTERAKI", "Maria Peristeraki", &[], &[]));
+        r.push(person("KRITSOTAKI", "Sofia Kritsotaki", &[], &[]));
+        r.push(person("VARDAKIS", "Nikos Vardakis", &[], &[]));
+        let kept = |body: &str| {
+            parse(&mail("ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", "a.papadaki@example.gr", &format!("{body}\n{LINK}")), &r, &ParserConfig::default())
+                .routing_phrase
+        };
+        for body in ["Πλάνα για την Περιφέρεια", "Πλάνα για τον σεισμό", "Πλάνα για την Κρήτη", "Πλάνα για τις εξελίξεις"] {
+            assert_eq!(kept(body), None, "{body}");
+        }
+        assert_eq!(kept("στο όνομα της Rulas").as_deref(), Some("στο όνομα της Rulas"));
+        assert_eq!(kept("Πλάνα για τον Νίκο").as_deref(), Some("για τον Νίκο"), "Νίκος Βαρδάκης");
+        // «για την Ρούλα» the rules read themselves (an alias).
+        assert_eq!(
+            who(&r, "ΒΙΝΤΕΟ", &format!("για την Ρούλα\n{LINK}")),
+            ("KALOGERAKI".to_string(), Resolution::BodyFor)
+        );
+    }
+
+    /// P21.3 review: the model's answer must be the phrase's name in some
+    /// case or spelling, never a journalist whose name only starts the same.
+    /// Negative control: the old 4-letter prefix pointer accepts NIKOLAOU.
+    #[test]
+    fn a_shared_start_is_not_a_pointer() {
+        let mut r = phrase_roster();
+        r.push(person("VARDAKIS", "Nikos Vardakis", &[], &[]));
+        let mut p = parse(&mail("ΒΙΝΤΕΟ", "a.papadaki@example.gr", &format!("Πλάνα για τον Νίκο\n{LINK}")), &r, &ParserConfig::default());
+        assert!(p.routing_phrase.is_some());
+        assert!(!adopt_phrase_journalist(&mut p, &r, "NIKOLAOU"), "ΝΙΚΟ is not ΝΙΚΟΛΑΟΥ");
+        assert_eq!(p.journalist.how, Resolution::Sender);
+        assert!(adopt_phrase_journalist(&mut p, &r, "VARDAKIS"), "Νίκο is Νίκος");
     }
 
     /// Negative control: without the «ΓΙΑ X» word in `without_names` the

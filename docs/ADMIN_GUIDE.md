@@ -1729,6 +1729,7 @@ MCR, and the usual answer time (median).
 | The keyword of a video is not certain | The keyword of a video has a low score. |
 | Keyword polish (setting) | The setting that lets the model write each keyword is on. |
 | MCR changed the name | MCR changed the name of a video. The service did not ask the model. |
+| “STO ONOMA” (in the name of), “GIA TON/TIN” (for), “ek merous” (on behalf of) or “gia logariasmo” (for) in an email from a known sender | The mail has such a phrase with a name of a different journalist on the roster, but the rules gave the sender (or the writer of a forwarded mail). The service uses the answer only if the phrase names that journalist. |
 
 | Call | Meaning |
 |---|---|
@@ -1745,7 +1746,7 @@ MCR, and the usual answer time (median).
 |---|---|
 | Accepted | The service used the journalist of the answer. |
 | Not on the roster | The answer gave a journalist that is not on the roster. The service did not use it. |
-| Does not agree with the “GIA” (for) name | The answer gave a journalist that the «ΓΙΑ» of the mail cannot mean. The service did not use it. |
+| Does not agree with the “GIA” (for) name | The answer gave a journalist that the «ΓΙΑ» (or the «ΣΤΟ ΟΝΟΜΑ», «εκ μέρους», «για λογαριασμό») of the mail cannot mean. The service did not use it. |
 | The sender | The answer gave the sender. The journalist stays the same. |
 | No answer | The answer gave no journalist. |
 | Incorrect format | The journalist part of the answer was not in the correct format. |

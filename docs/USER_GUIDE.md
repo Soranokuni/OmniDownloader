@@ -362,6 +362,16 @@ you check a mail:
   first name alone, a place name, «κ.» (Mr / Ms) with a name, or two possible
   persons. The open mail shows where the name came from, for example «από το
   κείμενο («ΓΙΑ …»)» (from the text).
+- «εκ μέρους …» (on behalf of …) and «για λογαριασμό …» (for …) in the text
+  have the same function as «ΓΙΑ …». «ΣΤΟ ΟΝΟΜΑ …» (in the name of …) has
+  the same function in the subject and in the text. The text has priority.
+- If the system cannot find the person of such a phrase («ΣΤΟ ΟΝΟΜΑ ΤΗΣ …»,
+  «ΓΙΑ ΤΟΝ/ΤΗΝ …», «εκ μέρους …», «για λογαριασμό …») on the roster, and
+  the LLM assist is on, the system asks the model. The system uses the answer
+  only if it is a person on the roster and the phrase names that person. The
+  videos then go to that person immediately, and the open mail shows the note
+  of the LLM assist. If the model is off or does not answer, the mail stays
+  with the sender.
 - A mail that a person forwards again does not queue the same videos again
   for the same journalist. The new links in it go into the queue. A
   different journalist who sends the same video always gets a separate
