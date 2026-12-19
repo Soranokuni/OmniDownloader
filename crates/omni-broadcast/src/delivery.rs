@@ -103,16 +103,29 @@ impl std::fmt::Display for DeliveryError {
 
 impl std::error::Error for DeliveryError {}
 
-pub use omni_core::slug::{day_folder_name, is_day_folder_name};
+pub use omni_core::slug::{day_folder_name, is_day_folder_name, is_mail_folder_name};
 
-/// The folder a finished video is delivered into (P18.3): the watchfolder
-/// itself, or with `per_journalist_day` its day folder for `journalist` on
-/// `today` (the server's local date at delivery, never the mail's).
-pub fn delivery_dir(watchfolder: &Path, per_journalist_day: bool, journalist: &str, today: chrono::NaiveDate) -> PathBuf {
-    if per_journalist_day {
-        watchfolder.join(day_folder_name(journalist, today))
-    } else {
-        watchfolder.to_path_buf()
+/// The folder a finished video is delivered into (P18.3, P21.1): the
+/// watchfolder itself, or with `per_journalist_day` the journalist's day
+/// folder. A job of a mail (`mail`: its stored `NN_SUBJECT` folder and the
+/// mail's local received date) goes into that mail's folder inside the day
+/// folder of the mail's date, so one mail never splits across midnight. A job
+/// with no mail goes into the day folder of `today` (the server's local date at
+/// delivery). A stored name that is not a mail folder's name is never joined
+/// into the path: that job goes into today's day folder.
+pub fn delivery_dir(
+    watchfolder: &Path,
+    per_journalist_day: bool,
+    journalist: &str,
+    mail: Option<(&str, chrono::NaiveDate)>,
+    today: chrono::NaiveDate,
+) -> PathBuf {
+    if !per_journalist_day {
+        return watchfolder.to_path_buf();
+    }
+    match mail {
+        Some((folder, day)) if is_mail_folder_name(folder) => watchfolder.join(day_folder_name(journalist, day)).join(folder),
+        _ => watchfolder.join(day_folder_name(journalist, today)),
     }
 }
 
@@ -232,14 +245,18 @@ fn rename_landed_on_share(final_dest: &Path, staging: &Path, written: u64) -> bo
 /// Day folders older than this many days (by the date in their name) are not
 /// swept (P18.3b): MCR may leave every folder ever made in place, and a sweep
 /// over all of them on an SMB share would grow without limit. A delivery
-/// writes only into today's folder; a leftover in an older one stays there.
+/// writes into today's folder, or into the folder of its mail's day (P21.1);
+/// a leftover in an older one stays there.
 pub const DAY_FOLDER_SWEEP_DAYS: i64 = 14;
 
 /// Remove the leftovers of interrupted copies and probes from the top level of
 /// the watchfolder (P1.22), and from the per-journalist day folders one level
 /// down (P18.3: only folders named as [`day_folder_name`] makes them, dated in
 /// the last [`DAY_FOLDER_SWEEP_DAYS`] days of the server's local date, real
-/// directories, never deeper, never removed themselves). Only
+/// directories, never removed themselves), and from the mail folders inside
+/// those day folders (P21.1: only folders named as
+/// [`omni_core::slug::mail_folder_name`] makes them, real directories, one
+/// level, never deeper, never `Ingested`, never removed themselves). Only
 /// `.<name>.mxf.tmp` and `.omni-probe-<pid>.tmp` files, only when old enough,
 /// not being written by this process and not open anywhere. A finished `.mxf`
 /// and every other file are never touched. Returns how many were removed.
@@ -282,9 +299,27 @@ fn sweep_stale_staging_as_of(watchfolder: &Path, today: chrono::NaiveDate) -> us
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
+        let mut mail_folders = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            // A mail's folder (P21.1), a real directory (a junction is not followed).
+            if is_mail_folder_name(&name) {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    mail_folders.push(entry.path());
+                }
+                continue;
+            }
             removed += sweep_entry(&entry, &name);
+        }
+        // One level only: the files of each mail folder, never its subfolders.
+        for mail_folder in mail_folders {
+            let Ok(entries) = std::fs::read_dir(&mail_folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                removed += sweep_entry(&entry, &name);
+            }
         }
     }
     removed
@@ -1257,15 +1292,15 @@ mod tests {
     #[test]
     fn the_delivery_folder_is_the_day_folder_only_with_the_switch_on() {
         let wf = Path::new(r"\\fileserver\Ingest\FolderTest");
-        assert_eq!(delivery_dir(wf, false, "PAPADAKI", dec9()), wf.to_path_buf());
-        assert_eq!(delivery_dir(wf, true, "PAPADAKI", dec9()), wf.join("PAPADAKI_2026-12-09"));
-        assert_eq!(delivery_dir(wf, true, "", dec9()), wf.join("MCR_2026-12-09"));
+        assert_eq!(delivery_dir(wf, false, "PAPADAKI", None, dec9()), wf.to_path_buf());
+        assert_eq!(delivery_dir(wf, true, "PAPADAKI", None, dec9()), wf.join("PAPADAKI_2026-12-09"));
+        assert_eq!(delivery_dir(wf, true, "", None, dec9()), wf.join("MCR_2026-12-09"));
         // The date given (the delivery's), at a year's end.
         let dec31 = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-        assert_eq!(delivery_dir(wf, true, "Παπαδάκη", dec31), wf.join("PAPADAKI_2026-12-31"));
+        assert_eq!(delivery_dir(wf, true, "Παπαδάκη", None, dec31), wf.join("PAPADAKI_2026-12-31"));
         // Whatever the journalist field holds, one level below the watchfolder.
         for raw in [r"..\..\Windows", "../x", "C:\\", "a.b."] {
-            let dir = delivery_dir(wf, true, raw, dec9());
+            let dir = delivery_dir(wf, true, raw, None, dec9());
             assert_eq!(dir.parent(), Some(wf), "{raw:?} gave {dir:?}");
         }
     }
@@ -1277,7 +1312,7 @@ mod tests {
         std::fs::write(watchfolder.join("1_ANNA_CLIP.mxf"), b"ROOT_FILE").unwrap();
         std::fs::create_dir_all(watchfolder.join("ANNA_2026-12-08")).unwrap();
         std::fs::write(watchfolder.join("ANNA_2026-12-08").join("1_ANNA_CLIP.mxf"), b"YESTERDAY").unwrap();
-        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        let day = delivery_dir(&watchfolder, true, "ANNA", None, dec9());
         let src = source(&work, "out.mxf", b"FIRST_VIDEO").await;
 
         let first = WatchfolderDelivery::deliver(&src, &day, "1_ANNA_CLIP").await.unwrap();
@@ -1306,7 +1341,7 @@ mod tests {
     async fn with_the_switch_off_the_video_lands_in_the_root_as_before() {
         let (_d, watchfolder, work) = scratch().await;
         let src = source(&work, "out.mxf", b"VIDEO").await;
-        let dir = delivery_dir(&watchfolder, false, "ANNA", dec9());
+        let dir = delivery_dir(&watchfolder, false, "ANNA", None, dec9());
         let delivered = WatchfolderDelivery::deliver(&src, &dir, "2_ANNA_CLIP").await.unwrap();
         assert_eq!(delivered.path, watchfolder.join("2_ANNA_CLIP.mxf"));
         assert_eq!(names(&watchfolder), vec!["2_ANNA_CLIP.mxf".to_string()]);
@@ -1318,7 +1353,7 @@ mod tests {
     async fn the_staging_file_sits_in_the_day_folder_next_to_the_final_name() {
         let (_d, watchfolder, work) = scratch().await;
         let src = source(&work, "out.mxf", b"VIDEO").await;
-        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        let day = delivery_dir(&watchfolder, true, "ANNA", None, dec9());
         let mut seen = None;
         let delivered = WatchfolderDelivery::deliver_with(&src, &day, "3_ANNA_CLIP", |to, _| {
             let staging = to.parent().unwrap().join(".3_ANNA_CLIP.mxf.tmp");
@@ -1342,7 +1377,7 @@ mod tests {
         let (_d, watchfolder, work) = scratch().await;
         std::fs::write(watchfolder.join("ANNA_2026-12-09"), b"a file where the folder goes").unwrap();
         let src = source(&work, "out.mxf", b"VIDEO").await;
-        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        let day = delivery_dir(&watchfolder, true, "ANNA", None, dec9());
 
         let err = WatchfolderDelivery::deliver(&src, &day, "4_ANNA_CLIP").await.unwrap_err();
 
@@ -1378,6 +1413,90 @@ mod tests {
         assert!(deep.exists(), "the sweep went two levels down");
         assert!(foreign.exists(), "the sweep went into a folder that is not a day folder");
         assert!(day.is_dir(), "the day folder was removed");
+    }
+
+    // ---- P21.1: one folder per mail inside the day folder ----
+
+    /// The mail's folder in the day folder of the mail's date, only with the
+    /// switch on and only for a name the mail folder rule makes.
+    #[test]
+    fn the_mail_folder_is_used_only_with_the_switch_on_and_a_valid_name() {
+        let wf = Path::new(r"\\fileserver\Ingest\FolderTest");
+        let dec10 = dec9().succ_opt().unwrap();
+        // A mail of 9 December delivered on the 10th: still the 9th's folder (no midnight split).
+        assert_eq!(delivery_dir(wf, true, "PAPADAKI", Some(("01_X", dec9())), dec10), wf.join("PAPADAKI_2026-12-09").join("01_X"));
+        assert_eq!(delivery_dir(wf, false, "PAPADAKI", Some(("01_X", dec9())), dec10), wf.to_path_buf());
+        assert_eq!(delivery_dir(wf, true, "PAPADAKI", None, dec10), wf.join("PAPADAKI_2026-12-10"));
+        // A stored name that is not a mail folder's is never joined into the path.
+        for bad in [r"..\x", "../x", "..", "", "C:\\", "Ingested", "1_X", "01_X\\..\\..", "PAPADAKI_2026-12-09"] {
+            assert_eq!(delivery_dir(wf, true, "PAPADAKI", Some((bad, dec9())), dec10), wf.join("PAPADAKI_2026-12-10"), "{bad:?}");
+        }
+    }
+
+    /// Two jobs of one mail finishing at once both make the mail's folder: both delivered.
+    #[tokio::test]
+    async fn two_jobs_of_one_mail_create_its_folder_at_once() {
+        let (_d, watchfolder, work) = scratch().await;
+        let dir = delivery_dir(&watchfolder, true, "ANNA", Some(("01_X", dec9())), dec9());
+        assert!(!dir.exists());
+        let a = source(&work, "a.mxf", b"VIDEO_A").await;
+        let b = source(&work, "b.mxf", b"VIDEO_B").await;
+        let (ra, rb) = tokio::join!(
+            WatchfolderDelivery::deliver(&a, &dir, "01_ANNA_A"),
+            WatchfolderDelivery::deliver(&b, &dir, "01A_ANNA_B")
+        );
+        let (ra, rb) = (ra.expect("first delivered"), rb.expect("second delivered"));
+        assert_eq!(ra.path, watchfolder.join("ANNA_2026-12-09").join("01_X").join("01_ANNA_A.mxf"));
+        assert_eq!(rb.path, dir.join("01A_ANNA_B.mxf"));
+        assert_eq!(names(&dir), vec!["01A_ANNA_B.mxf".to_string(), "01_ANNA_A.mxf".to_string()]);
+    }
+
+    /// The same name in two mails' folders is no collision; twice in one is `_2` there.
+    #[tokio::test]
+    async fn two_mails_never_collide_and_a_collision_is_numbered_inside_the_mail_folder() {
+        let (_d, watchfolder, work) = scratch().await;
+        let one = delivery_dir(&watchfolder, true, "ANNA", Some(("01_X", dec9())), dec9());
+        let two = delivery_dir(&watchfolder, true, "ANNA", Some(("02_X", dec9())), dec9());
+        let src = source(&work, "out.mxf", b"VIDEO").await;
+        let a = WatchfolderDelivery::deliver(&src, &one, "01_ANNA_CLIP").await.unwrap();
+        let b = WatchfolderDelivery::deliver(&src, &two, "01_ANNA_CLIP").await.unwrap();
+        assert_eq!((a.path, a.suffixed), (one.join("01_ANNA_CLIP.mxf"), false));
+        assert_eq!((b.path, b.suffixed), (two.join("01_ANNA_CLIP.mxf"), false));
+        let src2 = source(&work, "out2.mxf", b"SECOND").await;
+        let c = WatchfolderDelivery::deliver(&src2, &one, "01_ANNA_CLIP").await.unwrap();
+        assert_eq!((c.path, c.suffixed), (one.join("01_ANNA_CLIP_2.mxf"), true));
+        assert_eq!(std::fs::read(one.join("01_ANNA_CLIP.mxf")).unwrap(), b"VIDEO", "the first video was overwritten");
+        assert_eq!(names(&watchfolder.join("ANNA_2026-12-09")), vec!["01_X".to_string(), "02_X".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_looks_into_mail_folders_one_level_and_no_deeper() {
+        let (_d, watchfolder, _work) = scratch().await;
+        let day = watchfolder.join("ANNA_2026-12-09");
+        let mail = day.join("01_X");
+        for sub in [mail.join("sub"), mail.join("Ingested"), day.join("notamail"), watchfolder.join("01_X")] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        let stale = old_file(&mail, ".1_ANNA_CLIP.mxf.tmp", b"half a copy");
+        let probe = old_file(&mail, ".omni-probe-78.tmp", b"omni");
+        let finished = old_file(&mail, "01_ANNA_CLIP.mxf", b"on its way to Dalet");
+        let fresh = mail.join(".2_ANNA_CLIP.mxf.tmp");
+        std::fs::write(&fresh, b"a copy in progress").unwrap();
+        let deep = old_file(&mail.join("sub"), ".3_ANNA_CLIP.mxf.tmp", b"three levels down");
+        let ingested = old_file(&mail.join("Ingested"), ".4_ANNA_CLIP.mxf.tmp", b"beside an ingested file");
+        let not_mail = old_file(&day.join("notamail"), ".5_ANNA_CLIP.mxf.tmp", b"not a mail folder");
+        let at_root = old_file(&watchfolder.join("01_X"), ".6_ANNA_CLIP.mxf.tmp", b"a mail folder outside a day folder");
+
+        assert_eq!(sweep_stale_staging_as_of(&watchfolder, dec9()), 2);
+
+        assert!(!stale.exists(), "an old staging file in a mail folder was left");
+        assert!(!probe.exists(), "an old probe file in a mail folder was left");
+        assert_eq!(std::fs::read(&finished).unwrap(), b"on its way to Dalet");
+        assert!(fresh.exists(), "a fresh staging file was removed");
+        for kept in [&deep, &ingested, &not_mail, &at_root] {
+            assert!(kept.exists(), "the sweep went where it must not: {kept:?}");
+        }
+        assert!(mail.is_dir() && mail.join("Ingested").is_dir(), "a folder was removed");
     }
 
     /// P18.3b: only day folders dated in the last 14 days are looked into, so
@@ -1451,7 +1570,7 @@ mod tests {
     #[tokio::test]
     async fn a_name_in_ingested_is_taken_for_a_new_delivery() {
         let (_d, watchfolder, work) = scratch().await;
-        let day = delivery_dir(&watchfolder, true, "ANNA", dec9());
+        let day = delivery_dir(&watchfolder, true, "ANNA", None, dec9());
         std::fs::create_dir_all(day.join(INGESTED_DIR)).unwrap();
         std::fs::write(day.join(INGESTED_DIR).join("1_ANNA_CLIP.mxf"), b"ALREADY_IN_DALET").unwrap();
         let src = source(&work, "out.mxf", b"A_SECOND_VIDEO").await;
@@ -1489,7 +1608,7 @@ mod tests {
     async fn a_delivery_with_nothing_in_ingested_is_as_before() {
         let (_d, watchfolder, work) = scratch().await;
         let src = source(&work, "out.mxf", b"PINNED_BYTES").await;
-        for (dir, slug) in [(watchfolder.clone(), "1_ANNA_CLIP"), (delivery_dir(&watchfolder, true, "ANNA", dec9()), "2_ANNA_CLIP")] {
+        for (dir, slug) in [(watchfolder.clone(), "1_ANNA_CLIP"), (delivery_dir(&watchfolder, true, "ANNA", None, dec9()), "2_ANNA_CLIP")] {
             let first = WatchfolderDelivery::deliver(&src, &dir, slug).await.unwrap();
             let second = WatchfolderDelivery::deliver(&src, &dir, slug).await.unwrap();
             assert_eq!((first.filename.clone(), first.suffixed), (format!("{slug}.mxf"), false));

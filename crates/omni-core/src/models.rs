@@ -299,6 +299,14 @@ pub struct Job {
     /// and is delivered under its own name as any other.
     #[serde(default)]
     pub same_video_as: Option<i64>,
+    /// The folder of the job's mail inside the journalist's day folder
+    /// (P21.1): `NN_SUBJECT`, given at enqueue. `None`: no mail, or queued
+    /// before P21.1. Used only with `watchfolder_per_journalist_day` on.
+    #[serde(default)]
+    pub mail_folder: Option<String>,
+    /// The day folder's date for `mail_folder`: the mail's local received date.
+    #[serde(default)]
+    pub mail_day: Option<chrono::NaiveDate>,
 
     /// Stored timestamp, `None` when the row predates real timestamps or the
     /// value is unreadable. Never substituted with "now" (defect D-11): the MCR
@@ -1017,6 +1025,12 @@ pub struct NewJob {
     /// add form or the journalist panel, where a person submitting a link is
     /// the normal start of a job.
     pub queued_by_operator: bool,
+    /// The mail's subject (P21.1), for the name of its folder; the repository
+    /// numbers the folder. Only read for a job with `email_message_id`.
+    pub mail_subject: Option<String>,
+    /// The mail's local received date (P21.1): the day its folder belongs to.
+    /// `None` with a mail key: the job takes the folder its mail already has, if any.
+    pub mail_day: Option<chrono::NaiveDate>,
 }
 
 impl NewJob {
@@ -1039,6 +1053,8 @@ impl NewJob {
             max_videos: None,
             parent_job_id: None,
             queued_by_operator: false,
+            mail_subject: None,
+            mail_day: None,
         }
     }
 }

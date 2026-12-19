@@ -3483,6 +3483,11 @@ pub async fn api_mail_queue_link(
     new.submitted_by_user_id = principal.user().map(|u| u.id);
     new.notes = Some(format!("Queued by MCR from the email: {subject}"));
     new.queued_by_operator = true;
+    // The mail's folder (P21.1): the one its other jobs have, or a new number when all its
+    // links were skipped.
+    let (folder_subject, folder_day) = omni_email::watcher::mail_folder_inputs(&subject, mail.received_at);
+    new.mail_subject = Some(folder_subject);
+    new.mail_day = Some(folder_day);
     let result = state
         .repo
         .enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)

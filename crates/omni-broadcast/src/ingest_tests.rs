@@ -996,3 +996,63 @@ async fn a_junction_in_place_of_the_file_is_not_moved() {
     assert!(r.row(id).ingested_at.is_none());
     std::fs::remove_dir(&old).unwrap();
 }
+
+/// P21.1: a file in a mail's folder in the day folder moves into `Ingested\`
+/// beside it, and the undo moves it back. A mail folder anywhere else, or one
+/// level deeper, is refused. Negative control: the mail-folder level removed
+/// from `in_watchfolder` → `OutsideRoot`.
+#[tokio::test]
+async fn a_file_in_a_mail_folder_moves_into_ingested_beside_it_and_back() {
+    let r = rig();
+    let mail = r.day.join("01_X");
+    let old = mail.join("60_ANNA_CLIP.mxf");
+    let id = r.delivered_at(60, &old, b"MAIL_VIDEO");
+    let to = mail.join(INGESTED_DIR).join("60_ANNA_CLIP.mxf");
+
+    assert_eq!(r.press(id).await, IngestOutcome::Moved { from: old.clone(), to: to.clone(), suffixed: false });
+    assert_eq!(std::fs::read(&to).unwrap(), b"MAIL_VIDEO");
+    assert_eq!(names(&mail), vec![INGESTED_DIR.to_string()]);
+    assert!(!r.day.join(INGESTED_DIR).exists(), "Ingested was made in the day folder, not beside the file");
+
+    assert_eq!(r.undo(id).await, UningestOutcome::MovedBack { to: old.clone() });
+    assert_eq!(std::fs::read(&old).unwrap(), b"MAIL_VIDEO");
+    assert_eq!(r.row(id).file_path.as_deref(), Some(old.to_string_lossy().as_ref()));
+
+    let at_root = r.wf.join("02_X").join("61_ANNA_CLIP.mxf");
+    let deeper = mail.join("03_Y").join("62_ANNA_CLIP.mxf");
+    for (n, path) in [(61, &at_root), (62, &deeper)] {
+        let id = r.delivered_at(n, path, b"NOT_OURS_TO_MOVE");
+        assert_eq!(r.press(id).await, IngestOutcome::OutsideRoot, "{path:?}");
+        assert_eq!(std::fs::read(path).unwrap(), b"NOT_OURS_TO_MOVE");
+    }
+}
+
+/// P21.1: a day folder that is a junction above a mail folder is a link on
+/// the way: not moved. Negative control: drop the `day_above` check in
+/// `movable` → the file moves through the junction.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_junction_day_folder_above_a_mail_folder_is_not_moved() {
+    let r = rig();
+    let elsewhere = r.dir.path().join("elsewhere63");
+    std::fs::create_dir_all(elsewhere.join("01_X")).unwrap();
+    let link = r.wf.join("ANNA_2026-12-12");
+    let cmd = omni_core::paths::system_tool("cmd.exe").unwrap();
+    let made = std::process::Command::new(cmd)
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&elsewhere)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("WARNING: a_junction_day_folder_above_a_mail_folder_is_not_moved skipped: mklink /J failed here");
+        return;
+    }
+    let old = link.join("01_X").join("63_ANNA_CLIP.mxf");
+    let id = r.delivered_at(63, &old, b"X");
+    assert_eq!(r.press(id).await, IngestOutcome::OutsideRoot);
+    assert!(old.exists());
+    assert!(!elsewhere.join("01_X").join(INGESTED_DIR).exists(), "the file moved through the junction");
+    std::fs::remove_dir(&link).unwrap();
+}

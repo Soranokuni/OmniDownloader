@@ -1080,6 +1080,29 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         CREATE INDEX IF NOT EXISTS idx_assist_journal_at ON assist_journal(recorded_at);
         "#,
     ),
+    (
+        50,
+        // P21.1: the folder of a mail's videos inside the journalist's day folder. `mail_folders`
+        // keeps each number given: one row per journalist, mail day ('YYYY-MM-DD', the mail's
+        // local received date) and mail key, written at enqueue and never removed with a job
+        // (a discarded job must not free its number); the nightly retention prunes old days.
+        // `queue.mail_folder` / `queue.mail_day` are the job's copy of its row's `folder` and
+        // day. Both NULL: a job with no mail, or one queued before P21.1; it goes straight into
+        // the day folder.
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_folders (
+            journalist TEXT NOT NULL,
+            mail_day   TEXT NOT NULL,
+            mail_key   TEXT NOT NULL,
+            folder     TEXT NOT NULL,
+            number     INTEGER NOT NULL,
+            PRIMARY KEY (journalist, mail_day, mail_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_folders_key ON mail_folders(journalist, mail_key);
+        ALTER TABLE queue ADD COLUMN mail_folder TEXT;
+        ALTER TABLE queue ADD COLUMN mail_day TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

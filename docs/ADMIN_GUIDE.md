@@ -241,7 +241,22 @@ journalist and day** («Υποφάκελος ανά δημοσιογράφο κ�
   `\\nas01\ingest\PAPADAKI_2026-12-09\`. The journalist part is the same as
   in the file name. A surname with `-` gets `_` there: `NEA-KRITI` gives
   `NEA_KRITI_2026-12-09`.
-- The date is the local date of the server at delivery.
+- Each mail gets its own mail folder in the day folder:
+  `<day folder>\<NN>_<SUBJECT>\`, for example
+  `PAPADAKI_2026-12-18\01_EPITHESI_STI_RIAZAN\`. NN is the number of the
+  mail among the mails of that journalist on that day: `01`, `02`, … Each day
+  starts again at `01`. SUBJECT is the subject of the mail without `RE:`,
+  `FW:`, `ΠΡΘ:` or `ΣΧΕΤ:`, in Latin letters, with 32 characters or less
+  (`EMAIL` if nothing stays). Two mails with the same subject get `01_X` and
+  `02_X`. A mail with one video also gets a mail folder.
+- The service gives the number when it queues the first job of the mail.
+  All jobs of the mail use the same folder: the other videos of the article,
+  the links that MCR queues from the mail, a new reading of the mail and each
+  retry.
+- The date of a mail folder is the date the mail arrived (local time of the
+  server). Thus a video that you get after midnight goes into the folder of
+  its mail. A video with no mail (MCR, `/user`, the browser extension) uses the
+  date of the delivery and goes directly into the day folder.
 - A job with no journalist goes into `MCR_<YYYY-MM-DD>`.
 - The service makes the folder when it needs it. The hidden `.tmp` file and
   the rename stay in that folder. A second file with the same name gets `_2`
@@ -257,16 +272,17 @@ folders only for a plain folder that persons open manually.
 - With the switch on, **Test** also makes and removes a test subfolder. If
   the service account cannot make folders, the test tells you.
 - The nightly task `watchfolder_staging` (§7) also looks into the day folders
-  of the last 14 days. It does not look deeper.
-- A person can delete a day folder while the service does not yet know if a
-  delivery into it arrived (for example after a restart). The service then
-  reads the file as missing. The job goes to review with
+  of the last 14 days and into the mail folders in them. It does not look
+  deeper. It never deletes a folder. An empty mail folder stays.
+- A person can delete a day folder or a mail folder while the service does
+  not yet know if a delivery into it arrived (for example after a restart).
+  The service then reads the file as missing. The job goes to review with
   `DELIVERY_UNCONFIRMED` (§11.1).
 
 **The `Ingested` subfolder.** On the MCR desk, **Έγινε ingest** moves the file
 of a delivered video into a subfolder `Ingested` in its own folder:
-`<day folder>\Ingested\`, or `<watchfolder>\Ingested\` for a file at the top
-level.
+`<mail folder>\Ingested\`, `<day folder>\Ingested\`, or
+`<watchfolder>\Ingested\` for a file at the top level.
 
 - The service makes the folder when it needs it. Nothing watches it.
 - The move never replaces a file. A name that is taken gets `_2`, `_3`.
@@ -1919,7 +1935,7 @@ senders, MCR must use the rule window.
 | `ytdl_update` | each day 03:00 | Checks, verifies and prepares a new yt-dlp. It also runs early when a platform starts to fail, with the note `early: …` (§3). |
 | `adblock_update` | each day 03:30 | Updates the blocklists. It checks each list before it replaces the list in use (see *The adblock lists* below). |
 | `retention` | each day 04:00 | Deletes expired archive copies, orphaned temp files, old login records, old mail text, old log files above `log.max_total_mb`, and the old database records below. |
-| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder, and from the day folders of the last 14 days (§2.1a): hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
+| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder, from the day folders of the last 14 days and from the mail folders in them (§2.1a): hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
 | `selfcheck` | each day 05:15 | Browser check and the check links of each site. |
 | `cookie_test` | each day 05:30 | Tests each cookie jar. |
 | `vacuum` | every 30 days, 04:30 | Compacts the database. See *The vacuum* below. |
@@ -2395,5 +2411,6 @@ This guide uses these terms with one meaning each.
 | twin | δίδυμη εργασία | A different job with the same link. |
 | tray icon | εικονίδιο ειδοποιήσεων | The icon of the service in the notification area of the server (§2.6). |
 | day folder | υποφάκελος ημέρας | The subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§2.1a). |
+| mail folder | υποφάκελος email | The subfolder `<NN>_<SUBJECT>` of one mail in a day folder (§2.1a). |
 | ignore rule | κανόνας αγνόησης | A rule that stops a mail before it makes jobs. The mail goes to «Αγνοημένα» (§6.4). |
 | egress proxy | proxy εξόδου | The local proxy that checks each connection of a job to a mailed link (§5.1). |

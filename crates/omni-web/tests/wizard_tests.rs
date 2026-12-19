@@ -402,8 +402,8 @@ async fn the_day_folder_switch_is_saved_audited_and_used_at_once() -> Result<()>
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["restart_required"].as_bool(), Some(false), "{}", r.body);
     assert!(live.paths.current().per_journalist_day, "not in use at once");
-    assert_eq!(live.paths.delivery_dir("Παπαδάκη").parent(), Some(wf.as_path()));
-    assert!(live.paths.delivery_dir("Παπαδάκη").file_name().unwrap().to_string_lossy().starts_with("PAPADAKI_"));
+    assert_eq!(live.paths.delivery_dir("Παπαδάκη", None).parent(), Some(wf.as_path()));
+    assert!(live.paths.delivery_dir("Παπαδάκη", None).file_name().unwrap().to_string_lossy().starts_with("PAPADAKI_"));
     assert!(AppConfig::load_from_file(&app.state.config_path)?.watchfolder_per_journalist_day, "not saved for the next start");
     let g = send(&app, "GET", "/api/admin/settings", Some(&tok), None).await;
     assert_eq!(g.json()["watchfolder_per_journalist_day"], json!(true), "{}", g.body);
@@ -418,7 +418,7 @@ async fn the_day_folder_switch_is_saved_audited_and_used_at_once() -> Result<()>
     let r = send(&app, "POST", "/api/admin/settings/watchfolder", Some(&tok), Some(json!({"path": path, "per_journalist_day": false}))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!live.paths.current().per_journalist_day);
-    assert_eq!(live.paths.delivery_dir("PAPADAKI"), wf);
+    assert_eq!(live.paths.delivery_dir("PAPADAKI", None), wf);
     Ok(())
 }
 

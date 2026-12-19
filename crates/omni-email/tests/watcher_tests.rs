@@ -2551,3 +2551,37 @@ async fn a_forward_with_only_new_items_queues_them_all() {
     assert!(new.contains(&"attachment://fixture-50@example.gr/a50".to_string()));
     assert!(same_as_earlier(&repo, FORWARD).is_empty());
 }
+
+/// P21.1: every job of one mail shares the mail's folder, named by its subject
+/// without `FW:`, and the day it arrived (local time); a mail with no received
+/// time takes today's local date. The next mail of the day is `02`.
+#[tokio::test]
+async fn the_jobs_of_a_mail_share_one_numbered_folder_and_the_mails_day() {
+    let (_dir, repo) = repo();
+    let mut first = mail("m1", "FW: Επίθεση στη Ριαζάν", BODY);
+    first.received_at = Some(test_now() - Duration::minutes(5));
+    let second = mail("m2", "ΘΕΜΑΤΑ", "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=w0003");
+    assert!(second.received_at.is_none());
+    let source = FakeSource::with(vec![first.clone(), second]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+
+    let mut jobs = repo.get_all_jobs().unwrap();
+    jobs.sort_by_key(|j| j.id);
+    let of = |key: &str| jobs.iter().filter(|j| j.email_message_id.as_deref() == Some(key)).collect::<Vec<_>>();
+    let m1 = of("<m1@example.gr>");
+    assert_eq!(m1.len(), 2, "two links, two jobs");
+    let arrived = first.received_at.unwrap().with_timezone(&chrono::Local).date_naive();
+    for j in &m1 {
+        assert_eq!(j.mail_folder.as_deref(), Some("01_EPITHESI_STI_RIAZAN"), "{}", j.slug);
+        assert_eq!(j.mail_day, Some(arrived), "{}", j.slug);
+    }
+    let m2 = of("<m2@example.gr>");
+    assert_eq!(m2.len(), 1);
+    assert_eq!(m2[0].mail_day, Some(chrono::Local::now().date_naive()), "no received time: today's local date");
+    if m2[0].mail_day == Some(arrived) {
+        assert_eq!(m2[0].mail_folder.as_deref(), Some("02_THEMATA"));
+    } else {
+        assert_eq!(m2[0].mail_folder.as_deref(), Some("01_THEMATA"), "a run across midnight");
+    }
+}

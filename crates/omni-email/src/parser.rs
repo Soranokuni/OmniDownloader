@@ -1132,7 +1132,9 @@ static RE_SUBJECT_PREFIX: LazyLock<Regex> =
 static RE_SUBJECT_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(THEMATA|EPIKAIROTITA|EPIKAIROTHTA|GIA)\b\s+(?:MONTAZ\b\s*)?(.+)").unwrap());
 
-fn subject_without_prefixes(subject_latin: &str) -> String {
+/// A transliterated subject without its reply and forward prefixes (`RE:`, `FW:`, `ΠΡΘ:`,
+/// `ΣΧΕΤ:` …), each taken off as often as it is there. Also names a mail's folder (P21.1).
+pub fn subject_without_prefixes(subject_latin: &str) -> String {
     let mut s = subject_latin.to_string();
     loop {
         let next = RE_SUBJECT_PREFIX.replace(&s, "").into_owned();

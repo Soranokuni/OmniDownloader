@@ -133,6 +133,43 @@ pub fn is_day_folder_name(name: &str) -> bool {
         && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|d| d.format("%Y-%m-%d").to_string() == date)
 }
 
+/// Longest subject in a mail folder's name (P21.1).
+pub const MAX_MAIL_FOLDER_SUBJECT: usize = 32;
+/// Most digits a mail folder's number may have in a recognised name.
+const MAX_MAIL_FOLDER_DIGITS: usize = 4;
+
+/// The folder of one mail inside a journalist's day folder (P21.1):
+/// `{NN}_{SUBJECT}`, for example `01_EPITHESI_STI_RIAZAN`. NN is the mail's
+/// running number that day with at least two digits (the P21.2 rule; `0` is
+/// taken as `1`); SUBJECT is the subject's file-name [`part`] cut to
+/// [`MAX_MAIL_FOLDER_SUBJECT`], `EMAIL` when nothing is left. One path
+/// component, as [`day_folder_name`]: no separator, no `.`, no space, never empty.
+pub fn mail_folder_name(number: u32, subject: &str) -> String {
+    let subject = cut(&part(subject), MAX_MAIL_FOLDER_SUBJECT);
+    let subject = if subject.is_empty() { "EMAIL".to_string() } else { subject };
+    format!("{}_{subject}", pad_index(&number.max(1).to_string()))
+}
+
+/// A name [`mail_folder_name`] makes: 2 to 4 digits, `_`, `[A-Z0-9]` runs
+/// joined by single `_`. Never a day folder's name (that has a `-`) and never
+/// `Ingested`.
+pub fn is_mail_folder_name(name: &str) -> bool {
+    let Some((number, subject)) = name.split_once('_') else {
+        return false;
+    };
+    name.len() <= MAX_MAIL_FOLDER_DIGITS + 1 + MAX_MAIL_FOLDER_SUBJECT
+        && (2..=MAX_MAIL_FOLDER_DIGITS).contains(&number.len())
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && !subject.is_empty()
+        && subject.split('_').all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+}
+
+/// The running number at the front of a mail folder's name (`02_X` → 2).
+pub fn mail_folder_number(name: &str) -> Option<u32> {
+    let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +211,50 @@ mod tests {
         }
         for no in ["sub", "_2026-12-09", "sfakiotaki_2026-12-09", "X_2026-13-01", "X_2026-02-30", "X_2026-1-1", "X-2026-12-09", "X_2026-12-09.tmp", "Χ_2026-12-09", "A B_2026-12-09", ""] {
             assert!(!is_day_folder_name(no), "{no}");
+        }
+    }
+
+    /// P21.1: a mail's folder, and the guard that keeps it one safe path component.
+    #[test]
+    fn a_mail_folder_is_the_number_and_the_subject() {
+        assert_eq!(mail_folder_name(1, "Επίθεση στη Ριαζάν"), "01_EPITHESI_STI_RIAZAN");
+        assert_eq!(mail_folder_name(12, "Επίθεση στη Ριαζάν"), "12_EPITHESI_STI_RIAZAN");
+        assert_eq!(mail_folder_name(100, "Επίθεση στη Ριαζάν"), "100_EPITHESI_STI_RIAZAN");
+        assert_eq!(mail_folder_name(0, "Επίθεση στη Ριαζάν"), "01_EPITHESI_STI_RIAZAN");
+        assert_eq!(mail_folder_name(3, ""), "03_EMAIL");
+        let long = mail_folder_name(1, &"Σ".repeat(200));
+        assert_eq!(long, format!("01_{}", "S".repeat(MAX_MAIL_FOLDER_SUBJECT)));
+        assert!(is_mail_folder_name(&long), "{long}");
+        // A cut that lands on a `_` does not leave it at the end.
+        let cut_on_sep = mail_folder_name(1, &format!("{} B", "A".repeat(MAX_MAIL_FOLDER_SUBJECT)));
+        assert!(!cut_on_sep.ends_with('_') && is_mail_folder_name(&cut_on_sep), "{cut_on_sep}");
+        assert_eq!(mail_folder_number("02_X"), Some(2));
+        assert_eq!(mail_folder_number("100_X"), Some(100));
+        assert_eq!(mail_folder_number("X"), None);
+        for raw in [r"..\..\X", "../../X", "A/B", r"A\B", "C:X", "X.", "X ", "..", ".", " ", "NUL", "CON", "Ingested", "😀😀"] {
+            let name = mail_folder_name(7, raw);
+            assert!(!name.contains(['\\', '/', ':', '.', ' ']), "{raw:?} gave {name:?}");
+            let comps: Vec<_> = std::path::Path::new(&name).components().collect();
+            assert_eq!(comps.len(), 1, "{raw:?} gave more than one path component: {name:?}");
+            assert!(matches!(comps[0], std::path::Component::Normal(_)), "{raw:?} gave {comps:?}");
+            assert!(is_mail_folder_name(&name), "{raw:?} gave {name:?}, which is not recognised");
+            assert!(!is_day_folder_name(&name), "{raw:?} gave {name:?}, a day folder's name");
+            assert!(!name.eq_ignore_ascii_case("Ingested"), "{raw:?} gave {name:?}");
+            assert!(name.starts_with("07_"), "{raw:?} gave {name:?}");
+        }
+    }
+
+    #[test]
+    fn only_mail_folder_names_are_recognised() {
+        for yes in ["01_X", "02_EPITHESI_STI_RIAZAN", "100_EMAIL", "9999_A1", "12_2026"] {
+            assert!(is_mail_folder_name(yes), "{yes}");
+        }
+        let too_long = format!("9999_{}", "A".repeat(MAX_MAIL_FOLDER_SUBJECT + 1));
+        for no in [
+            "1_X", "01_x", "PAPADAKI_2026-12-09", "12_2026-12-09", "Ingested", "INGESTED", "01__X", "01_X_", "01_", "_X", "01",
+            "12345_X", "01_X.tmp", "01_X Y", "AB_X", "", too_long.as_str(),
+        ] {
+            assert!(!is_mail_folder_name(no), "{no}");
         }
     }
 

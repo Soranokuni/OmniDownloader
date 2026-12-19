@@ -54,8 +54,16 @@ is on:
 
 - The file goes into `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`, for example
   `PAPADAKI_2026-12-09\01A_PAPADAKI_FOTIA.mxf`.
-- The date is the local date at delivery. A video that is delivered after
-  midnight goes into the folder of the new day.
+- The videos of each mail go into their own mail folder in the day folder:
+  `<NN>_<SUBJECT>\`, for example
+  `PAPADAKI_2026-12-18\01_EPITHESI_STI_RIAZAN\01_PAPADAKI_RIAZAN.mxf`. NN is
+  the number of the mail among the mails of that journalist on that day
+  (`01`, `02`, …). SUBJECT is the subject of the mail in Latin letters,
+  without `RE:` or `FW:`. A mail with one video also gets a mail folder.
+- The date of a mail folder is the date the mail arrived. A video of that
+  mail that is delivered after midnight also goes into that folder. A video
+  with no mail uses the date of the delivery and goes directly into the day
+  folder.
 - A video with no journalist goes into `MCR_<YYYY-MM-DD>`.
 - A second file with the same name gets `…_2.mxf` in the same folder.
 
@@ -1050,6 +1058,7 @@ there only when it is complete.
 | card | κάρτα | one job on the desk |
 | cookies | cookies | the sign-in data of the station for a site |
 | day folder | υποφάκελος ημέρας | a subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§1) |
+| mail folder | υποφάκελος email | a subfolder `<NN>_<SUBJECT>` of one mail in a day folder (§1) |
 | delivery | παράδοση | the copy of a complete file into the watchfolder |
 | desk | γραφείο ελέγχου | the MCR page `/mcr` |
 | file locker | υπηρεσία αποστολής αρχείων | a file transfer site (WeTransfer, MEGA, …) |
