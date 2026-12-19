@@ -1332,6 +1332,11 @@ async fn run_job_steps(
                         return Ok(());
                     }
                 }
+                // The page's own file of its Dailymotion video is only that video's fallback
+                // (P21.7): never queued or offered beside it.
+                if let Some(p) = &primary {
+                    streams = without_fallbacks(streams, p, &bundle.meta);
+                }
                 // The site's furniture is offered to MCR whatever the job takes; when the job
                 // queues the article's siblings they write the offered list first, so then
                 // it is done after them.
@@ -2433,7 +2438,7 @@ fn page_scan_cands(
     let meta = videos
         .iter()
         .filter(|u| contextual(u))
-        .map(|u| (u.clone(), omni_browser::sniffer::StreamMeta { in_article: None, contextual: true, link: false, elsewhere: false }))
+        .map(|u| (u.clone(), omni_browser::sniffer::StreamMeta { in_article: None, contextual: true, link: false, elsewhere: false, declared: false, fallback: false }))
         .collect();
     (cands, meta)
 }
@@ -2445,6 +2450,22 @@ fn split_other_stories(
     meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
 ) -> (Vec<String>, Vec<String>) {
     streams.into_iter().partition(|u| !meta.get(u).is_some_and(|m| m.elsewhere))
+}
+
+/// `streams` without a fallback the sniffer kept behind the page's Dailymotion video (P21.7),
+/// while a Dailymotion video is still among them and the fallback is not the job's own
+/// `primary`: the same video, never queued or offered as a second one.
+fn without_fallbacks(
+    streams: Vec<String>,
+    primary: &str,
+    meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
+) -> Vec<String> {
+    // Dailymotion gone (dead or live, already out of `streams`): the page's own file is an
+    // ordinary stream again, queued or offered as any other.
+    if !streams.iter().any(|u| u.starts_with("https://www.dailymotion.com/video/")) {
+        return streams;
+    }
+    streams.into_iter().filter(|u| u == primary || !meta.get(u).is_some_and(|m| m.fallback)).collect()
 }
 
 /// `streams` without the social posts yt-dlp says have no video, in page
@@ -4141,6 +4162,51 @@ mod sniff_fallback_tests {
         let (own, other) = super::split_other_stories(all, &meta);
         assert_eq!(own, vec![dm, net], "a stream with no meta is the page's own");
         assert_eq!(other, cards);
+    }
+
+    /// P21.7: the page's own file beside its Dailymotion video is the job's video only when
+    /// Dailymotion is gone, and is never queued or offered beside it.
+    #[tokio::test]
+    async fn a_dailymotion_fallback_is_taken_only_when_dailymotion_is_gone() {
+        use omni_broadcast::downloader::{choose_primary, sniffed_cands, Choice, Probe, MAX_LIVE_PROBES};
+        use omni_browser::sniffer::StreamMeta;
+        let dm = "https://www.dailymotion.com/video/x7wwww3".to_string();
+        let fhd = "https://video.news.example/mp4/FHD/34/FHD_NEWS_3456789.mp4".to_string();
+        let meta: std::collections::HashMap<String, StreamMeta> = [
+            (dm.clone(), StreamMeta { in_article: Some(true), ..Default::default() }),
+            (fhd.clone(), StreamMeta { in_article: Some(true), declared: true, fallback: true, ..Default::default() }),
+        ]
+        .into();
+        let streams = vec![dm.clone(), fhd.clone()];
+        let cands = sniffed_cands(&streams, |u| omni_browser::sniffer::is_demoted(&meta, u));
+        let pick = |dm_probe: Probe| {
+            let (cands, dm) = (cands.clone(), dm.clone());
+            async move {
+                match choose_primary(&cands, MAX_LIVE_PROBES, |u| {
+                    let p = if u == dm { dm_probe } else { Probe::Unknown };
+                    async move { p }
+                })
+                .await
+                {
+                    Choice::Primary { url, .. } => url,
+                    other => panic!("no primary: {other:?}"),
+                }
+            }
+        };
+        // Dailymotion plays: it is the job's video, and its fallback is neither queued nor offered.
+        let primary = pick(Probe::Ok).await;
+        assert_eq!(primary, dm);
+        assert_eq!(super::without_fallbacks(streams.clone(), &primary, &meta), vec![dm.clone()]);
+        // Dailymotion is gone: the page's own file is the job's video.
+        let primary = pick(Probe::Dead(omni_broadcast::errors::ErrorCode::PrivateOrRemoved)).await;
+        assert_eq!(primary, fhd);
+        assert_eq!(super::without_fallbacks(vec![fhd.clone()], &primary, &meta), vec![fhd.clone()]);
+        // Dailymotion is gone and an in-article YouTube of another clip is the job's video: the
+        // page's own file is an ordinary stream again, queued or offered as before.
+        let yt = "https://www.youtube.com/watch?v=aBcDeFgHiJk".to_string();
+        assert_eq!(super::without_fallbacks(vec![yt.clone(), fhd.clone()], &yt, &meta), vec![yt.clone(), fhd.clone()]);
+        // Dailymotion still there beside that YouTube: the file stays out.
+        assert_eq!(super::without_fallbacks(vec![yt.clone(), dm.clone(), fhd.clone()], &yt, &meta), vec![yt, dm.clone()]);
     }
 
     #[test]

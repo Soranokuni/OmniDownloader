@@ -247,6 +247,17 @@ pub struct StreamMeta {
     /// never this job's video (P21.5).
     #[serde(default)]
     pub elsewhere: bool,
+    /// Named by the page as its video (JSON-LD `VideoObject.contentUrl`,
+    /// `og:video`, a `…:video` meta), not found as an element: stands in for
+    /// a smaller rendition of the same file the page plays (P21.7). An
+    /// address also found as an element or stream is not declared.
+    #[serde(default)]
+    pub declared: bool,
+    /// The page's declared file beside its Dailymotion player: the same
+    /// video, kept last only as the job's fallback when Dailymotion is gone,
+    /// never queued or offered as a second video (P21.7).
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 impl StreamMeta {
@@ -284,6 +295,21 @@ impl StreamMeta {
             contextual: self.contextual && other.contextual,
             link: self.link && other.link,
             elsewhere: self.elsewhere && other.elsewhere,
+            declared: self.declared && other.declared,
+            fallback: self.fallback && other.fallback,
+        }
+    }
+
+    /// Another sighting of an address merged into what is known of it
+    /// (P21.7). A declared sighting has no placement of its own, so it never
+    /// changes one; an element's sighting of an address known only as
+    /// declared gives it the element's placement.
+    fn merge_sighting(old: Option<StreamMeta>, seen: StreamMeta) -> StreamMeta {
+        match old {
+            None => seen,
+            Some(old) if seen.declared => old,
+            Some(old) if old.declared => seen,
+            Some(old) => old.merged(seen),
         }
     }
 }
@@ -384,7 +410,8 @@ struct DiagFacts {
 /// bypass cookie consent banners, detect embedded platform players (Twitter/X, Glomex,
 /// YouTube, Dailymotion, the Daily Mail player, TikTok, Telegram posts), filter out ad
 /// networks via UnifiedAdBlocker (HaGeZi + Greek), trigger programmatic lazy hydration,
-/// and extract broadcast-grade video streams.
+/// and extract broadcast-grade video streams. The file a page declares as its video
+/// (JSON-LD, `og:video`) stands in for the smaller rendition its player plays (P21.7).
 pub struct StreamSniffer;
 
 /// The context [`StreamSniffer::self_test`] puts on a browser that would not start (P2.13).
@@ -1047,7 +1074,7 @@ impl StreamSniffer {
         let _ = tokio::time::timeout(LAZY_SCROLL_LIMIT, page.evaluate(LAZY_SCROLL_JS)).await;
 
         // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion,
-        // the Daily Mail player, TikTok, Telegram posts, Inline Script HLS)
+        // the Daily Mail player, TikTok, Telegram posts, Inline Script HLS, the page's declared video)
         let dom_embed_js = r#"
             (() => {
                 const found = [];
@@ -1423,8 +1450,16 @@ impl StreamSniffer {
                 ));
                 for (const d of dmIframes) {
                     const src = getSrc(d);
-                    const m = src.match(/embed\/video\/([a-zA-Z0-9]+)/);
+                    // The older embed address, then the current player (P21.7):
+                    // geo.dailymotion.com/player/<pid>.html?video=<id>.
+                    const m = src.match(/embed\/video\/([a-zA-Z0-9]+)/)
+                        || src.match(/dailymotion\.com\/player(?:\/[A-Za-z0-9]+)?\.html\?(?:[^#]*&)?video=([A-Za-z0-9]{5,12})(?![A-Za-z0-9])/i);
                     if (m) add({ type: 'dailymotion', url: 'https://www.dailymotion.com/video/' + m[1] }, d);
+                }
+                // Dailymotion's script embed: <script src=".../player/<pid>.js" data-video="<id>">.
+                for (const s of qa('script[src*="dailymotion.com/player/"][data-video]')) {
+                    const id = String(s.getAttribute('data-video') || '').trim();
+                    if (/^[A-Za-z0-9]{5,12}$/.test(id)) add({ type: 'dailymotion', url: 'https://www.dailymotion.com/video/' + id }, s);
                 }
 
                 // 8b. The Daily Mail player (P21.5), often lazy (data-src).
@@ -1564,6 +1599,42 @@ impl StreamSniffer {
                         } catch (e) {}
                     }
                 }
+
+                // 11c. The page's declared video (P21.7): the file its JSON-LD
+                // VideoObject or its video metas name, often the full-quality
+                // master of the small rendition the player plays. Markup is
+                // only read and parsed, never run; no DOM position.
+                const declared = [];
+                const pushDeclared = (v) => {
+                    if (typeof v !== 'string' || v.length === 0 || v.length > 2048) return;
+                    try {
+                        const u = new URL(v, location.href);
+                        if ((u.protocol === 'https:' || u.protocol === 'http:') && /\.(mp4|m4v|mov|webm|m3u8|mpd)$/i.test(u.pathname)
+                            && !declared.includes(u.href)) declared.push(u.href);
+                    } catch (e) {}
+                };
+                for (const s of Array.from(document.querySelectorAll('script[type="application/ld+json"]'))) {
+                    let root;
+                    try { root = JSON.parse(s.textContent || ''); } catch (e) { continue; }
+                    let nodes = 0;
+                    const walk = (v, depth) => {
+                        if (depth > 6 || nodes >= 500 || v === null || typeof v !== 'object') return;
+                        nodes++;
+                        if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+                        const t = v['@type'];
+                        const isVideo = t === 'VideoObject' || (Array.isArray(t) && t.includes('VideoObject'));
+                        if (isVideo && typeof v.contentUrl === 'string') pushDeclared(v.contentUrl);
+                        for (const k of Object.keys(v)) walk(v[k], depth + 1);
+                    };
+                    walk(root, 0);
+                }
+                for (const sel of ['meta[property="og:video"]', 'meta[property="og:video:url"]', 'meta[property="og:video:secure_url"]',
+                                   'meta[name="twitter:player:stream"]', '[itemprop="contentUrl"]', 'meta[name$=":video"]']) {
+                    for (const n of Array.from(document.querySelectorAll(sel))) {
+                        pushDeclared(n.getAttribute('content') || n.getAttribute('href') || '');
+                    }
+                }
+                for (const href of declared) found.push({ type: 'declared', url: href, in_article: null });
 
                 // 12. Full-page markup scan for .m3u8 and .mpd manifests (KwikMotion, JWPlayer, Plyr, VideoJS)
                 try {
@@ -1714,8 +1785,13 @@ impl StreamSniffer {
             }
         }
 
-        // 10. Compile all streams and primary stream
-        let (sorted_candidates, meta) = final_candidates(candidates.lock().await.clone(), &*dom_meta.lock().await);
+        // 10. Compile all streams and primary stream; the page's declared
+        // video first takes the place of its smaller renditions (P21.7).
+        let played: HashSet<String> =
+            net_log.lock().map(|log| log.entries().into_iter().map(|e| e.url).collect()).unwrap_or_default();
+        let (declared_list, declared_meta) =
+            supersede_renditions(candidates.lock().await.clone(), &*dom_meta.lock().await, &page_url, &played);
+        let (sorted_candidates, meta) = final_candidates(declared_list, &declared_meta);
 
         // No story video (P18.20): does the article have a Connatix editorial
         // embed the blocker stopped? Read-only, fixed text; never fails the
@@ -1906,6 +1982,7 @@ impl StreamSniffer {
             let link = obj.get("link").and_then(Value::as_bool).unwrap_or(false);
             let elsewhere = obj.get("elsewhere").and_then(Value::as_bool).unwrap_or(false);
             let embed_type = obj.get("type").and_then(Value::as_str).unwrap_or("embed");
+            let declared = embed_type == "declared";
             if embed_type == "placement" {
                 // A video element's other source (P21.5): where it sits, for a
                 // stream the network may capture under that address. Never a
@@ -1913,7 +1990,8 @@ impl StreamSniffer {
                 // so a real candidate with the same address is still added.
                 let seen = StreamMeta { in_article, link, elsewhere, ..Default::default() };
                 let mut m = meta.lock().await;
-                let merged = m.get(raw).map_or(seen, |old| old.merged(StreamMeta { contextual: old.contextual, ..seen }));
+                let old = m.get(raw).copied();
+                let merged = StreamMeta::merge_sighting(old, StreamMeta { contextual: old.is_some_and(|o| o.contextual), ..seen });
                 m.insert(raw.to_string(), merged);
                 continue;
             }
@@ -1923,7 +2001,8 @@ impl StreamSniffer {
                 if let Some(url) = known {
                     let mut m = meta.lock().await;
                     if let Some(old) = m.get(url).copied() {
-                        m.insert(url.clone(), old.merged(StreamMeta { in_article, contextual: old.contextual, link, elsewhere }));
+                        let seen = StreamMeta { in_article, contextual: old.contextual, link, elsewhere, declared, fallback: false };
+                        m.insert(url.clone(), StreamMeta::merge_sighting(Some(old), seen));
                     }
                 }
                 continue;
@@ -1955,8 +2034,13 @@ impl StreamSniffer {
                 }
             } else if embed_type == "script_hls" || embed_type == "ert_hls" {
                 (100, raw.to_string())
-            } else if embed_type == "video_src" || embed_type == "source_src" {
-                (Self::score_stream_url(raw), raw.to_string())
+            } else if embed_type == "video_src" || embed_type == "source_src" || declared {
+                // A declared progressive file is a little ahead of a plain
+                // `<video>` file (P21.7); a declared manifest scores as one.
+                match Self::score_stream_url(raw) {
+                    40 if declared => (45, raw.to_string()),
+                    s => (s, raw.to_string()),
+                }
             } else {
                 // Embedded platform URL (Twitter, JWPlayer, YouTube, Dailymotion, the Daily Mail
                 // player, TikTok, Telegram, Brightcove, Vimeo)
@@ -1965,10 +2049,10 @@ impl StreamSniffer {
 
             if score > 0 {
                 handled.insert(raw.to_string(), Some(url.clone()));
-                let seen = StreamMeta { in_article, contextual, link, elsewhere };
+                let seen = StreamMeta { in_article, contextual, link, elsewhere, declared, fallback: false };
                 {
                     let mut m = meta.lock().await;
-                    let merged = m.get(&url).map_or(seen, |old| old.merged(seen));
+                    let merged = StreamMeta::merge_sighting(m.get(&url).copied(), seen);
                     m.insert(url.clone(), merged);
                 }
                 let mut list = candidates.lock().await;
@@ -2304,6 +2388,194 @@ fn final_candidates(
     let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual && !m.elsewhere);
     let rank = |u: &str| meta.get(u).map_or(0, |m| m.rank(article_has_own));
     list.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(b.0.cmp(&a.0)));
+    (list, meta)
+}
+
+/// What is left of a progressive file's address when every path token that
+/// names a rendition (`SHD`, `fhd`, `720p`, `1280x720`) is `*` (P21.7): the
+/// lower-cased host, `/`, the path, and the query without the parameters that
+/// only sign or expire an address ([`VOLATILE_QUERY_KEYS`]), sorted. Whole
+/// tokens only, split on `/`, `_`, `-` and `.`; the fragment is ignored. Two
+/// addresses whose other parameters differ (`?id=111`, `?id=222`) are other
+/// files. `None` for anything but an http(s) `.mp4`, `.m4v`, `.mov` or `.webm`.
+pub fn rendition_key(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let path = u.path();
+    let lower = path.to_ascii_lowercase();
+    if ![".mp4", ".m4v", ".mov", ".webm"].iter().any(|ext| lower.ends_with(ext)) {
+        return None;
+    }
+    let is_rendition = |t: &str| {
+        let t = t.to_ascii_lowercase();
+        let digits = |s: &str| (3..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        matches!(t.as_str(), "ld" | "sd" | "hd" | "shd" | "fhd" | "uhd" | "hq" | "mq" | "lq")
+            || t.strip_suffix('p').is_some_and(digits)
+            || t.split_once('x').is_some_and(|(w, h)| digits(w) && digits(h))
+    };
+    let mut key = host;
+    key.push('/');
+    let mut token = String::new();
+    for c in path.trim_start_matches('/').chars().chain(std::iter::once('/')) {
+        if matches!(c, '/' | '_' | '-' | '.') {
+            key.push_str(if is_rendition(&token) { "*" } else { &token });
+            token.clear();
+            key.push(c);
+        } else {
+            token.push(c);
+        }
+    }
+    key.pop();
+    let mut query: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| {
+            let k = k.to_ascii_lowercase();
+            !VOLATILE_QUERY_KEYS.contains(&k.as_str()) && !k.starts_with("x-amz-")
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    query.sort();
+    for (i, (k, v)) in query.iter().enumerate() {
+        key.push(if i == 0 { '?' } else { '&' });
+        key.push_str(k);
+        key.push('=');
+        key.push_str(v);
+    }
+    Some(key)
+}
+
+/// The highest score of a declared file that replaces nothing (P21.7): below
+/// a `<video>` file (40) and every embed.
+const ORPHAN_DECLARED_MAX_SCORE: u32 = 39;
+
+/// Query parameters (lower-cased) that only sign, time-limit or cache-bust an
+/// address, never name another file: left out of [`rendition_key`]. Every
+/// `x-amz-…` parameter is left out too.
+const VOLATILE_QUERY_KEYS: &[&str] = &[
+    "token", "t", "e", "exp", "expires", "signature", "sig", "key-pair-id", "policy", "hdnts", "hdnea", "st", "md5",
+    "hash", "auth", "_",
+];
+
+/// The page's declared videos (P21.7) against what it plays. A declared file
+/// with the [`rendition_key`] of other candidates (the player's smaller
+/// rendition, found as an element and on the network) takes their place:
+/// their best score and their placement (so a card's video stays another
+/// story's), and they go. Of two declared with one key the first stays
+/// (JSON-LD before the metas). A declared file that replaces nothing stays
+/// only when it is the page's one declared address and on the page's own
+/// site, scored behind every element and embed; a hub's list of clips is
+/// never taken. When a Dailymotion video that is not demoted is on the list,
+/// every declared file is the same video: it stays last, marked
+/// [`StreamMeta::fallback`], so the job takes it only when Dailymotion is
+/// gone and never offers it as a second video. An address the browser
+/// requested (`played`) is a stream of its own, not declared.
+fn supersede_renditions(
+    mut list: Vec<(u32, String)>,
+    meta: &HashMap<String, StreamMeta>,
+    page_url: &str,
+    played: &HashSet<String>,
+) -> (Vec<(u32, String)>, HashMap<String, StreamMeta>) {
+    let mut meta = meta.clone();
+    let is_declared = |meta: &HashMap<String, StreamMeta>, u: &str| meta.get(u).is_some_and(|m| m.declared);
+    let mut gone: HashSet<String> = HashSet::new();
+
+    // 1. One declared address per rendition family, the first. One the page
+    // requested counts as declared but stays as the stream it is, and takes
+    // no family: a declared larger rendition of it replaces it in step 2.
+    let mut keys: HashSet<String> = HashSet::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut distinct = 0usize;
+    for (_, u) in list.iter().filter(|(_, u)| is_declared(&meta, u)) {
+        if played.contains(u) {
+            distinct += 1;
+            continue;
+        }
+        if rendition_key(u).is_some_and(|k| !keys.insert(k)) {
+            gone.insert(u.clone());
+        } else {
+            distinct += 1;
+            kept.push(u.clone());
+        }
+    }
+    for (_, u) in &list {
+        if played.contains(u) {
+            if let Some(m) = meta.get_mut(u) {
+                m.declared = false;
+            }
+        }
+    }
+
+    // 2. Each takes the place of its smaller renditions.
+    let mut orphans = Vec::new();
+    for d in &kept {
+        let Some(key) = rendition_key(d) else {
+            orphans.push(d.clone());
+            continue;
+        };
+        let replaced: Vec<(u32, String)> = list
+            .iter()
+            .filter(|(_, u)| u != d && !is_declared(&meta, u) && rendition_key(u).as_deref() == Some(key.as_str()))
+            .cloned()
+            .collect();
+        if replaced.is_empty() {
+            orphans.push(d.clone());
+            continue;
+        }
+        let best = replaced.iter().map(|(s, _)| *s).max().unwrap_or(0);
+        let placement = replaced
+            .iter()
+            .map(|(_, u)| meta.get(u).copied().unwrap_or_default())
+            .reduce(StreamMeta::merged)
+            .unwrap_or_default();
+        meta.insert(d.clone(), StreamMeta { declared: true, ..placement });
+        for (s, u) in list.iter_mut() {
+            if u == d {
+                *s = (*s).max(best);
+            }
+        }
+        for (_, u) in replaced {
+            info!("StreamSniffer: {} stands in for its smaller rendition {}", log_addr(d), log_addr(&u));
+            gone.insert(u);
+        }
+    }
+
+    // 3. A declared file that replaces nothing: only the page's one, on its own site.
+    let site = omni_core::urlnorm::registrable_domain(page_url);
+    for d in orphans {
+        let own_site = site.is_some() && omni_core::urlnorm::registrable_domain(&d) == site;
+        if distinct != 1 || !own_site {
+            info!("StreamSniffer: the page declares {} but does not play it; not taken", log_addr(&d));
+            gone.insert(d);
+        } else {
+            // Behind every element (40) and embed: a declared manifest is
+            // not the page's player.
+            for (s, u) in list.iter_mut() {
+                if *u == d {
+                    *s = (*s).min(ORPHAN_DECLARED_MAX_SCORE);
+                }
+            }
+        }
+    }
+    list.retain(|(_, u)| !gone.contains(u));
+    meta.retain(|u, _| !gone.contains(u));
+
+    // 4. Beside a Dailymotion video, a declared file is the same video again:
+    // last, and only the fallback.
+    let dailymotion = list
+        .iter()
+        .any(|(_, u)| u.starts_with("https://www.dailymotion.com/video/") && !is_demoted(&meta, u));
+    if dailymotion {
+        for (s, u) in list.iter_mut() {
+            if let Some(m) = meta.get_mut(u.as_str()).filter(|m| m.declared) {
+                info!("StreamSniffer: {} is the Dailymotion video's own file; only its fallback", log_addr(u));
+                m.fallback = true;
+                *s = 1;
+            }
+        }
+    }
     (list, meta)
 }
 
@@ -2957,7 +3229,7 @@ mod tests {
         let cl = "https://player.glomex.com/integration/1/iframe-player.html?integrationId=i1&playlistId=cl-abc";
         let link = "https://www.youtube.com/watch?v=sTuDiOsHoW1";
         let net = "https://cdn.news.example/master.m3u8";
-        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link, elsewhere: false };
+        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link, elsewhere: false, declared: false, fallback: false };
         let all: Vec<(u32, String)> = vec![
             (95, cl.into()), (95, link.into()), (95, yt_out.into()), (100, net.into()), (95, fb.into()),
         ];
@@ -3521,5 +3793,199 @@ mod tests {
         }
         // The card test is in the script and every item gets its answer.
         assert!(script.contains("item.elsewhere = el ? elsewhereCard(el) : false;"));
+    }
+
+    // P21.7: the page's declared video against the renditions it plays.
+    const SHD: &str = "https://video.example-news.test/mp4/SHD/12/34/56/01/SHD_NEWS_1234567_20261201120000.mp4";
+    const FHD: &str = "https://video.example-news.test/mp4/FHD/12/34/56/01/FHD_NEWS_1234567_20261201120000.mp4";
+    const FHDV: &str = "https://video.example-news.test/mp4/FHDV/76/54/32/01/FHDV_NEWS_7654321_20261201120500.mp4";
+    const NEWS_PAGE: &str = "https://www.example-news.test/video/2026/12/01/a-story";
+
+    #[test]
+    fn rendition_key_pairs_two_renditions_of_one_file() {
+        assert_eq!(rendition_key(SHD), rendition_key(FHD));
+        assert_eq!(
+            rendition_key(SHD).as_deref(),
+            Some("video.example-news.test/mp4/*/12/34/56/01/*_NEWS_1234567_20261201120000.mp4")
+        );
+        assert_eq!(rendition_key("https://cdn.example.test/v/720p/clip.mp4"), rendition_key("https://cdn.example.test/v/1080p/clip.mp4"));
+        assert_eq!(rendition_key("https://cdn.example.test/v/clip-1280x720.mp4"), rendition_key("https://cdn.example.test/v/clip-1920x1080.mp4"));
+        assert_eq!(rendition_key(&format!("{SHD}?t=1")), rendition_key(&format!("{FHD}?t=2")), "the query is ignored");
+    }
+
+    #[test]
+    fn rendition_key_keeps_other_files_apart() {
+        assert_ne!(rendition_key(FHDV), rendition_key(FHD), "a vertical short edit is another file");
+        assert_ne!(rendition_key(SHD), rendition_key(&SHD.replace("video.example-news.test", "video.other.test")));
+        assert_ne!(rendition_key(SHD), rendition_key(&FHD.replace("1234567", "1234568")));
+        assert_eq!(rendition_key("https://cdn.example.test/v/index.m3u8"), None);
+        assert_eq!(rendition_key("https://cdn.example.test/v/page.html"), None);
+        assert_eq!(rendition_key("ftp://cdn.example.test/v/clip.mp4"), None);
+        // Whole tokens only: a rendition word inside a longer one is not a rendition.
+        assert_ne!(rendition_key("https://cdn.example.test/shdmovie/clip.mp4"), rendition_key("https://cdn.example.test/fhdmovie/clip.mp4"));
+    }
+
+    fn declared_meta() -> StreamMeta {
+        StreamMeta { declared: true, ..Default::default() }
+    }
+
+    #[test]
+    fn supersede_renditions_a_declared_file_takes_its_renditions_place() {
+        let meta: HashMap<String, StreamMeta> =
+            [(SHD.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }), (FHD.to_string(), declared_meta())].into();
+        // The SHD file found twice is one candidate (the list is deduplicated); its network copy is the same address.
+        let list = vec![(40, SHD.to_string()), (45, FHD.to_string())];
+        let (out, m) = supersede_renditions(list, &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out, vec![(45, FHD.to_string())]);
+        assert_eq!(m[FHD], StreamMeta { in_article: Some(true), declared: true, ..Default::default() });
+        assert!(!m.contains_key(SHD));
+        // An HLS rendition outscores it: the declared file takes the best score.
+        let hls_list = vec![(40, SHD.to_string()), (45, FHD.to_string()), (100, "https://video.example-news.test/a.m3u8".to_string())];
+        let (out, _) = supersede_renditions(hls_list, &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn supersede_renditions_drops_several_declared_files_that_replace_nothing() {
+        let other = "https://video.example-news.test/mp4/FHD/99/FHD_NEWS_9999999_20261201120000.mp4";
+        let meta: HashMap<String, StreamMeta> = [(FHD.to_string(), declared_meta()), (other.to_string(), declared_meta())].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (45, other.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert!(out.is_empty(), "{out:?}");
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_the_pages_one_declared_file_behind_an_embed() {
+        let yt = "https://www.youtube.com/watch?v=aBcDeFgHiJk";
+        let meta: HashMap<String, StreamMeta> =
+            [(FHD.to_string(), declared_meta()), (yt.to_string(), StreamMeta { in_article: Some(true), ..Default::default() })].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (95, yt.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out.len(), 2, "{out:?}");
+        let (sorted, _) = final_candidates(out, &m);
+        assert_eq!(sorted[0].1, yt);
+        // The same one file on another site is not taken.
+        let (out, _) = supersede_renditions(vec![(45, FHD.to_string())], &meta, "https://www.elsewhere.test/story", &HashSet::new());
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_the_placement_of_the_file_it_replaces() {
+        let own = "https://www.youtube.com/watch?v=0wnSt0ryVid";
+        let meta: HashMap<String, StreamMeta> = [
+            (SHD.to_string(), StreamMeta { in_article: Some(false), elsewhere: true, ..Default::default() }),
+            (FHD.to_string(), declared_meta()),
+            (own.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+        ]
+        .into();
+        let list = vec![(40, SHD.to_string()), (45, FHD.to_string()), (95, own.to_string())];
+        let (out, m) = supersede_renditions(list, &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(m[FHD].in_article, Some(false), "{m:?}");
+        assert!(m[FHD].elsewhere && m[FHD].declared, "{m:?}");
+        assert!(is_demoted(&m, FHD));
+        assert_eq!(final_candidates(out, &m).0[0].1, own);
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_the_first_of_two_declared_renditions() {
+        let meta: HashMap<String, StreamMeta> = [(FHD.to_string(), declared_meta()), (SHD.to_string(), declared_meta())].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (45, SHD.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out, vec![(ORPHAN_DECLARED_MAX_SCORE, FHD.to_string())], "one declared file, replacing nothing: behind every element");
+        assert!(!m.contains_key(SHD));
+    }
+
+    #[test]
+    fn supersede_renditions_treats_a_requested_address_as_a_stream() {
+        // A hub that plays one of the clips it declares: the played one stays.
+        let other = "https://video.example-news.test/mp4/FHD/99/FHD_NEWS_9999999_20261201120000.mp4";
+        let meta: HashMap<String, StreamMeta> = [(FHD.to_string(), declared_meta()), (other.to_string(), declared_meta())].into();
+        let played: HashSet<String> = [FHD.to_string()].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (45, other.to_string())], &meta, NEWS_PAGE, &played);
+        assert_eq!(out, vec![(45, FHD.to_string())]);
+        assert!(!m[FHD].declared);
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_a_declared_file_only_as_dailymotions_fallback() {
+        let dm = "https://www.dailymotion.com/video/x9zzzz1";
+        let meta: HashMap<String, StreamMeta> = [
+            (SHD.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+            (FHD.to_string(), declared_meta()),
+            (dm.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+        ]
+        .into();
+        let list = vec![(40, SHD.to_string()), (45, FHD.to_string()), (95, dm.to_string())];
+        let (out, m) = supersede_renditions(list.clone(), &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out, vec![(1, FHD.to_string()), (95, dm.to_string())]);
+        assert!(m[FHD].fallback && !m[dm].fallback, "{m:?}");
+        assert!(!m.contains_key(SHD));
+        let (sorted, _) = final_candidates(out, &m);
+        assert_eq!(sorted.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), vec![dm, FHD], "Dailymotion first, its fallback last");
+        // A Dailymotion video in another story's card does not count.
+        let mut card = meta.clone();
+        card.insert(dm.to_string(), StreamMeta { in_article: Some(false), elsewhere: true, ..Default::default() });
+        let (out, m) = supersede_renditions(list, &card, NEWS_PAGE, &HashSet::new());
+        assert!(out.contains(&(45, FHD.to_string())) && !m[FHD].fallback, "{out:?}");
+    }
+
+    #[test]
+    fn a_declared_sighting_never_changes_an_elements_placement() {
+        let card = StreamMeta { in_article: Some(false), elsewhere: true, ..Default::default() };
+        let declared = StreamMeta { declared: true, ..Default::default() };
+        // The card's element first, then og:video names the same file.
+        assert_eq!(StreamMeta::merge_sighting(Some(card), declared), card);
+        // og:video first, then the card's element: the element's placement, not declared.
+        assert_eq!(StreamMeta::merge_sighting(Some(declared), card), card);
+        // Two elements still merge as before.
+        let inside = StreamMeta { in_article: Some(true), ..Default::default() };
+        assert_eq!(StreamMeta::merge_sighting(Some(card), inside).in_article, Some(true));
+    }
+
+    #[test]
+    fn a_declared_full_file_replaces_a_played_rendition_the_json_ld_names() {
+        // JSON-LD names the SHD file the player requested; og:video names the FHD.
+        let meta: HashMap<String, StreamMeta> =
+            [(SHD.to_string(), StreamMeta { in_article: Some(true), declared: true, ..Default::default() }), (FHD.to_string(), declared_meta())].into();
+        let played: HashSet<String> = [SHD.to_string()].into();
+        let (out, m) = supersede_renditions(vec![(40, SHD.to_string()), (45, FHD.to_string())], &meta, NEWS_PAGE, &played);
+        assert_eq!(out, vec![(45, FHD.to_string())]);
+        assert_eq!(m[FHD].in_article, Some(true));
+    }
+
+    #[test]
+    fn a_declared_manifest_alone_is_behind_an_article_embed() {
+        let hls = "https://video.example-news.test/hls/1234567/master.m3u8";
+        let yt = "https://www.youtube.com/watch?v=aBcDeFgHiJk";
+        let meta: HashMap<String, StreamMeta> =
+            [(hls.to_string(), declared_meta()), (yt.to_string(), StreamMeta { in_article: Some(true), ..Default::default() })].into();
+        let (out, m) = supersede_renditions(vec![(100, hls.to_string()), (95, yt.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert!(out.contains(&(ORPHAN_DECLARED_MAX_SCORE, hls.to_string())), "{out:?}");
+        assert_eq!(final_candidates(out, &m).0[0].1, yt);
+    }
+
+    #[test]
+    fn rendition_key_keeps_files_that_differ_by_their_query() {
+        assert_ne!(rendition_key("https://cdn.example.test/v/hd.mp4?id=111"), rendition_key("https://cdn.example.test/v/sd.mp4?id=222"));
+        assert_eq!(rendition_key("https://cdn.example.test/v/hd.mp4?id=111"), rendition_key("https://cdn.example.test/v/sd.mp4?id=111"));
+        // Signing and expiry parameters are not the file.
+        assert_eq!(
+            rendition_key("https://cdn.example.test/v/hd.mp4?id=1&token=a&Expires=5&X-Amz-Signature=s"),
+            rendition_key("https://cdn.example.test/v/sd.mp4?Signature=z&id=1&token=b")
+        );
+    }
+
+    /// P21.7 (HANDOFF 4.12): the declared-video block only parses markup,
+    /// and the Dailymotion address is fixed text with a checked id.
+    #[test]
+    fn the_declared_video_block_only_reads_markup() {
+        let script = dom_embed_script();
+        assert!(script.contains("JSON.parse("));
+        assert!(script.contains("'https://www.dailymotion.com/video/' + "));
+        let s = script.find("// 11c.").expect("the 11c block");
+        let e = script[s..].find("// 12.").expect("its end") + s;
+        let block = &script[s..e];
+        for bad in ["eval(", "new Function", "${", "short"] {
+            assert!(!block.contains(bad), "{bad} in the 11c block");
+        }
+        assert!(block.contains(r#"meta[name$=":video"]"#));
     }
 }

@@ -706,3 +706,91 @@ async fn a_video_pages_own_player_beside_an_up_next_strip_is_not_elsewhere() {
     assert!(!media.meta[&own].elsewhere, "meta: {:?}", media.meta);
     assert!(!omni_browser::sniffer::is_demoted(&media.meta, &own));
 }
+
+/// P21.7 KEY, euronews video page shape: the player plays a small rendition
+/// (SHD); the page declares the full-HD file (JSON-LD and og:video). The
+/// declared file stands in for it; the vertical short edit is never taken.
+#[tokio::test]
+async fn a_declared_full_hd_file_replaces_the_players_small_rendition() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/own_player_declared_video.html"), 8).await;
+    let fhd = format!("{base}/media/mp4/FHD/12/34/FHD_NEWS_1234567_20261201120000.mp4");
+    let shd = format!("{base}/media/mp4/SHD/12/34/SHD_NEWS_1234567_20261201120000.mp4");
+    assert_eq!(media.primary_stream, fhd, "all: {:?}", media.all_streams);
+    assert!(!media.all_streams.contains(&shd), "all: {:?}", media.all_streams);
+    assert!(!media.all_streams.iter().any(|u| u.contains("FHDV")), "all: {:?}", media.all_streams);
+    assert!(media.meta[&fhd].declared, "meta: {:?}", media.meta);
+}
+
+/// P21.7, euronews news article shape: no JSON-LD and no og:video, only a
+/// site meta (`xx:video`); the declared file takes the element's placement.
+#[tokio::test]
+async fn a_news_article_declaring_its_video_in_a_site_meta_only() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/article_site_meta_video_only.html"), 8).await;
+    let fhd = format!("{base}/media/mp4/FHD/23/45/FHD_NEWS_2345678_20261201130000.mp4");
+    assert_eq!(media.primary_stream, fhd, "all: {:?}", media.all_streams);
+    assert_eq!(media.meta[&fhd].in_article, Some(true), "meta: {:?}", media.meta);
+    assert!(!media.all_streams.iter().any(|u| u.contains("FHDV")), "all: {:?}", media.all_streams);
+}
+
+/// P21.7: a player the sniffer cannot see into (a frame); the page's one
+/// declared file is its video.
+#[tokio::test]
+async fn a_page_whose_player_sits_in_a_frame_still_gets_its_one_declared_video() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/declared_video_player_in_frame.html"), 8).await;
+    assert_eq!(media.primary_stream, format!("{base}/media/declared/clip-1080p.mp4"), "all: {:?}", media.all_streams);
+}
+
+/// P21.7: a page that declares several clips and plays none of them takes
+/// none of them; its embed is the only candidate.
+#[tokio::test]
+async fn a_hub_page_declaring_several_videos_takes_none_of_them_alone() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/hub_page_declaring_several_videos.html")).await;
+    assert_eq!(media.all_streams, vec![yt("aBcDeFgHiJk")]);
+    within_budget(took);
+}
+
+/// P21.7: Dailymotion's current player (iframe `player/<pid>.html?video=`
+/// and the script embed `data-video`) is its video; a player address with
+/// no video and a bad id add nothing.
+#[tokio::test]
+async fn dailymotions_current_player_is_its_video() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/dailymotion_current_player.html")).await;
+    for u in ["https://www.dailymotion.com/video/x9zzzz1", "https://www.dailymotion.com/video/x8yyyy2"] {
+        assert!(media.all_streams.iter().any(|s| s == u), "{u}: {:?}", media.all_streams);
+        assert_eq!(media.meta[u].in_article, Some(true), "{u}: {:?}", media.meta);
+    }
+    let dm: Vec<&String> = media.all_streams.iter().filter(|u| u.contains("dailymotion")).collect();
+    assert_eq!(dm.len(), 2, "all: {:?}", media.all_streams);
+    within_budget(took);
+}
+
+/// P21.7 (lead's decision, review): beside the Dailymotion player, the page's
+/// own file is the same video: kept last only as the fallback (the job takes
+/// it if Dailymotion is gone), and its small rendition is gone.
+#[tokio::test]
+async fn beside_dailymotion_the_declared_file_is_only_its_fallback() {
+    need_browser!();
+    let (base, media, took) = sniff(include_str!("fixtures/dailymotion_and_declared_video.html")).await;
+    let dm = "https://www.dailymotion.com/video/x7wwww3".to_string();
+    let fhd = format!("{base}/media/mp4/FHD/34/56/FHD_NEWS_3456789_20261201140000.mp4");
+    assert_eq!(media.all_streams, vec![dm.clone(), fhd.clone()]);
+    assert!(media.meta[&fhd].fallback && !media.meta[&dm].fallback, "meta: {:?}", media.meta);
+    within_budget(took);
+}
+
+/// P21.7 review: another story's card video that og:video also names stays
+/// that story's: it is not chosen over the article's own video.
+#[tokio::test]
+async fn a_card_video_named_by_og_video_stays_another_storys() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/card_video_named_by_og_video.html"), 8).await;
+    let (card, own) = (format!("{base}/media/cards/a-hor.mp4"), format!("{base}/media/own/clip.mp4"));
+    assert_eq!(media.primary_stream, own, "all: {:?}", media.all_streams);
+    assert!(media.meta[&card].elsewhere && !media.meta[&card].declared, "meta: {:?}", media.meta);
+    assert!(omni_browser::sniffer::is_demoted(&media.meta, &card));
+}
