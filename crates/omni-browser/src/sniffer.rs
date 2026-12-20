@@ -258,6 +258,10 @@ pub struct StreamMeta {
     /// never queued or offered as a second video (P21.7).
     #[serde(default)]
     pub fallback: bool,
+    /// An unnamed cross-site player page from an iframe in the article body
+    /// (P21.6a): handed to yt-dlp only when the page has no video of its own.
+    #[serde(default)]
+    pub frame: bool,
 }
 
 impl StreamMeta {
@@ -297,6 +301,7 @@ impl StreamMeta {
             elsewhere: self.elsewhere && other.elsewhere,
             declared: self.declared && other.declared,
             fallback: self.fallback && other.fallback,
+            frame: self.frame && other.frame,
         }
     }
 
@@ -327,10 +332,11 @@ pub fn is_demoted(meta: &HashMap<String, StreamMeta>, url: &str) -> bool {
 /// Whether a sniff found a real story video (P18.20): a candidate that is not
 /// demoted and is not a plain link anchor (an `<a href>` to a platform page,
 /// such as a promotional banner in the article column). An embedded player,
-/// a `<video>`, or a network stream counts. Without one, an article's
-/// Connatix editorial embed gets the vendor pass.
+/// a `<video>`, or a network stream counts; an unnamed player page from an
+/// iframe (P21.6a) does not. Without one, an article's Connatix editorial
+/// embed gets the vendor pass.
 fn has_story_video<'a>(meta: &HashMap<String, StreamMeta>, mut urls: impl Iterator<Item = &'a String>) -> bool {
-    urls.any(|u| !is_demoted(meta, u) && !meta.get(u).is_some_and(|m| m.link))
+    urls.any(|u| !is_demoted(meta, u) && !meta.get(u).is_some_and(|m| m.link || m.frame))
 }
 
 /// A sniff's outcome together with what the browser saw (plan P10.1). The
@@ -412,6 +418,8 @@ struct DiagFacts {
 /// networks via UnifiedAdBlocker (HaGeZi + Greek), trigger programmatic lazy hydration,
 /// and extract broadcast-grade video streams. The file a page declares as its video
 /// (JSON-LD, `og:video`) stands in for the smaller rendition its player plays (P21.7).
+/// An unnamed player of another site in the article body (an iframe no rule knows) is
+/// handed to yt-dlp as the last resort, only when the page has no video of its own (P21.6a).
 pub struct StreamSniffer;
 
 /// The context [`StreamSniffer::self_test`] puts on a browser that would not start (P2.13).
@@ -1074,7 +1082,8 @@ impl StreamSniffer {
         let _ = tokio::time::timeout(LAZY_SCROLL_LIMIT, page.evaluate(LAZY_SCROLL_JS)).await;
 
         // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion,
-        // the Daily Mail player, TikTok, Telegram posts, Inline Script HLS, the page's declared video)
+        // the Daily Mail player, TikTok, Telegram posts, Inline Script HLS, the page's declared video,
+        // an unnamed player iframe in the article body as the last resort)
         let dom_embed_js = r#"
             (() => {
                 const found = [];
@@ -1319,7 +1328,10 @@ impl StreamSniffer {
                         return false;
                     } catch (e) { return false; }
                 };
+                // Elements a rule below has taken: never an unnamed player too (10g).
+                const namedEls = new Set();
                 const add = (item, el) => {
+                    if (el) namedEls.add(el);
                     item.in_article = el ? inArticle(el) : null;
                     item.elsewhere = el ? elsewhereCard(el) : false;
                     found.push(item);
@@ -1611,6 +1623,27 @@ impl StreamSniffer {
                     } catch (e) {}
                 }
 
+                // 10g. An unnamed player (P21.6a): an iframe no rule above
+                // took, of a visible size, in the article body and not in
+                // another article's card. Its address goes to yt-dlp only as
+                // the last resort; the Rust side checks it (frame_page_ok).
+                let frames = 0;
+                for (const f of Array.from(document.querySelectorAll('iframe, amp-iframe'))) {
+                    if (frames >= 8 || namedEls.has(f)) continue;
+                    const raw = getSrc(f);
+                    if (!raw || raw.length > 2048) continue;
+                    let u;
+                    try { u = new URL(raw, location.href); } catch (e) { continue; }
+                    if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+                    const r = f.getBoundingClientRect();
+                    const w = Math.max(r.width, +f.getAttribute('width') || 0), h = Math.max(r.height, +f.getAttribute('height') || 0);
+                    // Tracking pixels and hidden frames.
+                    if (w < 200 || h < 100) continue;
+                    if (inArticle(f) !== true || elsewhereCard(f)) continue;
+                    frames++;
+                    add({ type: 'iframe_page', url: u.href }, f);
+                }
+
                 // 11. Direct HTML5 <video> and <source> elements (In.gr, Star.gr, ERT)
                 const videoElements = Array.from(qa('video, video source, source'));
                 for (const el of videoElements) {
@@ -1824,7 +1857,9 @@ impl StreamSniffer {
             net_log.lock().map(|log| log.entries().into_iter().map(|e| e.url).collect()).unwrap_or_default();
         let (declared_list, declared_meta) =
             supersede_renditions(candidates.lock().await.clone(), &*dom_meta.lock().await, &page_url, &played);
-        let (sorted_candidates, meta) = final_candidates(declared_list, &declared_meta);
+        // An unnamed player page is only the last resort (P21.6a).
+        let (alone_list, alone_meta) = frames_only_alone(declared_list, declared_meta);
+        let (sorted_candidates, meta) = final_candidates(alone_list, &alone_meta);
 
         // No story video (P18.20): does the article have a Connatix editorial
         // embed the blocker stopped? Read-only, fixed text; never fails the
@@ -2034,13 +2069,46 @@ impl StreamSniffer {
                 if let Some(url) = known {
                     let mut m = meta.lock().await;
                     if let Some(old) = m.get(url).copied() {
-                        let seen = StreamMeta { in_article, contextual: old.contextual, link, elsewhere, declared, fallback: false };
+                        let seen = StreamMeta {
+                            in_article,
+                            contextual: old.contextual,
+                            link,
+                            elsewhere,
+                            declared,
+                            fallback: false,
+                            frame: embed_type == "iframe_page",
+                        };
                         m.insert(url.clone(), StreamMeta::merge_sighting(Some(old), seen));
                     }
                 }
                 continue;
             }
             handled.insert(raw.to_string(), None);
+
+            if embed_type == "iframe_page" {
+                // An unnamed player page (P21.6a): the last resort, never a
+                // named embed's 95. Only in the article body, not another
+                // article's card, and only an address frame_page_ok admits.
+                if in_article != Some(true) || elsewhere || !frame_page_ok(raw, page_url) {
+                    continue;
+                }
+                let seen = StreamMeta { in_article, elsewhere, frame: true, ..Default::default() };
+                {
+                    let mut m = meta.lock().await;
+                    let merged = StreamMeta::merge_sighting(m.get(raw).copied(), seen);
+                    m.insert(raw.to_string(), merged);
+                }
+                let mut list = candidates.lock().await;
+                if !list.iter().any(|(_, u)| u == raw) {
+                    info!(
+                        "StreamSniffer: an unnamed player page in the article (score: {FRAME_PAGE_SCORE}), the last resort: {}",
+                        log_addr(raw)
+                    );
+                    list.push((FRAME_PAGE_SCORE, raw.to_string()));
+                }
+                handled.insert(raw.to_string(), Some(raw.to_string()));
+                continue;
+            }
 
             let mut contextual = false;
             let (score, url) = if let Some(embed) = glomex::parse_embed(raw) {
@@ -2082,7 +2150,7 @@ impl StreamSniffer {
 
             if score > 0 {
                 handled.insert(raw.to_string(), Some(url.clone()));
-                let seen = StreamMeta { in_article, contextual, link, elsewhere, declared, fallback: false };
+                let seen = StreamMeta { in_article, contextual, link, elsewhere, declared, fallback: false, frame: false };
                 {
                     let mut m = meta.lock().await;
                     let merged = StreamMeta::merge_sighting(m.get(&url).copied(), seen);
@@ -2217,12 +2285,15 @@ fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
     let mut meta: HashMap<String, StreamMeta> = m2.meta.get(&best).map(|m| (best.clone(), *m)).into_iter().collect();
     let mut all_streams = vec![best];
     if let Ok(m1) = &first.media {
+        // The pass supplied the article's own video: an unnamed player page
+        // of the first sniff, only ever the last resort (P21.6a), goes.
+        let is_frame = |u: &String| m1.meta.get(u).is_some_and(|m| m.frame);
         for u in &m1.all_streams {
-            if !all_streams.contains(u) {
+            if !all_streams.contains(u) && !is_frame(u) {
                 all_streams.push(u.clone());
             }
         }
-        for (u, m) in &m1.meta {
+        for (u, m) in m1.meta.iter().filter(|(_, m)| !m.frame) {
             // A link already outside (`Some(false)`) or unplaced is held as it is.
             let m = if m.link && m.in_article == Some(true) { StreamMeta { in_article: None, ..*m } } else { *m };
             meta.entry(u.clone()).or_insert(m);
@@ -2421,6 +2492,163 @@ fn final_candidates(
     let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual && !m.elsewhere);
     let rank = |u: &str| meta.get(u).map_or(0, |m| m.rank(article_has_own));
     list.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(b.0.cmp(&a.0)));
+    (list, meta)
+}
+
+/// The score of an unnamed player page (P21.6a): below a `<video>` file (40)
+/// and a declared orphan (at most [`ORPHAN_DECLARED_MAX_SCORE`]), above 0.
+/// Below 95, so the poll never stops early for one.
+const FRAME_PAGE_SCORE: u32 = 35;
+
+/// Hosts whose frames are never an unnamed player (P21.6a): the host or any
+/// subdomain of it. Whole labels only (`not-youtube.com` is not youtube.com).
+const NOT_A_PLAYER_HOSTS: &[&str] = &[
+    // Platforms a named rule reads; a frame of theirs no rule took is not a video.
+    "youtube.com", "youtu.be", "youtube-nocookie.com", "x.com", "twitter.com", "facebook.com", "fb.watch",
+    "instagram.com", "tiktok.com", "vimeo.com", "dailymotion.com", "dai.ly", "streamable.com", "t.me",
+    "telegram.me", "telegram.org", "glomex.com", "jwplayer.com", "jwplatform.com", "brightcove.net",
+    "brightcove.com", "ert.gr", "ertflix.gr", "dailymail.co.uk", "dailymail.com",
+    // Advertising and outstream video.
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "amazon-adsystem.com", "adnxs.com",
+    "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "teads.tv", "smartadserver.com",
+    "rubiconproject.com", "pubmatic.com", "openx.net", "adform.net", "connatix.com", "primis.tech",
+    "anyclip.com", "ex.co", "playbuzz.com", "vidazoo.com", "aniview.com", "sekindo.com", "springserve.com",
+    "spotxchange.com", "spotx.tv",
+    // Comments.
+    "disqus.com", "disquscdn.com", "spot.im", "openweb.com", "viafoura.co", "viafoura.net", "insticator.com",
+    "hyvor.com",
+    // Maps.
+    "openstreetmap.org", "openstreetmap.fr", "mapbox.com", "arcgis.com", "here.com", "windy.com",
+    "maps.google.com",
+    // Polls and forms.
+    "crowdsignal.com", "polldaddy.com", "poll.fm", "strawpoll.com", "opinary.com", "apester.com", "riddle.com",
+    "typeform.com", "surveymonkey.com", "jotform.com", "qualtrics.com", "tally.so", "outgrow.co",
+    "docs.google.com",
+    // Newsletters.
+    "list-manage.com", "mailchi.mp", "eepurl.com", "substack.com", "sibforms.com", "brevo.com", "mailerlite.com",
+    "convertkit.com", "ck.page", "hsforms.com", "hsforms.net", "hubspot.com", "getresponse.com", "beehiiv.com",
+    // Charts and documents.
+    "dwcdn.net", "datawrapper.de", "flo.uri.sh", "flourish.studio", "infogram.com", "tableau.com", "scribd.com",
+    "issuu.com", "slideshare.net", "documentcloud.org",
+    // Audio only.
+    "spotify.com", "soundcloud.com", "mixcloud.com", "podbean.com", "anchor.fm", "acast.com", "spreaker.com",
+    // Consent, captcha and paywall.
+    "consensu.org", "cookiebot.com", "onetrust.com", "cookielaw.org", "didomi.io", "privacy-mgmt.com",
+    "quantcast.com", "trustarc.com", "usercentrics.eu", "recaptcha.net", "hcaptcha.com",
+    "challenges.cloudflare.com", "piano.io", "tinypass.com", "paypal.com", "stripe.com",
+];
+
+/// Path segments (lower-cased, `.php`/`.html`/`.htm` cut) that say a frame is
+/// not a player (P21.6a): sharing, comments, polls, forms, sign-up, consent,
+/// maps, ads, weather.
+const NOT_A_PLAYER_SEGMENTS: &[&str] = &[
+    "share", "sharer", "like", "comments", "comment", "poll", "polls", "survey", "newsletter", "subscribe",
+    "signup", "login", "consent", "cmp", "recaptcha", "captcha", "maps", "map", "forms", "form", "ads",
+    "adserver", "banner", "weather",
+];
+
+/// Host suffixes of internal networks: never a player page (P21.6a).
+const INTERNAL_SUFFIXES: &[&str] = &[".local", ".lan", ".internal", ".home.arpa", ".corp"];
+
+/// Whether an iframe's address may be handed to yt-dlp as an unnamed player
+/// page of `page_url` (P21.6a). True only when every check holds: at most
+/// 2048 characters; a public http(s) address (no userinfo, not localhost, no
+/// private or reserved address literal unless the admin's
+/// `security.egress_allow` holds it); a host of more than one label and not
+/// an internal suffix; another site than the page; not a host of
+/// [`NOT_A_PLAYER_HOSTS`]; no path segment of [`NOT_A_PLAYER_SEGMENTS`] (and
+/// not Google's or Bing's maps, recaptcha or forms); not an ad or tracker.
+pub fn frame_page_ok(url: &str, page_url: &str) -> bool {
+    frame_page_ok_with(url, page_url, &omni_core::egress_proxy::allow())
+}
+
+/// [`frame_page_ok`] with the admitted internal networks given.
+fn frame_page_ok_with(url: &str, page_url: &str, allow: &omni_core::net::CidrSet) -> bool {
+    if url.len() > 2048 {
+        return false;
+    }
+    let ip_of = |u: &reqwest::Url| -> Option<std::net::IpAddr> {
+        match u.host()? {
+            url::Host::Ipv4(a) => Some(std::net::IpAddr::V4(a)),
+            url::Host::Ipv6(a) => Some(std::net::IpAddr::V6(a)),
+            url::Host::Domain(_) => None,
+        }
+    };
+    let parsed = match omni_core::net::parse_public_url(url) {
+        Ok((u, _)) => u,
+        Err(_) => {
+            // Only a refused address literal the admin admits passes.
+            let Ok(u) = reqwest::Url::parse(url) else { return false };
+            let admitted = matches!(u.scheme(), "http" | "https")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && ip_of(&u).is_some_and(|ip| allow.contains(omni_core::net::unmap_v4(ip)));
+            if !admitted {
+                return false;
+            }
+            u
+        }
+    };
+    let Some(host) = parsed.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return false;
+    };
+    let is_ip = ip_of(&parsed).is_some();
+    if !is_ip && (!host.contains('.') || INTERNAL_SUFFIXES.iter().any(|s| host.ends_with(s))) {
+        return false;
+    }
+    // Another site than the page's.
+    let site = |u: &reqwest::Url| -> Option<String> {
+        if let Some(ip) = ip_of(u) {
+            return Some(ip.to_string());
+        }
+        let h = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        Some(omni_core::psl::registrable(&h))
+    };
+    let Ok(page) = reqwest::Url::parse(page_url) else { return false };
+    if site(&parsed).is_none() || site(&parsed) == site(&page) {
+        return false;
+    }
+    let under = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    if NOT_A_PLAYER_HOSTS.iter().any(|d| under(d)) {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    let not_a_player_segment = path.split('/').any(|s| {
+        let s = s.strip_suffix(".php").or_else(|| s.strip_suffix(".html")).or_else(|| s.strip_suffix(".htm")).unwrap_or(s);
+        NOT_A_PLAYER_SEGMENTS.contains(&s)
+    });
+    if not_a_player_segment {
+        return false;
+    }
+    if (under("google.com") || under("bing.com")) && ["/maps", "/recaptcha", "/forms"].iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    !StreamSniffer::is_ad_or_tracking(url)
+}
+
+/// An unnamed player page (P21.6a) only when the page has no video of its
+/// own: if any candidate is the page's own (a network stream, or a DOM find
+/// that is not a frame, a link, a contextual list or another article's card,
+/// and not outside the article), every frame goes from `list` and `meta`. A
+/// video outside the article (`Some(false)`) is not the page's own: the frame
+/// then stays, ahead of it.
+fn frames_only_alone(
+    mut list: Vec<(u32, String)>,
+    mut meta: HashMap<String, StreamMeta>,
+) -> (Vec<(u32, String)>, HashMap<String, StreamMeta>) {
+    let is_frame = |meta: &HashMap<String, StreamMeta>, u: &str| meta.get(u).is_some_and(|m| m.frame);
+    let own = |m: Option<&StreamMeta>| {
+        m.is_none_or(|m| !m.frame && !m.link && !m.contextual && !m.elsewhere && m.in_article != Some(false))
+    };
+    if !list.iter().any(|(_, u)| own(meta.get(u))) {
+        return (list, meta);
+    }
+    let frames: Vec<String> = list.iter().filter(|(_, u)| is_frame(&meta, u)).map(|(_, u)| u.clone()).collect();
+    for u in &frames {
+        info!("StreamSniffer: the page has its own video; the player page {} is not taken", log_addr(u));
+        meta.remove(u);
+    }
+    list.retain(|(_, u)| !frames.contains(u));
     (list, meta)
 }
 
@@ -3262,7 +3490,7 @@ mod tests {
         let cl = "https://player.glomex.com/integration/1/iframe-player.html?integrationId=i1&playlistId=cl-abc";
         let link = "https://www.youtube.com/watch?v=sTuDiOsHoW1";
         let net = "https://cdn.news.example/master.m3u8";
-        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link, elsewhere: false, declared: false, fallback: false };
+        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link, elsewhere: false, declared: false, fallback: false, frame: false };
         let all: Vec<(u32, String)> = vec![
             (95, cl.into()), (95, link.into()), (95, yt_out.into()), (100, net.into()), (95, fb.into()),
         ];
@@ -4020,5 +4248,153 @@ mod tests {
             assert!(!block.contains(bad), "{bad} in the 11c block");
         }
         assert!(block.contains(r#"meta[name$=":video"]"#));
+    }
+
+    // P21.6a: an unnamed cross-site player page as the last resort.
+    const FRAME_NEWS_PAGE: &str = "https://www.example-news.gr/a";
+    const FRAME: &str = "https://player.example-video.test/e/1";
+
+    fn loopback() -> omni_core::net::CidrSet {
+        omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string(), "::1/128".to_string()]).unwrap()
+    }
+
+    #[test]
+    fn frame_page_ok_admits_only_a_public_player_of_another_site() {
+        init_blocker();
+        let none = omni_core::net::CidrSet::default();
+        let ok = |u: &str| frame_page_ok_with(u, FRAME_NEWS_PAGE, &none);
+        assert!(ok(FRAME));
+        assert!(ok("https://not-youtube.com/e/1"), "a host that only ends like youtube.com is not youtube");
+        assert!(ok("https://youtube.com.evil.test/e/1"), "youtube.com as a left label is not youtube");
+        let long = format!("{FRAME}?{}", "a".repeat(2049 - FRAME.len() - 1));
+        assert_eq!(long.len(), 2049);
+        for bad in [
+            "https://video.example-news.gr/e/1",
+            "http://192.168.1.5/p",
+            "http://localhost/p",
+            "http://intranet/p",
+            "https://x.local/p",
+            "https://box.home.arpa/p",
+            "https://u:pw@player.example-video.test/e/1",
+            "ftp://player.example-video.test/e/1",
+            long.as_str(),
+            "https://www.youtube.com/embed/videoseries",
+            "https://w.soundcloud.com/player",
+            "https://www.google.com/maps/embed",
+            "https://docs.google.com/forms/x",
+            "https://player.example.test/share/1",
+            "https://example.test/poll.php",
+            "https://comments.example-video.test/Comments/1",
+            "http://[::1]:5555/p",
+        ] {
+            assert!(!ok(bad), "{bad} must not be taken");
+        }
+        // The admin's admitted networks (the fixture tests' loopback).
+        let lo = loopback();
+        assert!(frame_page_ok_with("http://[::1]:5555/p", "http://127.0.0.1:4444/a", &lo));
+        assert!(!frame_page_ok_with("http://127.0.0.1:5555/p", "http://127.0.0.1:4444/a", &lo), "same site");
+        assert!(!frame_page_ok_with("http://192.168.1.5/p", "http://127.0.0.1:4444/a", &lo), "not admitted");
+    }
+
+    #[tokio::test]
+    async fn an_iframe_page_item_is_never_scored_as_a_named_embed() {
+        init_blocker();
+        let frame = |url: &str, in_article: Value, elsewhere: bool| {
+            serde_json::json!({ "type": "iframe_page", "url": url, "in_article": in_article, "elsewhere": elsewhere })
+        };
+        let items = vec![
+            frame(FRAME, Value::Bool(true), false),
+            frame("https://player.example-video.test/e/unplaced", Value::Null, false),
+            frame("https://player.example-video.test/e/card", Value::Bool(true), true),
+            frame("https://cdn.example-news.gr/player/1", Value::Bool(true), false),
+        ];
+        let candidates = Mutex::new(Vec::new());
+        let meta = Mutex::new(HashMap::new());
+        let mut handled: HashMap<String, Option<String>> = HashMap::new();
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        StreamSniffer::add_dom_items_until(&items, &candidates, &meta, &mut handled, FRAME_NEWS_PAGE, until).await;
+        // Seen again on the next poll: still a frame.
+        StreamSniffer::add_dom_items_until(&items[..1], &candidates, &meta, &mut handled, FRAME_NEWS_PAGE, until).await;
+        assert_eq!(*candidates.lock().await, vec![(FRAME_PAGE_SCORE, FRAME.to_string())]);
+        let m = meta.lock().await;
+        assert!(m[FRAME].frame && m[FRAME].in_article == Some(true), "{m:?}");
+        assert_eq!(m.len(), 1, "{m:?}");
+    }
+
+    #[test]
+    fn frames_are_dropped_beside_the_pages_own_video() {
+        let frame_meta = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let own = "https://www.example-news.gr/media/own/clip.mp4";
+        let side = "https://www.youtube.com/watch?v=sIdEbArViD1";
+        let net = "https://cdn.example-news.gr/hls/master.m3u8";
+
+        // The article's own <video>: the frame goes.
+        let meta: HashMap<String, StreamMeta> =
+            [(FRAME.to_string(), frame_meta), (own.to_string(), StreamMeta { in_article: Some(true), ..Default::default() })].into();
+        let (list, m) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string()), (40, own.to_string())], meta);
+        assert_eq!(list, vec![(40, own.to_string())]);
+        assert!(!m.contains_key(FRAME));
+
+        // A sidebar embed is not the page's own: the frame stays and comes first.
+        let meta: HashMap<String, StreamMeta> =
+            [(FRAME.to_string(), frame_meta), (side.to_string(), StreamMeta { in_article: Some(false), ..Default::default() })].into();
+        let (list, m) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string()), (95, side.to_string())], meta);
+        assert_eq!(list.len(), 2);
+        let (sorted, m) = final_candidates(list, &m);
+        assert_eq!(sorted[0].1, FRAME, "{sorted:?}");
+        assert!(is_demoted(&m, side));
+
+        // A network stream (no meta) is the page's own.
+        let meta: HashMap<String, StreamMeta> = [(FRAME.to_string(), frame_meta)].into();
+        let (list, m) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string()), (100, net.to_string())], meta);
+        assert_eq!(list, vec![(100, net.to_string())]);
+        assert!(m.is_empty());
+
+        // Alone, the frame is the candidate.
+        let meta: HashMap<String, StreamMeta> = [(FRAME.to_string(), frame_meta)].into();
+        let (list, _) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string())], meta);
+        assert_eq!(list, vec![(FRAME_PAGE_SCORE, FRAME.to_string())]);
+    }
+
+    #[test]
+    fn a_frame_is_no_story_video_and_stays_a_frame_only_with_another_frame() {
+        let frame_meta = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let meta: HashMap<String, StreamMeta> = [(FRAME.to_string(), frame_meta)].into();
+        assert!(!has_story_video(&meta, [FRAME.to_string()].iter()));
+        let embed = StreamMeta { in_article: Some(true), ..Default::default() };
+        assert!(frame_meta.merged(frame_meta).frame);
+        assert!(!frame_meta.merged(embed).frame);
+        assert!(!embed.merged(frame_meta).frame);
+    }
+
+    #[test]
+    fn a_vendor_pass_drops_the_first_sniffs_frames() {
+        let frame_meta = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let pass = cnx_pass();
+        let header = "https://www.youtube.com/watch?v=hEaDeRsHoW2";
+        let header_meta = StreamMeta { link: true, ..Default::default() };
+        let first = sniffed_with(&[FRAME, header], [(FRAME.to_string(), frame_meta), (header.to_string(), header_meta)].into());
+        let hi = format!("https://vid.connatix.com/{CNX_ID}/v3/1080_h264.mp4");
+        let second = sniffed_with(&[hi.as_str()], HashMap::new());
+        let out = pick_pass(first, second, &pass).media.unwrap();
+        assert_eq!(out.all_streams, vec![hi, header.to_string()], "the frame must go beside the pass's video");
+        assert!(!out.meta.contains_key(FRAME));
+    }
+
+    /// P21.6a (HANDOFF 4.12): the unnamed-player block reads markup only and
+    /// never builds an address from a template.
+    #[test]
+    fn the_unnamed_player_block_reads_markup_only() {
+        let script = dom_embed_script();
+        assert!(script.contains("namedEls.add(el)"));
+        let s = script.find("// 10g.").expect("the 10g block");
+        let e = script[s..].find("// 11.").expect("its end") + s;
+        let block = &script[s..e];
+        assert!(block.contains("type: 'iframe_page'"));
+        assert!(block.contains("inArticle(f) !== true || elsewhereCard(f)"));
+        assert!(block.contains("namedEls.has(f)"));
+        for bad in ["${", "eval(", "new Function"] {
+            assert!(!block.contains(bad), "{bad} in the 10g block");
+        }
     }
 }

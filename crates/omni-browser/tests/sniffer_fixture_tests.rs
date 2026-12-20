@@ -865,3 +865,60 @@ async fn a_video_in_capitalised_comments_inside_the_body_is_not_the_article() {
     assert_eq!(media.meta[&story].in_article, Some(true), "meta: {:?}", media.meta);
     assert_eq!(media.primary_stream, story, "all: {:?}", media.all_streams);
 }
+
+/// P21.6a: like [`sniff_until`], with a second site for the page's frames on
+/// the IPv6 loopback (another site than the page's 127.0.0.1); `{{FRAME}}` in
+/// the fixture becomes its address. `None`, with a visible warning, when
+/// `[::1]` cannot be bound.
+async fn sniff_pair(page: &'static str, deadline_secs: u64) -> Option<(String, String, DiscoveredMedia)> {
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        eprintln!("WARNING: skipping unnamed player fixture test -- no IPv6 loopback");
+        return None;
+    };
+    let frame = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|| async {
+        ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!doctype html><html><body><p>Εφευρεμένος παίκτης</p></body></html>")
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let page: &'static str = Box::leak(page.replace("{{FRAME}}", &frame).into_boxed_str());
+    let (base, media) = sniff_until(page, deadline_secs).await;
+    Some((base, frame, media))
+}
+
+/// P21.6a KEY: the article's only video is in a player of another site no
+/// rule knows; its page is the last resort, marked a frame, in the article.
+#[tokio::test]
+async fn an_unnamed_player_in_the_body_is_the_last_resort() {
+    need_browser!();
+    let Some((_, frame, media)) = sniff_pair(include_str!("fixtures/article_unknown_player_frame.html"), 8).await else { return };
+    let player = format!("{frame}/player/1");
+    assert_eq!(media.primary_stream, player, "all: {:?}", media.all_streams);
+    assert!(media.meta[&player].frame, "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&player].in_article, Some(true), "meta: {:?}", media.meta);
+}
+
+/// P21.6a: beside the article's own video, the unnamed player is not taken.
+#[tokio::test]
+async fn an_unnamed_player_is_not_taken_beside_the_articles_own_video() {
+    need_browser!();
+    let Some((base, frame, media)) = sniff_pair(include_str!("fixtures/article_unknown_player_frame_and_own_video.html"), 8).await
+    else {
+        return;
+    };
+    assert_eq!(media.primary_stream, format!("{base}/media/own/clip.mp4"), "all: {:?}", media.all_streams);
+    assert!(!media.all_streams.iter().any(|u| u.starts_with(&frame)), "all: {:?}", media.all_streams);
+}
+
+/// P21.6a: a player in a card of another article (in the body, or in the
+/// grid below it) is never taken; the story's own unnamed player is.
+#[tokio::test]
+async fn an_unnamed_player_in_another_articles_card_is_not_taken() {
+    need_browser!();
+    let Some((_, frame, media)) = sniff_pair(include_str!("fixtures/article_unknown_player_frame_and_card.html"), 8).await else {
+        return;
+    };
+    assert_eq!(media.primary_stream, format!("{frame}/player/1"), "all: {:?}", media.all_streams);
+    for card in ["/player/2", "/player/3"] {
+        assert!(!media.all_streams.iter().any(|u| u.ends_with(card)), "{card}: {:?}", media.all_streams);
+    }
+}
