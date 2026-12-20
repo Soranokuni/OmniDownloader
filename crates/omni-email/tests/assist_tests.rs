@@ -517,6 +517,52 @@ async fn a_mail_whose_keywords_are_sure_asks_nothing_and_fetches_nothing() {
 }
 
 // ---------------------------------------------------------------------------
+// The page's headline for a video only its link named (P21.4)
+// ---------------------------------------------------------------------------
+
+const PORTAL_ARTICLE: &str =
+    "https://www.protothema.gr/world/article/1600000/fortigo-30-tonon-epese-pano-se-estiatorio-sto-pouket-okto-traumaties-deite-video/";
+
+/// What the page lookup returns for the article: its headline, tidied.
+fn portal_title() -> TitleSource {
+    TitleSource::Fixed(
+        [(PORTAL_ARTICLE.to_string(), "Φορτηγό 30 τόνων έπεσε πάνω σε εστιατόριο στο Πουκέτ - Οκτώ τραυματίες".to_string())]
+            .into_iter()
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_url_keyword_takes_the_page_headline() {
+    let (_mock, addr) = start("{}").await;
+    let a = assist(&format!("http://{addr}/v1")).with_titles(portal_title());
+    let p = run(&a, &mail("a.papadaki@example.gr", "βίντεο", PORTAL_ARTICLE)).await;
+    assert_eq!(keywords(&p)[0].1, "FORTIGOPOUKET");
+    assert!(p.has_warning(warnings::KEYWORD_FROM_TITLES));
+}
+
+#[tokio::test]
+async fn with_the_model_off_a_url_keyword_still_takes_the_page_headline() {
+    let (mock, addr) = start("{}").await;
+    let off = |titles: TitleSource| {
+        Assist::new(&format!("http://{addr}/v1"), "test-model", LlmConfig { mode: LlmMode::Off, ..Default::default() })
+            .with_titles(titles)
+    };
+    let m = mail("a.papadaki@example.gr", "βίντεο", PORTAL_ARTICLE);
+    let p = run_with(&off(portal_title()).with_titles_when_off(), &m, &roster()).await;
+    assert_eq!(keywords(&p)[0].1, "FORTIGOPOUKET");
+    assert!(p.has_warning(warnings::KEYWORD_FROM_TITLES));
+    assert!(!p.has_warning(warnings::KEYWORD_UNCERTAIN), "the model-off reading adds no new note");
+    assert!(mock.lock().unwrap().requests.is_empty(), "the model is off: never asked");
+    // Not turned on (a test's assist, the replay tool): the link's own name, as before.
+    let p = run_with(&off(portal_title()), &m, &roster()).await;
+    assert_eq!(keywords(&p)[0].1, "FORTIGOTONON");
+    // No title found in time: the link's own name.
+    let p = run_with(&off(TitleSource::Fixed(Default::default())).with_titles_when_off(), &m, &roster()).await;
+    assert_eq!(keywords(&p)[0].1, "FORTIGOTONON");
+}
+
+// ---------------------------------------------------------------------------
 // «ΓΙΑ X» the rules cannot place, from a roster sender (P18.27)
 // ---------------------------------------------------------------------------
 

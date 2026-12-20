@@ -2692,11 +2692,74 @@ fn meaningful_words(text: &str) -> usize {
 /// kind of clip does not crowd out its subject. `None` when only generic
 /// words are left.
 pub fn keyword_from_title(title: &str) -> Option<String> {
+    if let Some(k) = keyword_from_headline(title) {
+        return Some(k);
+    }
     let toks: Vec<String> = tokens(&translit(title))
         .map(|t| t.to_string())
         .filter(|t| !GENERIC.contains(&fold_stretched(t).as_str()))
         .collect();
     keyword_from_tokens(toks, false, &[]).filter(|k| !is_generic_keyword(k))
+}
+
+/// Capitalised words that are never a headline's proper noun (P21.4): a
+/// unit (4,8 Ρίχτερ), a month, a day. Greek as written, in every case a
+/// headline uses; English as is.
+const NEVER_PROPER: &[&str] = &[
+    "ΡΙΧΤΕΡ", "ΚΕΛΣΙΟΥ", "ΜΠΟΦΟΡ", "ΦΑΡΕΝΑΪΤ", "RICHTER", "CELSIUS", "BEAUFORT", "FAHRENHEIT",
+    "ΙΑΝΟΥΑΡΙΟΣ", "ΙΑΝΟΥΑΡΙΟΥ", "ΙΑΝΟΥΑΡΙΟ", "ΦΕΒΡΟΥΑΡΙΟΣ", "ΦΕΒΡΟΥΑΡΙΟΥ", "ΦΕΒΡΟΥΑΡΙΟ", "ΜΑΡΤΙΟΣ", "ΜΑΡΤΙΟΥ",
+    "ΜΑΡΤΙΟ", "ΑΠΡΙΛΙΟΣ", "ΑΠΡΙΛΙΟΥ", "ΑΠΡΙΛΙΟ", "ΜΑΪΟΣ", "ΜΑΪΟΥ", "ΜΑΪΟ", "ΜΑΙΟΣ", "ΜΑΙΟΥ", "ΜΑΙΟ", "ΙΟΥΝΙΟΣ",
+    "ΙΟΥΝΙΟΥ", "ΙΟΥΝΙΟ", "ΙΟΥΛΙΟΣ", "ΙΟΥΛΙΟΥ", "ΙΟΥΛΙΟ", "ΑΥΓΟΥΣΤΟΣ", "ΑΥΓΟΥΣΤΟΥ", "ΑΥΓΟΥΣΤΟ", "ΣΕΠΤΕΜΒΡΙΟΣ",
+    "ΣΕΠΤΕΜΒΡΙΟΥ", "ΣΕΠΤΕΜΒΡΙΟ", "ΟΚΤΩΒΡΙΟΣ", "ΟΚΤΩΒΡΙΟΥ", "ΟΚΤΩΒΡΙΟ", "ΝΟΕΜΒΡΙΟΣ", "ΝΟΕΜΒΡΙΟΥ", "ΝΟΕΜΒΡΙΟ",
+    "ΔΕΚΕΜΒΡΙΟΣ", "ΔΕΚΕΜΒΡΙΟΥ", "ΔΕΚΕΜΒΡΙΟ", "ΔΕΥΤΕΡΑ", "ΔΕΥΤΕΡΑΣ", "ΤΡΙΤΗ", "ΤΡΙΤΗΣ", "ΤΕΤΑΡΤΗ", "ΤΕΤΑΡΤΗΣ",
+    "ΠΕΜΠΤΗ", "ΠΕΜΠΤΗΣ", "ΠΑΡΑΣΚΕΥΗ", "ΠΑΡΑΣΚΕΥΗΣ", "ΣΑΒΒΑΤΟ", "ΣΑΒΒΑΤΟΥ", "ΚΥΡΙΑΚΗ", "ΚΥΡΙΑΚΗΣ",
+    "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER",
+    "DECEMBER", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY",
+];
+
+/// [`NEVER_PROPER`] as keyword tokens.
+static NEVER_PROPER_KEYS: LazyLock<HashSet<String>> = LazyLock::new(|| NEVER_PROPER.iter().map(|w| latin_key(w)).collect());
+
+/// A headline's keyword (P21.4): its first word that names something and
+/// its first proper noun, «Η Ρωσία συνεχίζει … σε Ζαπορίζια» → ROSIAZAPORIZIA,
+/// where the first two words would say ROSIASYNECHIZEI. Only for a title in
+/// sentence case (some word starts with a small letter): in capitals or in
+/// Title Case ("Dune: Part Three") every word looks like a name. A capital
+/// at the start of a part (after «: », « - », «. », «») only starts it.
+/// `None`: no proper noun past the first word, and the first two words decide.
+fn keyword_from_headline(title: &str) -> Option<String> {
+    let starts_small = |w: &str| w.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase());
+    let starts_capital = |w: &str| w.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_uppercase());
+    let words: Vec<&str> = title.split_whitespace().collect();
+    if !words.iter().any(|w| starts_small(w)) {
+        return None;
+    }
+    let latin = |w: &str| fold_stretched(&latin_key(w).to_ascii_uppercase());
+    let content = |w: &str| {
+        let t = latin(w);
+        t.len() >= 3
+            && t.chars().any(|c| c.is_ascii_alphabetic())
+            && !STOPWORDS.contains(&t.as_str())
+            && !GENERIC.contains(&t.as_str())
+            && !is_junk_token(&t, &[])
+    };
+    // A part starts at the title's start, after «: », « - », « – », « — »,
+    // « | », «. », and at an opening «.
+    let part_start = |i: usize| {
+        i == 0
+            || words[i].starts_with('«')
+            || matches!(words[i - 1], "-" | "–" | "—" | "|")
+            || words[i - 1].ends_with(':')
+            || words[i - 1].ends_with('.')
+    };
+    let first = (0..words.len()).find(|&i| content(words[i]))?;
+    // Searched past `first`: when `first` is a proper noun itself, the
+    // keyword is it and the next one.
+    let proper = (first + 1..words.len()).find(|&i| {
+        starts_capital(words[i]) && !part_start(i) && content(words[i]) && !NEVER_PROPER_KEYS.contains(&latin(words[i]))
+    })?;
+    let k: String = format!("{}{}", latin(words[first]), latin(words[proper])).chars().take(MAX_KEYWORD).collect();
+    (!is_generic_keyword(&k)).then_some(k)
 }
 
 /// The first two words that name something, joined. Junk (P15.10) is
@@ -4419,6 +4482,30 @@ mod tests {
         // Instagram's login wall answered a plain request with this title.
         assert_eq!(keyword_from_title("Instagram"), None);
         assert_eq!(keyword_from_title("Log in • Instagram"), None);
+    }
+
+    /// P21.4: a headline names its story by its first word and its first
+    /// proper noun, not by its first two words.
+    #[test]
+    fn a_headline_is_named_by_its_first_word_and_its_first_proper_noun() {
+        let euronews = "Η Ρωσία συνεχίζει φονικές επιθέσεις σε Ζαπορίζια και Χάρκοβο - Ουκρανική επίθεση στη Ριαζάν";
+        assert_eq!(keyword_from_title(euronews).as_deref(), Some("ROSIAZAPORIZIA"));
+        let protothema = "Φορτηγό 30 τόνων έπεσε πάνω σε εστιατόριο στο Πουκέτ - Οκτώ τραυματίες";
+        assert_eq!(keyword_from_title(protothema).as_deref(), Some("FORTIGOPOUKET"));
+        // A capital after « - », «: » or «. » only starts a part.
+        assert_eq!(keyword_from_title("Φωτιά σε σπίτι - Τραυματίες στο Ηράκλειο").as_deref(), Some("FOTIAIRAKLEIO"));
+        // A unit, a month or a day is never the proper noun.
+        assert_eq!(keyword_from_title("Σεισμός 4,8 Ρίχτερ στη Σητεία").as_deref(), Some("SEISMOSSITEIA"));
+        assert_eq!(keyword_from_title("Χιόνια τον Ιανουάριο στα Χανιά").as_deref(), Some("CHIONIACHANIA"));
+        assert_eq!(keyword_from_title("Απεργία την Πέμπτη στον Πειραιά").as_deref(), Some("APERGIAPEIRAIA"));
+        // The first word a name itself: it and the next name.
+        assert_eq!(keyword_from_title("Ο Μητσοτάκης συναντά τον Μακρόν στο Παρίσι").as_deref(), Some("MITSOTAKISMAKRON"));
+        // No proper noun past the first word: the first two words, as before.
+        assert_eq!(keyword_from_title("Χιόνια και κρύο σε όλη τη χώρα").as_deref(), Some("CHIONIAKRYO"));
+        // In capitals every word looks like a name: the first two words, as before.
+        assert_eq!(keyword_from_title("Η ΡΩΣΙΑ ΣΥΝΕΧΙΖΕΙ ΦΟΝΙΚΕΣ ΕΠΙΘΕΣΕΙΣ ΣΕ ΖΑΠΟΡΙΖΙΑ").as_deref(), Some("ROSIASYNECHIZEI"));
+        // Title Case, as before.
+        assert_eq!(keyword_from_title("Dune: Part Three | Official Trailer").as_deref(), Some("DUNEPART"));
     }
 
     #[test]

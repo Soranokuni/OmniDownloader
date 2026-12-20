@@ -142,6 +142,10 @@ pub struct Assist {
     cfg: LlmConfig,
     /// Where a low-scored video's own title comes from (P4.34).
     titles: TitleSource,
+    /// With the model off, a video named only by its link still takes its
+    /// page's headline (P21.4). The daemon turns it on; a test's assist
+    /// stays off the network unless it asks.
+    titles_when_off: bool,
     /// After a failed call the model is not asked until then (P17.22): a
     /// hung model delays one mail, not the queue behind it.
     paused_until: Mutex<Option<Instant>>,
@@ -165,12 +169,26 @@ impl Assist {
             ..cfg
         };
         let client = LlmClient::from_settings(endpoint, model, &cfg);
-        Self { client, cfg, titles: TitleSource::Web, paused_until: Mutex::new(None), pause: PAUSE_AFTER_FAILURE }
+        Self {
+            client,
+            cfg,
+            titles: TitleSource::Web,
+            titles_when_off: false,
+            paused_until: Mutex::new(None),
+            pause: PAUSE_AFTER_FAILURE,
+        }
     }
 
     /// Titles from somewhere other than the web (tests).
     pub fn with_titles(mut self, titles: TitleSource) -> Self {
         self.titles = titles;
+        self
+    }
+
+    /// Look up the page titles of link-named videos with the model off too
+    /// (P21.4): the daemon's assist, not a test's.
+    pub fn with_titles_when_off(mut self) -> Self {
+        self.titles_when_off = true;
         self
     }
 
@@ -538,6 +556,8 @@ pub struct Uncertain {
     pub index: String,
     pub url: String,
     pub keyword: String,
+    /// Where the keyword came from.
+    pub from: KeywordSource,
     pub reasons: Vec<String>,
 }
 
@@ -555,6 +575,7 @@ pub fn uncertain_videos(parsed: &ParsedEmail) -> Vec<Uncertain> {
                 index: v.index_str,
                 url: j.url.clone(),
                 keyword: v.keyword,
+                from: v.from,
                 reasons: v.reasons,
             })
         })
@@ -565,6 +586,19 @@ pub fn uncertain_videos(parsed: &ParsedEmail) -> Vec<Uncertain> {
 /// Keywords from the videos' own titles, for those still uncertain; then a
 /// note for MCR naming what is still unsure (P4.34). No model involved.
 fn keywords_from_titles(parsed: &mut ParsedEmail, uncertain: &[Uncertain], titles: &HashMap<String, String>) {
+    apply_title_keywords(parsed, uncertain, titles);
+    let left: Vec<String> = uncertain_videos(parsed)
+        .into_iter()
+        .map(|u| format!("{} {} ({})", u.index, u.keyword, u.reasons.join(", ")))
+        .collect();
+    parsed.warnings.retain(|w| w.code != warnings::KEYWORD_UNCERTAIN);
+    if !left.is_empty() {
+        parsed.warnings.push(Warning { code: warnings::KEYWORD_UNCERTAIN.into(), detail: Some(left.join("; ")) });
+    }
+}
+
+/// The keywords of [`keywords_from_titles`], without the note.
+fn apply_title_keywords(parsed: &mut ParsedEmail, uncertain: &[Uncertain], titles: &HashMap<String, String>) {
     let still: HashSet<String> = uncertain_videos(parsed).into_iter().map(|u| u.index).collect();
     let mut set = Vec::new();
     for u in uncertain.iter().filter(|u| still.contains(&u.index)) {
@@ -579,14 +613,24 @@ fn keywords_from_titles(parsed: &mut ParsedEmail, uncertain: &[Uncertain], title
         info!("Keywords from the videos' titles: {}", set.join(", "));
         parsed.warnings.push(Warning { code: warnings::KEYWORD_FROM_TITLES.into(), detail: Some(set.join(", ")) });
     }
-    let left: Vec<String> = uncertain_videos(parsed)
+}
+
+/// With the model off (P21.4): a video only its link or nothing named
+/// (URL slug, `ASSET`) still takes its page's headline. The same lookup as
+/// with the model on (address rule, timeout, size cap); a lookup that fails
+/// leaves the name as it was.
+async fn titles_without_model(titles: &TitleSource, parsed: &mut ParsedEmail) {
+    let uncertain: Vec<Uncertain> = uncertain_videos(parsed)
         .into_iter()
-        .map(|u| format!("{} {} ({})", u.index, u.keyword, u.reasons.join(", ")))
+        .filter(|u| matches!(u.from, KeywordSource::Url | KeywordSource::Fallback))
+        .filter(|u| u.url.starts_with("http://") || u.url.starts_with("https://"))
         .collect();
-    parsed.warnings.retain(|w| w.code != warnings::KEYWORD_UNCERTAIN);
-    if !left.is_empty() {
-        parsed.warnings.push(Warning { code: warnings::KEYWORD_UNCERTAIN.into(), detail: Some(left.join("; ")) });
+    if uncertain.is_empty() {
+        return;
     }
+    let urls: Vec<String> = uncertain.iter().map(|u| u.url.clone()).collect();
+    let found = titles.titles(&urls).await;
+    apply_title_keywords(parsed, &uncertain, &found);
 }
 
 /// The journalist is still open: nobody resolved, or only the MCR desk
@@ -821,6 +865,9 @@ pub async fn interpret_with_record(
         if a.cfg.mode == LlmMode::Off {
             if triggers.iter().any(|t| *t != "keyword_polish") {
                 record = Some(journal_start(triggers, &parsed, "disabled"));
+            }
+            if a.titles_when_off {
+                titles_without_model(&a.titles, &mut parsed).await;
             }
         } else if !triggers.is_empty() {
             record = a.refine(mail, &body, &mut parsed, roster, groups, parser_cfg).await;

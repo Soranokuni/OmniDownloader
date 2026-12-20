@@ -44,6 +44,11 @@ on the MCR desk, and its card shows the reason.
   B, C of the other videos of a story always stay in their names.
 - If a file with the same name is already in the watchfolder, the new file
   gets `…_2.mxf`. The system never overwrites a file.
+- If the mail gives no keyword for a link, the system reads the headline of
+  the linked page. The keyword is the first word of the headline and the
+  first name in it (Ρωσία … Ζαπορίζια → `ROSIAZAPORIZIA`). The system removes
+  the name of the site and words such as «Δείτε βίντεο» first. If the system
+  cannot read the page, the keyword comes from the link itself.
 
 Each form (add a link, `/user`, rename) shows the name of the video while you
 type.

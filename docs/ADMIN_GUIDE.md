@@ -1420,6 +1420,12 @@ The service keeps the keys encrypted. Online providers need https. They never
 receive email addresses or phone numbers. When the LLM is off or does not
 answer, the jobs are the same.
 
+When the LLM is off, the service still reads the headline of a linked page if
+the mail gives no keyword for that link (USER_GUIDE, file names). It uses the
+same address rules as the LLM assist: never an internal address, at most 6
+seconds for each page. If the page does not answer, the keyword comes from the
+link.
+
 After a call fails (no answer in the time limit, or an error), the service does
 not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
 the queue behind it. The service marks each mail in that time

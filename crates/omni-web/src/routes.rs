@@ -4303,7 +4303,8 @@ pub async fn api_admin_save_llm(
     }
     cfg.llm = llm;
     cfg.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;
-    let assist = omni_email::assist::Assist::from_config(&cfg);
+    // The daemon's assist: page titles with the model off too (P21.4).
+    let assist = omni_email::assist::Assist::from_config(&cfg).with_titles_when_off();
     let described = assist.describe();
     state.llm.replace(assist);
     let _ = state.repo.log_audit(
