@@ -171,6 +171,8 @@ impl WebServer {
             .route("/api/admin/recipes/import", post(admin_sites::api_admin_recipes_import))
             .route("/api/admin/recipes/:id/suspend", post(admin_sites::api_admin_recipe_suspend))
             .route("/api/admin/recipes/:id/retire", post(admin_sites::api_admin_recipe_retire))
+            .route("/api/admin/player-hosts", get(admin_sites::api_admin_player_hosts))
+            .route("/api/admin/player-hosts/:host/forget", post(admin_sites::api_admin_player_host_forget))
             .route("/api/admin/repair-report", get(admin_sites::api_admin_repair_report))
             .route("/api/admin/repair/shadow", get(admin_sites::api_admin_repair_shadow))
             .route("/api/admin/repair/hold", post(admin_sites::api_admin_repair_hold))

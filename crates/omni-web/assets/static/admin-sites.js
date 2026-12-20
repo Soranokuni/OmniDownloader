@@ -5,9 +5,9 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { copyText, saveJson } from '/static/admin-common.js?v=22';
+import { copyText, saveJson } from '/static/admin-common.js?v=23';
 import { confirmDialog } from '/static/dialog.js?v=24';
-import { t } from '/static/admin-text.js?v=21';
+import { t } from '/static/admin-text.js?v=22';
 
 /** A word for a server code: `prefix.<code>` when `codes` has it, else the code itself. */
 const word = (prefix, codes, code) => (codes.includes(code) ? t(`${prefix}.${code}`) : code);
@@ -206,6 +206,46 @@ async function runSiteNow(site) {
   } catch (e) { toast(e.message, 'bad'); }
 }
 
+/* ------------------------------------------------------------------ *
+ * Video players learned from MCR (P21.6e)
+ * ------------------------------------------------------------------ */
+
+async function loadPlayerHosts() {
+  let data;
+  try {
+    data = await api('/api/admin/player-hosts');
+  } catch (e) {
+    if (e.code !== 'UNAUTHENTICATED') toast(e.message, 'bad');
+    return;
+  }
+  const hosts = data.hosts || [];
+  if (hosts.length === 0) {
+    render('player-hosts-body', el('tr', {}, el('td', { colspan: '6', class: 'empty' }, t('admin.players.none'))));
+    return;
+  }
+  render('player-hosts-body', hosts.map((h) => el('tr', {},
+    el('td', { class: 'mono' }, h.host),
+    el('td', {},
+      h.trusted
+        ? el('span', { class: 'badge ok' }, t('admin.players.trusted'))
+        : el('span', { class: `badge ${SITE_CLASS.degraded}` }, t('admin.players.waits'))),
+    el('td', { class: 'num' }, String(h.approvals)),
+    el('td', { class: 'num' }, String(h.rejections)),
+    el('td', { class: 'num' }, fmtTime(h.last_at)),
+    el('td', { class: 'right' },
+      el('button', { class: 'btn', type: 'button', onClick: () => forgetPlayerHost(h) }, t('admin.players.forget'))),
+  )));
+}
+
+async function forgetPlayerHost(h) {
+  if (!await confirmDialog(t('admin.players.forget_ask', { host: h.host }), { okLabel: t('admin.players.forget'), danger: true })) return;
+  try {
+    await api(`/api/admin/player-hosts/${encodeURIComponent(h.host)}/forget`, { method: 'POST' });
+    toast(t('admin.players.forgotten'), 'ok');
+    loadPlayerHosts();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
 const RECIPE_PAGE = 25;
 const recipesView = { all: [], shown: RECIPE_PAGE, retired: false };
 // Each recipe state's word is `admin.recipes.state.<state>`.
@@ -388,6 +428,7 @@ document.getElementById('sites-more').addEventListener('click', () => {
   renderSites();
 });
 document.getElementById('recipes-refresh').addEventListener('click', loadRecipes);
+document.getElementById('player-hosts-refresh').addEventListener('click', loadPlayerHosts);
 document.getElementById('report-refresh').addEventListener('click', loadReport);
 document.getElementById('recipes-retired').addEventListener('change', (event) => {
   recipesView.retired = event.target.checked;
@@ -724,6 +765,7 @@ export function init() {
   loadSelfcheck();
   loadSites();
   loadRecipes();
+  loadPlayerHosts();
   loadReport();
   loadCookies();
   loadTestUrl();

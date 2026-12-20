@@ -548,3 +548,55 @@ fn the_remembered_rejections_are_capped_oldest_first() -> Result<()> {
     assert_eq!(r.remembered("steps-cap"), Some(1), "the newest is kept");
     Ok(())
 }
+
+/// P21.6e: a held video from an unnamed in-article player teaches its host, never
+/// a ladder attempt of the same job that held nothing in the end (a stale attempt
+/// would take the approval and move its recipe toward delivering without MCR).
+#[test]
+fn a_player_hold_never_teaches_a_stale_repair_attempt() -> Result<()> {
+    let r = rig();
+    let (rid, hash) = r.recipe("stale", Origin::Llm);
+    let attempt_decision = |job: i64| -> Option<String> {
+        r.raw()
+            .query_row("SELECT mcr_decision FROM repair_attempts WHERE job_id = ?", params![job], |row| row.get(0))
+            .unwrap()
+    };
+    let player_hold = |n: u32| -> i64 {
+        let id = r
+            .repo
+            .enqueue(&NewJob::new(format!("https://news.example/story-{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        assert!(r.repo.lease_job_by_id(id, "w", 180).unwrap());
+        // A ladder attempt that ended `held` but wrote no hold of its own.
+        let at = r.repo.start_attempt(id, "hold", Utc::now()).unwrap();
+        let end = AttemptEnd {
+            rung: Some("recipes".into()),
+            outcome: Some("held".into()),
+            recipe_id: Some(rid),
+            recipe_hash: Some(hash.clone()),
+            domain: Some(DOMAIN.into()),
+            candidates_json: Some(serde_json::json!([{ "url": A, "origin": "recipe:x" }]).to_string()),
+            held_url: Some(A.to_string()),
+            next_index: 0,
+            ..Default::default()
+        };
+        r.repo.finish_attempt(at, &end, Utc::now()).unwrap();
+        // The normal path then held the player's video.
+        assert!(r.repo.hold_output(id, "w", "temp/held/x/clip.mxf", 10, &sha(), Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        assert!(r.repo.mark_held_frame(id, "w", "player.example-video.test").unwrap());
+        assert!(r.repo.finish(id, "w", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        id
+    };
+    let a = player_hold(1);
+    assert!(r.repo.approve_held(a, &sha(), "desk")?);
+    assert_eq!(r.repo.recipe_site_approvals(rid, DOMAIN)?, 0, "the recipe learned nothing");
+    assert_eq!(attempt_decision(a), None, "the stale attempt has no decision");
+    assert!(r.repo.player_host_trusted("player.example-video.test")?);
+    let b = player_hold(2);
+    assert!(r.repo.reject_held(b, "wrong_video", "no", "desk")?);
+    assert_eq!(attempt_decision(b), None);
+    assert!(r.skips().is_empty(), "no skip from a player hold");
+    assert!(r.site(rid).is_none(), "no recipe row, no rejection on the site");
+    Ok(())
+}

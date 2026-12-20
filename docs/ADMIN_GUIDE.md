@@ -1462,6 +1462,22 @@ recipe that already downloads when MCR rejects a different job still goes to
 Dalet. After a rejection, check the deliveries from that site for the next few
 minutes.
 
+**Players learned from MCR.** An article can show its video in a player from a
+different site that the service does not know. The video from such a player
+waits for MCR approval.
+
+- When MCR approves it, the next videos from that exact player host go
+  directly to the watchfolder. The job log shows a line that names the host.
+- Each rejection, for any reason, makes the videos from that host wait again.
+  A later approval trusts the host again.
+- **Admin → Sites → Video players learned from MCR** lists the hosts. Use
+  **Forget** to remove one. Its next video then waits for MCR again.
+- Repaired videos and «Επόμενη επιλογή» always wait for approval.
+
+CAUTION: The service checks the trust when the browser chooses the video. A job
+from the same player that already downloads when MCR rejects a different job
+still goes to Dalet.
+
 To go back to "nothing repaired gets to Dalet without MCR", set `0`.
 
 ### 5.6 Secrets
@@ -1594,6 +1610,7 @@ The action button tells you what it does.
 | **Self-heal** | The overnight retries of the last 30 days on news sites that stopped to give video. The service downloads nothing. |
 | **Self-check** | The daily check links ("a link that has a video" for each site). **Add link**, remove, **Run the check now**. |
 | **Sites** | The health of each site (healthy, degraded, broken): recent success, last error, canary checks, **Run now**. |
+| **Video players** | Players that MCR approved or rejected: **Forget**. |
 | **Recipes** | Learned extraction recipes: **Export recipes.json** / import, **Suspend**, **Retire for good**. |
 | **Repair report (30 days)** | What the repair route did, or can have done. |
 | **Test URL** | Send a page through extraction and the repair ladder. The service queues nothing (**Run**). |

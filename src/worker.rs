@@ -1138,6 +1138,9 @@ async fn run_job_steps(
     let mut sniffed_streams: Vec<String> = Vec::new();
     // The unnamed player pages among them (P21.6a): not a sign of the page's own video.
     let mut frame_streams: Vec<String> = Vec::new();
+    // The host of the unnamed player whose video this run holds for MCR (P21.6e): MCR's
+    // decision on the held video teaches it.
+    let mut held_frame_host: Option<String> = None;
     // Every video the sniffer found is already queued as this job's sibling: the
     // job ends as NO_STREAM_FOUND for that reason, without the page assessment or
     // the repair ladder (they would look for, and could repair into, a second copy).
@@ -1376,21 +1379,40 @@ async fn run_job_steps(
                         }
                         omni_broadcast::article::queue_article_siblings(repo, owner, &mut retry_job, &primary, &streams, &facts);
                         omni_broadcast::article::offer_site_wide(repo, &retry_job, &offered_furniture);
-                        // A video taken from an unnamed player page waits for MCR (P21.6a).
+                        // A video taken from an unnamed player page waits for MCR (P21.6a), unless
+                        // MCR's last decision on that player's host was an approval (P21.6e).
                         let primary_is_frame = is_frame(&primary);
-                        if primary_is_frame {
-                            info!(
-                                "Job #{job_id}: {} is an unnamed player page; the video waits for MCR approval",
-                                omni_core::cookies::host_and_path(&primary)
-                            );
-                            note_event(
-                                repo,
-                                job_id,
-                                "INFO",
-                                Some(JobStage::Extract),
-                                "The video came from a player the browser could not read directly; it waits for MCR approval",
-                            );
+                        let (trust, frame_host) = frame_trust(repo, job_id, primary_is_frame, &primary);
+                        match (&trust, frame_host.as_deref()) {
+                            (FrameTrust::Trusted, Some(host)) => {
+                                info!("Job #{job_id}: the player at {host} is known from an MCR approval; delivering without waiting");
+                                note_event(
+                                    repo,
+                                    job_id,
+                                    "INFO",
+                                    Some(JobStage::Extract),
+                                    &format!(
+                                        "The video came from the player at {host}, which MCR approved before; it goes to the watchfolder without waiting"
+                                    ),
+                                );
+                            }
+                            (FrameTrust::Unknown, _) => {
+                                info!(
+                                    "Job #{job_id}: {} is an unnamed player page; the video waits for MCR approval",
+                                    omni_core::cookies::host_and_path(&primary)
+                                );
+                                note_event(
+                                    repo,
+                                    job_id,
+                                    "INFO",
+                                    Some(JobStage::Extract),
+                                    "The video came from a player the browser could not read directly; it waits for MCR approval. If MCR approves it, the next videos from this player go to the watchfolder without waiting.",
+                                );
+                                held_frame_host = frame_host;
+                            }
+                            _ => {}
                         }
+                        let delivery = sniffed_delivery(trust, repair.cfg.hold_hours, repair.cfg.held_max_bytes);
                         retry_job.url = primary;
                         sniff_referer = Some(bundle.referer.clone());
                         if !repo.set_stage(job_id, owner, JobStage::Download)? {
@@ -1405,7 +1427,7 @@ async fn run_job_steps(
                                 Some(&bundle.user_agent),
                                 frame_cookies(primary_is_frame, bundle.cookies.as_deref()),
                                 Some(cancel.clone()),
-                                frame_delivery(primary_is_frame, repair.cfg.hold_hours, repair.cfg.held_max_bytes),
+                                delivery,
                             )
                             .await;
                     }
@@ -1574,6 +1596,13 @@ async fn run_job_steps(
     match process_result {
         Ok(omni_broadcast::pipeline::RunOutcome::Held) => {
             // Made and checked, but held for MCR (P10.5): nothing was delivered.
+            // The player is marked before the job is parked: after that, MCR could
+            // decide before the mark lands (P21.6e).
+            if let Some(h) = held_frame_host.as_deref() {
+                if !repo.mark_held_frame(job_id, owner, h)? {
+                    warn!("Job #{job_id}: no longer ours; the held video's player is not recorded");
+                }
+            }
             finish_held(repo, job_id, owner)?;
             Ok(())
         }
@@ -2514,14 +2543,41 @@ fn offerable_furniture(
     furniture.iter().filter(|f| !meta.get(&f.url).is_some_and(|m| m.frame)).cloned().collect()
 }
 
+/// What the service knows of the player the job's sniffed video came from (P21.6e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameTrust {
+    /// Not an unnamed player page: the site's own video.
+    NotAFrame,
+    /// An unnamed player page MCR has not approved (or rejected last).
+    Unknown,
+    /// An unnamed player page whose host MCR approved last.
+    Trusted,
+}
+
 /// How the job's sniffed video is delivered: one taken from an unnamed player page (P21.6a)
-/// waits for MCR approval, as a repaired one does (owner, 2026-12-19); any other goes to the
-/// watchfolder.
-fn frame_delivery(is_frame: bool, hold_hours: i64, held_max_bytes: u64) -> omni_broadcast::pipeline::DeliveryMode {
-    if is_frame {
-        omni_broadcast::pipeline::DeliveryMode::Hold { hold_hours, held_max_bytes }
-    } else {
-        omni_broadcast::pipeline::DeliveryMode::Deliver
+/// waits for MCR approval, as a repaired one does (owner, 2026-12-19), unless MCR's last
+/// decision on that player's host was an approval (P21.6e); any other goes to the watchfolder.
+pub(crate) fn sniffed_delivery(trust: FrameTrust, hold_hours: i64, held_max_bytes: u64) -> omni_broadcast::pipeline::DeliveryMode {
+    match trust {
+        FrameTrust::Unknown => omni_broadcast::pipeline::DeliveryMode::Hold { hold_hours, held_max_bytes },
+        FrameTrust::NotAFrame | FrameTrust::Trusted => omni_broadcast::pipeline::DeliveryMode::Deliver,
+    }
+}
+
+/// The trust of the player `primary` came from, and its host (P21.6e). A failed lookup is
+/// `Unknown`: the video waits.
+fn frame_trust(repo: &Repository, job_id: i64, is_frame: bool, primary: &str) -> (FrameTrust, Option<String>) {
+    if !is_frame {
+        return (FrameTrust::NotAFrame, None);
+    }
+    let Some(host) = omni_core::urlnorm::player_host(primary) else { return (FrameTrust::Unknown, None) };
+    match repo.player_host_trusted(&host) {
+        Ok(true) => (FrameTrust::Trusted, Some(host)),
+        Ok(false) => (FrameTrust::Unknown, Some(host)),
+        Err(e) => {
+            warn!("Job #{job_id}: could not read whether the player at {host} is trusted; the video waits: {e:#}");
+            (FrameTrust::Unknown, Some(host))
+        }
     }
 }
 
@@ -4287,11 +4343,77 @@ mod sniff_fallback_tests {
     #[test]
     fn a_video_from_an_unnamed_player_waits_for_mcr() {
         use omni_broadcast::pipeline::DeliveryMode;
-        assert_eq!(super::frame_delivery(true, 24, 5_000), DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 5_000 });
-        assert_eq!(super::frame_delivery(false, 24, 5_000), DeliveryMode::Deliver);
+        assert_eq!(super::sniffed_delivery(super::FrameTrust::Unknown, 24, 5_000), DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 5_000 });
+        assert_eq!(super::sniffed_delivery(super::FrameTrust::NotAFrame, 24, 5_000), DeliveryMode::Deliver);
         // The article site's cookies never go to the player's host.
         assert_eq!(super::frame_cookies(true, Some("sid=1")), None);
         assert_eq!(super::frame_cookies(false, Some("sid=1")), Some("sid=1"));
+    }
+
+    /// P21.6e: a player MCR approved last delivers at once; an unknown one waits; the site's
+    /// own video is delivered as before.
+    #[test]
+    fn a_trusted_player_delivers_and_an_unknown_one_waits() {
+        use super::FrameTrust;
+        use omni_broadcast::pipeline::DeliveryMode;
+        assert_eq!(super::sniffed_delivery(FrameTrust::NotAFrame, 24, 20 << 30), DeliveryMode::Deliver);
+        assert_eq!(super::sniffed_delivery(FrameTrust::Unknown, 24, 20 << 30), DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 20 << 30 });
+        assert_eq!(super::sniffed_delivery(FrameTrust::Trusted, 24, 20 << 30), DeliveryMode::Deliver);
+    }
+
+    /// P21.6e: the trust is read from MCR's decisions, by the exact host; an IP literal is never trusted.
+    #[test]
+    fn frame_trust_reads_the_learned_host() {
+        use super::FrameTrust;
+        use chrono::{Duration, Utc};
+        use omni_core::models::{JobStatus, NewJob};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = omni_core::repository::Repository::new(dir.path().join("omni.db")).unwrap();
+        let sha = "ab".repeat(32);
+        // MCR approves one video from player.example-video.test.
+        let id = repo
+            .enqueue(&NewJob::new("https://www.example-news.gr/a/1", "1_ANNA_GIORTI", "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        assert!(repo.lease_job_by_id(id, "w", 180).unwrap());
+        assert!(repo.hold_output(id, "w", "temp/held/x/clip.mxf", 10, &sha, Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        assert!(repo.mark_held_frame(id, "w", "player.example-video.test").unwrap());
+        assert!(repo.finish(id, "w", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        assert!(repo.approve_held(id, &sha, "desk").unwrap());
+
+        let approved = "https://Player.Example-Video.test/e/9";
+        assert_eq!(super::frame_trust(&repo, 2, true, approved), (FrameTrust::Trusted, Some("player.example-video.test".into())));
+        assert_eq!(
+            super::frame_trust(&repo, 2, true, "https://other-player.test/e/1"),
+            (FrameTrust::Unknown, Some("other-player.test".into()))
+        );
+        assert_eq!(super::frame_trust(&repo, 2, true, "https://x.player.example-video.test/e/1").0, FrameTrust::Unknown);
+        assert_eq!(super::frame_trust(&repo, 2, true, "http://127.0.0.1:5555/e/1"), (FrameTrust::Unknown, Some("127.0.0.1".into())));
+        assert_eq!(super::frame_trust(&repo, 2, false, approved), (FrameTrust::NotAFrame, None));
+    }
+
+    /// P21.6e: the Found arm decides its delivery through `sniffed_delivery`, the Held arm marks
+    /// the player before the job is parked, and the repair ladder never reads player trust.
+    #[test]
+    fn the_player_is_read_before_the_download_and_marked_before_the_hold_is_parked() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        let start = src.find("async fn run_job_steps(").expect("run_job_steps");
+        let body = &src[start..];
+        let found = body.find("sniff_end = SniffEnd::Found;").expect("the Found arm");
+        let arm = &body[found..found + body[found..].find("None if all_dead.is_some()").expect("the arm's end")];
+        let decided = arm.find(concat!("sniffed_", "delivery(")).expect("the delivery decided");
+        let download = arm.find(".process_job_mode(").expect("the download");
+        assert!(decided < download, "decided {decided}, download {download}");
+        assert!(arm.find(concat!("frame_", "trust(repo, job_id,")).unwrap() < decided);
+        let held = body.find("match process_result {").expect("the outcome");
+        let held_arm = &body[held..];
+        let mark = held_arm.find(concat!("repo.mark_", "held_frame(job_id, owner, h)")).expect("the mark");
+        let park = held_arm.find(concat!("finish_", "held(repo, job_id, owner)")).expect("the park");
+        assert!(mark < park, "mark {mark}, park {park}");
+        let repair = include_str!("repair.rs");
+        assert!(!repair.contains(concat!("player_host_", "trusted")), "repaired videos always wait");
+        assert!(!include_str!("repair_dry.rs").contains(concat!("player_host_", "trusted")));
     }
 
     /// P21.6a: the Found arm downloads and probes with these choices, not around them.
@@ -4303,9 +4425,9 @@ mod sniff_fallback_tests {
         let body = &src[start..];
         let found = body.find("sniff_end = SniffEnd::Found;").expect("the Found arm");
         let arm = &body[found..found + body[found..].find("None if all_dead.is_some()").expect("the arm's end")];
-        assert!(arm.contains("frame_delivery(primary_is_frame, repair.cfg.hold_hours, repair.cfg.held_max_bytes)"));
+        assert!(arm.contains("let delivery = sniffed_delivery(trust, repair.cfg.hold_hours, repair.cfg.held_max_bytes);"));
         assert!(arm.contains("frame_cookies(primary_is_frame, bundle.cookies.as_deref())"));
-        assert!(!arm.contains("DeliveryMode::Deliver"), "the Found arm chooses its delivery only through frame_delivery");
+        assert!(!arm.contains("DeliveryMode::Deliver"), "the Found arm chooses its delivery only through sniffed_delivery");
         assert!(arm.find("without_other_frames(").is_none(), "filtered before the arm");
         let probe = body.find("p = engine.probe_candidate(probes, job_id, &u,").expect("the probe");
         let guard = body.find("let cookies = frame_cookies(is_frame(&u), session.cookies.as_deref());").expect("the probe's cookies");
@@ -4343,7 +4465,7 @@ mod sniff_fallback_tests {
         assert!(super::offerable_furniture(&furniture, &meta).is_empty());
         let other = omni_core::site_videos::Furniture { url: "https://www.youtube.com/watch?v=sItEpRoMo01".into(), other_articles: 3 };
         assert_eq!(super::offerable_furniture(std::slice::from_ref(&other), &meta), vec![other]);
-        assert_eq!(super::frame_delivery(meta[&f1].frame, 24, 1), omni_broadcast::pipeline::DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 1 });
+        assert_eq!(super::sniffed_delivery(if meta[&f1].frame { super::FrameTrust::Unknown } else { super::FrameTrust::NotAFrame }, 24, 1), omni_broadcast::pipeline::DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 1 });
     }
 
     /// P21.6a: the page assessment does not count a failed unnamed player page as the page's video.
