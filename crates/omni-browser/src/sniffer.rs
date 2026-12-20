@@ -1092,7 +1092,8 @@ impl StreamSniffer {
                 // read, nothing from it is run or spliced.
                 const ARTICLE_SEL = 'article, [itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body';
                 const STRONG_SEL = '[itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body';
-                const COMMENT_SEL = '.comment, .comment-body, .comments, #comments, [id^="comment-"]';
+                // Ids in any case: protothema's comments are `#Comments`.
+                const COMMENT_SEL = '.comment, .comment-body, .comments, [id="comments" i], [id^="comment-" i]';
                 const OUTSIDE_TAGS = new Set(['ASIDE', 'NAV', 'FOOTER']);
                 // A whole class token (or the id): a marker word at its start or
                 // end between - or _, not a state or category label.
@@ -1141,10 +1142,10 @@ impl StreamSniffer {
                     return !outer || !b.contains(outer);
                 }).length;
                 const widget = (b) => {
-                    if (!namedOutside(b) || b.querySelector(STORY_PART)) return false;
+                    if (!namedOutside(b) || b.querySelector(STORY_PART) || holdsStrong(b)) return false;
                     return markerWords(b).some((w) => w !== 'sidebar') || topArticles(b) >= 2;
                 };
-                const namedAbove = (a) => !a.querySelector(STRONG_SEL) && above(a, widget);
+                const namedAbove = (a) => !holdsStrong(a) && above(a, widget);
                 const eligibility = new Map();
                 const eligible = (a) => {
                     if (!eligibility.has(a)) eligibility.set(a, !inComment(a) && !above(a, outsideRole) && !namedAbove(a));
@@ -1181,6 +1182,27 @@ impl StreamSniffer {
                     }
                     return n;
                 };
+                // A story body the selectors above do not name (P21.6c): a
+                // div, section, main or article whose whole class token says
+                // "article/story/post/entry/news body" (`articleContainer__main`,
+                // `c-article-content`) and holds 400 characters of text counts
+                // as the strong container. Read once per evaluation.
+                const BODY_TOKEN = /^(article|story|post|entry|news)(container|wrapper)?[-_]{1,2}(body|content|main|text)$/;
+                const BODY_EXACT = new Set(['c-article-content']);
+                let extra;
+                const extraStrong = () => {
+                    if (extra) return extra;
+                    extra = new Set();
+                    for (const b of Array.from(document.querySelectorAll('div[class], section[class], main[class], article[class]'))) {
+                        if (b.matches(STRONG_SEL)) continue;
+                        const hit = String(b.getAttribute('class') || '').split(/\s+/).some((t) => { t = t.toLowerCase(); return BODY_EXACT.has(t) || BODY_TOKEN.test(t); });
+                        if (hit && textLen(b) >= 400) extra.add(b);
+                    }
+                    return extra;
+                };
+                const isStrong = (b) => b.matches(STRONG_SEL) || extraStrong().has(b);
+                const holdsStrong = (a) => a.querySelector(STRONG_SEL) !== null || Array.from(extraStrong()).some((x) => x !== a && a.contains(x));
+                const anyStrong = () => document.querySelector(STRONG_SEL) !== null || extraStrong().size > 0;
                 let dominant;
                 const dominantArticle = () => {
                     if (dominant !== undefined) return dominant;
@@ -1188,12 +1210,12 @@ impl StreamSniffer {
                     dominant = sizes.length > 0 && (sizes.length === 1 || sizes[0][1] >= 2 * sizes[1][1]) ? sizes[0][0] : null;
                     return dominant;
                 };
-                const isStory = (a) => !inList(a) || a === dominantArticle() || a.querySelector(STRONG_SEL) !== null;
+                const isStory = (a) => !inList(a) || a === dominantArticle() || holdsStrong(a);
                 // Whether the page has a story at all: else a card says nothing (null).
                 let storySeen;
                 const pageHasStory = () => {
                     if (storySeen === undefined) {
-                        storySeen = document.querySelector(STRONG_SEL) !== null || counted().some(isStory);
+                        storySeen = anyStrong() || counted().some(isStory);
                     }
                     return storySeen;
                 };
@@ -1201,12 +1223,19 @@ impl StreamSniffer {
                 // items in the body) is the story, unless a named widget or
                 // an outside tag stands between them.
                 const inStory = (a) => {
-                    const outer = a.parentElement && a.parentElement.closest(ARTICLE_SEL);
+                    let outer = null;
+                    for (let b = a.parentElement; b; b = b.parentElement) {
+                        if (b.matches(ARTICLE_SEL) || extraStrong().has(b)) { outer = b; break; }
+                    }
                     if (!outer) return false;
                     for (let b = a.parentElement; b && b !== outer; b = b.parentElement) {
                         if (outsideRole(b) || namedOutside(b)) return false;
                     }
-                    return outer.tagName !== 'ARTICLE' || outer.matches(STRONG_SEL) || isStory(outer);
+                    // A body known only by its class token and length may also
+                    // hold a feed of other stories' cards: the article must
+                    // then be a story of its own.
+                    if (!outer.matches(ARTICLE_SEL)) return isStory(a);
+                    return outer.tagName !== 'ARTICLE' || isStrong(outer) || isStory(outer);
                 };
                 const inArticle = (el) => {
                     try {
@@ -1214,17 +1243,21 @@ impl StreamSniffer {
                         for (let a = el.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
                             // A comment is never the article, even as an <article> element.
                             if (a.matches(COMMENT_SEL)) { marker = true; continue; }
-                            if (a.matches(ARTICLE_SEL)) {
+                            if (a.matches(ARTICLE_SEL) || extraStrong().has(a)) {
                                 if (marker) return false;
+                                // A body known only by its class token and length is
+                                // checked like a bare <article>: it may be a card in a sidebar.
+                                const byText = !a.matches(STRONG_SEL) && extraStrong().has(a);
                                 // A bare <article> may be a card in a sidebar: tags and
                                 // roles above it can still say so (not class names).
-                                if (a.tagName !== 'ARTICLE' || a.matches(STRONG_SEL)) return true;
+                                if (!byText && (a.tagName !== 'ARTICLE' || a.matches(STRONG_SEL))) return true;
                                 for (let b = a.parentElement; b && b !== document.body && b !== document.documentElement; b = b.parentElement) {
                                     const r = (b.getAttribute('role') || '').toLowerCase();
                                     if (OUTSIDE_TAGS.has(b.tagName) || r === 'navigation' || r === 'complementary') return false;
                                 }
                                 // A comment, even a bare <article> under the comments.
                                 if (inComment(a)) return false;
+                                if (byText) return true;
                                 if (inStory(a)) return true;
                                 // A card under a named widget ("related"): outside when the page has its story elsewhere.
                                 if (namedAbove(a) && pageHasStory()) return false;
@@ -1277,7 +1310,7 @@ impl StreamSniffer {
                     try {
                         let b = el.parentElement;
                         for (let i = 0; i < 6 && b && b !== document.body && b !== document.documentElement; i++, b = b.parentElement) {
-                            if (b.matches(STRONG_SEL) || b.matches('main, [role="main"]')) return false;
+                            if (isStrong(b) || b.matches('main, [role="main"]')) return false;
                             if (b.tagName === 'ARTICLE' && isStory(b)) return false;
                             if (b.querySelector('h1') || textLen(b) > 400) return false;
                             const cardish = b.tagName === 'ARTICLE' || b.tagName === 'LI' || b.querySelector('img, picture, h2, h3, h4, h5, h6') !== null;

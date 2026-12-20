@@ -794,3 +794,74 @@ async fn a_card_video_named_by_og_video_stays_another_storys() {
     assert!(media.meta[&card].elsewhere && !media.meta[&card].declared, "meta: {:?}", media.meta);
     assert!(omni_browser::sniffer::is_demoted(&media.meta, &card));
 }
+
+/// P21.6c, protothema shape: the story's body is named only by a class token
+/// (`articleContainer__main`), not by a selector the sniffer knows. Its video
+/// is in the article and primary; the aside's and the card grid's are not.
+#[tokio::test]
+async fn a_story_body_named_by_a_class_token_is_the_article() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/story_body_by_class_token.html"), 8).await;
+    let (body, aside) = (yt("bOdYvId0001"), yt("aSiDeVi0001"));
+    assert_eq!(media.meta[&body].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, body, "all: {:?}", media.all_streams);
+    assert_eq!(media.meta[&aside].in_article, Some(false), "meta: {:?}", media.meta);
+    assert!(omni_browser::sniffer::is_demoted(&media.meta, &aside), "meta: {:?}", media.meta);
+    for c in ["c1", "c2", "c3"] {
+        let card = format!("{base}/media/cards/{c}.mp4");
+        assert_eq!(media.meta[&card].in_article, Some(false), "{card}: {:?}", media.meta);
+    }
+}
+
+/// P21.6c: short teasers in cards, each in a block named like a body
+/// (`article-text`), are not a story: below 400 characters a class token
+/// says nothing, so a grid with no story still says nothing (`None`).
+#[tokio::test]
+async fn teaser_texts_named_like_a_body_do_not_make_cards_stories() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/teaser_cards_named_like_a_body.html"), 8).await;
+    assert!(!media.all_streams.is_empty());
+    for u in &media.all_streams {
+        assert_eq!(media.meta.get(u).and_then(|m| m.in_article), None, "{u}: {:?}", media.meta);
+    }
+}
+
+/// P21.6c review, protothema shape: the body named by a class token also
+/// holds a feed of link-less card `<article>`s. The cards are other
+/// stories': out of the article; the story's own video stays in and primary.
+#[tokio::test]
+async fn cards_inside_a_body_named_by_a_class_token_are_not_the_article() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/story_body_by_class_token_holding_a_card_feed.html"), 8).await;
+    let story = yt("fEeDsToRy01");
+    assert_eq!(media.meta[&story].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, story, "all: {:?}", media.all_streams);
+    for c in ["f1", "f2", "f3"] {
+        let card = format!("{base}/media/feed/{c}.mp4");
+        assert_eq!(media.meta[&card].in_article, Some(false), "{card}: {:?}", media.meta);
+    }
+}
+
+/// P21.6c review: a long excerpt card in an `<aside>`, named like a body
+/// (`article.news-content`), is still a sidebar card: out of the article.
+#[tokio::test]
+async fn a_long_card_named_like_a_body_in_an_aside_is_not_the_article() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/long_excerpt_card_named_like_a_body_in_aside.html"), 8).await;
+    assert_eq!(media.meta[&yt("aSiDeExCrP1")].in_article, Some(false), "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&yt("aSiDeStOrY1")].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, yt("aSiDeStOrY1"), "all: {:?}", media.all_streams);
+}
+
+/// P21.6c review, protothema shape: the comments (`#Comments`, capital C)
+/// sit inside the body named by a class token. A reader's video there is
+/// not the article's; the story's video stays primary.
+#[tokio::test]
+async fn a_video_in_capitalised_comments_inside_the_body_is_not_the_article() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/comments_by_capitalised_id_in_body.html"), 8).await;
+    let (story, comment) = (yt("cOmMsToRy01"), yt("cOmMvIdEo01"));
+    assert_ne!(media.meta[&comment].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&story].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, story, "all: {:?}", media.all_streams);
+}
