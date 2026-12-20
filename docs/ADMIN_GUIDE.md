@@ -1426,6 +1426,12 @@ same address rules as the LLM assist: never an internal address, at most 6
 seconds for each page. If the page does not answer, the keyword comes from the
 link.
 
+When a worker starts a mail job that only its link named (or `ASSET`), it
+reads the headline one more time. If there is no headline, it asks yt-dlp for
+the title. This step takes at most 20 seconds and never stops the job. It
+occurs one time for each job and only before the download. It also occurs when
+the repair mode is off.
+
 After a call fails (no answer in the time limit, or an error), the service does
 not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
 the queue behind it. The service marks each mail in that time

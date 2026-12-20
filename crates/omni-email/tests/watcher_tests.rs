@@ -2585,3 +2585,32 @@ async fn the_jobs_of_a_mail_share_one_numbered_folder_and_the_mails_day() {
         assert_eq!(m2[0].mail_folder.as_deref(), Some("01_THEMATA"), "a run across midnight");
     }
 }
+
+/// P21.4b: a mail job stores where its keyword came from, so the worker can
+/// later name it from its page's title only when its link (or nothing) named
+/// it. A job a person queues stores nothing and is never renamed.
+#[tokio::test]
+async fn a_mail_job_stores_where_its_keyword_came_from() {
+    let (_dir, repo) = repo();
+    let link_only = mail("m1", "Fw:", "1.\nhttps://www.portal.example/world/fortigo-tonon-epese-sto-pouket");
+    let titled = mail("m2", "ΘΕΜΑΤΑ", "1. ΣΕΙΣΜΟΣ ΣΤΗ ΣΗΤΕΙΑ\nhttps://www.youtube.com/watch?v=w0451");
+    let source = FakeSource::with(vec![link_only, titled]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+
+    let jobs = repo.get_all_jobs().unwrap();
+    let of = |key: &str| jobs.iter().find(|j| j.email_message_id.as_deref() == Some(key)).unwrap();
+    let url_named = of("<m1@example.gr>");
+    assert_eq!(url_named.keyword_source.as_deref(), Some("url"), "{}", url_named.slug);
+    let numbered = of("<m2@example.gr>");
+    assert_eq!(numbered.keyword_source.as_deref(), Some("title"), "{}", numbered.slug);
+
+    let by_hand = repo
+        .enqueue(
+            &omni_core::models::NewJob::new("https://www.portal.example/world/other-story", "01_PAPADAKI_OTHER", "PAPADAKI"),
+            omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
+        )
+        .unwrap()
+        .job_id();
+    assert_eq!(repo.get_job(by_hand).unwrap().unwrap().keyword_source, None, "a person's job is never renamed");
+}

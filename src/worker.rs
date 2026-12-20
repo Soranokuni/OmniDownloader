@@ -679,6 +679,105 @@ pub(crate) fn discard_finished_capture(repo: &Repository, engine: &BroadcastEngi
     }
 }
 
+/// The longest the page-title naming may hold a job back (P21.4b).
+const PAGE_TITLE_BUDGET: Duration = Duration::from_secs(20);
+/// yt-dlp's title lookup inside [`PAGE_TITLE_BUDGET`].
+const PAGE_TITLE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The job's history when no title names the video.
+pub(crate) const NO_PAGE_TITLE_EVENT: &str = "No page title found; the name stays";
+
+/// Whether the worker asks this job's page for a name (P21.4b): a mail job only
+/// its link (or nothing) named, no person acted on, never delivered, with a web
+/// link. The repository's guard decides again at the rename.
+fn wants_page_title_name(job: &omni_core::models::Job) -> bool {
+    job.named_by_link_only()
+        && !job.human_touched
+        && job.delivered_at.is_none()
+        && (job.url.starts_with("http://") || job.url.starts_with("https://"))
+}
+
+/// The job's page title, tidied for its site (P21.4): the page's own title
+/// (oEmbed / `og:title`, its lookup public addresses only), else yt-dlp's.
+/// Nothing is asked about a link whose host is not public (P2.12: the job path
+/// judges it right after); yt-dlp is never asked about a file-locker link or
+/// an attachment.
+async fn page_title_of(repair: &repair::RepairCtx, job: &omni_core::models::Job) -> Option<String> {
+    let (parsed, host) = omni_core::net::parse_public_url(&job.url).ok()?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if host.parse::<std::net::IpAddr>().is_err() && !repair.env.host_is_public(&host, port).await {
+        return None;
+    }
+    let url = job.url.as_str();
+    let tidy = |t: &str| Some(omni_email::link_titles::tidy_for(t, url)).filter(|t| !t.is_empty());
+    if let Some(t) = repair.env.titles().titles(std::slice::from_ref(&job.url)).await.get(url).and_then(|t| tidy(t)) {
+        return Some(t);
+    }
+    if matches!(job.extraction_method.as_deref(), Some("locker" | "attachment")) || omni_core::locker::is_locker(url) {
+        return None;
+    }
+    let info = repair.env.ytdl_probe(parsed.as_str(), PAGE_TITLE_PROBE_TIMEOUT).await.ok()?;
+    info.title.as_deref().and_then(tidy)
+}
+
+/// P21.4b: a mail video whose name came only from its link (or `ASSET`) is
+/// named once from its page's title, before extraction. Never fails the job:
+/// no title, a timeout or an error leaves the name. Only the lease holder
+/// renames, never after a person did, never past EXTRACT; `job` follows the row.
+async fn name_from_page_title(
+    repo: &Repository,
+    repair: &repair::RepairCtx,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    cancel: &CancellationToken,
+) {
+    if !wants_page_title_name(job) {
+        return;
+    }
+    let job_id = job.id;
+    let Some(title) = until_cancelled(cancel, tokio::time::timeout(PAGE_TITLE_BUDGET, page_title_of(repair, job))).await else {
+        return;
+    };
+    // Tried once (P21.4b): no title, or none that names the video anew, is
+    // stored too, so no retry asks again. Only while the lease is ours.
+    let tried = |job: &mut omni_core::models::Job| match repo.mark_leased_job_title_tried(job_id, owner) {
+        Ok(true) => {
+            job.keyword_source = Some(omni_core::models::KEYWORD_SOURCE_PAGE_TITLE_NONE.to_string());
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            warn!("Job #{job_id}: the page-title lookup could not be recorded: {e:#}");
+            false
+        }
+    };
+    let Some(title) = title.ok().flatten() else {
+        if tried(job) {
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), NO_PAGE_TITLE_EVENT);
+        }
+        return;
+    };
+    let keyword = omni_email::parser::keyword_from_title(&title).filter(|k| !omni_email::parser::is_generic_keyword(k));
+    let Some(keyword) = keyword.filter(|k| *k != job.keyword) else {
+        tried(job);
+        return;
+    };
+    let slug = omni_core::slug::compose(&job.index_str, &job.journalist, &keyword);
+    match repo.rename_leased_job_keyword(job_id, owner, &keyword, &slug) {
+        Ok(true) => {
+            let old = std::mem::replace(&mut job.slug, slug);
+            job.keyword = keyword;
+            job.keyword_source = Some(omni_core::models::KEYWORD_SOURCE_PAGE_TITLE.to_string());
+            // Slugs only: never the title or the link.
+            let line = format!("Named from the page title: {old} -> {}", job.slug);
+            info!("Job #{job_id}: {line}");
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), &line);
+        }
+        // A person renamed it meanwhile, or the lease moved: nothing more is written.
+        Ok(false) => info!("Job #{job_id}: not named from the page title (renamed by a person, or no longer ours)"),
+        Err(e) => warn!("Job #{job_id}: the name from the page title could not be stored: {e:#}"),
+    }
+}
+
 /// Run one leased job through the pipeline.
 ///
 /// Extracted from the worker loop so the lease, the heartbeat and the permit are
@@ -729,6 +828,11 @@ async fn run_job_steps(
     if job.delivery_wait {
         return run_waiting_delivery(repo, engine, owner, &job, &cancel, repair).await;
     }
+
+    // A mail video only its link (or nothing) named takes its page's title now
+    // (P21.4b), once, before the article is read: its siblings inherit the name.
+    let mut job = job;
+    name_from_page_title(repo, repair, owner, &mut job, &cancel).await;
 
     // File lockers are never handed to yt-dlp as they are: the link is a landing
     // page, not a media URL. A share of one file the vendor serves directly
@@ -813,7 +917,6 @@ async fn run_job_steps(
     // still carries "…-ΒΙΝΤΕΟ", and some sites (amna.gr) answer 200 for the
     // decorated address, so a 404 never says so. The same rule as the
     // parser: no guess, no request.
-    let mut job = job;
     // The first request of the job path is the first thing checked (P2.12): a link to a
     // loopback, private, link-local or reserved address ends the job here, before any
     // request of any kind (the dead-link check, the site API, yt-dlp, the browser).
@@ -4204,3 +4307,7 @@ mod parked_delivery_tests;
 #[cfg(test)]
 #[path = "retry_policy_tests.rs"]
 mod retry_policy_tests;
+
+#[cfg(test)]
+#[path = "page_title_name_tests.rs"]
+mod page_title_name_tests;

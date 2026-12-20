@@ -158,6 +158,10 @@ async fn a_valid_keyword_fills_an_asset_section_and_nothing_else_moves() {
     // own keyword is not overridden (not asked about); 9 and the URL are
     // inventions and change nothing.
     assert_eq!(kws, vec![("1", "KNOSOS"), ("2", "PARELASI")]);
+    // P21.4b: the model's name is stored as `llm`, never as a link-only name the
+    // worker would replace with the page's title.
+    let from: Vec<&str> = p.jobs().map(|j| j.keyword_from.as_str()).collect();
+    assert_eq!(from, vec!["llm", "title"]);
     assert_eq!(p.jobs().count(), 2);
     assert!(!p.jobs().any(|j| j.url.contains("evil")));
     assert_eq!(p.journalist.surname, "PAPADAKI");

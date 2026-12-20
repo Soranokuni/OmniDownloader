@@ -1637,6 +1637,7 @@ impl Repository {
             queued_by_operator: false,
             mail_subject: None,
             mail_day: None,
+            keyword_source: None,
         };
         Ok(self.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id())
     }
@@ -1843,8 +1844,8 @@ impl Repository {
                 status, stage, submitted_by_user_id, notes, email_source,
                 email_message_id, extraction_method, group_code, max_videos, parent_job_id,
                 created_at, updated_at, human_touched, touch_reason, same_video_as,
-                mail_folder, mail_day
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mail_folder, mail_day, keyword_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 job.url,
@@ -1870,7 +1871,8 @@ impl Repository {
                 job.queued_by_operator.then_some("queued"),
                 same_video_as,
                 mail_folder,
-                mail_day
+                mail_day,
+                job.keyword_source
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -2759,6 +2761,44 @@ impl Repository {
                 params![job_id, now, format!("Renamed to {slug}: the article has more videos")],
             )?;
         }
+        Ok(changed == 1)
+    }
+
+    /// The worker holding the lease names a mail job that only its link (or
+    /// nothing) named from its page's title (P21.4b): `keyword`, `slug`, and
+    /// `keyword_source = 'page_title'`, so it happens at most once per job,
+    /// across retries. Only before extraction ends (stage QUEUED or EXTRACT), on
+    /// a job no person has renamed or acted on (`human_touched = 0`; this does not
+    /// set it), with no video held or waiting for the watchfolder. One statement:
+    /// a person's rename, a cancel or a reaped lease meanwhile makes it `false`
+    /// and nothing is written.
+    pub fn rename_leased_job_keyword(&self, job_id: i64, owner: &str, keyword: &str, slug: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE queue SET keyword = ?, slug = ?, keyword_source = 'page_title', updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND human_touched = 0
+               AND keyword_source IN ('url', 'fallback')
+               AND status = 'RUNNING' AND stage IN ('QUEUED', 'EXTRACT')
+               AND delivery_wait = 0
+               AND NOT EXISTS (SELECT 1 FROM held_outputs h
+                               WHERE h.job_id = queue.id AND (h.decision IS NULL OR h.decision = 'approved'))",
+            params![keyword.to_uppercase(), slug, timestamps::now_string(), job_id, owner],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// The worker holding the lease asked the page for a name and found none
+    /// new (P21.4b): `keyword_source = 'page_title_none'`, so no retry asks
+    /// again. The name stays. `false` when the job is no longer this worker's
+    /// or no longer named by its link only.
+    pub fn mark_leased_job_title_tried(&self, job_id: i64, owner: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE queue SET keyword_source = 'page_title_none', updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'
+               AND keyword_source IN ('url', 'fallback')",
+            params![timestamps::now_string(), job_id, owner],
+        )?;
         Ok(changed == 1)
     }
 
@@ -5956,6 +5996,7 @@ impl Repository {
                 .ok()
                 .flatten()
                 .and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()),
+            keyword_source: row.get("keyword_source").ok().flatten(),
 
             created_at: timestamps::parse_opt(row.get("created_at").ok()),
             updated_at: timestamps::parse_opt(row.get("updated_at").ok()),

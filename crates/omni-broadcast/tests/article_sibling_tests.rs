@@ -280,3 +280,23 @@ fn an_offer_mcr_already_queued_keeps_its_index_when_a_sibling_is_planned() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].index_str, "1B", "a queued offer's label matches its child job");
 }
+
+/// P21.4b: a sibling takes its parent's name as it is when queued and never a
+/// source the worker would rename from (`url`, `fallback`): one article, one
+/// name, whatever its parent was named by.
+#[test]
+fn a_sibling_never_inherits_a_renamable_source() {
+    for parent in [Some("url"), Some("fallback"), Some("page_title"), Some("title"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let mut j = NewJob::new(ARTICLE, "01_MCR_SEISMOS", "MCR");
+        j.keyword = "SEISMOS".into();
+        j.keyword_source = parent.map(String::from);
+        repo.enqueue(&j, DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+        let mut job = repo.lease_job("host:1:1", 180).unwrap().unwrap();
+        queue_article_siblings(&repo, "host:1:1", &mut job, X1, &[X1.to_string(), X2.to_string()], &Default::default());
+        let queued = repo.get_all_jobs().unwrap().into_iter().find(|s| s.url == X2).expect("a sibling");
+        assert_eq!(queued.keyword_source, None, "parent {parent:?}");
+        assert_eq!(queued.keyword, "SEISMOS", "the article's name");
+    }
+}

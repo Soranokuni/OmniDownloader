@@ -1481,6 +1481,8 @@ impl EmailWatcher {
                 queued_by_operator: false,
                 mail_subject: Some(folder_subject.clone()),
                 mail_day: Some(folder_day),
+                // After the assist: a keyword the model or the link's title gave is `llm` / `link_title` (P21.4b).
+                keyword_source: Some(job.keyword_from.as_str().to_string()),
             };
             // When the system reads a mail again by itself, a link of that mail
             // that already has a job gets no second one (P17.7): an interrupted

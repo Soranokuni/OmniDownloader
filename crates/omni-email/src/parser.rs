@@ -129,6 +129,24 @@ pub enum KeywordSource {
     Fallback,
 }
 
+impl KeywordSource {
+    /// The stored code (`queue.keyword_source`, P21.4b): the serde name. Stable:
+    /// never renamed, only added.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Caption => "caption",
+            Self::Title => "title",
+            Self::Llm => "llm",
+            Self::LinkTitle => "link_title",
+            Self::FileName => "file_name",
+            Self::Subject => "subject",
+            Self::Preamble => "preamble",
+            Self::Url => "url",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Section {
     /// The number the journalist wrote, never renumbered.
@@ -4057,6 +4075,8 @@ pub fn set_section_keyword(parsed: &mut ParsedEmail, index: &str, keyword: &str,
     for j in &mut s.jobs {
         if j.tier != Tier::Attachment && (all_jobs || j.keyword == "ASSET") {
             j.keyword = keyword.to_string();
+            // The model named it: never renamed from the page later (P21.4b).
+            j.keyword_from = KeywordSource::Llm;
             changed = true;
         }
     }
@@ -4069,6 +4089,16 @@ pub fn set_section_keyword(parsed: &mut ParsedEmail, index: &str, keyword: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P21.4b: the stored code of a keyword's source is its serde name, the
+    /// one the worker's `url` / `fallback` check reads.
+    #[test]
+    fn a_keyword_source_is_stored_under_its_serde_name() {
+        use KeywordSource::*;
+        for s in [Caption, Title, Llm, LinkTitle, FileName, Subject, Preamble, Url, Fallback] {
+            assert_eq!(serde_json::to_value(s).unwrap(), serde_json::Value::String(s.as_str().into()));
+        }
+    }
 
     fn roster() -> Vec<Journalist> {
         let j = |surname: &str, full: &str, emails: &[&str], aliases: &[&str]| Journalist {

@@ -1103,6 +1103,17 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN mail_day TEXT;
         "#,
     ),
+    (
+        51,
+        // P21.4b: where a mail job's keyword came from (snake_case of
+        // omni_email::parser::KeywordSource: caption, title, llm, link_title, file_name,
+        // subject, preamble, url, fallback), or `page_title` after the worker named it from
+        // its page's title, `page_title_none` after it tried and found no new name; NULL =
+        // typed by a person or made before 1.2.x.
+        r#"
+        ALTER TABLE queue ADD COLUMN keyword_source TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

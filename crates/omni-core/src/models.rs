@@ -307,6 +307,11 @@ pub struct Job {
     /// The day folder's date for `mail_folder`: the mail's local received date.
     #[serde(default)]
     pub mail_day: Option<chrono::NaiveDate>,
+    /// Where a mail job's keyword came from (P21.4b): a `KeywordSource` of the
+    /// parser in snake_case, or `page_title` once the worker named it from its
+    /// page. `None`: typed by a person, or queued before the column existed.
+    #[serde(default)]
+    pub keyword_source: Option<String>,
 
     /// Stored timestamp, `None` when the row predates real timestamps or the
     /// value is unreadable. Never substituted with "now" (defect D-11): the MCR
@@ -355,7 +360,23 @@ impl Default for LateAfter {
 /// there keeps the two equal.
 pub const LIVE_STREAM_CODE: &str = "LIVE_STREAM";
 
+/// The `keyword_source` values the worker may still replace with the page's title
+/// (P21.4b): the link's own slug, or nothing (`ASSET`).
+pub const KEYWORD_SOURCES_FROM_LINK: &[&str] = &["url", "fallback"];
+
+/// `keyword_source` once the worker has named the job from its page's title (P21.4b).
+pub const KEYWORD_SOURCE_PAGE_TITLE: &str = "page_title";
+
+/// `keyword_source` once the worker has asked and found no new name (P21.4b):
+/// tried once, the link's name stays and is never asked about again.
+pub const KEYWORD_SOURCE_PAGE_TITLE_NONE: &str = "page_title_none";
+
 impl Job {
+    /// Whether only the link (or nothing) named this mail job (P21.4b).
+    pub fn named_by_link_only(&self) -> bool {
+        self.keyword_source.as_deref().is_some_and(|s| KEYWORD_SOURCES_FROM_LINK.contains(&s))
+    }
+
     /// The one rule for "late" (P11.3b): waiting or running, and at least the
     /// limit old, counted from MCR's last restart (`retry_from`) or else from
     /// `created_at`. A job with neither timestamp is never late: no "now" is
@@ -1031,6 +1052,9 @@ pub struct NewJob {
     /// The mail's local received date (P21.1): the day its folder belongs to.
     /// `None` with a mail key: the job takes the folder its mail already has, if any.
     pub mail_day: Option<chrono::NaiveDate>,
+    /// Where the keyword came from (P21.4b): the parser's `KeywordSource` in
+    /// snake_case for a mail job. `None` for every job a person made.
+    pub keyword_source: Option<String>,
 }
 
 impl NewJob {
@@ -1055,6 +1079,7 @@ impl NewJob {
             queued_by_operator: false,
             mail_subject: None,
             mail_day: None,
+            keyword_source: None,
         }
     }
 }

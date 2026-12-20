@@ -321,6 +321,11 @@ pub trait Env: Send + Sync {
     async fn ytdl_probe(&self, _url: &str, _timeout: Duration) -> std::result::Result<LinkInfo, String> {
         Err("yt-dlp is not available here".to_string())
     }
+    /// Where a job's page title comes from, for its name (P21.4b). The default
+    /// knows no title.
+    fn titles(&self) -> omni_email::link_titles::TitleSource {
+        omni_email::link_titles::TitleSource::Fixed(Default::default())
+    }
     /// yt-dlp's page scan (`--flat-playlist -J`), whose `generic_only` says the browser would choose
     /// the video (P3.15). The default has no yt-dlp: nothing is generic only.
     async fn page_scan(&self, _url: &str, _timeout: Duration) -> omni_broadcast::downloader::PageScan {
@@ -488,6 +493,9 @@ impl Env for RealEnv {
     }
     async fn ytdl_probe(&self, url: &str, timeout: Duration) -> std::result::Result<LinkInfo, String> {
         self.downloader().probe_info(url, timeout).await
+    }
+    fn titles(&self) -> omni_email::link_titles::TitleSource {
+        omni_email::link_titles::TitleSource::Web
     }
     async fn page_scan(&self, url: &str, timeout: Duration) -> omni_broadcast::downloader::PageScan {
         self.downloader().page_videos(url, timeout).await

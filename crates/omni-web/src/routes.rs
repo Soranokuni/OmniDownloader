@@ -1093,6 +1093,8 @@ pub async fn api_queue_offer(
         job.journalist.clone(),
     );
     new.keyword = job.keyword.clone();
+    // Never renamed from its own page (P21.4b): it keeps the article's name.
+    new.keyword_source = None;
     new.index_str = offer.index_str.clone();
     new.priority = job.priority;
     new.email_source = job.email_source.clone();

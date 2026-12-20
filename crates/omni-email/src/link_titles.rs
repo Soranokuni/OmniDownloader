@@ -177,8 +177,9 @@ fn is_site_name(s: &str, label: &str, domain: &str) -> bool {
 
 /// [`tidy`], then the page's own clutter cut (P21.4): emoji, hashtags and
 /// handles, a bracketed «(ΒΙΝΤΕΟ)», and, at either end, the site's name
-/// and a «Δείτε βίντεο». Never empty when `raw` had words.
-fn tidy_for(raw: &str, url: &str) -> String {
+/// and a «Δείτε βίντεο». Never empty when `raw` had words. Also for a title
+/// yt-dlp gives (the worker's naming, P21.4b).
+pub fn tidy_for(raw: &str, url: &str) -> String {
     let basic = tidy(raw);
     let untagged = RE_TAG_OR_HANDLE.replace_all(&basic, " ");
     let plain: String =

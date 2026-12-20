@@ -447,6 +447,8 @@ pub fn queue_article_siblings(
             job.journalist.clone(),
         );
         sibling.keyword = job.keyword.clone();
+        // Never renamed from its own page (P21.4b): it keeps the name the article has now.
+        sibling.keyword_source = None;
         sibling.index_str = index.clone();
         sibling.priority = job.priority;
         sibling.email_source = job.email_source.clone();
@@ -614,6 +616,7 @@ pub fn queue_post_items(
         }
         let mut item = omni_core::models::NewJob::new(url.clone(), omni_core::slug::compose(index, &job.journalist, &job.keyword), job.journalist.clone());
         item.keyword = job.keyword.clone();
+        item.keyword_source = None;
         item.index_str = index.clone();
         item.priority = job.priority;
         item.email_source = job.email_source.clone();

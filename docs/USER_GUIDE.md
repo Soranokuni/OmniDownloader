@@ -49,6 +49,11 @@ on the MCR desk, and its card shows the reason.
   first name in it (Ρωσία … Ζαπορίζια → `ROSIAZAPORIZIA`). The system removes
   the name of the site and words such as «Δείτε βίντεο» first. If the system
   cannot read the page, the keyword comes from the link itself.
+- If the page did not answer then, the system tries again one time when the
+  job starts: first the headline, then the title that yt-dlp gives. The card
+  shows the new name, and the job history tells why ("Named from the page
+  title"). The system does not change a name that you typed or changed. It
+  does not change a video that is ready or in the watchfolder.
 
 Each form (add a link, `/user`, rename) shows the name of the video while you
 type.
