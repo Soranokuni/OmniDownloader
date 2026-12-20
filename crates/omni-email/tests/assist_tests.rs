@@ -957,3 +957,56 @@ async fn a_name_that_only_starts_the_same_is_refused() {
     let p = run_with(&a, &m, &r).await;
     assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("VARDAKIS", Resolution::LlmAssist));
 }
+
+/// P21.3b. Negative control: with `routing_phrase_in` returning its first
+/// phrase whatever `keep` says, «για την Περιφέρεια» hides «εκ μέρους της
+/// Rulas» and the model is never asked.
+#[tokio::test]
+async fn a_phrase_that_names_nobody_does_not_hide_a_later_one() {
+    for body in [
+        format!("Σας στέλνω για την Περιφέρεια, εκ μέρους της Rulas\n{FOR_LINK}"),
+        format!("Σας στέλνω για την Περιφέρεια\nεκ μέρους της Rulas\n{FOR_LINK}"),
+    ] {
+        let m = mail("a.papadaki@example.gr", "ΣΕΙΣΜΟΣ ΣΗΤΕΙΑ", &body);
+        let alone = parser::parse(&m, &phrase_roster(), &ParserConfig::default());
+        assert_eq!(alone.routing_phrase.as_deref(), Some("εκ μέρους της Rulas"), "{body}");
+        let (p, r, requests) = phrase_run(&answer(r#""KALOGERAKI""#), &m).await;
+        assert_eq!(requests.len(), 1, "{body}");
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("KALOGERAKI", Resolution::LlmAssist), "{body}");
+        assert_eq!(r.journalist_outcome.as_deref(), Some("accepted"), "{body}");
+    }
+}
+
+/// P21.3b. Negative control: without the `phrase_names` / `consonants_name` check in
+/// `parser::adopt_named_journalist` the model moves the mail to DIMITRIOU.
+#[tokio::test]
+async fn a_for_word_that_only_ends_like_a_surname_cannot_move_the_mail() {
+    let m = mail("a.papadaki@example.gr", "ΠΛΑΝΑ ΓΙΑ ΤΙΣ ΚΑΤΑΙΓΙΔΕΣ", FOR_LINK);
+    let alone = parser::parse(&m, &roster(), &ParserConfig::default());
+    assert!(alone.open_for.is_some(), "the word looks like a surname: the model is asked");
+    let (mock, addr) = start(&answer(r#""DIMITRIOU""#)).await;
+    let a = assist(&format!("http://{addr}/v1"));
+    let (p, rec) = omni_email::assist::interpret_with_record(&m, &roster(), &[], &ParserConfig::default(), Some(&a)).await;
+    assert_eq!(mock.lock().unwrap().requests.len(), 1);
+    assert_eq!((p.journalist.surname.as_str(), p.journalist.how), ("PAPADAKI", Resolution::Sender));
+    assert_eq!(rec.expect("a journal row").journalist_outcome.as_deref(), Some("not_a_candidate"));
+    assert_eq!(jobs(&p), jobs(&alone));
+    // A «ΓΙΑ X» whose X does name the journalist is still taken:
+    // `with_two_candidates_the_answer_must_be_one_of_them`.
+}
+
+/// P21.3b review: «ΓΙΑ <first name> <surname>» whose first name looks like a
+/// surname. Negative control: checking only the first word (`OpenFor::word`)
+/// in `parser::adopt_named_journalist` keeps the sender.
+#[tokio::test]
+async fn a_for_phrase_is_pointed_at_by_its_second_word_too() {
+    let r = lookalike_roster();
+    for (subject, who) in [("ΠΛΑΝΑ ΓΙΑ ΠΕΤΡΟΣ DEMETRIOU", "DIMITRIOU"), ("ΠΛΑΝΑ ΓΙΑ ΝΙΚΟΣ VERDAKES", "VARDAKIS")] {
+        let m = mail("a.papadaki@example.gr", subject, FOR_LINK);
+        let alone = parser::parse(&m, &r, &ParserConfig::default());
+        assert!(alone.open_for.is_some(), "{subject}: {:?}", alone.journalist);
+        let (_m, addr) = start(&answer(&format!("\"{who}\""))).await;
+        let p = run_with(&assist(&format!("http://{addr}/v1")), &m, &r).await;
+        assert_eq!((p.journalist.surname.as_str(), p.journalist.how), (who, Resolution::LlmAssist), "{subject}");
+    }
+}

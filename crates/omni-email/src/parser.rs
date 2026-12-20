@@ -234,6 +234,10 @@ pub struct OpenFor {
     /// X alone, as written (P18.30): the assist journal keeps it, bounded
     /// by `omni_core::models::journal_word`.
     pub word: String,
+    /// The word right after X, as written, when the phrase has one («ΓΙΑ
+    /// ΝΙΚΟΣ ΒΑΡΔΑΚΗΣ»): the model's answer may be named by it (P21.3b). Only
+    /// for that check; never shown to the model or kept.
+    pub next_word: Option<String>,
     /// The roster surnames X can be (sorted), when several; else empty.
     pub candidates: Vec<String>,
 }
@@ -1081,6 +1085,12 @@ fn for_phrases(line: &str, roster: &Roster) -> Vec<ForPhrase> {
             });
             let as_written = span.as_ref().map(|(start, r2)| &text[*start..r2.end]);
             let word = span.as_ref().map_or_else(|| w1.to_string(), |(_, r2)| text[r2.clone()].to_string());
+            let next_word = c.get(4).map(|w2| {
+                span.as_ref()
+                    .and_then(|(_, r2)| words.iter().find(|(r, _)| r.start > r2.end))
+                    .filter(|(_, k)| k == w2.as_str())
+                    .map_or_else(|| w2.as_str().to_string(), |(r, _)| text[r.clone()].to_string())
+            });
             let phrase: String = as_written
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("ΓΙΑ {w1}"))
@@ -1091,6 +1101,7 @@ fn for_phrases(line: &str, roster: &Roster) -> Vec<ForPhrase> {
             OpenFor {
                 phrase: phrase.trim().to_string(),
                 word,
+                next_word,
                 candidates: match &found {
                     Lookup::Ambiguous(all) => all.clone(),
                     _ => Vec::new(),
@@ -1185,10 +1196,18 @@ const ROUTING_LEAD: &[&str] =
 /// and hyphens only, at most 60 characters, like [`OpenFor::phrase`]. Its
 /// name must not be a word that is never a person, nor a courtesy title.
 pub fn routing_phrase(mail: &InboundMail) -> Option<String> {
-    std::iter::once(mail.subject.clone()).chain(mail_level_lines(mail)).find_map(|line| routing_phrase_in(&line))
+    routing_phrase_where(mail, |_| true)
 }
 
-fn routing_phrase_in(line: &str) -> Option<String> {
+/// The mail's first strict routing phrase that `keep` accepts (P21.3b): a
+/// phrase that names nobody on the roster does not hide a later one that does.
+fn routing_phrase_where(mail: &InboundMail, keep: impl Fn(&str) -> bool) -> Option<String> {
+    std::iter::once(mail.subject.clone())
+        .chain(mail_level_lines(mail))
+        .find_map(|line| routing_phrase_in(&line, &keep))
+}
+
+fn routing_phrase_in(line: &str, keep: &dyn Fn(&str) -> bool) -> Option<String> {
     let mut text = line.to_string();
     for (r, _) in find_urls(line) {
         text.replace_range(r.clone(), &" ".repeat(r.len()));
@@ -1244,7 +1263,10 @@ fn routing_phrase_in(line: &str) -> Option<String> {
             .filter(|c| c.is_alphabetic() || *c == ' ' || *c == '.' || *c == '-')
             .take(60)
             .collect();
-        return Some(phrase.trim().to_string());
+        let phrase = phrase.trim().to_string();
+        if keep(&phrase) {
+            return Some(phrase);
+        }
     }
     None
 }
@@ -3854,9 +3876,10 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
 
     // A strict routing phrase is worth the model's reading only when its name
     // is a name of a roster journalist other than the one the rules chose
-    // (P21.3): «για την Περιφέρεια», «για τον σεισμό» name nobody.
-    let routing_phrase = routing_phrase(mail)
-        .filter(|p| roster.iter().any(|j| j.surname != journalist.surname && phrase_names(p, j)));
+    // (P21.3): «για την Περιφέρεια», «για τον σεισμό» name nobody, and do not
+    // hide a later phrase that does (P21.3b).
+    let routing_phrase =
+        routing_phrase_where(mail, |p| roster.iter().any(|j| j.surname != journalist.surname && phrase_names(p, j)));
     ParsedEmail {
         journalist,
         group: None,
@@ -3990,13 +4013,25 @@ pub fn adopt_journalist(parsed: &mut ParsedEmail, surname: String, cfg: &ParserC
 /// Adopt the journalist the model read in a «ΓΙΑ X» the rules left open
 /// (P18.27), over the roster sender the parser fell back to: only for such a
 /// mail, never `MCR`, and, when X can be several roster people, only one of
-/// them. Whether it was adopted. The sender had no confidence penalty, so
-/// the jobs stay as they are.
-pub fn adopt_named_journalist(parsed: &mut ParsedEmail, surname: &str) -> bool {
+/// them, and only one X names (P21.3b, [`phrase_names`] or the same
+/// consonants, [`consonants_name`]): an ordinary word that merely ends like a
+/// surname never moves the mail. Whether it was adopted. The sender had no
+/// confidence penalty, so the jobs stay as they are.
+pub fn adopt_named_journalist(parsed: &mut ParsedEmail, roster: &[Journalist], surname: &str) -> bool {
     let allowed = parsed.journalist.how == Resolution::Sender
         && surname != "MCR"
         && surname != parsed.journalist.surname
-        && parsed.open_for.as_ref().is_some_and(|o| o.candidates.is_empty() || o.candidates.iter().any(|c| c == surname));
+        && parsed.open_for.as_ref().is_some_and(|o| {
+            (o.candidates.is_empty() || o.candidates.iter().any(|c| c == surname))
+                && roster
+                    .iter()
+                    .find(|j| j.surname == surname)
+                    .is_some_and(|j| {
+                        std::iter::once(&o.word)
+                            .chain(o.next_word.as_ref())
+                            .any(|w| phrase_names(w, j) || consonants_name(w, j))
+                    })
+        });
     if allowed {
         parsed.journalist = ResolvedJournalist {
             surname: surname.to_string(),
@@ -4024,6 +4059,68 @@ pub fn adopt_phrase_journalist(parsed: &mut ParsedEmail, roster: &[Journalist], 
         };
     }
     allowed
+}
+
+/// A name's consonants (P21.3b): its spelling skeleton ([`name_skeleton`]),
+/// a final `S` of a case ending dropped, then every vowel (and `Y`, `H` written
+/// for one) left out: DEMETRIOU and DIMITRIOU are both `DMTR`.
+fn consonant_skeleton(word: &str) -> String {
+    let s = name_skeleton(&greeklish_folded(word));
+    let s = s.strip_suffix('S').unwrap_or(&s);
+    s.chars().filter(|c| !"AEIOUYH".contains(*c)).collect()
+}
+
+/// A word's Latin key with the greeklish spellings [`name_skeleton`] leaves
+/// out folded in (P21.3b, the «ΓΙΑ X» path only): `PH` is φ, `KH` is χ at the
+/// start or before a vowel (a final «-akh» is -ΑΚΗ), and a leading `H` is χ
+/// («Hatzidaki»). θ and ψ need nothing: greeklish writes them as ELOT 743 does.
+fn greeklish_folded(word: &str) -> String {
+    let k = latin_key(word);
+    let k = match k.strip_prefix('H') {
+        Some(rest) => format!("X{rest}"),
+        None => k,
+    };
+    let k = k.replace("PH", "F");
+    let mut out = String::with_capacity(k.len());
+    let mut rest = k.as_str();
+    while let Some(c) = rest.chars().next() {
+        let after = rest.get(2..).and_then(|r| r.chars().next());
+        if rest.starts_with("KH") && (out.is_empty() || after.is_some_and(|a| "AEIOUY".contains(a))) {
+            out.push('X');
+            rest = &rest[2..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Whether `word` is one of `j`'s surname or aliases written with other
+/// vowels (P21.3b, the «ΓΙΑ X» path only): the same consonants, at least
+/// three, and the same first letter; or, with five consonants or more on
+/// both sides, one consonant other than the first mistyped («ΚΑΛΟΓΕΡΑΤΗ») and
+/// the whole names, vowels included, one letter apart: ΣΠΥΡΟΥΛΑΚΗ is not
+/// ΣΠΥΡΙΔΑΚΗ.
+fn consonants_name(word: &str, j: &Journalist) -> bool {
+    if j.surname == "MCR" {
+        return false;
+    }
+    let full = |w: &str| name_skeleton(&greeklish_folded(w));
+    let w = consonant_skeleton(word);
+    let close = |name: &str| {
+        let n = consonant_skeleton(name);
+        n == w
+            || (n.len() >= 5
+                && n.len() == w.len()
+                && n.chars().next() == w.chars().next()
+                && n.chars().zip(w.chars()).filter(|(a, b)| a != b).count() == 1
+                && one_edit(&full(name), &full(word)))
+    };
+    w.len() >= 3
+        && std::iter::once(j.surname.as_str())
+            .chain(j.aliases.iter().flat_map(|a| tokens(a)))
+            .any(|n| close(n) && full(n).chars().next() == full(word).chars().next())
 }
 
 /// Whether a name word of `phrase` (after its lead and article) is one of the
@@ -6064,6 +6161,52 @@ https://youtu.be/sent-on";
         }
         assert!(!same_spelling(&name_skeleton("ΚΑΤΣΟΥΦΗ"), &name_skeleton("KATSOUPH")), "PH for φ");
         assert!(!same_spelling(&name_skeleton("ΠΑΠΑΧΡΗΣΤΟΥ"), &name_skeleton("PAPAKHRISTOU")), "KH for χ");
+    }
+
+    /// P21.3b: the «ΓΙΑ X» pointer by consonants.
+    #[test]
+    fn consonants_name_needs_the_same_consonants_and_first_letter() {
+        let j = |surname: &str, aliases: &[&str]| Journalist {
+            id: 0,
+            surname: surname.into(),
+            full_name: String::new(),
+            emails: vec![],
+            default_priority: 0,
+            aliases: aliases.iter().map(|s| s.to_string()).collect(),
+            groups: vec![],
+            created_at: None,
+        };
+        assert_eq!(consonant_skeleton("DEMETRIOU"), "DMTR");
+        assert!(consonants_name("DEMETRIOU", &j("DIMITRIOU", &[])));
+        assert!(consonants_name("ΔΕΜΕΤΡΙΟΥ", &j("DIMITRIOU", &[])));
+        assert!(consonants_name("Demetriou", &j("XYZ", &["ΔΗΜΗΤΡΙΟΥ"])), "by an alias");
+        assert!(!consonants_name("KATAIGIDES", &j("KATSIGIANNIS", &[])));
+        assert!(!consonants_name("ΚΑΤΑΙΓΙΔΕΣ", &j("DIMITRIOU", &[])));
+        // Two consonants are never enough, and the first letter must agree.
+        assert!(!consonants_name("ANNA", &j("ANNOU", &[])));
+        assert!(!consonants_name("PAPA", &j("PIPA", &[])));
+        assert!(!consonants_name("EDMTR", &j("ADMTR", &[])));
+        assert!(!consonants_name("DEMETRIOU", &j("MCR", &["DIMITRIOU"])));
+        // Greeklish φ and χ (review).
+        assert!(consonants_name("Hatzidaki", &j("CHATZIDAKI", &["ΧΑΤΖΗΔΑΚΗ"])));
+        assert!(consonants_name("Khatzidaki", &j("CHATZIDAKI", &["ΧΑΤΖΗΔΑΚΗ"])));
+        assert!(consonants_name("Phragkiadaki", &j("FRAGKIADAKI", &["ΦΡΑΓΚΙΑΔΑΚΗ"])));
+        // One mistyped consonant of five or more, never the first.
+        assert!(consonants_name("ΚΑΛΟΓΕΡΑΤΗ", &j("KALOGERAKI", &[])));
+        assert!(!consonants_name("ΤΑΛΟΓΕΡΑΚΗ", &j("KALOGERAKI", &[])), "the first letter");
+        assert!(!consonants_name("ΚΑΛΟΓΕΡΑΤΣΗ", &j("KALOGERAKI", &[])), "another length");
+        assert!(!consonants_name("ΚΑΛΟΤΕΡΑΤΗ", &j("KALOGERAKI", &[])), "two consonants");
+        assert!(!consonants_name("DIMOTRI", &j("DIMITRAK", &[])), "under five consonants: exact only");
+        // Neighbouring surnames: one consonant apart, more letters apart (second review).
+        for (word, name) in [("ΣΠΥΡΟΥΛΑΚΗ", "SPYRIDAKI"), ("ΜΑΥΡΙΔΑΚΗ", "MAVRAKAKI"), ("ΣΤΑΥΡΟΥΛΑΚΗ", "STAVRAKAKI")] {
+            assert!(!consonants_name(word, &j(name, &[])), "{word}");
+        }
+        // A final greeklish «kh» is -ΚΗ, not χ.
+        assert_eq!(consonant_skeleton("Papadakh"), "PPDK");
+        assert_eq!(consonant_skeleton("Khatzidaki"), consonant_skeleton("ΧΑΤΖΗΔΑΚΗ"));
+        for name in ["KATSIGIANNIS", "KALOGERAKI", "KATAIGIDAKI", "DIMITRIOU", "CHATZIDAKI"] {
+            assert!(!consonants_name("ΚΑΤΑΙΓΙΔΕΣ", &j(name, &[])), "{name}");
+        }
     }
 
     #[test]

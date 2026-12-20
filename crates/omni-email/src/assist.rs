@@ -381,7 +381,7 @@ impl Assist {
                         // The sender himself: the parser's answer already.
                         Some(surname) if (for_phrase || named_phrase) && surname == parsed.journalist.surname => "sender",
                         Some(surname) if for_phrase => {
-                            if parser::adopt_named_journalist(parsed, &surname) {
+                            if parser::adopt_named_journalist(parsed, roster, &surname) {
                                 info!("LLM assist: journalist {surname} for '{}'", mail.subject);
                                 applied.push(format!("journalist {surname}"));
                                 record.llm_journalist = Some(surname);
@@ -967,6 +967,7 @@ mod tests {
         let open = parser::OpenFor {
             phrase: "ΓΙΑ ΚΑΛΟΓΕΡΑΚΗ".into(),
             word: "ΚΑΛΟΓΕΡΑΚΗ".into(),
+            next_word: None,
             candidates: vec!["KALIVAKI".into(), "KALYVAKI".into()],
         };
         for redact in [true, false] {
