@@ -200,7 +200,10 @@ fn set_tuning(state: &AppState, cfg: &mut AppConfig, to: Tuning) -> anyhow::Resu
         text == *known || text == serde_json::to_vec_pretty(&*cfg)?,
         "config.json was changed on the disk since this program read it"
     );
-    let on_disk = omni_core::config_v2::parse(&String::from_utf8_lossy(&text), &state.config_path)?;
+    // As strict as the start-up read: a file in an old Greek encoding, which the daemon
+    // refused, must not come back with its letters replaced.
+    let text = std::str::from_utf8(&text).context("config.json is not UTF-8")?;
+    let on_disk = omni_core::config_v2::parse(text, &state.config_path)?;
     let next_on_disk = tuned(&on_disk, to)?;
     let next = tuned(cfg, to)?;
     next_on_disk.save_to_file(&state.config_path)?;

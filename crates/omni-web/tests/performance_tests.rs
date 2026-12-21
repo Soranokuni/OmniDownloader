@@ -350,6 +350,24 @@ async fn an_unattended_save_never_replaces_an_edited_config_file() {
     }
 }
 
+/// config.json was saved in an ANSI editor before the start: the daemon runs on its last good
+/// copy and has seen these very bytes. An unattended save must not write them back damaged.
+/// Negative control: with a lossy decode the file is written over.
+#[tokio::test]
+async fn an_unattended_save_never_rewrites_a_file_that_is_not_utf8() {
+    let a = app();
+    let path = a.dir.path().join("config.json");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let key = b"\"watchfolder_path\": \"";
+    let i = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    bytes.insert(i, 0xC1);
+    std::fs::write(&path, &bytes).unwrap();
+    *a.state.config_file_seen.lock().unwrap() = bytes.clone();
+    assert_eq!(nightly(&a.state, at(4)).await, TaskOutcome::Ok);
+    assert!(std::fs::read(&path).unwrap() == bytes, "written over");
+    assert_eq!((a.slots.total(), a.tuned_rows()), (2, 0));
+}
+
 /// An environment override lives in the daemon only: an unattended save writes
 /// the tuned number and nothing else, and a second one still may.
 #[tokio::test]
