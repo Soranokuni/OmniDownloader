@@ -202,6 +202,54 @@ pub async fn api_admin_recipe_retire(
     }
 }
 
+// ------------------------------------------------- players learned from MCR
+
+/// A player host as the panel sends it (P21.6e): lowercase letters, digits, dots,
+/// dashes and underscores, 1-253 characters.
+fn clean_host(raw: &str) -> Option<String> {
+    let h = raw.trim().to_lowercase();
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+    ok.then_some(h)
+}
+
+/// The players learned from MCR's decisions (P21.6e), the most recent first.
+pub async fn api_admin_player_hosts(RequireAdmin(_): RequireAdmin, State(state): State<AppState>) -> JsonResult {
+    let rows = state.repo.list_player_hosts().map_err(internal_error("Could not read the learned players."))?;
+    let hosts: Vec<Value> = rows
+        .into_iter()
+        .map(|h| {
+            json!({
+                "trusted": h.trusted(),
+                "host": h.host,
+                "approvals": h.approvals,
+                "rejections": h.rejections,
+                "last_decision": h.last_decision,
+                "first_at": h.first_at,
+                "last_at": h.last_at,
+                "last_job_id": h.last_job_id,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "hosts": hosts })))
+}
+
+/// «Forget»: the learned player is removed; its next video waits for MCR again.
+pub async fn api_admin_player_host_forget(
+    RequireAdmin(admin): RequireAdmin,
+    AxumPath(host): AxumPath<String>,
+    State(state): State<AppState>,
+) -> JsonResult {
+    let Some(host) = clean_host(&host) else { return Err(ApiError::bad_request("Unknown player.")) };
+    let done = state.repo.forget_player_host(&host).map_err(internal_error("Could not forget the player."))?;
+    if !done {
+        return Err(ApiError::not_found());
+    }
+    let _ = state.repo.log_audit("WARN", "ADMIN", &format!("{} removed the learned player {host}", admin.email));
+    Ok(Json(json!({ "status": "ok" })))
+}
+
 /// The live admin and model recipes, for another installation. Never a built-in one.
 pub async fn api_admin_recipes_export(RequireAdmin(_): RequireAdmin, State(state): State<AppState>) -> JsonResult {
     let rows = state.repo.export_recipes().map_err(internal_error("Could not export the recipes."))?;

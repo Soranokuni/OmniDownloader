@@ -300,15 +300,18 @@ async fn the_new_post_routes_refuse_a_request_without_the_panel_marker() -> Resu
     let id = app.repo.list_recipes(chrono::Utc::now())?[0].id;
     app.repo.record_site_outcome("a.example", SiteOutcome::SiteFailure("X".into()))?;
     app.repo.add_canary("a.example", "https://a.example/x", None, chrono::Utc::now())?;
+    learn(&app.repo, 1, "player.example-video.test")?;
     for (uri, body) in [
         (format!("/api/admin/recipes/{id}/suspend"), Some(json!({ "domain": "a.example" }))),
         (format!("/api/admin/recipes/{id}/retire"), None),
         ("/api/admin/recipes/import".to_string(), Some(json!({ "recipes": [entry("site", "c.example", OTHER)] }))),
         ("/api/admin/sites/a.example/check".to_string(), None),
+        ("/api/admin/player-hosts/player.example-video.test/forget".to_string(), None),
     ] {
         let (status, _) = app.send_with("POST", &uri, body, false).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
+    assert!(app.repo.player_host_trusted("player.example-video.test")?, "the refused forget removed nothing");
     let list = app.repo.list_recipes(chrono::Utc::now())?;
     assert_eq!(list.len(), 1, "the refused import stored nothing");
     assert!(list[0].sites.is_empty() && list[0].state != "retired", "and nothing else changed");
@@ -610,5 +613,59 @@ async fn a_desk_stream_counts_while_open_and_the_reminder_reads_what_waits() -> 
     let (_, one) = app.send("GET", "/api/held/waiting", None).await?;
     assert_eq!((one["count"].as_i64(), one["desks_connected"].as_i64(), one["clock_running"].as_bool()), (Some(1), Some(1), Some(true)), "{one}");
     assert_eq!(one["soonest_expires_at"].as_str(), Some(omni_core::timestamps::format(until).as_str()));
+    Ok(())
+}
+
+// ------------------------------------------------- players learned from MCR (P21.6e)
+
+/// MCR approves one held video from the unnamed player at `host`.
+fn learn(repo: &Repository, n: u32, host: &str) -> Result<i64> {
+    let sha = "ab".repeat(32);
+    let id = repo
+        .enqueue(&omni_core::models::NewJob::new(format!("https://news.example/p{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)?
+        .job_id();
+    assert!(repo.lease_job_by_id(id, "w", 180)?);
+    assert!(repo.hold_output(id, "w", "temp/held/x/clip.mxf", 10, &sha, Some(9.0), chrono::Utc::now() + chrono::Duration::hours(24))?);
+    assert!(repo.mark_held_frame(id, "w", host)?);
+    assert!(repo.finish(id, "w", omni_core::models::JobStatus::AwaitingApproval, None, None, None)?);
+    assert!(repo.approve_held(id, &sha, "desk")?);
+    Ok(id)
+}
+
+#[tokio::test]
+async fn the_learned_players_are_listed_and_forget_removes_one_once() -> Result<()> {
+    let app = App::new(None)?;
+    let (status, empty) = app.send("GET", "/api/admin/player-hosts", None).await?;
+    assert_eq!((status, empty["hosts"].clone()), (StatusCode::OK, json!([])));
+    let job = learn(&app.repo, 1, "player.example-video.test")?;
+
+    let (status, list) = app.send("GET", "/api/admin/player-hosts", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let h = &list["hosts"][0];
+    assert_eq!(h["host"], "player.example-video.test");
+    assert_eq!((h["trusted"].as_bool(), h["approvals"].as_i64(), h["rejections"].as_i64()), (Some(true), Some(1), Some(0)));
+    assert_eq!((h["last_decision"].as_str(), h["last_job_id"].as_i64()), (Some("approved"), Some(job)));
+    assert!(h["first_at"].is_string() && h["last_at"].is_string());
+
+    for bad in ["bad%2Fhost", "a%20b", "%20"] {
+        let (status, _) = app.send("POST", &format!("/api/admin/player-hosts/{bad}/forget"), None).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert!(app.repo.player_host_trusted("player.example-video.test")?, "a refused forget removes nothing");
+
+    let (status, _) = app.send("POST", "/api/admin/player-hosts/Player.Example-Video.test/forget", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!app.repo.player_host_trusted("player.example-video.test")?);
+    let (_, after) = app.send("GET", "/api/admin/player-hosts", None).await?;
+    assert_eq!(after["hosts"], json!([]));
+    let (status, _) = app.send("POST", "/api/admin/player-hosts/player.example-video.test/forget", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "already gone");
+    let audited = app
+        .repo
+        .get_recent_audit_logs(100)?
+        .into_iter()
+        .filter(|l| l.message.contains("it@example.gr removed the learned player player.example-video.test"))
+        .count();
+    assert_eq!(audited, 1);
     Ok(())
 }

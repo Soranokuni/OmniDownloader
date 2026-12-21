@@ -604,3 +604,321 @@ async fn a_body_link_is_found_after_a_header_link_and_wins() {
     assert!(media.meta[&head].link && media.meta[&head].in_article != Some(true), "meta: {:?}", media.meta);
     within_budget(took);
 }
+
+/// Like [`sniff`], with its own deadline and no budget: a page whose only
+/// candidates score below 95 polls until the deadline.
+async fn sniff_until(page: &'static str, deadline_secs: u64) -> (String, DiscoveredMedia) {
+    let _turn = ONE_BROWSER.lock().await;
+    let adblock = tempfile::tempdir().unwrap();
+    UnifiedAdBlocker::init(adblock.path().to_path_buf());
+    let (base, _) = serve(page).await;
+    let media = StreamSniffer::extract_media_bundle(&format!("{base}/page"), deadline_secs)
+        .await
+        .unwrap_or_else(|e| panic!("sniffer found nothing: {e:#}"));
+    eprintln!("fixture streams: {:?}", media.all_streams);
+    (base, media)
+}
+
+/// P21.5, euronews shape: two Telegram widget scripts in the story's body
+/// become their t.me posts, in the article, the first one primary.
+#[tokio::test]
+async fn telegram_widget_scripts_in_the_body_become_t_me_posts() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/article_telegram_widgets.html")).await;
+    let (first, second) = ("https://t.me/ExampleChan/101", "https://t.me/OtherChan/202");
+    for u in [first, second] {
+        assert!(media.all_streams.iter().any(|s| s == u), "{u}: {:?}", media.all_streams);
+        assert_eq!(media.meta[u].in_article, Some(true), "{u}: {:?}", media.meta);
+        assert!(!media.meta[u].elsewhere, "{u}: {:?}", media.meta);
+    }
+    assert_eq!(media.primary_stream, first, "all: {:?}", media.all_streams);
+    within_budget(took);
+}
+
+/// P21.5: the widget script and the iframe it renders (channel names are
+/// not case-sensitive) are one post.
+#[tokio::test]
+async fn a_rendered_telegram_iframe_and_its_script_are_one_post() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/article_telegram_script_and_iframe.html")).await;
+    let posts: Vec<&String> =
+        media.all_streams.iter().filter(|u| u.eq_ignore_ascii_case("https://t.me/examplechan/101")).collect();
+    assert_eq!(posts.len(), 1, "all: {:?}", media.all_streams);
+    within_budget(took);
+}
+
+/// P21.5 KEY, protothema shape: the story's lazy Daily Mail player is the
+/// primary; the "most read" cards' videos belong to other articles.
+#[tokio::test]
+async fn a_lazy_daily_mail_player_beats_card_videos_of_other_stories() {
+    need_browser!();
+    let (base, media, took) = sniff(include_str!("fixtures/article_dailymail_and_card_videos.html")).await;
+    let dm = "https://www.dailymail.co.uk/embed/video/1234567.html";
+    assert_eq!(media.primary_stream, dm, "all: {:?}", media.all_streams);
+    assert!(!media.meta[dm].elsewhere && !omni_browser::sniffer::is_demoted(&media.meta, dm), "meta: {:?}", media.meta);
+    for c in ["a", "b", "c"] {
+        let hor = format!("{base}/media/cards/{c}-hor.mp4");
+        assert!(media.all_streams.contains(&hor), "{hor}: {:?}", media.all_streams);
+        assert!(media.meta[&hor].elsewhere, "{hor}: {:?}", media.meta);
+        assert!(omni_browser::sniffer::is_demoted(&media.meta, &hor), "{hor}");
+        let sq = format!("{base}/media/cards/{c}-sq.mp4");
+        if media.all_streams.contains(&sq) {
+            assert!(media.meta[&sq].elsewhere, "{sq}: {:?}", media.meta);
+        }
+    }
+    within_budget(took);
+}
+
+/// P21.5: a page whose only videos are other articles' cards: every one is
+/// marked, so none is a story video (the worker ends the job for review).
+#[tokio::test]
+async fn card_videos_of_other_stories_alone_are_all_elsewhere() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/card_videos_of_other_stories_only.html"), 8).await;
+    assert!(!media.all_streams.is_empty());
+    for u in &media.all_streams {
+        assert!(media.meta.get(u).is_some_and(|m| m.elsewhere), "{u}: {:?}", media.meta);
+        assert!(omni_browser::sniffer::is_demoted(&media.meta, u), "{u}");
+    }
+}
+
+/// P21.5 control: a short single story with a "read also" link to another
+/// article keeps its own video: the story is a boundary, not a card.
+#[tokio::test]
+async fn a_short_story_with_a_read_also_link_keeps_its_own_video() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/short_story_with_read_also_link.html")).await;
+    let own = yt("sHoRtSt0001");
+    assert_eq!(media.primary_stream, own, "all: {:?}", media.all_streams);
+    assert!(!media.meta[&own].elsewhere, "meta: {:?}", media.meta);
+    within_budget(took);
+}
+
+/// P21.5 control: a video page whose player wrapper also holds an "up next"
+/// strip of other videos' cards keeps its own video: the strip's links are
+/// the strip cards', not the player's.
+#[tokio::test]
+async fn a_video_pages_own_player_beside_an_up_next_strip_is_not_elsewhere() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/video_page_with_up_next_strip.html"), 8).await;
+    let own = format!("{base}/media/own/clip.mp4");
+    assert_eq!(media.primary_stream, own, "all: {:?}", media.all_streams);
+    assert!(!media.meta[&own].elsewhere, "meta: {:?}", media.meta);
+    assert!(!omni_browser::sniffer::is_demoted(&media.meta, &own));
+}
+
+/// P21.7 KEY, euronews video page shape: the player plays a small rendition
+/// (SHD); the page declares the full-HD file (JSON-LD and og:video). The
+/// declared file stands in for it; the vertical short edit is never taken.
+#[tokio::test]
+async fn a_declared_full_hd_file_replaces_the_players_small_rendition() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/own_player_declared_video.html"), 8).await;
+    let fhd = format!("{base}/media/mp4/FHD/12/34/FHD_NEWS_1234567_20261201120000.mp4");
+    let shd = format!("{base}/media/mp4/SHD/12/34/SHD_NEWS_1234567_20261201120000.mp4");
+    assert_eq!(media.primary_stream, fhd, "all: {:?}", media.all_streams);
+    assert!(!media.all_streams.contains(&shd), "all: {:?}", media.all_streams);
+    assert!(!media.all_streams.iter().any(|u| u.contains("FHDV")), "all: {:?}", media.all_streams);
+    assert!(media.meta[&fhd].declared, "meta: {:?}", media.meta);
+}
+
+/// P21.7, euronews news article shape: no JSON-LD and no og:video, only a
+/// site meta (`xx:video`); the declared file takes the element's placement.
+#[tokio::test]
+async fn a_news_article_declaring_its_video_in_a_site_meta_only() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/article_site_meta_video_only.html"), 8).await;
+    let fhd = format!("{base}/media/mp4/FHD/23/45/FHD_NEWS_2345678_20261201130000.mp4");
+    assert_eq!(media.primary_stream, fhd, "all: {:?}", media.all_streams);
+    assert_eq!(media.meta[&fhd].in_article, Some(true), "meta: {:?}", media.meta);
+    assert!(!media.all_streams.iter().any(|u| u.contains("FHDV")), "all: {:?}", media.all_streams);
+}
+
+/// P21.7: a player the sniffer cannot see into (a frame); the page's one
+/// declared file is its video.
+#[tokio::test]
+async fn a_page_whose_player_sits_in_a_frame_still_gets_its_one_declared_video() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/declared_video_player_in_frame.html"), 8).await;
+    assert_eq!(media.primary_stream, format!("{base}/media/declared/clip-1080p.mp4"), "all: {:?}", media.all_streams);
+}
+
+/// P21.7: a page that declares several clips and plays none of them takes
+/// none of them; its embed is the only candidate.
+#[tokio::test]
+async fn a_hub_page_declaring_several_videos_takes_none_of_them_alone() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/hub_page_declaring_several_videos.html")).await;
+    assert_eq!(media.all_streams, vec![yt("aBcDeFgHiJk")]);
+    within_budget(took);
+}
+
+/// P21.7: Dailymotion's current player (iframe `player/<pid>.html?video=`
+/// and the script embed `data-video`) is its video; a player address with
+/// no video and a bad id add nothing.
+#[tokio::test]
+async fn dailymotions_current_player_is_its_video() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/dailymotion_current_player.html")).await;
+    for u in ["https://www.dailymotion.com/video/x9zzzz1", "https://www.dailymotion.com/video/x8yyyy2"] {
+        assert!(media.all_streams.iter().any(|s| s == u), "{u}: {:?}", media.all_streams);
+        assert_eq!(media.meta[u].in_article, Some(true), "{u}: {:?}", media.meta);
+    }
+    let dm: Vec<&String> = media.all_streams.iter().filter(|u| u.contains("dailymotion")).collect();
+    assert_eq!(dm.len(), 2, "all: {:?}", media.all_streams);
+    within_budget(took);
+}
+
+/// P21.7 (lead's decision, review): beside the Dailymotion player, the page's
+/// own file is the same video: kept last only as the fallback (the job takes
+/// it if Dailymotion is gone), and its small rendition is gone.
+#[tokio::test]
+async fn beside_dailymotion_the_declared_file_is_only_its_fallback() {
+    need_browser!();
+    let (base, media, took) = sniff(include_str!("fixtures/dailymotion_and_declared_video.html")).await;
+    let dm = "https://www.dailymotion.com/video/x7wwww3".to_string();
+    let fhd = format!("{base}/media/mp4/FHD/34/56/FHD_NEWS_3456789_20261201140000.mp4");
+    assert_eq!(media.all_streams, vec![dm.clone(), fhd.clone()]);
+    assert!(media.meta[&fhd].fallback && !media.meta[&dm].fallback, "meta: {:?}", media.meta);
+    within_budget(took);
+}
+
+/// P21.7 review: another story's card video that og:video also names stays
+/// that story's: it is not chosen over the article's own video.
+#[tokio::test]
+async fn a_card_video_named_by_og_video_stays_another_storys() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/card_video_named_by_og_video.html"), 8).await;
+    let (card, own) = (format!("{base}/media/cards/a-hor.mp4"), format!("{base}/media/own/clip.mp4"));
+    assert_eq!(media.primary_stream, own, "all: {:?}", media.all_streams);
+    assert!(media.meta[&card].elsewhere && !media.meta[&card].declared, "meta: {:?}", media.meta);
+    assert!(omni_browser::sniffer::is_demoted(&media.meta, &card));
+}
+
+/// P21.6c, protothema shape: the story's body is named only by a class token
+/// (`articleContainer__main`), not by a selector the sniffer knows. Its video
+/// is in the article and primary; the aside's and the card grid's are not.
+#[tokio::test]
+async fn a_story_body_named_by_a_class_token_is_the_article() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/story_body_by_class_token.html"), 8).await;
+    let (body, aside) = (yt("bOdYvId0001"), yt("aSiDeVi0001"));
+    assert_eq!(media.meta[&body].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, body, "all: {:?}", media.all_streams);
+    assert_eq!(media.meta[&aside].in_article, Some(false), "meta: {:?}", media.meta);
+    assert!(omni_browser::sniffer::is_demoted(&media.meta, &aside), "meta: {:?}", media.meta);
+    for c in ["c1", "c2", "c3"] {
+        let card = format!("{base}/media/cards/{c}.mp4");
+        assert_eq!(media.meta[&card].in_article, Some(false), "{card}: {:?}", media.meta);
+    }
+}
+
+/// P21.6c: short teasers in cards, each in a block named like a body
+/// (`article-text`), are not a story: below 400 characters a class token
+/// says nothing, so a grid with no story still says nothing (`None`).
+#[tokio::test]
+async fn teaser_texts_named_like_a_body_do_not_make_cards_stories() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/teaser_cards_named_like_a_body.html"), 8).await;
+    assert!(!media.all_streams.is_empty());
+    for u in &media.all_streams {
+        assert_eq!(media.meta.get(u).and_then(|m| m.in_article), None, "{u}: {:?}", media.meta);
+    }
+}
+
+/// P21.6c review, protothema shape: the body named by a class token also
+/// holds a feed of link-less card `<article>`s. The cards are other
+/// stories': out of the article; the story's own video stays in and primary.
+#[tokio::test]
+async fn cards_inside_a_body_named_by_a_class_token_are_not_the_article() {
+    need_browser!();
+    let (base, media) = sniff_until(include_str!("fixtures/story_body_by_class_token_holding_a_card_feed.html"), 8).await;
+    let story = yt("fEeDsToRy01");
+    assert_eq!(media.meta[&story].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, story, "all: {:?}", media.all_streams);
+    for c in ["f1", "f2", "f3"] {
+        let card = format!("{base}/media/feed/{c}.mp4");
+        assert_eq!(media.meta[&card].in_article, Some(false), "{card}: {:?}", media.meta);
+    }
+}
+
+/// P21.6c review: a long excerpt card in an `<aside>`, named like a body
+/// (`article.news-content`), is still a sidebar card: out of the article.
+#[tokio::test]
+async fn a_long_card_named_like_a_body_in_an_aside_is_not_the_article() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/long_excerpt_card_named_like_a_body_in_aside.html"), 8).await;
+    assert_eq!(media.meta[&yt("aSiDeExCrP1")].in_article, Some(false), "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&yt("aSiDeStOrY1")].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, yt("aSiDeStOrY1"), "all: {:?}", media.all_streams);
+}
+
+/// P21.6c review, protothema shape: the comments (`#Comments`, capital C)
+/// sit inside the body named by a class token. A reader's video there is
+/// not the article's; the story's video stays primary.
+#[tokio::test]
+async fn a_video_in_capitalised_comments_inside_the_body_is_not_the_article() {
+    need_browser!();
+    let (_, media) = sniff_until(include_str!("fixtures/comments_by_capitalised_id_in_body.html"), 8).await;
+    let (story, comment) = (yt("cOmMsToRy01"), yt("cOmMvIdEo01"));
+    assert_ne!(media.meta[&comment].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&story].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, story, "all: {:?}", media.all_streams);
+}
+
+/// P21.6a: like [`sniff_until`], with a second site for the page's frames on
+/// the IPv6 loopback (another site than the page's 127.0.0.1); `{{FRAME}}` in
+/// the fixture becomes its address. `None`, with a visible warning, when
+/// `[::1]` cannot be bound.
+async fn sniff_pair(page: &'static str, deadline_secs: u64) -> Option<(String, String, DiscoveredMedia)> {
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        eprintln!("WARNING: skipping unnamed player fixture test -- no IPv6 loopback");
+        return None;
+    };
+    let frame = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|| async {
+        ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!doctype html><html><body><p>Εφευρεμένος παίκτης</p></body></html>")
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let page: &'static str = Box::leak(page.replace("{{FRAME}}", &frame).into_boxed_str());
+    let (base, media) = sniff_until(page, deadline_secs).await;
+    Some((base, frame, media))
+}
+
+/// P21.6a KEY: the article's only video is in a player of another site no
+/// rule knows; its page is the last resort, marked a frame, in the article.
+#[tokio::test]
+async fn an_unnamed_player_in_the_body_is_the_last_resort() {
+    need_browser!();
+    let Some((_, frame, media)) = sniff_pair(include_str!("fixtures/article_unknown_player_frame.html"), 8).await else { return };
+    let player = format!("{frame}/player/1");
+    assert_eq!(media.primary_stream, player, "all: {:?}", media.all_streams);
+    assert!(media.meta[&player].frame, "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&player].in_article, Some(true), "meta: {:?}", media.meta);
+}
+
+/// P21.6a: beside the article's own video, the unnamed player is not taken.
+#[tokio::test]
+async fn an_unnamed_player_is_not_taken_beside_the_articles_own_video() {
+    need_browser!();
+    let Some((base, frame, media)) = sniff_pair(include_str!("fixtures/article_unknown_player_frame_and_own_video.html"), 8).await
+    else {
+        return;
+    };
+    assert_eq!(media.primary_stream, format!("{base}/media/own/clip.mp4"), "all: {:?}", media.all_streams);
+    assert!(!media.all_streams.iter().any(|u| u.starts_with(&frame)), "all: {:?}", media.all_streams);
+}
+
+/// P21.6a: a player in a card of another article (in the body, or in the
+/// grid below it) is never taken; the story's own unnamed player is.
+#[tokio::test]
+async fn an_unnamed_player_in_another_articles_card_is_not_taken() {
+    need_browser!();
+    let Some((_, frame, media)) = sniff_pair(include_str!("fixtures/article_unknown_player_frame_and_card.html"), 8).await else {
+        return;
+    };
+    assert_eq!(media.primary_stream, format!("{frame}/player/1"), "all: {:?}", media.all_streams);
+    for card in ["/player/2", "/player/3"] {
+        assert!(!media.all_streams.iter().any(|u| u.ends_with(card)), "{card}: {:?}", media.all_streams);
+    }
+}

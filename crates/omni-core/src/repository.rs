@@ -8553,7 +8553,10 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(false);
         }
-        note_mcr_decision(&tx, job_id, "approved", None, Learn::Approved, chrono::Utc::now())?;
+        // A player hold (P21.6e) teaches its host, never a stale repair attempt of the job.
+        if !learn_player(&tx, job_id, true, &now)? {
+            note_mcr_decision(&tx, job_id, "approved", None, Learn::Approved, chrono::Utc::now())?;
+        }
         tx.execute(
             "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
             params![job_id, now, format!("Approved by {by}; delivering the held file")],
@@ -8589,7 +8592,10 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(false);
         }
-        note_mcr_decision(&tx, job_id, "rejected", Some(reason), if reason == "wrong_video" { Learn::WrongVideo } else { Learn::Nothing }, chrono::Utc::now())?;
+        // Any reason untrusts a player (P21.6e).
+        if !learn_player(&tx, job_id, false, &now)? {
+            note_mcr_decision(&tx, job_id, "rejected", Some(reason), if reason == "wrong_video" { Learn::WrongVideo } else { Learn::Nothing }, chrono::Utc::now())?;
+        }
         tx.execute(
             "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
             params![job_id, now, format!("Rejected by {by} ({reason}): {message}")],
@@ -8688,7 +8694,11 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(None);
         }
-        note_mcr_decision(&tx, job_id, "rejected", Some("wrong_video"), Learn::WrongVideo, now)?;
+        // A player hold (P21.6e2): «next» is a rejection of the player; the
+        // repair ladder's notes are left alone, as in `reject_held`.
+        if !learn_player(&tx, job_id, false, &at)? {
+            note_mcr_decision(&tx, job_id, "rejected", Some("wrong_video"), Learn::WrongVideo, now)?;
+        }
         tx.execute(
             "INSERT INTO repair_attempts (job_id, started_at, mode, rung, candidates_json, next_index, domain)
              VALUES (?, ?, 'hold', 'next', ?, ?, ?)",
@@ -9451,6 +9461,138 @@ pub struct HeldWaiting {
     pub count: i64,
     pub oldest_held_at: Option<DateTime<Utc>>,
     pub soonest_expires_at: Option<DateTime<Utc>>,
+}
+
+// ---- players learned from MCR (P21.6e) ----
+
+/// A host of an unnamed in-article player that MCR decided on. Trusted (its
+/// videos are delivered without waiting) while the last decision is an approval.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlayerHost {
+    pub host: String,
+    pub approvals: i64,
+    pub rejections: i64,
+    pub last_decision: String,
+    /// `None` when the stored text does not parse; never shown as "now".
+    pub first_at: Option<DateTime<Utc>>,
+    pub last_at: Option<DateTime<Utc>>,
+    pub last_job_id: Option<i64>,
+}
+
+impl PlayerHost {
+    pub fn trusted(&self) -> bool {
+        self.last_decision == "approved"
+    }
+}
+
+impl Repository {
+    /// The held video of a job this worker still leases came from the unnamed
+    /// player at `host`: MCR's decision on it teaches that host. `false` (nothing
+    /// written) when the lease is gone or the job has no waiting hold.
+    pub fn mark_held_frame(&self, job_id: i64, owner: &str, host: &str) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ours: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM queue WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+                params![job_id, owner],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ours.is_none() {
+            return Ok(false);
+        }
+        let n = tx.execute(
+            "UPDATE held_outputs SET frame_host = ? WHERE job_id = ? AND decision IS NULL",
+            params![host, job_id],
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// Whether MCR's last decision on a video from the player at `host` was an
+    /// approval. Never for an IP literal or an empty host.
+    pub fn player_host_trusted(&self, host: &str) -> Result<bool> {
+        if host.is_empty() || crate::urlnorm::is_ip_host(host) {
+            return Ok(false);
+        }
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM player_hosts WHERE host = ? AND last_decision = 'approved' AND approvals >= 1",
+                params![host],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The learned players, the most recently decided first (at most 500).
+    pub fn list_player_hosts(&self) -> Result<Vec<PlayerHost>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT host, approvals, rejections, last_decision, first_at, last_at, last_job_id
+               FROM player_hosts ORDER BY last_at DESC, host LIMIT 500",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PlayerHost {
+                host: r.get(0)?,
+                approvals: r.get(1)?,
+                rejections: r.get(2)?,
+                last_decision: r.get(3)?,
+                first_at: timestamps::parse_opt(r.get(4)?),
+                last_at: timestamps::parse_opt(r.get(5)?),
+                last_job_id: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Admin's «Forget»: the host is removed; its next video waits again.
+    /// `false` when it was not there.
+    pub fn forget_player_host(&self, host: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute("DELETE FROM player_hosts WHERE host = ?", params![host])?;
+        Ok(n == 1)
+    }
+}
+
+/// MCR decided on a held video: when it came from an unnamed player
+/// (`frame_host` set), the host learns the decision, in the decision's own
+/// transaction. Returns whether the hold was such a player hold; the caller
+/// then leaves the repair ladder's notes alone. An IP literal is a player hold
+/// that is never recorded.
+fn learn_player(tx: &rusqlite::Transaction<'_>, job_id: i64, approved: bool, now: &str) -> Result<bool> {
+    let host: Option<String> = tx
+        .query_row("SELECT frame_host FROM held_outputs WHERE job_id = ?", params![job_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(host) = host else { return Ok(false) };
+    if crate::urlnorm::is_ip_host(&host) {
+        return Ok(true);
+    }
+    let (approvals, rejections, decision) = if approved { (1_i64, 0_i64, "approved") } else { (0, 1, "rejected") };
+    tx.execute(
+        "INSERT INTO player_hosts (host, approvals, rejections, last_decision, first_at, last_at, last_job_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host) DO UPDATE SET
+            approvals = approvals + excluded.approvals,
+            rejections = rejections + excluded.rejections,
+            last_decision = excluded.last_decision,
+            last_at = excluded.last_at,
+            last_job_id = excluded.last_job_id",
+        params![host, approvals, rejections, decision, now, now, job_id],
+    )?;
+    let (level, message) = if approved {
+        ("INFO", format!("MCR approved a video from the player at {host}: its next videos go to the watchfolder without waiting"))
+    } else {
+        ("WARN", format!("MCR rejected a video from the player at {host}: its next videos wait for approval again"))
+    };
+    tx.execute(
+        "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, ?, ?)",
+        params![job_id, now, level, message],
+    )?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

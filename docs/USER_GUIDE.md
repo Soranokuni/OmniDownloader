@@ -730,6 +730,10 @@ under «Για έγκριση» on the «Χρειάζονται έλεγχο» t
   and push **«Απόρριψη»** to confirm. The system uses the reason to learn
   what not to select again.
 
+A video from a player that the system does not know also waits under «Για
+έγκριση». When you approve it, the next videos from the same player do not
+wait. When you reject it, they wait again.
+
 **Exception: a trusted recipe.** MCR approved a recipe five times on a site
 and never rejected it there. That recipe can then deliver automatically. Its
 card is not under «Για έγκριση». It is with the delivered videos and has the

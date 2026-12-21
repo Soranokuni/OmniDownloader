@@ -986,6 +986,22 @@ const MATRIX: &[Row] = &[
             (Mcr, Denied),
             (Admin, Reached),
         ]),
+    // The players learned from MCR's decisions and their «Forget» (P21.6e): admin only.
+    ("GET", "/api/admin/player-hosts", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, Reached),
+        ]),
+    // The handler answers 404: the test database has learned no player.
+    ("POST", "/api/admin/player-hosts/player.example/forget", &[
+            (Anonymous, Denied),
+            (AllowlistedIp, Denied),
+            (Caller::User, Denied),
+            (Mcr, Denied),
+            (Admin, ReachedNoFile),
+        ]),
     ("GET", "/api/admin/repair-report", &[
             (Anonymous, Denied),
             (AllowlistedIp, Denied),

@@ -1114,6 +1114,24 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN keyword_source TEXT;
         "#,
     ),
+    (
+        52,
+        // Players learned from MCR (P21.6e). `held_outputs.frame_host`: the host of the unnamed
+        // in-article player a held video came from (NULL: any other hold). `player_hosts`: one row
+        // per such host MCR decided on; trusted while the last decision is an approval.
+        r#"
+        ALTER TABLE held_outputs ADD COLUMN frame_host TEXT;
+        CREATE TABLE IF NOT EXISTS player_hosts (
+            host          TEXT PRIMARY KEY,
+            approvals     INTEGER NOT NULL DEFAULT 0,
+            rejections    INTEGER NOT NULL DEFAULT 0,
+            last_decision TEXT NOT NULL,
+            first_at      TEXT NOT NULL,
+            last_at       TEXT NOT NULL,
+            last_job_id   INTEGER
+        );
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2418,5 +2436,47 @@ mod tests {
         let waiting = clock(5).expect("a waiting row is accounted");
         assert!(crate::timestamps::parse_opt(Some(waiting.clone())).is_some_and(|t| t > chrono::Utc::now() - chrono::Duration::minutes(5)), "{waiting}");
         assert_eq!(clock(6), None, "a decided row is left");
+    }
+
+    /// P21.6e: the players-learned migration keeps an existing held row (its
+    /// `frame_host` NULL: an ordinary hold) and creates an empty `player_hosts`.
+    #[test]
+    fn migration_player_hosts_keeps_held_rows_and_starts_empty() {
+        // Found by its content, not a hardcoded number (renumbered at merge).
+        let last = MIGRATIONS
+            .iter()
+            .find(|(_, sql)| sql.contains("CREATE TABLE IF NOT EXISTS player_hosts"))
+            .map(|(v, _)| *v)
+            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+        )
+        .unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < last) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v])
+                .unwrap();
+        }
+        assert!(columns_of(&conn, "player_hosts").is_empty(), "player_hosts exists before the migration");
+        conn.execute_batch(
+            "INSERT INTO queue (id, url, slug, status) VALUES (5, 'https://a.example/1', '1_ANNA_X', 'AWAITING_APPROVAL');
+             INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at)
+                VALUES (5, 'p', 7, 'abc', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        let (path, bytes, host): (String, i64, Option<String>) = conn
+            .query_row("SELECT path, bytes, frame_host FROM held_outputs WHERE job_id = 5", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((path.as_str(), bytes, host), ("p", 7, None));
+        let cols = columns_of(&conn, "player_hosts");
+        for c in ["host", "approvals", "rejections", "last_decision", "first_at", "last_at", "last_job_id"] {
+            assert!(cols.iter().any(|x| x == c), "player_hosts.{c} missing: {cols:?}");
+        }
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM player_hosts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 }
