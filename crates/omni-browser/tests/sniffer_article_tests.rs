@@ -369,3 +369,21 @@ async fn a_player_that_never_answers_does_not_hold_the_sniff() {
     assert!(alone.media.is_err());
     assert!(started.elapsed() < Duration::from_secs(5 + 15 + 15), "{:?}", started.elapsed());
 }
+
+/// P22.7: a list's rule for the site's banner folder leaves the article's own
+/// video a candidate; a file in that folder is still an advertisement.
+#[tokio::test]
+async fn a_banner_rule_of_the_site_does_not_drop_the_articles_own_video() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    // Only this folder: the other tests' sites share the host and the blocker.
+    UnifiedAdBlocker::global().parse_and_insert_rules("||127.0.0.1/flash/banners/2015/\n");
+    let v = |f: &str| format!("<video width=\"640\" height=\"360\" controls src=\"{{{{BASE}}}}/{f}.mp4\"></video>");
+    let html = article(&format!("{}<p>{TEXT}</p>{}", v("uploads/own"), v("flash/banners/2015/spot")));
+    let Some((base, _)) = site("127.0.0.1:0", vec![("/page", html)]).await else { return };
+    let m = sniff(&format!("{base}/page"), 5).await;
+    assert_eq!(own(&m, &base), ["/uploads/own.mp4"]);
+    assert!(!m.all_streams.iter().any(|u| u.contains("/banners/")), "{:?}", m.all_streams);
+}
