@@ -54,7 +54,7 @@ fn platform_videos_become_sibling_jobs_and_raw_streams_are_offered() {
 
     // The raw stream is offered, with the next index in the sequence.
     let offered: Vec<Offered> = serde_json::from_str(row.candidates_json.as_deref().unwrap()).unwrap();
-    assert_eq!(offered, vec![Offered { url: RAW.into(), index_str: "1D".into(), queued_job_id: None }]);
+    assert_eq!(offered, vec![Offered { url: RAW.into(), index_str: "1D".into(), queued_job_id: None, confidence: Some(40), why: Some("placement_unknown".into()) }]);
 }
 
 #[test]
@@ -298,5 +298,37 @@ fn a_sibling_never_inherits_a_renamable_source() {
         let queued = repo.get_all_jobs().unwrap().into_iter().find(|s| s.url == X2).expect("a sibling");
         assert_eq!(queued.keyword_source, None, "parent {parent:?}");
         assert_eq!(queued.keyword, "SEISMOS", "the article's name");
+    }
+}
+
+// ------------------------------------------------------------------ own players (P22.3)
+
+/// A retry finds the article's streams under new signatures: the one queued
+/// before is known again, and a stream that cannot be matched is only offered.
+#[test]
+fn a_retry_never_queues_a_stream_again_under_a_new_address() {
+    use omni_broadcast::article::{facts_key, queued_children, remaining_after_queued, Facts, VideoFacts};
+    let (_dir, repo, mut job) = leased_article_job();
+    let u = |n: u32, sig: &str| format!("https://cdn.portal.example/v/clip{n}.mp4?token={sig}");
+    let facts = |all: &[String]| -> Facts {
+        let own = |i: usize| VideoFacts { in_article: Some(true), embedded: true, duration_secs: Some(20.0 + 10.0 * i as f64), ..Default::default() };
+        all.iter().enumerate().map(|(i, u)| (facts_key(u), own(i))).collect()
+    };
+    let first = vec![u(1, "aaaa1111"), u(2, "aaaa1111"), u(3, "aaaa1111")];
+    queue_article_siblings(&repo, "host:1:1", &mut job, &first[0], &first, &facts(&first));
+    let slugs = |repo: &Repository| repo.get_all_jobs().unwrap().iter().map(|j| j.slug.clone()).collect::<std::collections::BTreeSet<_>>();
+    let three: std::collections::BTreeSet<String> = ["01A_MCR_SEISMOS", "01B_MCR_SEISMOS", "01C_MCR_SEISMOS"].map(String::from).into();
+    assert_eq!(slugs(&repo), three);
+
+    let second = vec![u(2, "bbbb2222"), u(1, "bbbb2222"), u(3, "bbbb2222")];
+    let queued = queued_children(&repo.jobs_with_children(job.id).unwrap(), job.id);
+    assert_eq!(remaining_after_queued(&second, &queued), (vec![u(1, "bbbb2222")], false));
+    // Even unfiltered, or under addresses nothing matches, no stream is queued a second time.
+    let renamed: Vec<String> = (1..=3).map(|i| format!("https://edge.portal.example/x{i}.mp4")).collect();
+    for all in [second, renamed] {
+        let mut again = repo.get_job(job.id).unwrap().unwrap();
+        queue_article_siblings(&repo, "host:1:1", &mut again, &all[0], &all, &facts(&all));
+        assert_eq!(slugs(&repo).len(), 3, "{:?}", slugs(&repo));
+        assert_eq!(repo.get_all_jobs().unwrap().len(), 3);
     }
 }

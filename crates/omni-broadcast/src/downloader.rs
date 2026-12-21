@@ -1304,6 +1304,68 @@ pub struct ProbeSession<'a> {
     pub cookie_header: Option<&'a str>,
 }
 
+/// Whether `url`'s path is a media file or a manifest itself, not a player's page.
+pub fn is_direct_media(url: &str) -> bool {
+    is_manifest(url) || path_ends(url, &[".mp4", ".m4v", ".mov", ".webm", ".mkv"])
+}
+
+pub(crate) fn is_manifest(url: &str) -> bool {
+    path_ends(url, &[".m3u8", ".mpd"])
+}
+
+fn path_ends(url: &str, endings: &[&str]) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    endings.iter().any(|e| path.ends_with(e))
+}
+
+/// ffprobe's arguments for the length of the media file at `url` (P22.3):
+/// network protocols only, every connection through the egress proxy at
+/// `proxy`, the sniffer's session as in [`Downloader::probe_facts`]. A line
+/// break in a session value would start a header of its own: such a value is
+/// left out.
+fn remote_length_args(url: &str, proxy: &str, session: ProbeSession<'_>) -> Vec<String> {
+    let demuxers = format!("{},hls,dash,aac,mp3,ac3,eac3,webvtt", crate::probe::SOURCE_DEMUXERS);
+    let mut args: Vec<String> = [
+        "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
+        "-format_whitelist", demuxers.as_str(), "-protocol_whitelist", "http,https,httpproxy,tcp,tls,crypto,data",
+        "-http_proxy", proxy,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let safe = |v: Option<&str>| v.filter(|v| !v.contains(['\r', '\n'])).map(str::to_string);
+    if let Some(r) = safe(session.referer) {
+        args.extend(["-referer".to_string(), r]);
+    }
+    if let Some(ua) = safe(session.user_agent) {
+        args.extend(["-user_agent".to_string(), ua]);
+    }
+    if let Some(c) = safe(session.cookie_header) {
+        args.extend(["-headers".to_string(), format!("Cookie: {c}\r\n")]);
+    }
+    args.push(url.to_string());
+    args
+}
+
+/// The length of the media file at `url`, read by `ffprobe` from its header
+/// (P22.3): yt-dlp's generic extractor knows no length for a plain file.
+/// Through an egress proxy of its own, as every yt-dlp run; without one it is
+/// not asked. `None`: not known (a refusal, a live stream, no answer in time).
+pub async fn remote_length(ffprobe: &Path, url: &str, session: ProbeSession<'_>, allow: omni_core::net::CidrSet, timeout: Duration) -> Option<f64> {
+    if !is_http_url(url) {
+        return None;
+    }
+    let proxy = omni_core::egress_proxy::start_open(allow).await.ok()?;
+    let args = remote_length_args(url, &proxy.url(), session);
+    let opts = RunOpts::new(timeout).capture_stdout().without_env(omni_core::egress_proxy::BYPASS_ENV);
+    let out = run(ffprobe, args, opts).await.ok()?;
+    drop(proxy);
+    if !out.success || out.timed_out {
+        return None;
+    }
+    out.stdout.lines().find_map(|l| l.trim().parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0)
+}
+
 /// What one merged probe said (P18.23): only what [`has_video`], [`candidate`]
 /// and [`length`] read. No stderr text is kept.
 #[derive(Debug, Clone, PartialEq)]
@@ -2951,6 +3013,58 @@ mod tests {
         assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
         assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
         assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
+    }
+
+    #[test]
+    fn a_remote_length_is_asked_through_the_proxy_with_the_session_and_no_injected_header() {
+        let session = ProbeSession { referer: Some("https://www.portal.example/a"), user_agent: Some("UA"), cookie_header: Some("a=b") };
+        let args = remote_length_args("https://cdn.portal.example/a.mp4", "http://127.0.0.1:9", session);
+        let after = |f: &str| args.iter().position(|a| a == f).map(|i| args[i + 1].clone());
+        assert_eq!(after("-http_proxy").as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(after("-referer").as_deref(), Some("https://www.portal.example/a"));
+        assert_eq!(after("-headers").as_deref(), Some("Cookie: a=b\r\n"));
+        assert!(!after("-protocol_whitelist").unwrap().contains("file"));
+        assert_eq!(args.last().map(String::as_str), Some("https://cdn.portal.example/a.mp4"));
+        let bad = ProbeSession { referer: Some("x\r\nHost: evil"), user_agent: None, cookie_header: Some("a=b\nX: y") };
+        let args = remote_length_args("https://cdn.portal.example/a.mp4", "p", bad);
+        assert!(!args.iter().any(|a| a.contains("evil") || a.contains("X: y")), "{args:?}");
+    }
+
+    /// P22.3: the lengths the article's own players are compared by, with the real tools: a file
+    /// (yt-dlp gives it none) and an HLS list; and no answer from an address the egress rule refuses.
+    #[tokio::test]
+    async fn the_length_of_a_file_and_of_a_manifest_is_read_only_through_the_egress_proxy() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let (ffmpeg, ffprobe, ytdl) = (bin.join("ffmpeg.exe"), bin.join("ffprobe.exe"), omni_core::dependencies::ytdl_exe_in(&bin));
+        if !ffmpeg.is_file() || !ffprobe.is_file() || !ytdl.is_file() {
+            eprintln!("WARNING: skipping -- the bin tools are not here");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let at = |n: &str| site.join(n).to_string_lossy().into_owned();
+        let src = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=7:size=160x120:rate=25", "-c:v", "mpeg4"];
+        for out in [vec![at("clip.mp4")], vec!["-f".into(), "hls".into(), "-hls_list_size".into(), "0".into(), "-hls_playlist_type".into(), "vod".into(), at("index.m3u8")]] {
+            let made = run(&ffmpeg, src.iter().map(|s| s.to_string()).chain(out), RunOpts::new(Duration::from_secs(60))).await.unwrap();
+            assert!(made.success, "{}", made.stderr_tail);
+        }
+        let (port, server, hits) = serve_dir_at("127.0.0.1", site, Duration::ZERO).await;
+        let url = |n: &str| format!("http://127.0.0.1:{port}/{n}");
+        let limit = Duration::from_secs(20);
+        let none = ProbeSession::default();
+        assert_eq!(remote_length(&ffprobe, &url("clip.mp4"), none, omni_core::net::CidrSet::default(), limit).await, None);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused address was reached");
+        let near = |d: Option<f64>| d.is_some_and(|d| (d - 7.0).abs() <= 0.5);
+        for n in ["clip.mp4", "index.m3u8"] {
+            let d = remote_length(&ffprobe, &url(n), none, loopback_only(), limit).await;
+            assert!(near(d), "{n}: {d:?}");
+        }
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let a = dl.probe_facts(&url("index.m3u8"), Some(none), 15, Duration::from_secs(60)).await;
+        eprintln!("yt-dlp on a VOD manifest: {:?}", a.platform);
+        assert!(a.success);
+        server.abort();
     }
 
     /// P18.9 review: on the ffmpeg route the segments go through the run's

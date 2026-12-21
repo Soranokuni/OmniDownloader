@@ -9,12 +9,16 @@
 //!   sit inside the article's own content (owner 2026-11-25): posts of
 //!   unknown placement stop once 5 siblings are queued, confirmed ones go on
 //!   to 10, in page order;
-//! * anything else (raw streams from the page itself, and platform posts
-//!   beyond the cap) is **offered** to MCR on the job, one click to queue.
+//! * a video of the **site's own player** inside the article is queued too
+//!   (owner 2026-12-21), in the same cap of 10, when its length proves that it
+//!   is another video than every one taken ([`confidence`]);
+//! * anything else (a stream the page does not place, one that may be a video
+//!   already taken, posts beyond the cap) is **offered** to MCR on the job,
+//!   one click to queue, with the reason.
 //!
-//! Platform posts are what a journalist means when an article embeds them;
-//! raw streams on a news page are as often an ad or a "related story" reel,
-//! which is why a person decides those.
+//! Platform posts and players in the text are what a journalist means; a bare
+//! stream on a news page is as often an ad or a "related story" reel, which is
+//! why a person decides those.
 //!
 //! Not every platform post on the page is the article's (P3.14, owner
 //! 2026-10-17): one found outside the article's own content (a sidebar, a
@@ -28,6 +32,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::downloader::is_video_platform;
+use crate::same_video::{different_length, matches_of, same_address, same_length};
 
 /// More than this and the article is a listicle: the rest are offered, not
 /// all poured into Dalet.
@@ -55,6 +60,11 @@ pub struct VideoFacts {
     pub contextual: bool,
     /// Found only as a plain link, not an embedded player (see `StreamMeta::link`).
     pub link: bool,
+    /// Found as a player element (iframe, `<video>`, a named player tag), not a
+    /// link, the page's declared file or a bare network stream (P22.3).
+    pub embedded: bool,
+    /// Found in a card of another article: never this one's (P21.5).
+    pub elsewhere: bool,
     /// Length in seconds when a probe could tell.
     pub duration_secs: Option<f64>,
     /// A live stream: no length, and never ends.
@@ -67,7 +77,7 @@ impl VideoFacts {
     pub fn placement_hold(&self) -> Option<&'static str> {
         if self.contextual {
             Some("a contextual playlist, not a video the article names")
-        } else if self.in_article == Some(false) {
+        } else if self.elsewhere || self.in_article == Some(false) {
             Some("found outside the article's own content")
         } else if self.link && self.in_article != Some(true) {
             Some("a link outside the article body, not an embedded video")
@@ -90,6 +100,126 @@ impl VideoFacts {
     }
 }
 
+/// A score of this and more is queued without asking (P22.3).
+pub const AUTO: u8 = 75;
+
+/// An article's own-player video shorter than this (seconds) is a teaser loop
+/// or a player's intro, never queued.
+pub const MIN_SIBLING_SECS: f64 = 3.0;
+
+/// How sure we are that one more video of the page is the article's, and why
+/// (a stable code, stored on the offer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confidence {
+    pub score: u8,
+    pub why: &'static str,
+}
+
+/// A video already taken: the job's own, or one queued before this one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Peer<'a> {
+    pub url: &'a str,
+    pub duration_secs: Option<f64>,
+}
+
+/// How sure we are that `url` is one more video of the article (owner
+/// 2026-12-21: an article's videos are all wanted, irrelevant ones never).
+/// `peers` are the videos already taken, the job's own first.
+///
+/// A platform post scores as the station policy always had it. The site's own
+/// player (a `<video>` file, JW, Brightcove, glomex) is taken only when the
+/// page shows it as a player inside the article and its length proves that it
+/// is another video than every one taken: one video on air twice is worse than
+/// one MCR queues with a click.
+pub fn confidence(url: &str, f: &VideoFacts, peers: &[Peer<'_>]) -> Confidence {
+    let c = |score, why| Confidence { score, why };
+    let platform = is_video_platform(url);
+    if peers.iter().any(|p| same_address(url, p.url).is_some()) {
+        return c(0, "same_video");
+    }
+    if f.placement_hold().is_some() {
+        return c(10, "outside_article");
+    }
+    if f.live {
+        return c(10, "live");
+    }
+    if f.duration_secs.is_some_and(|d| d > MAX_SIBLING_SECS) {
+        return c(40, "too_long");
+    }
+    // Two posts of one length are two posts, as always.
+    if peers.iter().any(|p| !(platform && is_video_platform(p.url)) && same_length(f.duration_secs, p.duration_secs)) {
+        return c(0, "same_video");
+    }
+    if platform {
+        return if f.in_article == Some(true) { c(95, "in_article_post") } else { c(AUTO, "post_unplaced") };
+    }
+    if f.in_article != Some(true) || !f.embedded {
+        return c(40, "placement_unknown");
+    }
+    match f.duration_secs {
+        None => c(55, "length_unknown"),
+        Some(d) if d.is_nan() || d < MIN_SIBLING_SECS => c(10, "too_short"),
+        // Not provably another video than one already taken.
+        Some(_) if peers.iter().any(|p| p.duration_secs.is_none()) => c(55, "length_unknown"),
+        Some(_) => c(90, "in_article_player"),
+    }
+}
+
+/// A [`Confidence`] code in words, for the job's timeline.
+fn why_text(why: &str) -> &'static str {
+    match why {
+        "outside_article" => "found outside the article's own content",
+        "live" => "a live stream",
+        "too_long" => "longer than 10 minutes",
+        "too_short" => "shorter than 3 seconds",
+        "same_video" => "probably the same video as another one of this article",
+        "length_unknown" => "its length, or the length of a video already taken, is not known, so it may be the same video",
+        "placement_unknown" => "the page does not show it as a player inside the article",
+        _ => "more videos than are queued by themselves",
+    }
+}
+
+/// The page's own-player videos whose length decides whether they are queued
+/// (P22.3), in page order: inside the article, a player, not held, each once,
+/// at most [`MAX_AUTO_SIBLINGS_IN_ARTICLE`]. None when the journalist gave a
+/// count, and none on a platform's own page.
+pub fn players_to_ask(page: &str, primary: &str, all: &[String], max_videos: Option<usize>, facts: &Facts) -> Vec<String> {
+    if max_videos.is_some_and(|n| n > 0) || is_video_platform(page) {
+        return Vec::new();
+    }
+    let mut seen = vec![facts_key(primary)];
+    let mut out = Vec::new();
+    for u in all.iter().filter(|u| !is_video_platform(u)) {
+        let key = facts_key(u);
+        let own = facts.get(&key).is_some_and(|f| f.in_article == Some(true) && f.embedded && f.hold_reason().is_none());
+        if own && !seen.contains(&key) && out.len() < MAX_AUTO_SIBLINGS_IN_ARTICLE {
+            seen.push(key);
+            out.push(u.clone());
+        }
+    }
+    out
+}
+
+/// Ask `probe` about every address, three at a time, and put the answers in
+/// `out` as they come: a caller that stops waiting keeps what was answered.
+pub async fn ask_lengths<F, Fut>(urls: Vec<String>, out: &std::sync::Mutex<Vec<(String, Probed)>>, probe: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<Probed>>,
+{
+    let queue = std::sync::Mutex::new(std::collections::VecDeque::from(urls));
+    let lane = || async {
+        loop {
+            let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+            let Some(url) = next else { break };
+            if let Some(p) = probe(url.clone()).await {
+                out.lock().unwrap_or_else(|p| p.into_inner()).push((url, p));
+            }
+        }
+    };
+    tokio::join!(lane(), lane(), lane());
+}
+
 /// Facts by [`facts_key`] of the video's address.
 pub type Facts = HashMap<String, VideoFacts>;
 
@@ -98,13 +228,13 @@ pub fn facts_key(url: &str) -> String {
     omni_core::urlnorm::normalize(url)
 }
 
-/// `streams` without the videos already queued as siblings of this job
-/// (compared as dedup keys). A job that falls back to the sniffer after its
-/// first attempt must not take one of them as its own video: it would be
-/// delivered twice.
+/// `streams` without the videos already queued as siblings of this job. A job
+/// that falls back to the sniffer after its first attempt must not take one of
+/// them as its own video: it would be delivered twice. A stream found again
+/// under a new signature is still the one queued ([`matches_of`]).
 pub fn without_queued(streams: &[String], queued: &[String]) -> Vec<String> {
-    let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
-    streams.iter().filter(|u| !keys.contains(&facts_key(u))).cloned().collect()
+    let gone: std::collections::HashSet<usize> = queued.iter().flat_map(|q| matches_of(streams, q)).collect();
+    streams.iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|(_, u)| u.clone()).collect()
 }
 
 /// `videos` without those already queued as siblings (dedup keys), and whether that left none
@@ -199,6 +329,12 @@ pub struct Offered {
     /// Set once MCR has queued it, so it cannot be queued twice.
     #[serde(default)]
     pub queued_job_id: Option<i64>,
+    /// How sure the program was ([`confidence`]), and the code of why (P22.3);
+    /// `None` on an offer from before, or when the journalist gave a count.
+    #[serde(default)]
+    pub confidence: Option<u8>,
+    #[serde(default)]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +345,8 @@ pub struct ArticlePlan {
     /// `(url, index_str)` to queue now.
     pub siblings: Vec<(String, String)>,
     pub offered: Vec<Offered>,
+    /// Other addresses of a video already taken or offered: left out.
+    pub same: Vec<String>,
 }
 
 /// Index suffixes: `A, B, C, …` after a plain number; `2, 3, …` after an index
@@ -276,7 +414,7 @@ pub fn plan_article_videos_facts(
 ) -> ArticlePlan {
     let facts_of = |u: &str| facts.get(&facts_key(u)).copied().unwrap_or_default();
     if is_video_platform(page) {
-        return ArticlePlan { primary_index: index.to_string(), siblings: Vec::new(), offered: Vec::new() };
+        return ArticlePlan { primary_index: index.to_string(), siblings: Vec::new(), offered: Vec::new(), same: Vec::new() };
     }
     // One video under two addresses is one video: the page embeds
     // "x.com/visegrad24/status/N" and links "x.com/i/status/N" (2026-10-07,
@@ -308,51 +446,89 @@ pub fn plan_article_videos_facts(
             if i < wanted {
                 siblings.push((url, name(next)));
             } else if offered.len() < MAX_OFFERED {
-                offered.push(Offered { url, index_str: name(next), queued_job_id: None });
+                offered.push(Offered { url, index_str: name(next), queued_job_id: None, confidence: None, why: None });
             } else {
                 break;
             }
             next += 1;
         }
         let primary_index = if !siblings.is_empty() && numeric { name(0) } else { index.to_string() };
-        return ArticlePlan { primary_index, siblings, offered };
+        return ArticlePlan { primary_index, siblings, offered, same: Vec::new() };
     }
 
-    let (platform, raw): (Vec<String>, Vec<String>) = others.into_iter().partition(|u| is_video_platform(u));
+    let job_video = Peer { url: primary, duration_secs: facts_of(primary).duration_secs };
+    // Every post of the article is a video already taken for its own players:
+    // a site often shows one video in its player and as a post.
+    let posts: Vec<Peer<'_>> = others
+        .iter()
+        .filter(|u| is_video_platform(u))
+        .filter(|u| facts_of(u).placement_hold().is_none() && !facts_of(u).live)
+        .map(|u| Peer { url: u, duration_secs: facts_of(u).duration_secs })
+        .collect();
+    let mut players: Vec<Peer<'_>> = Vec::new();
+    let mut rated: Vec<(&String, Confidence)> = Vec::new();
+    // Another article's video is neither queued nor offered.
+    for u in others.iter().filter(|u| !facts_of(u).elsewhere) {
+        let f = facts_of(u);
+        let mut peers = vec![job_video];
+        if !is_video_platform(u) {
+            peers.extend(posts.iter().chain(&players));
+        }
+        let c = confidence(u, &f, &peers);
+        if c.score >= AUTO && !is_video_platform(u) {
+            players.push(Peer { url: u, duration_secs: f.duration_secs });
+        }
+        rated.push((u, c));
+    }
 
     // Position 0 is the primary when it is renamed; siblings follow.
     let mut next = 1usize;
-    let mut siblings = Vec::new();
-    let mut overflow = Vec::new();
-    let mut held = Vec::new();
-    for u in platform {
-        let f = facts_of(&u);
-        // Unknown placement fills the default cap; a post the page confirms
+    let mut siblings: Vec<(String, String)> = Vec::new();
+    let (mut overflow, mut held, mut raw) = (Vec::new(), Vec::new(), Vec::new());
+    for (u, c) in &rated {
+        // Unknown placement fills the default cap; a video the page confirms
         // is inside the article may go on to the larger one.
-        let cap = if f.in_article == Some(true) { MAX_AUTO_SIBLINGS_IN_ARTICLE } else { MAX_AUTO_SIBLINGS };
-        if f.hold_reason().is_some() {
-            held.push(u);
-        } else if siblings.len() < cap {
-            siblings.push((u, name(next)));
+        let cap = if facts_of(u).in_article == Some(true) { MAX_AUTO_SIBLINGS_IN_ARTICLE } else { MAX_AUTO_SIBLINGS };
+        if c.score >= AUTO && siblings.len() < cap {
+            siblings.push((u.to_string(), name(next)));
             next += 1;
+        } else if !is_video_platform(u) {
+            raw.push((*u, *c));
+        } else if c.score >= AUTO {
+            overflow.push((*u, *c));
         } else {
-            overflow.push(u);
+            held.push((*u, *c));
         }
     }
-    let offered = overflow
-        .into_iter()
-        .chain(held)
-        .chain(raw)
-        .take(MAX_OFFERED)
-        .map(|url| {
-            let o = Offered { url, index_str: name(next), queued_job_id: None };
+    // An address of a video already taken, or offered before it, is no other
+    // video: left out. Not when both lengths are known and differ: an id both
+    // addresses hold may be the site's own, and no video is lost in silence.
+    let mut shown: Vec<Peer<'_>> = vec![job_video];
+    shown.extend(posts.iter().chain(&players));
+    let mut same = Vec::new();
+    let mut offered = Vec::new();
+    for (u, c) in overflow.into_iter().chain(held).chain(raw) {
+        let length = facts_of(u).duration_secs;
+        let again = shown.iter().any(|p| p.url != u.as_str() && same_address(u, p.url).is_some() && !different_length(length, p.duration_secs));
+        if again {
+            same.push(u.clone());
+            continue;
+        }
+        shown.push(Peer { url: u, duration_secs: length });
+        if offered.len() < MAX_OFFERED {
+            offered.push(Offered {
+                url: u.clone(),
+                index_str: name(next),
+                queued_job_id: None,
+                confidence: Some(c.score),
+                why: Some(c.why.to_string()),
+            });
             next += 1;
-            o
-        })
-        .collect();
+        }
+    }
 
     let primary_index = if !siblings.is_empty() && numeric { name(0) } else { index.to_string() };
-    ArticlePlan { primary_index, siblings, offered }
+    ArticlePlan { primary_index, siblings, offered, same }
 }
 
 /// The slug for a job at `index`, when the original is the house name of its
@@ -405,6 +581,20 @@ pub fn queue_article_siblings(
         }
     }
     let max = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
+    // A retry whose article already gave a stream: the page may name it by an
+    // address that cannot be matched to the queued one, so no other stream is
+    // queued by itself now, only offered (P22.3). Nor in a job that is itself
+    // one video of an article. If that cannot be read, the same.
+    let gave_a_stream = repo.jobs_with_children(job.id).map_or(true, |jobs| {
+        queued_children(&jobs, job.id).iter().any(|u| !is_video_platform(u))
+    });
+    let mut facts = facts.clone();
+    if gave_a_stream || job.parent_job_id.is_some() {
+        for f in facts.values_mut() {
+            f.embedded = false;
+        }
+    }
+    let facts = &facts;
     let plan = plan_article_videos_facts(&job.url, primary, all_streams, &job.index_str, max, facts);
     // An offer from an earlier look that is now this job's video or a sibling is not an offer any more.
     let taken: Vec<String> = std::iter::once(primary.to_string()).chain(plan.siblings.iter().map(|(u, _)| u.clone())).collect();
@@ -421,6 +611,11 @@ pub fn queue_article_siblings(
             tracing::info!("Job #{}: {line}", job.id);
             let _ = repo.record_event(job.id, "INFO", Some(omni_core::models::JobStage::Extract), &line);
         }
+    }
+    for u in &plan.same {
+        let line = |u: &str| format!("The same video of this article under another address, left out: {u}");
+        tracing::info!("Job #{}: {}", job.id, line(&omni_core::cookies::host_and_path(u)));
+        let _ = repo.record_event(job.id, "INFO", Some(omni_core::models::JobStage::Extract), &line(u));
     }
     if plan.siblings.is_empty() && plan.offered.is_empty() {
         return;
@@ -470,7 +665,8 @@ pub fn queue_article_siblings(
     }
 
     for o in &plan.offered {
-        if let Some(why) = facts.get(&facts_key(&o.url)).and_then(VideoFacts::hold_reason) {
+        let held = facts.get(&facts_key(&o.url)).and_then(VideoFacts::hold_reason);
+        if let Some(why) = held.or_else(|| o.why.as_deref().map(why_text)) {
             let line = format!("Another video in this article is offered, not queued ({why}): {}", o.url);
             tracing::info!(
                 "Job #{job_id}: Another video in this article is offered, not queued ({why}): {}",
@@ -763,7 +959,7 @@ pub fn offer_site_wide(repo: &omni_core::repository::Repository, job: &omni_core
         if queued_already || existing.iter().any(|o| omni_core::urlnorm::normalize(&o.url) == key) {
             continue;
         }
-        new.push(Offered { url: f.url.clone(), index_str: name(queued + existing.len() + new.len() + 1), queued_job_id: None });
+        new.push(Offered { url: f.url.clone(), index_str: name(queued + existing.len() + new.len() + 1), queued_job_id: None, confidence: None, why: None });
     }
     for o in merge_offers(repo, job_id, &new) {
         let others = furniture.iter().find(|f| f.url == o.url).map(|f| f.other_articles).unwrap_or(1);
@@ -850,7 +1046,7 @@ mod tests {
         let p = plan_article_videos(ARTICLE, X1, &s(&[X1, raw, X2]), "2");
         assert_eq!(p.primary_index, "2A");
         assert_eq!(p.siblings, vec![(X2.to_string(), "2B".to_string())]);
-        assert_eq!(p.offered, vec![Offered { url: raw.into(), index_str: "2C".into(), queued_job_id: None }]);
+        assert_eq!(p.offered, vec![offer(raw, "2C", 40, "placement_unknown")]);
     }
 
     #[test]
@@ -942,6 +1138,10 @@ mod tests {
         assert!(p.offered.is_empty());
     }
 
+    fn offer(url: &str, index: &str, score: u8, why: &str) -> Offered {
+        Offered { url: url.into(), index_str: index.into(), queued_job_id: None, confidence: Some(score), why: Some(why.into()) }
+    }
+
     fn facts(v: &[(&str, VideoFacts)]) -> Facts {
         v.iter().map(|(u, f)| (facts_key(u), *f)).collect()
     }
@@ -956,7 +1156,7 @@ mod tests {
         let edge = VideoFacts { duration_secs: Some(600.0), ..Default::default() };
         let p = plan_with(&facts(&[(X2, long), (X3, edge)]), &[X1, X2, X3]);
         assert_eq!(p.siblings, vec![(X3.to_string(), "1B".to_string())], "{p:?}");
-        assert_eq!(p.offered, vec![Offered { url: X2.into(), index_str: "1C".into(), queued_job_id: None }]);
+        assert_eq!(p.offered, vec![offer(X2, "1C", 40, "too_long")]);
         assert_eq!(p.primary_index, "1A");
     }
 
@@ -1057,7 +1257,7 @@ mod tests {
         (1..=n).map(|i| format!("https://x.com/i/status/{i}")).collect()
     }
 
-    const INSIDE: VideoFacts = VideoFacts { in_article: Some(true), contextual: false, link: false, duration_secs: None, live: false };
+    const INSIDE: VideoFacts = VideoFacts { in_article: Some(true), contextual: false, link: false, embedded: true, elsewhere: false, duration_secs: None, live: false };
 
     fn all_inside(urls: &[String]) -> Facts {
         urls.iter().map(|u| (facts_key(u), INSIDE)).collect()
@@ -1122,7 +1322,7 @@ mod tests {
             "{p:?}"
         );
         // The sixth unknown one came after 5 siblings: offered.
-        assert_eq!(p.offered, vec![Offered { url: v[6].clone(), index_str: "1I".into(), queued_job_id: None }]);
+        assert_eq!(p.offered, vec![offer(&v[6], "1I", 75, "post_unplaced")]);
     }
 
     #[test]
@@ -1138,13 +1338,152 @@ mod tests {
         assert_eq!(p.offered.iter().map(|o| o.url.clone()).collect::<Vec<_>>(), v[1..=4].to_vec());
     }
 
+    /// The site's own player in the article, `secs` long.
+    fn own(secs: f64) -> VideoFacts {
+        VideoFacts { duration_secs: Some(secs), ..INSIDE }
+    }
+
+    /// Owner 2026-12-21: "if a journalist sends an article that contains 3 videos its 99% they want
+    /// all the videos from that article". Until then a raw stream was only offered, even inside
+    /// the article; now it is queued, in page order, when its length proves it is another video.
     #[test]
-    fn a_raw_stream_inside_the_article_is_still_offered() {
+    fn a_raw_stream_inside_the_article_is_queued_when_its_length_proves_it_another_video() {
         let raw = "https://cdn.portal.gr/video/master.m3u8";
-        let f = facts(&[(raw, INSIDE), (X2, INSIDE)]);
+        let f = facts(&[(X1, own(20.0)), (raw, own(45.0)), (X2, own(31.0))]);
         let p = plan_with(&f, &[X1, raw, X2]);
+        assert_eq!(p.siblings, vec![(raw.to_string(), "1B".to_string()), (X2.to_string(), "1C".to_string())], "{p:?}");
+        assert!(p.offered.is_empty(), "{p:?}");
+        // No length for it: offered, with the reason.
+        let p = plan_with(&facts(&[(X1, own(20.0)), (raw, INSIDE), (X2, own(31.0))]), &[X1, raw, X2]);
         assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())], "{p:?}");
-        assert_eq!(p.offered, vec![Offered { url: raw.into(), index_str: "1C".into(), queued_job_id: None }]);
+        assert_eq!(p.offered, vec![offer(raw, "1C", 55, "length_unknown")]);
+    }
+
+    #[test]
+    fn the_job_videos_unknown_length_never_lets_a_raw_stream_be_queued() {
+        let raw = "https://cdn.portal.gr/video/b.mp4";
+        let p = plan_with(&facts(&[(X1, INSIDE), (raw, own(45.0))]), &[X1, raw]);
+        assert!(p.siblings.is_empty(), "{p:?}");
+        assert_eq!(p.offered, vec![offer(raw, "1B", 55, "length_unknown")]);
+    }
+
+    #[test]
+    fn a_raw_stream_outside_the_article_is_never_queued() {
+        let raw = "https://cdn.portal.gr/video/b.mp4";
+        let with = |f: VideoFacts| plan_with(&facts(&[(X1, own(20.0)), (raw, f)]), &[X1, raw]);
+        for (f, score, why) in [
+            (VideoFacts { in_article: Some(false), ..own(45.0) }, 10, "outside_article"),
+            (VideoFacts { contextual: true, ..own(45.0) }, 10, "outside_article"),
+            (VideoFacts { in_article: None, ..own(45.0) }, 40, "placement_unknown"),
+            // A bare network stream, the declared file: no player element shows it.
+            (VideoFacts { embedded: false, ..own(45.0) }, 40, "placement_unknown"),
+        ] {
+            let p = with(f);
+            assert!(p.siblings.is_empty(), "{f:?}: {p:?}");
+            assert_eq!(p.offered, vec![offer(raw, "1B", score, why)], "{f:?}");
+        }
+        // In another article's card: not even offered.
+        let p = with(VideoFacts { elsewhere: true, ..own(45.0) });
+        assert!(p.siblings.is_empty() && p.offered.is_empty(), "{p:?}");
+    }
+
+    #[test]
+    fn videos_of_one_length_are_one_video_and_never_both_queued() {
+        let (a, b) = ("https://cdn.portal.gr/video/a.mp4", "https://cdn.portal.gr/video/b.mp4");
+        // As long as the job's own video.
+        let p = plan_with(&facts(&[(X1, own(45.0)), (a, own(46.0))]), &[X1, a]);
+        assert!(p.siblings.is_empty(), "{p:?}");
+        assert_eq!(p.offered, vec![offer(a, "1B", 0, "same_video")]);
+        // As long as one already planned, or as a post further down the page.
+        let p = plan_with(&facts(&[(X1, own(20.0)), (a, own(45.0)), (b, own(45.4))]), &[X1, a, b]);
+        assert_eq!(p.siblings, vec![(a.to_string(), "1B".to_string())], "{p:?}");
+        let p = plan_with(&facts(&[(X1, own(20.0)), (a, own(45.0)), (X2, own(45.4))]), &[X1, a, X2]);
+        assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())], "{p:?}");
+        // A post as long as the job's own stream may be that stream.
+        let p = plan_with(&facts(&[(a, own(45.0)), (X2, own(45.0))]), &[a, X2]);
+        assert!(p.siblings.is_empty(), "{p:?}");
+        // Two posts of one length are two posts.
+        let p = plan_with(&facts(&[(X1, own(45.0)), (X2, own(45.0))]), &[X1, X2]);
+        assert_eq!(p.siblings.len(), 1, "{p:?}");
+    }
+
+    /// The JW iframe and the manifest its player asks for: one video.
+    #[test]
+    fn another_address_of_a_taken_video_is_neither_queued_nor_offered() {
+        let (stream, iframe) = ("https://cdn.jwplayer.com/manifests/AbCd1234.m3u8", "https://cdn.jwplayer.com/players/AbCd1234-PlAyEr01.html");
+        let p = plan_with(&facts(&[(iframe, INSIDE)]), &[stream, iframe]);
+        assert!(p.siblings.is_empty() && p.offered.is_empty(), "{p:?}");
+        assert_eq!(p.same, vec![iframe.to_string()]);
+        // A shared id with lengths that differ (the site's own id in every address): never
+        // queued, but still offered, so no video is lost in silence.
+        let (a, b) = ("https://cdn.portal.gr/site12345/a.mp4", "https://cdn.portal.gr/site12345/b.mp4");
+        let p = plan_with(&facts(&[(a, own(20.0)), (b, own(50.0))]), &[a, b]);
+        assert!(p.siblings.is_empty() && p.same.is_empty(), "{p:?}");
+        assert_eq!(p.offered, vec![offer(b, "1B", 0, "same_video")]);
+    }
+
+    #[test]
+    fn every_other_row_of_the_confidence_table() {
+        let raw = "https://cdn.portal.gr/video/b.mp4";
+        let peers = [Peer { url: X1, duration_secs: Some(20.0) }];
+        let c = |u: &str, f: VideoFacts| {
+            let c = confidence(u, &f, &peers);
+            (c.score, c.why)
+        };
+        assert_eq!(c(raw, own(3.0)), (90, "in_article_player"));
+        assert_eq!(c(raw, own(600.0)), (90, "in_article_player"));
+        assert_eq!(c(raw, own(2.9)), (10, "too_short"));
+        assert_eq!(c(raw, own(600.1)), (40, "too_long"));
+        assert_eq!(c(raw, VideoFacts { live: true, ..INSIDE }), (10, "live"));
+        assert_eq!(c(X2, INSIDE), (95, "in_article_post"));
+        assert_eq!(c(X2, VideoFacts::default()), (AUTO, "post_unplaced"));
+        assert_eq!(c(X2, VideoFacts { link: true, ..Default::default() }), (10, "outside_article"));
+        assert_eq!(c(X1, INSIDE), (0, "same_video"));
+    }
+
+    #[test]
+    fn raw_streams_count_in_the_cap_of_ten() {
+        let v: Vec<String> = std::iter::once(X1.to_string()).chain((1..=14).map(|i| format!("https://cdn.portal.gr/video/c{i}.mp4"))).collect();
+        let f: Facts = v.iter().enumerate().map(|(i, u)| (facts_key(u), own(20.0 + 5.0 * i as f64))).collect();
+        let p = plan_article_videos_facts(ARTICLE, X1, &v, "1", None, &f);
+        assert_eq!(p.siblings.iter().map(|(u, _)| u.clone()).collect::<Vec<_>>(), v[1..=10].to_vec());
+        assert_eq!(p.offered.len(), 4);
+        assert_eq!(p.offered[0], offer(&v[11], "1L", 90, "in_article_player"));
+    }
+
+    #[test]
+    fn an_offer_stored_by_1_3_0_still_parses() {
+        let old = r#"[{"url":"https://cdn.portal.gr/a.mp4","index_str":"1B"},{"url":"https://cdn.portal.gr/b.mp4","index_str":"1C","queued_job_id":7}]"#;
+        let list: Vec<Offered> = serde_json::from_str(old).unwrap();
+        assert_eq!((list[0].confidence, list[0].why.as_deref(), list[1].queued_job_id), (None, None, Some(7)));
+    }
+
+    #[tokio::test]
+    async fn lengths_are_asked_three_at_a_time_and_kept_when_the_time_is_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let out = std::sync::Mutex::new(Vec::new());
+        let urls: Vec<String> = (0..7).map(|i| format!("u{i}")).collect();
+        let (now, most) = (&now, &most);
+        ask_lengths(urls, &out, |_| async move {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+            Some(Probed { duration_secs: Some(9.0), live: false })
+        })
+        .await;
+        assert_eq!((most.load(Ordering::SeqCst), out.lock().unwrap().len()), (3, 7));
+
+        // One that never answers does not lose the others.
+        let out = std::sync::Mutex::new(Vec::new());
+        let asked = ask_lengths(s(&["slow", "a", "b"]), &out, |u| async move {
+            if u == "slow" {
+                std::future::pending::<()>().await;
+            }
+            Some(Probed { duration_secs: Some(9.0), live: false })
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), asked).await.is_err());
+        assert_eq!(out.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

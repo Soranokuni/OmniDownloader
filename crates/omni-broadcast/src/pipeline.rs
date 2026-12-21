@@ -1220,6 +1220,27 @@ impl BroadcastEngine {
         crate::downloader::length(&answer)
     }
 
+    /// Length and live flag of a video that is not a platform's, asked with the
+    /// sniffer's `session` (P22.3): a player's page or a manifest of yt-dlp, a
+    /// file (and a manifest yt-dlp gives no length for) of ffprobe. A platform's
+    /// link is [`Self::video_length`]'s. `None`: not known.
+    pub async fn stream_length(&self, cache: &ProbeCache, job_id: i64, url: &str, session: ProbeSession<'_>) -> Option<crate::downloader::PlatformInfo> {
+        use crate::downloader::{is_direct_media, is_manifest, is_video_platform, length, remote_length, PlatformInfo};
+        if is_video_platform(url) {
+            return self.video_length(cache, job_id, url).await;
+        }
+        let limit = std::time::Duration::from_secs(15);
+        if !is_direct_media(url) || is_manifest(url) {
+            let key = ProbeCache::key(url, true);
+            let info = length(&cache.answer(key, || self.probe_facts(job_id, url, Some(session), 15, limit)).await)?;
+            if info.live || info.duration_secs.is_some() || !is_manifest(url) {
+                return Some(info);
+            }
+        }
+        let secs = remote_length(&self.ffprobe_path, url, session, omni_core::egress_proxy::allow(), limit).await?;
+        Some(PlatformInfo { duration_secs: Some(secs), height: None, live: false })
+    }
+
     /// How many videos the X post at `url` holds, as yt-dlp's twitter extractor
     /// lists them without downloading (P18.29); 1 for one video or any other
     /// site's link. `Err` when the probe could not tell. Answered from the
