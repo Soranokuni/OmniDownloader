@@ -20,7 +20,7 @@
  */
 
 import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=22';
+import { t } from '/static/text.js?v=23';
 import { infoDialog } from '/static/dialog.js?v=24';
 
 const PREF_KEY = 'omni.mcr.sound';

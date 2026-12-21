@@ -9,11 +9,11 @@
  */
 
 import { api, el, render, safeHref, icon } from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=24';
-import { STATUS, isPhoto } from '/static/status.js?v=24';
-import { undoToast } from '/static/undo.js?v=25';
+import { toast } from '/static/toast.js?v=25';
+import { STATUS, isPhoto } from '/static/status.js?v=25';
+import { undoToast } from '/static/undo.js?v=26';
 import { confirmDialog } from '/static/dialog.js?v=24';
-import { t, tn } from '/static/text.js?v=22';
+import { t, tn } from '/static/text.js?v=23';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];

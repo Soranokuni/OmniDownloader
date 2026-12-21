@@ -8,6 +8,7 @@ use chrono::{Duration, Utc};
 use omni_core::models::{JobStatus, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
 use omni_email::inbox::{self, EntryKind, EntryState, InboxFilter};
+use omni_email::novideo::Section;
 use omni_email::parser::ParserConfig;
 
 fn repo() -> (tempfile::TempDir, Repository) {
@@ -298,6 +299,44 @@ fn the_page_that_holds_an_entry_is_found_by_its_id() {
 /// when its waiting videos were made or MCR last retried them; an entry with
 /// no waiting video (a failed mail) by when it came in.
 /// Negative control: deciding from `e.at` only fails on `<retried@x>`.
+/// Yesterday's mail that MCR retried today stays in today's list whatever its video does next, and
+/// so does a mail of today whose link is an older video still waiting. The chime's count is not the list's.
+/// Negative control: `Entry::today` from `is_todays` alone fails for PENDING, RUNNING, COMPLETED and the re-sent mail.
+#[test]
+fn a_mail_worked_on_today_is_listed_today() {
+    let (d, repo) = repo();
+    let since = Utc::now() - Duration::hours(5);
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    let url = "https://youtu.be/w1";
+    let id = mail(&repo, "<y@x>", "ΣΕΙΣΜΟΣ", 30 * 60, &[(url, JobStatus::AwaitingApproval)])[0];
+    let yesterday = omni_core::timestamps::format(Utc::now() - Duration::hours(30));
+    conn.execute("UPDATE queue SET created_at = ? WHERE id = ?", rusqlite::params![yesterday, id]).unwrap();
+    let today = |key: &str| {
+        let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 20, None, since);
+        let e = p.entries.iter().find(|e| e.key == key).unwrap();
+        (e.today, e.section, p.counts.attention_today)
+    };
+    assert_eq!(today("<y@x>"), (false, Section::Needs, 0));
+    // The same link again today: this mail points at yesterday's waiting video.
+    mail(&repo, "<again@x>", "ΣΕΙΣΜΟΣ ΞΑΝΑ", 0, &[(url, JobStatus::AwaitingApproval)]);
+    assert_eq!(today("<again@x>"), (true, Section::Needs, 0));
+    assert!(!today("<y@x>").0);
+
+    set_status(&repo, id, JobStatus::RequiresReview);
+    assert!(repo.retry_job(id, None).unwrap());
+    for (status, section) in [
+        (JobStatus::Pending, Section::Active),
+        (JobStatus::Running, Section::Active),
+        (JobStatus::RequiresReview, Section::Needs),
+        (JobStatus::Completed, Section::Ready),
+    ] {
+        set_status(&repo, id, status);
+        let (listed, now, _) = today("<y@x>");
+        assert!(listed, "{status:?} went back to yesterday");
+        assert!(now == section || status == JobStatus::Completed, "{status:?}: {now:?}");
+    }
+}
+
 #[test]
 fn the_attention_count_splits_today_and_older() {
     let (d, repo) = repo();

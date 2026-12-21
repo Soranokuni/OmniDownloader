@@ -17,22 +17,22 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=24';
+import { toast } from '/static/toast.js?v=25';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
-  waitLine, stepTimeNode, stepIsLong, pager, overrideJob, queueOffer, canRename,
+  waitLine, stepTimeNode, stepIsLong, overrideJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, sameVideoNode, jobActions,
   keepFocus, focusAddress, restoreFocus,
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder,
-} from '/static/desk.js?v=41';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=25';
+} from '/static/desk.js?v=42';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=26';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=24';
-import { whyText } from '/static/worklist.js?v=23';
-import { t, tn } from '/static/text.js?v=22';
-import { navCard } from '/static/keys.js?v=22';
+} from '/static/status.js?v=25';
+import { whyText } from '/static/worklist.js?v=24';
+import { t, tn } from '/static/text.js?v=23';
+import { navCard } from '/static/keys.js?v=23';
 import { confirmDialog, formDialog } from '/static/dialog.js?v=24';
 
 /* ------------------------------------------------------------------ *
@@ -45,14 +45,12 @@ let windowDays = 30;
 /** The newest arrival already shown: anything newer slides in as news. */
 let newestShown = null;
 
-/** entry id -> { card, head, inner, entry, sig } */
+/** entry id -> { card, head, quick, inner, entry, place, sig, quickSig } */
 const cards = new Map();
 /** Day key (`YYYY-MM-DD`) -> its header: today's heading or an earlier day's bar (P19.1). */
 const dayNodes = new Map();
-/** The day groups on screen, newest first: { key, at, day, cards, n, k }. */
+/** The day groups on screen, newest first: { key, at, day, blocks, folds, box, cards, n, k }. */
 let dayGroups = [];
-/** How many entries the list has over all its pages (the pager's total). */
-let listTotal = 0;
 
 /** The open entry: { id, kind, key } */
 let open = null;
@@ -114,49 +112,10 @@ function railBadge(j) {
   return statusBadge(j, 'short');
 }
 
-/** "3 βίντεο · 1 απέτυχε · 1B: μετατροπή 63% · 1 παραδόθηκε". Counted by
- *  tone, so a cancelled video is never counted as one still waiting. */
-function summary(e) {
-  if (e.state === 'failed') return [el('b', {}, t('mail.unread_failed')), t('mail.unread_failed.hint')];
-  if (e.state === 'ignored') return [t('mail.ignored.by', { name: e.ignored_rule || '' })];
-  const js = e.jobs || [];
-  if (!js.length) {
-    // Links MCR may well want (P19.2): said, in the text's own colour. Only unlikely
-    // ones (`other_links`, a front page): the row stays as it always was.
-    if (e.open_links > 0) {
-      return [el('span', { class: 'open-links' }, markNode('warn'), ' ', tn('mail.sum.open_links', e.open_links))];
-    }
-    return [t(e.outcome === 'PHOTOS_ONLY' ? 'mail.photos_only' : 'mail.no_video')];
-  }
-  const c = { ok: 0, run: 0, wait: 0, warn: 0, bad: 0, approval: 0, off: 0, photo: 0, ingested: 0 };
-  for (const j of js) c[tone(j)] += 1;
-  const head = el('b', {}, tn('mail.videos', js.length));
-  // «Έγινε ingest» (P18.28) is a delivered video: counted as done, and how many said apart.
-  const ingest = c.ingested ? [' · ', sumPart('ingested', t('mail.ingest.count', { ingested: c.ingested, total: js.length }))] : [];
-  c.ok += c.ingested;
-  // Closed by MCR (P18.17) counts as done, in its own words.
-  if (c.ok === js.length) return [head, tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length), ...ingest];
-  // What asks MCR for something stands out on a row that needs MCR (P19.4).
-  const need = NEEDS_MCR.has(e.state);
-  const parts = [];
-  if (c.bad) parts.push(sumPart('bad', tn('mail.sum.failed', c.bad), need));
-  if (c.approval) parts.push(sumPart('approval', `${c.approval} ${STATUS.AWAITING_APPROVAL.phrase}`, need));
-  if (c.warn) parts.push(sumPart('warn', tn('mail.sum.check', c.warn), need));
-  if (c.run) {
-    const r = js.find((j) => j.status === 'RUNNING');
-    parts.push(sumPart('run', c.run === 1 ? `${r.index_str}: ${shortStatus(r)}` : `${c.run} ${STATUS.RUNNING.phrase}`));
-  }
-  if (c.wait) parts.push(sumPart('wait', `${c.wait} ${STATUS.PENDING.phrase}`));
-  if (c.off) parts.push(sumPart('off', tn('mail.sum.cancelled', c.off)));
-  if (c.photo) parts.push(sumPart('photo', tn('mail.sum.photo', c.photo)));
-  if (c.ok) parts.push(sumPart('ok', tn('mail.sum.done', c.ok)));
-  return [head, ' · ', ...parts.flatMap((p, i) => (i ? [' · ', p] : [p])), ...ingest];
-}
-
-/** One part of a mail's summary, its tone's mark before the words: the state is never told by
- *  colour alone (P19.4). `need`: it asks MCR for something on a row that needs MCR (strong text). */
-function sumPart(name, text, need = false) {
-  return el('span', { class: need ? `sum-part ${name} need` : `sum-part ${name}` }, markNode(name), text);
+/** One part of a mail's status, its tone's mark before the words: the state is never told by
+ *  colour alone (P19.4). */
+function sumPart(name, text) {
+  return el('span', { class: `sum-part ${name}` }, markNode(name), text);
 }
 
 function dayLabel(at) {
@@ -272,8 +231,8 @@ let foldCtx = '';
  *
  * While the pointer is over the list, the keyboard focus is in it, or a
  * finger is on it (and 3 s after), a refresh moves nothing: new mail waits in
- * «↑ N νέα email», a mail that left the list stays in place, a row that
- * finished keeps its height. Text, colours and counts still change. The
+ * «↑ N νέα email», a mail that left the list stays in place, a row keeps its
+ * section (every row of one is as high). Text, colours and counts still change. The
  * operator's own acts (a filter, a search, a page, the bar, an action on a
  * row) are drawn at once: the same `byOperator` that may fold a day (P19.1).
  * ------------------------------------------------------------------ */
@@ -292,8 +251,6 @@ let holdTimer = null;
 let held = [];
 /** The last render kept something back. */
 let renderedFrozen = false;
-/** Ids of finished rows kept at full height. */
-const heightHeld = new Set();
 /** Rows the operator acted on: id -> { seq: the last load requested before the server answered, at }. */
 const acted = new Map();
 /** Where the focus was when the operator acted on a row. */
@@ -362,7 +319,7 @@ function receiptEnded(ev) {
 
 /** The operator left the list: draw what was kept back. */
 function leftSoon() {
-  if (renderedFrozen && !inList()) renderList();
+  if ((renderedFrozen || tipWaits) && !inList()) renderList();
 }
 
 /** One set of listeners on the list itself (none per row, P19.10). */
@@ -383,24 +340,7 @@ function watchList(host) {
   };
   host.addEventListener('pointerup', lift);
   host.addEventListener('pointercancel', lift);
-  host.addEventListener('focusout', (ev) => {
-    releaseRow(ev);
-    setTimeout(leftSoon, 0);
-  });
-  host.addEventListener('pointerout', releaseRow);
-}
-
-/** A finished row kept at full height folds once the pointer and the focus have left it. */
-function releaseRow(ev) {
-  const card = ev.target && ev.target.closest ? ev.target.closest('.mail') : null;
-  const id = card ? card.dataset.id : null;
-  if (!id || !heightHeld.has(id) || (ev.relatedTarget && card.contains(ev.relatedTarget))) return;
-  setTimeout(() => {
-    const c = cards.get(id);
-    if (!c || c.card !== card || card.matches(':hover') || card.contains(document.activeElement)) return;
-    heightHeld.delete(id);
-    paintHead(c);
-  }, 0);
+  host.addEventListener('focusout', () => setTimeout(leftSoon, 0));
 }
 
 /** «↑ N νέα email · Εμφάνιση», above the first day; its wrapper announces it. */
@@ -419,14 +359,18 @@ function paintNewBar() {
   setText(bar, `↑ ${tn('inbox.new_bar', held.length)} · ${t('inbox.new_bar.show')}`);
 }
 
-/** The bar's click: the held mail in, the focus on the first of them. */
+/** The bar's click: the held mail in, the focus on the first of them that is not in a fold
+ *  (all of them are: on that fold's bar). */
 function showHeld() {
-  const first = held[0];
+  const ids = held;
   renderList({ byOperator: true });
-  const c = first ? cards.get(first) : null;
-  if (!c) return;
-  c.head.focus();
-  c.card.scrollIntoView({ block: 'nearest', behavior: smooth() });
+  const shown = ids.map((id) => cards.get(id)).filter(Boolean);
+  const c = shown.find((x) => x.head.offsetParent !== null);
+  const fold = c ? null : dayGroups.flatMap((g) => g.folds).find((f) => shown.some((x) => f.cards.includes(x)));
+  const stop = c ? c.head : fold && fold.bar;
+  if (!stop) return;
+  stop.focus();
+  stop.scrollIntoView({ block: 'nearest', behavior: smooth() });
 }
 
 /** Held mail goes in 30 s after the first of it, at the latest. */
@@ -451,11 +395,7 @@ function holdClock() {
 export function initInbox(h) {
   hooks = { ...hooks, ...h };
   const search = document.getElementById('inbox-search');
-  // «Καθαρισμός λίστας»: quiet, at the end of the chips, after «?» (P19.11); the same act.
-  document.getElementById('inbox-tail').append(el('button', {
-    class: 'btn btn-quiet', type: 'button', title: t('mail.clean.title'), 'data-act': 'clean-list',
-    onClick: (ev) => cleanList(ev.currentTarget),
-  }, t('mail.clean.button')));
+  loadTips();
   let timer = null;
   search.addEventListener('input', () => {
     clearTimeout(timer);
@@ -522,57 +462,103 @@ async function loadOnce() {
   list.page = data.page || list.page;
   hooks.onCounts(data.job_counts);
   entries = data.entries || [];
-  listTotal = data.total || 0;
   shownSeq = seq;
   renderFilters(data.counts || {});
+  // The pager first: the list says when its last day goes on to the next page.
+  paintPager(data);
   renderList({ byOperator });
-  pager('inbox-pager', list, data.total || 0, operatorLoad);
   // From the data, so a mail held back in «↑ N νέα email» is counted too.
   updateUnreadBadge();
   if (open && detail) await refreshOpen();
+}
+
+/** How many pages the list has, as the server counts them. */
+let pageCount = 1;
+
+/** The pager under the list. The pages are the server's: page 1 of «Όλα» holds the whole of
+ *  today, however long, so neither their number nor «a–b» follows from the page's size. */
+function paintPager(data) {
+  const total = data.total || 0;
+  const size = data.per_page || list.perPage;
+  pageCount = data.pages || Math.max(1, Math.ceil(total / size));
+  const host = document.getElementById('inbox-pager');
+  if (pageCount <= 1) {
+    render(host);
+    return;
+  }
+  const shown = pageRange({ ...data, total, per_page: size, whole: list.filter === 'all' && !list.q });
+  const go = (p) => {
+    list.page = p;
+    operatorLoad();
+    window.scrollTo({ top: 0, behavior: smooth() });
+  };
+  const button = (key, to, off) => el('button', { class: 'btn', type: 'button', disabled: off, onClick: () => go(to) }, t(key));
+  const { page } = list;
+  // A pressed «Επόμενη ›» keeps the focus across the redraw (P19.10).
+  keepFocus(host, () => render(host, el('div', { class: 'section-head card pager' },
+    el('span', { class: 'note' }, t('pager.showing', { ...shown, total })),
+    el('div', { class: 'row tight' },
+      button('pager.first', 1, page <= 1),
+      button('pager.prev', page - 1, page <= 1),
+      el('span', { class: 'note pager-page' }, t('pager.page', { page, count: pageCount })),
+      button('pager.next', page + 1, page >= pageCount),
+      button('pager.last', pageCount, page >= pageCount)))));
+}
+
+/** The rows of a page, «first–last»: page 1 of the whole list holds today's (the sum of
+ *  `sections`) or a page of them, whichever is more; the others a page each. Pure. */
+export function pageRange({ page = 1, total, per_page: size, entries: rows = [], sections, whole }) {
+  const today = whole && sections ? Object.values(sections).reduce((a, b) => a + b, 0) : 0;
+  const before = page <= 1 ? 0 : Math.max(today, size) + (page - 2) * size;
+  return { first: Math.min(before + 1, total), last: Math.min(before + rows.length, total) };
 }
 
 /* ------------------------------------------------------------------ *
  * Filter chips
  * ------------------------------------------------------------------ */
 
-// The pip's colour is a class (`pip run` …, status.css), not an inline style (P12.5).
 // Each filter's name is `filter.<key>` in text.el.js.
-const FILTERS = [
-  ['all', null],
-  ['active', 'run'],
-  ['attention', 'warn'],
-  ['done', 'ok'],
-  ['empty', 'none'],
-  ['archived', 'none'],
-  ['ignored', 'none'],
-];
+const FILTERS = ['all', 'active', 'attention', 'done', 'empty', 'archived', 'ignored'];
+/** Under «Περισσότερα ▾» while neither is pressed: what is out of the list. */
+const REST = ['archived', 'ignored'];
 /** filter key -> { chip, count }: built once, then changed in place (P19.10). */
 const chips = new Map();
+/** «Περισσότερα ▾» and its wrap. */
+let moreChip = null;
+/** The newest counts, for the menu's lines. */
+let filterCounts = {};
+
+function pickFilter(key) {
+  if (list.filter === key) return;
+  list.filter = key;
+  list.page = 1;
+  operatorLoad();
+}
 
 function renderFilters(counts) {
+  filterCounts = counts;
   // A poll changes a count or the pressed chip, never the chips themselves:
   // a chip with the focus keeps it.
   if (!chips.size || ![...chips.values()].every((x) => x.chip.isConnected)) {
     chips.clear();
-    render('inbox-filters', FILTERS.map(([key, color]) => {
+    const nodes = FILTERS.map((key) => {
       const count = el('span', { class: 'n' });
       // «Θέλουν προσοχή»: today's number, and the older ones beside it, muted (P19.7).
       const older = key === 'attention' ? el('span', { class: 'tab-older', hidden: true }) : null;
-      const chip = el('button', {
-        class: 'fchip',
-        type: 'button',
-        'data-act': `filter-${key}`,
-        onClick: () => {
-          if (list.filter === key) return;
-          list.filter = key;
-          list.page = 1;
-          operatorLoad();
-        },
-      }, color ? el('span', { class: `pip ${color}`, 'aria-hidden': 'true' }) : null, t(`filter.${key}`), count, older);
+      const chip = el('button', { class: 'fchip', type: 'button', 'data-act': `filter-${key}`, onClick: () => pickFilter(key) }, t(`filter.${key}`), count, older);
       chips.set(key, { chip, count, older });
       return chip;
-    }));
+    });
+    moreChip = el('div', { class: 'menu-wrap' }, menuButton(
+      { class: 'fchip', 'data-act': 'filter-more' },
+      [t('action.more'), el('span', { class: 'caret', 'aria-hidden': 'true' }, '▾')],
+      () => [
+        ...REST.map((key) => ({ act: `filter-${key}`, label: `${t(`filter.${key}`)} · ${filterCounts[key] ?? 0}`, run: () => pickFilter(key) })),
+        'sep',
+        { act: 'clean-list', label: t('mail.clean.button'), note: t('mail.clean.title'), run: (b) => cleanList(b) },
+      ],
+    ));
+    render('inbox-filters', nodes, moreChip);
   }
   for (const [key, { chip, count, older }] of chips) {
     const pressed = String(list.filter === key);
@@ -591,11 +577,73 @@ function renderFilters(counts) {
     }
     setText(count, String(counts[key] ?? 0));
   }
+  // The two of «Περισσότερα ▾» stand as chips while one of them is pressed.
+  const out = REST.includes(list.filter);
+  for (const key of REST) if (chips.get(key).chip.hidden === out) chips.get(key).chip.hidden = !out;
+  const hadFocus = moreChip.contains(document.activeElement);
+  if (moreChip.hidden !== out) moreChip.hidden = out;
+  if (out && hadFocus) chips.get(list.filter).chip.focus({ preventScroll: true });
 }
 
 /* ------------------------------------------------------------------ *
  * The list
+ *
+ * Today under «Όλα» is grouped by what each mail needs (P22.2): the server's
+ * `section`. Four sections stand open, each one surface; «Τελείωσαν» and
+ * «Χωρίς βίντεο» are folded lines under them. An earlier day is one bar and,
+ * opened, one surface newest first, with its «Χωρίς βίντεο» line. A filter or
+ * a search: the same days, with no sections and no folds.
  * ------------------------------------------------------------------ */
+
+/** Today's sections, in order (their names are `section.<name>` in text.el.js). */
+const SECTIONS = ['needs', 'ask', 'active', 'ready'];
+/** The folded ones, after them. */
+const FOLDS = ['finished', 'novideo'];
+/** The dot before a section's name; the name says the same in words. */
+const SECTION_DOT = { needs: 'warn', active: 'info', ready: 'ok' };
+
+/** How the list is grouped now: 'sections' (today by need), 'days' (an older
+ *  server, whose entries have no `section`: each day newest first, its mail
+ *  without video folded) or 'plain' (a filter or a search: nothing folded). */
+function listMode() {
+  if (list.filter !== 'all' || list.q) return 'plain';
+  return entries.every((e) => e.section) ? 'sections' : 'days';
+}
+
+/** The day entry `e` is listed under. The server's `today` decides: a mail of
+ *  yesterday whose video MCR retried today is today's work. */
+const dayOf = (e) => (e.today ? dayKey(new Date()) : dayKey(e.at));
+
+/** Where entry `e` belongs by its data: its day, and the group of rows in it. */
+function homeOf(e, mode) {
+  const day = dayOf(e);
+  if (mode === 'plain') return { day, sec: 'all' };
+  if (mode === 'sections' && day === dayKey(new Date())) {
+    // A section this page does not know yet (a newer server) is shown, never hidden.
+    return { day, sec: SECTIONS.includes(e.section) || FOLDS.includes(e.section) ? e.section : 'needs' };
+  }
+  return { day, sec: quietMail(e) ? 'novideo' : 'all' };
+}
+
+/** Where row `c` is drawn. While the list holds still (`still`, P19.10), while
+ *  its receipt stands in its place (P19.3) and while it is open, a row keeps
+ *  the place it has; except that a mail that needs MCR never stays hidden in
+ *  a fold. */
+function placeOf(c, mode, still) {
+  const home = homeOf(c.entry, mode);
+  const id = entryId(c.entry);
+  const keeps = still || keptInPlace(id) || (!!open && open.id === id);
+  if (!keeps || !c.place || c.place.mode !== mode) return { ...home, mode };
+  const fold = FOLDS.includes(c.place.sec) ? blocks.get(`${c.place.day}:${c.place.sec}`) : null;
+  const mustShow = c.entry.section ? needsMcr(c.entry) : !quietMail(c.entry);
+  if (fold && fold.rows.hidden && mustShow) return { ...home, mode };
+  return c.place;
+}
+
+/** Newest first; a mail with no date last. */
+const byNewest = (a, b) => (Date.parse(b.entry.at || '') || 0) - (Date.parse(a.entry.at || '') || 0);
+/** «Χωρίς βίντεο»: what the desk advises to reject comes first. */
+const byAdvice = (a, b) => (b.entry.advice ? 1 : 0) - (a.entry.advice ? 1 : 0) || byNewest(a, b);
 
 /**
  * Draw the list from `entries`. `byOperator`: the operator's own act (a
@@ -620,6 +668,7 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   // day and move rows. A refresh while the operator is in the list may not.
   const byOperator = asked || ctxChanged;
   const frozen = !byOperator && !release && shownOrder.length > 0 && inList();
+  const mode = listMode();
   // Rows the operator acted on, now that a load after the act came back: drawn at once.
   for (const [id, a] of [...acted]) if (Date.now() - a.at > ACTED_MS) acted.delete(id);
   const applied = new Set([...acted].filter(([, a]) => shownSeq > a.seq).map(([id]) => id));
@@ -639,13 +688,8 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
       const id = entryId(e);
       if (onScreen.has(id)) continue;
       // An urgent mail is never held; nor is the operator's own.
-      if (e.urgent || applied.has(id)) {
-        const at = Date.parse(e.at || '');
-        const i = order.findIndex((x) => !(Date.parse(x.at || '') >= at));
-        order.splice(i < 0 ? order.length : i, 0, e);
-      } else {
-        waiting.push(id);
-      }
+      if (e.urgent || applied.has(id)) placeByDate(order, e, mode);
+      else waiting.push(id);
     }
     // Under «Ανοιχτό» it was, under «Ανοιχτό» it stays.
     if (open && openAbove === open.id) order = order.filter((e) => entryId(e) !== openAbove);
@@ -660,7 +704,7 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
       const e = cards.get(id)?.entry;
       if (!e || !keptInPlace(id) || order.some((x) => entryId(x) === id)) continue;
       if (order === entries) order = [...entries];
-      placeByDate(order, e);
+      placeByDate(order, e, mode);
     }
   }
   // The open mail stays where the operator is reading it, even if it no
@@ -673,41 +717,39 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
   if (!order.length && !above) {
     for (const c of cards.values()) forgetCard(c);
     cards.clear();
-    stripNodes.clear();
+    blocks.clear();
     dayGroups = [];
     shownOrder = [];
-    heightHeld.clear();
     render(host, el('div', { class: 'card center' }, list.q || list.filter !== 'all'
       ? t('mail.list.no_match')
       : t('mail.list.empty', { n: windowDays })));
     reapMenu();
     return;
   }
+  const hadFocus = host.contains(document.activeElement);
   const wanted = [newWrap];
+  const tipped = tipNode(mode === 'sections');
+  if (tipped) wanted.push(tipped);
+  /** The boxes to fill: [box, its cards]. */
+  const fills = [];
   if (above) {
-    const c = cards.get(above);
-    c.card.hidden = false;
-    wanted.push(openHead(), c.card);
+    const b = rowsBlock('open', 'all');
+    fills.push([b.rows, [cards.get(above)]]);
+    wanted.push(openHead(), b.node);
   }
   // Each day's counts come from the data, held mail included (P19.10).
   const perDay = new Map();
   for (const e of entries) {
-    const d = perDay.get(dayKey(e.at)) || { n: 0, k: 0 };
+    const d = perDay.get(dayOf(e)) || { n: 0, k: 0 };
     d.n += 1;
-    if (NEEDS_MCR.has(e.state)) d.k += 1;
-    perDay.set(dayKey(e.at), d);
+    if (needsMcr(e)) d.k += 1;
+    perDay.set(dayOf(e), d);
   }
   const ids = new Set(order.map(entryId));
   if (above) ids.add(above);
-  const groups = [];
-  let group = null;
+  const days = new Map();
   for (const e of order) {
     const id = entryId(e);
-    const key = dayKey(e.at);
-    if (!group || group.key !== key) {
-      group = { key, at: e.at, day: null, cards: [], n: 0, k: 0 };
-      groups.push(group);
-    }
     let c = cards.get(id);
     if (!c) {
       c = createCard(id);
@@ -721,48 +763,81 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
       }
     }
     c.entry = e;
-    paintHead(c, { frozen: frozen && !applied.has(id) });
-    group.cards.push(c);
-  }
-  const more = list.page * list.perPage < listTotal;
-  // Mail with no video goes to the end of its day, under one folded strip (P19.2); under the
-  // «Χωρίς βίντεο» filter it is the whole list, so there is no strip.
-  const strips = list.filter !== 'empty';
-  groups.forEach((g, i) => {
-    Object.assign(g, perDay.get(g.key) || { n: g.cards.length, k: 0 });
-    g.quiet = strips ? g.cards.filter((c) => inStrip(c, frozen && !applied.has(c.card.dataset.id))) : [];
-    const loud = g.cards.filter((c) => !g.quiet.includes(c));
-    g.cards = [...loud, ...g.quiet];
-    g.strip = g.quiet.length ? stripNode(g.key) : null;
-    g.day = dayNode(g.key, g.key === today);
-    paintDay(g, dayLabel(g.at), more && i === groups.length - 1);
-    wanted.push(g.day.node, ...loud.map((c) => c.card));
-    if (g.strip) {
-      paintStrip(g);
-      wanted.push(g.strip.node, g.strip.rows);
+    c.place = placeOf(c, mode, frozen && !applied.has(id));
+    paintHead(c);
+    // One group per day, whatever the order the rows come in: a day's header is one node.
+    let g = days.get(c.place.day);
+    if (!g) {
+      g = { key: c.place.day, at: e.at, day: null, secs: new Map(), blocks: [], folds: [], box: null, cards: [], n: 0, k: 0 };
+      days.set(g.key, g);
     }
-  });
-  for (const key of [...stripNodes.keys()]) {
-    if (!groups.some((g) => g.strip && g.key === key)) stripNodes.delete(key);
+    if (!g.secs.has(c.place.sec)) g.secs.set(c.place.sec, []);
+    g.secs.get(c.place.sec).push(c);
   }
+  const rank = (g) => (g.key === 'none' ? '' : g.key);
+  const groups = [...days.values()].sort((a, b) => (rank(a) < rank(b) ? 1 : -1));
+  const more = list.page < pageCount;
+  groups.forEach((g, i) => {
+    const isToday = g.key === today;
+    // While the list holds still its rows are in the order they are on screen.
+    if (!frozen) for (const [sec, cs] of g.secs) cs.sort(sec === 'novideo' ? byAdvice : byNewest);
+    Object.assign(g, perDay.get(g.key) || { n: [...g.secs.values()].flat().length, k: 0 });
+    g.day = dayNode(g.key, isToday);
+    wanted.push(g.day.node);
+    for (const sec of [...SECTIONS, 'all']) {
+      if (!g.secs.has(sec)) continue;
+      const b = rowsBlock(g.key, sec);
+      b.cards = g.secs.get(sec);
+      g.blocks.push(b);
+      fills.push([b.rows, b.cards]);
+      paintSection(b);
+      wanted.push(b.node);
+    }
+    if (isToday && mode === 'sections' && !g.blocks.length) wanted.push(calmNode());
+    for (const sec of FOLDS) {
+      if (!g.secs.has(sec)) continue;
+      const f = foldNode(g.key, sec);
+      f.cards = g.secs.get(sec);
+      g.folds.push(f);
+      fills.push([f.rows, f.cards]);
+      paintFold(f);
+    }
+    if (g.folds.length) {
+      // The folds of a day share one surface.
+      g.box = foldsBox(g.key);
+      reconcile(g.box, g.folds.map((f) => f.node));
+      wanted.push(g.box);
+    }
+    g.cards = [...g.blocks, ...g.folds].flatMap((b) => b.cards);
+    paintDay(g, isToday ? t('day.today') : dayLabel(g.at), // Page 1 holds the whole of today (P22.1): only an earlier day goes on.
+      more && i === groups.length - 1 && !isToday);
+  });
+  const used = new Set(above ? ['open:all'] : []);
+  for (const g of groups) {
+    for (const b of [...g.blocks, ...g.folds]) used.add(b.key);
+    if (g.box) used.add(`${g.key}:folds`);
+  }
+  for (const key of [...blocks.keys()]) if (!used.has(key)) blocks.delete(key);
   for (const id of [...cards.keys()]) {
     if (!ids.has(id) && !(open && open.id === id)) {
       forgetCard(cards.get(id));
       cards.delete(id);
     }
   }
-  for (const id of [...heightHeld]) if (!cards.has(id)) heightHeld.delete(id);
   dayGroups = groups;
-  shownOrder = [...(above ? [above] : []), ...order.map(entryId)];
+  // As drawn, top to bottom: the order the list holds while the operator is in it.
+  shownOrder = [...(above ? [above] : []), ...groups.flatMap((g) => g.cards.map((c) => c.card.dataset.id))];
   openAbove = above;
   applyFolds({ byOperator });
   // The focus stays on its control, or its row's head; a row the operator
   // removed hands it to the next row's head (the previous one at the end).
   const addr = focusAddress(host) || (applied.size ? actedFocus : null);
   // A row with a live receipt is drawn as its receipt (P19.3): kept, never rebuilt.
-  for (const g of groups) if (g.strip) reconcile(g.strip.rows, withReceipts(g.quiet.map((c) => c.card)));
-  reconcile(host, withReceipts(wanted));
+  for (const [box, cs] of fills) reconcile(box, withReceipts(cs.map((c) => c.card)));
+  reconcile(host, wanted);
   restoreFocus(host, addr);
+  // What had the focus is gone with no row to take it (a fold's button, the suggestion's line).
+  if (hadFocus && document.activeElement === document.body) firstStop(host)?.focus({ preventScroll: true });
   // A row's menu (P19.4) goes with its row: drawn as a receipt, gone from the list or folded away.
   reapMenu();
   if (applied.size) actedFocus = null;
@@ -778,21 +853,46 @@ function renderList({ byOperator: asked = false, release = false } = {}) {
 /** The page of the list drawn last: a row keeps its receipt's place only on it (P19.3). */
 let drawnPage = 1;
 
-/** Put entry `e` into `order` (newest first) at its time: after every row as new or newer. */
-function placeByDate(order, e) {
+/** The first row or bar of `host` on screen. */
+const firstStop = (host) => [...host.querySelectorAll('[data-nav]')].find((n) => n.offsetParent !== null) || null;
+
+/** Put entry `e` into `order` at its time among the rows of its own group: after every one as new or newer. */
+function placeByDate(order, e, mode) {
+  const where = (x) => {
+    const p = cards.get(entryId(x))?.place || homeOf(x, mode);
+    return `${p.day}:${p.sec}`;
+  };
+  const mine = where(e);
   const at = Date.parse(e.at || '');
-  const i = order.findIndex((x) => !(Date.parse(x.at || '') >= at));
-  order.splice(i < 0 ? order.length : i, 0, e);
+  let last = -1;
+  for (let i = 0; i < order.length; i += 1) {
+    if (where(order[i]) !== mine) continue;
+    if (!(Date.parse(order[i].at || '') >= at)) {
+      order.splice(i, 0, e);
+      return;
+    }
+    last = i;
+  }
+  order.splice(last < 0 ? order.length : last + 1, 0, e);
 }
 
-/** A mail's `state` that still needs MCR: what a day's bar counts. */
+/** A mail's `state` that needs MCR (an older server gives no `section`). */
 const NEEDS_MCR = new Set(['attention', 'approval', 'failed']);
+/** The mail needs MCR: what «Θέλουν εσάς» holds and an earlier day's bar counts. */
+const needsMcr = (e) => (e.section ? e.section === 'needs' : NEEDS_MCR.has(e.state));
 
 let openHeadNode = null;
 /** «Ανοιχτό»: the heading over the open mail when it is not on this page. */
 function openHead() {
   if (!openHeadNode) openHeadNode = el('div', { class: 'ib-day' }, t('day.open'));
   return openHeadNode;
+}
+
+let calm = null;
+/** «Τίποτα δεν περιμένει εσάς.»: today's four open sections are empty. */
+function calmNode() {
+  if (!calm) calm = el('p', { class: 'ib-calm' }, markNode('ok'), t('inbox.calm'));
+  return calm;
 }
 
 /** The header of day `key`, kept across refreshes (focus on a bar survives
@@ -831,14 +931,50 @@ function paintDay(g, label, lastOfMany) {
   d.cont.hidden = !lastOfMany;
   setText(d.cont, `· ${t('day.more_pages')}`);
   if (d.today) {
-    setText(d.sum, g.k ? `${t('day.count', { n: g.n })} · ${tn('day.attention', g.k)}` : t('day.count', { n: g.n }));
+    // «Θέλουν εσάς» has a count of its own: the heading says it only when there are no sections.
+    const say = g.k && !g.secs.has('needs');
+    setText(d.sum, say ? `${t('day.count', { n: g.n })} · ${tn('day.attention', g.k)}` : t('day.count', { n: g.n }));
     return;
   }
   setText(d.count, t('day.count', { n: g.n }));
   d.att.hidden = g.k === 0;
   setText(d.attText, tn('day.attention', g.k));
-  const controls = g.cards.map((c) => c.card.id).join(' ');
+  const controls = [...g.blocks.map((b) => b.node), ...(g.box ? [g.box] : [])].map((n) => n.id).join(' ');
   if (d.node.getAttribute('aria-controls') !== controls) d.node.setAttribute('aria-controls', controls);
+}
+
+/** The groups of rows on screen, kept across refreshes: `<day>:<section>` -> its nodes. */
+const blocks = new Map();
+
+/** The rows on screen of a group, without the ones that are only a receipt now. */
+const liveCards = (b) => b.cards.filter((c) => !receiptFor(c.card.dataset.id));
+
+/** The surface of day `day`'s rows in section `sec`: today's sections have a heading and are
+ *  regions named by it; 'all' (an earlier day, a filter, a search) is the surface alone. */
+function rowsBlock(day, sec) {
+  const key = `${day}:${sec}`;
+  let b = blocks.get(key);
+  if (b) return b;
+  const rows = el('div', { class: 'ib-panel', 'data-sec': sec });
+  if (sec === 'all') {
+    rows.id = `ib-${day}-all`;
+    b = { key, sec, node: rows, rows, count: null, cards: [] };
+  } else {
+    const title = el('h2', { class: 'sec-title', id: `sec-${day}-${sec}` }, t(`section.${sec}`));
+    const count = el('span', { class: 'sec-count' });
+    const node = el('section', { class: 'ib-sec', id: `ib-${day}-${sec}`, 'aria-labelledby': title.id },
+      el('div', { class: 'sec-head' },
+        SECTION_DOT[sec] ? el('span', { class: `dot ${SECTION_DOT[sec]}`, 'aria-hidden': 'true' }) : null,
+        title, count, sec === 'ask' ? el('span', { class: 'sec-hint' }, t('section.ask.hint')) : null),
+      rows);
+    b = { key, sec, node, rows, count, cards: [] };
+  }
+  blocks.set(key, b);
+  return b;
+}
+
+function paintSection(b) {
+  if (b.count) setText(b.count, String(liveCards(b).length));
 }
 
 /** Whether day `g` shows its mails. Today always; a day holding the open (or
@@ -853,9 +989,9 @@ function dayShown(g) {
   return openedDays.has(g.key) || wasToday.has(g.key);
 }
 
-/** Day `g` holds the open mail, or the one `openMail` is loading. */
+/** Day (or fold) `g` holds the open mail, or the one `openMail` is loading. */
 const holdsOpenMail = (g) => g.cards.some((c) => c.entry && ((open && open.id === entryId(c.entry)) || focus === entryId(c.entry)));
-/** The keyboard focus is on one of day `g`'s rows (or on the receipt standing for one, P19.3). */
+/** The keyboard focus is on one of the rows of `g` (or on the receipt standing for one, P19.3). */
 const holdsFocus = (g) => g.cards.some((c) => c.card.contains(document.activeElement)
   || !!receiptFor(c.card.dataset.id)?.contains(document.activeElement));
 
@@ -865,7 +1001,8 @@ const holdsFocus = (g) => g.cards.some((c) => c.card.contains(document.activeEle
  *  its bar, a page load, a filter or a search they changed). Any other call
  *  (the 5 s poll, a job event, closing a mail) leaves a showing day open and
  *  remembers it; under the operator's own change a day still holding the
- *  focus or the open mail stays open, remembered too. */
+ *  focus or the open mail stays open, remembered too. A receipt in a folded
+ *  day goes on in the strip (undo.js). */
 function applyFolds({ byOperator = false } = {}) {
   let remembered = false;
   for (const g of dayGroups) {
@@ -878,13 +1015,10 @@ function applyFolds({ byOperator = false } = {}) {
       remembered = true;
       show = true;
     }
-    for (const c of g.cards) {
-      if (c.card.hidden === show) c.card.hidden = !show;
-      // A row's receipt (P19.3) folds with its day; its «Αναίρεση» goes on in the strip (undo.js).
-      const receipt = receiptFor(c.card.dataset.id);
-      if (receipt && receipt.hidden === show) receipt.hidden = !show;
+    for (const node of [...g.blocks.map((b) => b.node), ...(g.box ? [g.box] : [])]) {
+      if (node.hidden === show) node.hidden = !show;
     }
-    if (foldStrip(g, show, byOperator)) remembered = true;
+    for (const f of g.folds) if (applyFold(f, byOperator)) remembered = true;
     if (g.day.today) continue;
     const expanded = String(show);
     if (g.day.node.getAttribute('aria-expanded') !== expanded) g.day.node.setAttribute('aria-expanded', expanded);
@@ -919,127 +1053,253 @@ function flipDay(key) {
 }
 
 /* ------------------------------------------------------------------ *
- * «Χωρίς βίντεο» (P19.2): a day's mail with no video, at its end,
- * under one folded strip. It needs no action; the nightly archive takes it.
+ * The folds: «Τελείωσαν» and «Χωρίς βίντεο» (P19.2, P22.2). One line each,
+ * shut until asked for; the nightly archive takes what is in them. Whether
+ * one is open is remembered with the days (`openedDays`, by its key).
  * ------------------------------------------------------------------ */
 
-/** The strips on screen, by day key: kept across refreshes, as the day bars are. */
-const stripNodes = new Map();
-/** A strip's fold, remembered with the days (`openedDays`, `foldedNow`). */
-const stripKey = (day) => `${day}:novideo`;
+/** A mail that needs no action: the server's «Χωρίς βίντεο». From an older server: no
+ *  video, no journalist of the roster, and no link its view offers to download. */
+const quietMail = (e) => (e.section
+  ? e.section === 'novideo'
+  : e.state === 'empty' && noJournalist(e) && e.open_links === 0 && e.other_links === 0);
 
-/** A mail that needs no action: no video, no journalist of the roster (the row's
- *  «Χωρίς δημοσιογράφο»), and no link its view offers to download, likely
- *  (`open_links`) or not (`other_links`). An answer without either (an older
- *  server) counts as links to check. */
-const quietMail = (e) => e.state === 'empty' && noJournalist(e) && e.open_links === 0 && e.other_links === 0;
-
-/** Whether row `c` goes in its day's strip: only a quiet mail. While the list
- *  holds still (`still`, P19.10) a row keeps its side, except that a mail that
- *  is no longer quiet never stays hidden in a folded strip. */
-function inStrip(c, still) {
-  const quiet = quietMail(c.entry);
-  if (!still || !c.card.isConnected) return quiet;
-  const box = c.card.parentElement;
-  if (!box || !box.classList.contains('novideo-rows')) return false;
-  return quiet || !box.hidden;
+/** The surface the folds of day `day` share. */
+function foldsBox(day) {
+  const key = `${day}:folds`;
+  let box = blocks.get(key);
+  if (!box) {
+    box = el('div', { class: 'ib-panel ib-folds', id: `ib-${day}-folds` });
+    blocks.set(key, box);
+  }
+  return box;
 }
 
-/** The strip of day `key`: a bar like a day's (J/K stop on it) and the box of its rows. */
-function stripNode(key) {
-  let s = stripNodes.get(key);
-  if (s) return s;
-  const count = el('span', { class: 'badge db-count' });
-  const who = el('span', { class: 'nv-who' });
-  const pill = el('span', { class: 'new-pill' }, t('mail.new'));
-  const act = el('span', { class: 'db-act' });
-  const rows = el('div', { class: 'novideo-rows', id: `nv-${key}`, hidden: true });
-  const node = el('button', {
-    class: 'day-bar novideo-bar', type: 'button', 'aria-expanded': 'false', 'aria-controls': rows.id,
-    'data-act': `novideo-${key}`, onClick: () => flipStrip(key),
-  }, el('span', { class: 'db-chev', 'aria-hidden': 'true' }, '▸'), el('span', { class: 'nv-title' }, t('inbox.novideo.title')),
-  count, who, pill, el('span', { class: 'nv-why' }, t('inbox.novideo.note')), act);
-  navCard(node);
-  s = { key: stripKey(key), node, rows, count, who, whoText: null, pill, act };
-  stripNodes.set(key, s);
-  return s;
+/** The fold `sec` of day `day`: a bar like a day's (J/K stop on it), its one act beside it
+ *  (a button holds no button) and the box of its rows. */
+function foldNode(day, sec) {
+  const key = `${day}:${sec}`;
+  let f = blocks.get(key);
+  if (f) return f;
+  const title = el('span', { class: 'sec-title', id: `sec-${day}-${sec}` }, t(`section.${sec}`));
+  const count = el('span', { class: 'sec-count' });
+  const who = el('span', { class: 'fold-who' });
+  const fresh = newDot();
+  const rows = el('div', { class: 'fold-rows', id: `ib-${day}-${sec}`, 'data-sec': sec, hidden: true });
+  const bar = el('button', {
+    class: 'day-bar fold-bar', type: 'button', 'aria-expanded': 'false', 'aria-controls': rows.id,
+    'data-act': `fold-${sec}-${day}`, onClick: () => flipFold(key),
+  }, el('span', { class: 'db-chev', 'aria-hidden': 'true' }, '▸'), title, count, fresh, who);
+  navCard(bar);
+  const act = el('button', { class: 'btn btn-quiet fold-act', type: 'button', 'data-act': `fold-act-${sec}-${day}`, hidden: true });
+  f = { key, sec, bar, rows, count, who, whoText: null, fresh, act, cards: [], node: null };
+  act.addEventListener('click', () => (sec === 'finished' ? cleanFold(f) : dismissAdvised(f)));
+  f.node = el('section', { class: 'ib-fold', 'aria-labelledby': title.id }, el('div', { class: 'fold-line' }, bar, act), rows);
+  blocks.set(key, f);
+  return f;
 }
 
-/** A strip's words: how many mails, who sent them (three names at most), «Νέο»
- *  while one is unread. From the rows in the strip: what is on screen (held new
- *  mail is counted in «↑ N νέα email», P19.10). */
-function paintStrip(g) {
-  const s = g.strip;
-  const mails = g.quiet.map((c) => c.entry);
-  setText(s.count, t('day.count', { n: mails.length }));
+/** The mails of fold `f` its button acts on, as they are on screen now: in «Χωρίς βίντεο»
+ *  the ones the desk is sure about, as many as one request takes; else every one. */
+function foldKeys(f) {
+  // A row may still stand in the fold though its mail moved on (open, or the list holds still):
+  // «Αναίρεση ingest» makes it ready again, and it must not go with the finished ones.
+  const mails = liveCards(f).map((c) => c.entry).filter((e) => e.kind === 'mail');
+  if (f.sec !== 'novideo') return mails.filter((e) => e.section === 'finished').map((e) => e.key);
+  return mails.filter((e) => e.advice && e.advice.sure).slice(0, MAX_ADVISED).map((e) => e.key);
+}
+/** The server's limit for one `dismiss-advised` (mail_advice.rs). */
+const MAX_ADVISED = 200;
+
+/** A fold's words: how many mails, who sent them (three names at most), a dot while one is
+ *  unread, and its button. From the rows on screen (held new mail is counted in «↑ N νέα email»). */
+function paintFold(f) {
+  const mails = liveCards(f).map((c) => c.entry);
+  setText(f.count, String(mails.length));
   const names = [...new Set(mails.map(senderName))];
   const text = names.join('\n');
-  if (s.whoText !== text) {
-    s.whoText = text;
-    s.who.title = names.join(', ');
+  if (f.whoText !== text) {
+    f.whoText = text;
+    f.who.title = names.join(', ');
     const parts = names.slice(0, 3).map((n, i) => el('span', {}, i ? `, ${n}` : n));
     if (names.length > 3) parts.push(el('span', {}, ', …'));
-    s.who.replaceChildren(...parts);
+    f.who.replaceChildren(...parts);
   }
   const unread = mails.some(isUnread);
-  if (s.pill.hidden === unread) s.pill.hidden = !unread;
+  if (f.fresh.hidden === unread) f.fresh.hidden = !unread;
+  const n = foldKeys(f).length;
+  setText(f.act, f.sec === 'finished' ? t('mail.clean.fold') : tn('mail.advised.button', n));
+  f.act.title = t(f.sec === 'finished' ? 'mail.clean.fold.title' : 'mail.advised.title');
+  // The button goes with the focus on it: to its bar.
+  if (n === 0 && document.activeElement === f.act) f.bar.focus({ preventScroll: true });
+  if (f.act.hidden !== (n === 0)) f.act.hidden = n === 0;
 }
 
-/** Whether day `g`'s strip shows its rows: when it holds the open or sought mail or
- *  the keyboard focus; under a search unless folded by hand meanwhile; otherwise
- *  only when the operator opened it. Folded by default. */
-function stripShown(g) {
-  const quiet = { cards: g.quiet || [] };
-  if (holdsOpenMail(quiet) || holdsFocus(quiet)) return true;
-  const key = stripKey(g.key);
-  if (foldedNow.has(key)) return false;
-  if (list.q) return true;
-  return openedDays.has(key);
+/** Whether fold `f` shows its rows: when it holds the open or sought mail or the
+ *  keyboard focus, otherwise only when the operator opened it. Folded by default. */
+function foldShown(f) {
+  if (holdsOpenMail(f) || holdsFocus(f)) return true;
+  return openedDays.has(f.key);
 }
 
-/** Fold or show day `g`'s strip in place (`dayShows`: its day is open). The guard of
- *  the days: a refresh never folds a strip that is showing, it remembers it. */
-function foldStrip(g, dayShows, byOperator) {
-  const s = g.strip;
-  if (!s) return false;
-  let show = stripShown(g);
+/** Fold or show `f` in place. The guard of the days: a refresh never folds one that
+ *  is showing, it remembers it (true then). */
+function applyFold(f, byOperator) {
+  let show = foldShown(f);
   let remembered = false;
-  const wasShown = s.node.isConnected && s.node.getAttribute('aria-expanded') === 'true';
+  const wasShown = f.bar.isConnected && f.bar.getAttribute('aria-expanded') === 'true';
   if (wasShown && !show && !byOperator) {
-    foldedNow.delete(s.key);
-    openedDays.add(s.key);
+    openedDays.add(f.key);
     remembered = true;
     show = true;
   }
-  if (s.node.hidden === dayShows) s.node.hidden = !dayShows;
-  const rows = dayShows && show;
-  if (s.rows.hidden === rows) s.rows.hidden = !rows;
+  if (f.rows.hidden === show) f.rows.hidden = !show;
   const expanded = String(show);
-  if (s.node.getAttribute('aria-expanded') !== expanded) s.node.setAttribute('aria-expanded', expanded);
-  setText(s.act, t(show ? 'day.hide' : 'day.show'));
+  if (f.bar.getAttribute('aria-expanded') !== expanded) f.bar.setAttribute('aria-expanded', expanded);
   return remembered;
 }
 
-/** A click on a strip's bar. Folding it over the open mail closes the mail first;
- *  a fold under a search is not remembered. */
-function flipStrip(day) {
-  const g = dayGroups.find((x) => x.key === day);
-  if (!g || !g.strip) return;
-  const key = g.strip.key;
-  if (stripShown(g)) {
-    if (open && g.quiet.some((c) => c.card.dataset.id === open.id)) close({ keepDay: false });
-    if (list.q) {
-      foldedNow.add(key);
-    } else {
-      openedDays.delete(key);
-    }
-  } else if (list.q) {
-    foldedNow.delete(key);
+/** A click on a fold's bar. Folding it over the open mail closes the mail first. */
+function flipFold(key) {
+  const f = dayGroups.flatMap((g) => g.folds).find((x) => x.key === key);
+  if (!f) return;
+  if (foldShown(f)) {
+    if (open && f.cards.some((c) => c.card.dataset.id === open.id)) close({ keepDay: false });
+    openedDays.delete(key);
   } else {
     openedDays.add(key);
   }
   saveDays();
   applyFolds({ byOperator: true });
+}
+
+/** «Απόρριψη N προτεινόμενων»: exactly the sure mails on screen at the click. The server judges
+ *  each again and leaves one that changed; one receipt says both, its «Αναίρεση» lists them again. */
+async function dismissAdvised(f) {
+  if (f.act.getAttribute('aria-busy') === 'true') return;
+  const keys = foldKeys(f);
+  if (!keys.length) return;
+  // Not `disabled`: the button keeps the focus while the server answers.
+  f.act.setAttribute('aria-busy', 'true');
+  let r;
+  try {
+    r = await api('/api/mails/dismiss-advised', { method: 'POST', body: { keys } });
+  } catch (e) {
+    toast(e.message, 'bad');
+    return;
+  } finally {
+    f.act.removeAttribute('aria-busy');
+  }
+  const done = r?.done || [];
+  const skipped = (r?.skipped || []).length;
+  // An opened one closes first, as with «Απόρριψη».
+  if (open && done.includes(open.key)) close();
+  for (const key of done) markActed(`mail:${key}`);
+  offerTip(r?.suggestion);
+  afterAction();
+  const left = skipped ? tn('mail.advised.skipped', skipped) : '';
+  if (!done.length) {
+    if (left) toast(left, 'warn');
+    return;
+  }
+  undoBatch(done, [tn('mail.advised.done', done.length), left].filter(Boolean).join(' · '));
+}
+
+/* ------------------------------------------------------------------ *
+ * The suggested rule (P22.2): one line above the sections, after MCR
+ * rejected the same kind of mail again and again. No rule exists until it
+ * is accepted; «Όχι» keeps it away (the server remembers).
+ * ------------------------------------------------------------------ */
+
+/** The server's suggestions, the one to show first. */
+let tips = [];
+/** The line on screen: { s, sig, node }. */
+let tip = null;
+/** A line waits for the operator to leave the list, as new mail does (P19.10). */
+let tipWaits = false;
+
+const sameTip = (a, b) => a.sender === b.sender && (a.phrase || '') === (b.phrase || '');
+
+async function loadTips() {
+  try {
+    const r = await api('/api/mails/suggestions');
+    tips = (r && r.suggestions) || [];
+  } catch {
+    return; // Only an offer: the next page load asks again.
+  }
+  // Before the first list it is drawn with it.
+  if (shownSeq > 0) renderList();
+}
+
+/** The suggestion a rejection's answer carries: shown next. */
+function offerTip(s) {
+  if (s) tips = [s, ...tips.filter((x) => !sameTip(x, s))];
+}
+
+/** Suggestion `s` was answered: its line goes at once. */
+function dropTip(s) {
+  tips = tips.filter((x) => !sameTip(x, s));
+  renderList();
+}
+
+/** The one line to draw (`on`: today's sections are on screen), or null. It never comes or
+ *  changes while the operator is in the list; an answered one goes at once. */
+function tipNode(on) {
+  const want = on ? tips[0] || null : null;
+  const sig = want && JSON.stringify([want.sender, want.phrase, want.dismissed]);
+  if (!on || (tip && !tips.some((s) => sameTip(s, tip.s)))) tip = null;
+  if (!want || (tip && tip.sig === sig)) {
+    tipWaits = false;
+    return tip ? tip.node : null;
+  }
+  tipWaits = inList();
+  if (!tipWaits) tip = { s: want, sig, node: makeTip(want) };
+  return tip ? tip.node : null;
+}
+
+function makeTip(s) {
+  const words = t(s.phrase ? 'mail.tip.phrase' : 'mail.tip', { n: s.dismissed, phrase: s.phrase || '' });
+  const [before, after = ''] = words.split('{name}');
+  const button = (name, cls, act) => el('button', { class: `btn ${cls}`, type: 'button', 'data-act': `tip-${name}`, onClick: () => act(s, node) }, t(`mail.tip.${name}`));
+  const node = el('div', { class: 'ib-tip', role: 'status' },
+    el('span', { class: 'tip-text' }, before, el('b', { title: s.sender }, s.sender_name || s.sender), after),
+    el('span', { class: 'tip-acts' }, button('yes', 'tip-yes', acceptTip), button('what', 'btn-quiet', previewTip), button('no', 'btn-quiet', declineTip)));
+  return node;
+}
+
+/** One request at a time for the line's buttons. */
+function tipBusy(node, on) {
+  for (const b of node.querySelectorAll('button')) b.disabled = on;
+}
+
+/** «Ναι, να αγνοούνται»: the rule, with the undo of every rule. Refused: its reason, and the dialog. */
+async function acceptTip(s, node) {
+  tipBusy(node, true);
+  const saved = await saveSenderRule({ key: s.last_key, from_address: s.sender }, false, s.phrase);
+  tipBusy(node, false);
+  if (saved.rule) {
+    dropTip(s);
+    ruleReceipt(saved.rule);
+  } else if (saved.refused) {
+    await previewTip(s);
+  }
+}
+
+/** «Τι θα άλλαζε;»: the rule dialog with the suggestion filled in and its count. */
+async function previewTip(s) {
+  if (await ignoreNext({ key: s.last_key, from_address: s.sender }, s.phrase || '')) dropTip(s);
+}
+
+async function declineTip(s, node) {
+  tipBusy(node, true);
+  try {
+    await api('/api/mails/suggestions/decline', { method: 'POST', body: { sender: s.sender, phrase: s.phrase || null } });
+  } catch (e) {
+    toast(e.message, 'bad');
+    tipBusy(node, false);
+    return;
+  }
+  dropTip(s);
 }
 
 /** Put `wanted` in `host` in that order, moving only what is out of place:
@@ -1072,9 +1332,8 @@ function forgetCard(c) {
 }
 
 function createCard(id) {
-  // The id lets a day's bar name the rows it folds (`aria-controls`).
   // `data-key`: the row's address for the focus kept across redraws (desk.js, P19.10).
-  const card = el('article', { class: 'mail', 'data-id': id, 'data-key': id, id: `ib-${id.replace(/[^A-Za-z0-9_-]/g, '_')}` });
+  const card = el('article', { class: 'mail', 'data-id': id, 'data-key': id });
   const head = el('button', { class: 'mail-head', type: 'button', 'aria-expanded': 'false' });
   head.addEventListener('click', () => toggle(id));
   head.addEventListener('keydown', moveFocus);
@@ -1087,7 +1346,8 @@ function createCard(id) {
   const inner = el('div', { class: 'mail-x-inner' });
   card.append(el('div', { class: 'mail-top' }, head, quick), el('div', { class: 'mail-x' }, inner));
   if (inView) inView.observe(card);
-  return { card, head, quick, inner, entry: null, sig: '', quickSig: '' };
+  // `place`: its day and section on screen (`placeOf`).
+  return { card, head, quick, inner, entry: null, place: null, sig: '', quickSig: '' };
 }
 
 function moveFocus(ev) {
@@ -1100,12 +1360,8 @@ function moveFocus(ev) {
   if (next) next.focus();
 }
 
-function initials(e) {
-  if (e.kind === 'manual') return '+';
-  const name = (e.from_name || e.from_address || '?').replace(/[<>"]/g, ' ');
-  const words = name.split(/[\s.@_-]+/).filter(Boolean);
-  return words.slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?';
-}
+/** The cyan dot of what was not opened yet, with its word for a screen reader. */
+const newDot = () => el('span', { class: 'new-dot' }, el('span', { class: 'visually-hidden' }, t('mail.new')));
 
 /** The state of a mail's row (P18.17): the most urgent of its videos'. A mail
  *  that could not be read is failed; an ignored one, or one with no video
@@ -1118,130 +1374,218 @@ function entryRowState(e) {
   return mostUrgent(states);
 }
 
-/** Who a mail is from, as its row says it (and the «Χωρίς βίντεο» strip). */
+/** Who a mail is from, as its row says it (and a fold's bar). */
 function senderName(e) {
   if (e.kind === 'manual') return t('mail.manual_by', { name: e.added_by_name || 'MCR' });
   return e.from_name || e.from_address || t('mail.unknown_sender');
 }
 
-/** The row shows «Χωρίς δημοσιογράφο»: a mail (not a manual link, not an
+/** The row shows «χωρίς δημοσιογράφο»: a mail (not a manual link, not an
  *  unreadable one) filed under no journalist of the roster. */
 function noJournalist(e) {
   return e.kind !== 'manual' && e.state !== 'failed' && (!e.journalist || e.journalist === 'MCR');
 }
 
-/** Paint a mail's row. `frozen`: a refresh while the operator is in the list
- *  (P19.10); every other caller (open, close, an action) draws at once. */
-function paintHead(c, { frozen = false } = {}) {
+/** `21:40`, whatever the browser's own habit is. */
+function hhmm(at) {
+  const d = at ? new Date(at) : null;
+  if (!d || Number.isNaN(d.getTime())) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** The time of `at` in a list of day `day`; one of another day says which:
+ *  «χθες 22:10», «19/12 22:10». */
+function timeIn(at, day) {
+  const key = dayKey(at);
+  if (key === 'none' || key === day) return hhmm(at);
+  const now = new Date();
+  const yesterday = dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  return `${key === yesterday ? t('day.yesterday.short') : key.slice(5).split('-').reverse().join('/')} ${hhmm(at)}`;
+}
+
+/** Paint a mail's row: one line, as high as every row of its section, so a
+ *  refresh changes its words and colours and never the rows under it (P19.10). */
+function paintHead(c) {
   const e = c.entry;
   if (!e) return;
   const id = entryId(e);
   const isOpen = !!open && open.id === id;
   const unread = isUnread(e);
   const row = entryRowState(e);
-  // A finished mail is one line until it is opened (P18.17); toggled before the
-  // signature check, so opening and closing it fold it without a rebuild.
-  let compact = isCompactState(row) && !isOpen;
-  // While the operator is in the list a refresh does not fold (or unfold) a
-  // row: it takes its new colour and words, and keeps its height until the
-  // pointer and the focus have left it (releaseRow) or the operator leaves the list.
-  const shownCompact = c.card.classList.contains('compact');
-  if (frozen && c.card.isConnected && compact !== shownCompact) {
-    compact = shownCompact;
-    heightHeld.add(id);
-  } else {
-    heightHeld.delete(id);
-  }
   c.card.dataset.state = e.state;
   for (const s of ROW_STATES) c.card.classList.toggle(rowClass(s), s === row);
-  c.card.classList.toggle('compact', compact);
+  // Colour is rationed (P22.2): only what needs MCR, and what is ready for ingest, has any.
+  c.card.classList.toggle('needs', needsMcr(e));
+  c.card.classList.toggle('ready', isReady(e));
   c.card.classList.toggle('unread', unread);
   c.card.classList.toggle('ignored', e.state === 'ignored');
   c.card.classList.toggle('archived', e.state === 'archived');
   c.card.classList.toggle('open', isOpen);
   c.head.setAttribute('aria-expanded', String(isOpen));
+  const time = timeIn(e.at, c.place ? c.place.day : dayOf(e));
+  const titled = !!c.place && c.place.sec === 'novideo';
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
-    e.state, e.outcome, e.preview, e.attachments, e.added_by_name, e.jobs, unread, e.at, e.ignored_rule,
-    compact, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested, e.open_links, e.other_links]);
+    e.state, e.outcome, e.preview, e.video_name, e.attachments, e.added_by_name, e.jobs, unread, time, e.ignored_rule,
+    isOpen, titled, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested, e.open_links, e.other_links,
+    e.section, e.advice, e.dismissed]);
   if (sig === c.sig) return;
   c.sig = sig;
   // The quick buttons are rebuilt only when the set of them changes, never on
   // a video's progress, and a focused one keeps the focus (P19.10). Their open
   // menu stays across every other redraw; a rebuild shuts it first (P19.4).
-  const quickSig = JSON.stringify([e.kind, e.key, e.state, e.mail_archived, e.to_ingest]);
+  const quickSig = JSON.stringify([e.kind, e.key, e.state, e.mail_archived, e.to_ingest, e.advice]);
   if (quickSig !== c.quickSig) {
     c.quickSig = quickSig;
     closeMenuIn(c.quick);
     keepFocus(c.card, () => c.quick.replaceChildren(...quickButtons(e)));
   }
 
-  const who = senderName(e);
-  let journalist = null;
-  if (e.kind === 'manual') {
-    journalist = e.journalist && e.journalist !== 'MCR' ? el('span', { class: 'badge info' }, e.journalist) : null;
-  } else if (e.state !== 'failed') {
-    journalist = noJournalist(e)
-      ? el('span', { class: 'badge warn', title: t('mail.no_journalist.title') }, t('mail.no_journalist'))
-      : el('span', { class: 'badge info', title: t('mail.journalist.title', { how: e.how || '' }) }, e.journalist);
-  }
+  const status = rowStatus(e, titled);
   c.head.replaceChildren(
-    el('span', { class: `avatar ${e.kind === 'manual' ? 'manual' : ''}`.trim(), 'aria-hidden': 'true' }, initials(e)),
-    el('span', { class: 'mail-main' },
-      el('span', { class: 'mail-from' },
-        el('span', { class: 'who', title: e.from_address || '' }, who),
-        journalist,
-        e.group_code ? el('span', { class: 'badge', title: hooks.groupName(e.group_code) }, e.group_code) : null,
-        e.urgent ? el('span', { class: 'badge bad' }, t('mail.urgent')) : null,
-        e.state === 'ignored' ? el('span', { class: 'badge', title: e.ignored_rule || '' }, t('mail.ignored.badge')) : null,
-        e.state === 'archived' ? el('span', { class: 'badge' }, t('mail.archived.badge')) : null,
-        e.attachments ? el('span', { class: 'clip', title: t('mail.attachments') }, icon('paperclip'), String(e.attachments)) : null,
-        unread ? el('span', { class: 'new-pill' }, t('mail.new')) : null,
-      ),
-      // The line cuts a long subject: the whole of it on pointing (and as the opened mail's heading).
-      el('span', { class: 'mail-subject', title: e.subject || '' }, e.subject || t('mail.no_subject')),
-      el('span', { class: 'mail-preview' }, e.preview || ''),
-    ),
-    compact ? compactStatus(e, row) : el('span', { class: 'mail-status' }, segbar(e), el('span', { class: 'mail-sum' }, summary(e))),
-    el('span', { class: 'mail-time', title: fmtTime(e.at) }, clock(e.at)),
-    icon('chevron-down', 'chev'),
+    el('span', { class: 'mail-time', title: fmtTime(e.at) }, time),
+    el('span', { class: 'mail-who' },
+      el('span', { class: 'who-line' },
+        unread ? newDot() : null,
+        el('span', { class: 'who', title: e.from_address || '' }, senderName(e))),
+      whoSub(e, isOpen)),
+    subjectLine(e),
+    el('span', { class: 'mail-status', title: statusTitle(e) },
+      status.main ? el('span', { class: 'mail-sum' }, status.main) : null,
+      status.more && status.more.length ? el('span', { class: 'mail-more' }, status.more) : null),
   );
   // The opened mail's heading follows its row's new line (P19.9).
   if (isOpen) watchTitle();
 }
 
-/** A one-line mail's status (P18.17): the mark and the count of its videos
- *  that are done («3/3»), or its summary when it has none. */
-function compactStatus(e, row) {
+/** Under the sender, small and dim: the journalist the files are named after, and the group.
+ *  With no journalist the opened mail says it in amber, a row in the list in plain words. */
+function whoSub(e, isOpen) {
+  const parts = [];
+  if (noJournalist(e)) {
+    parts.push(isOpen
+      ? el('span', { class: 'badge warn', title: t('mail.no_journalist.title') }, t('mail.no_journalist'))
+      : el('span', { title: t('mail.no_journalist.title') }, t('mail.no_journalist.row')));
+  } else if (e.state !== 'failed' && e.journalist && e.journalist !== 'MCR') {
+    parts.push(el('span', { title: e.how ? t('mail.journalist.title', { how: e.how }) : null }, e.journalist));
+  }
+  if (e.group_code) parts.push(el('span', { title: hooks.groupName(e.group_code) }, e.group_code));
+  return parts.length ? el('span', { class: 'who-sub' }, parts.flatMap((p, i) => (i ? [' · ', p] : [p]))) : null;
+}
+
+/** `text` with each link as its site alone, a site once in a row: a long address says nothing at a glance. */
+function shortLinks(text) {
+  const sites = text.replace(/(?:https?:\/\/)?(?:www\.)?((?:[a-z0-9-]+\.)+[a-z]{2,})\/\S*/gi, '$1');
+  return sites.replace(/(\b(?:[a-z0-9-]+\.)+[a-z]{2,})(?:\s+\1\b)+/gi, '$1').trim();
+}
+
+/** The subject and, after it on the same line, how the text starts. With no subject the text's
+ *  first words stand in its place, in regular weight. The preview is for the eye only: the row's
+ *  name for a screen reader stays short. */
+function subjectLine(e) {
+  const subject = e.subject || '';
+  const text = shortLinks(e.preview || '');
+  const preview = subject ? text : e.video_name || text;
+  // The line cuts a long subject: the whole of it on pointing (and as the opened mail's heading).
+  const words = subject || !preview
+    ? el('span', { class: 'mail-subject', title: subject }, subject || t('mail.no_subject'))
+    : el('span', { class: 'mail-subject none', title: t('mail.no_subject.title') }, preview);
+  return el('span', { class: 'mail-line' },
+    e.urgent ? el('span', { class: 'badge bad' }, t('mail.urgent')) : null,
+    words,
+    subject && preview ? el('span', { class: 'mail-preview', 'aria-hidden': 'true' }, preview) : null,
+    e.attachments ? el('span', { class: 'clip', title: t('mail.attachments') }, icon('paperclip'), String(e.attachments)) : null);
+}
+
+/** Delivered videos of it wait for «Έγινε ingest», and nothing else does. */
+const isReady = (e) => (e.section ? e.section === 'ready' : e.state === 'done' && e.to_ingest > 0);
+
+/** On pointing at the row's status: each video and its state, or the line the row may cut. */
+function statusTitle(e) {
+  if (e.state === 'archived') return archivedText(e);
+  if (e.state === 'ignored') return e.ignored_rule || null;
+  return (e.jobs || []).slice(0, 20).map((j) => `${j.index_str}: ${shortStatus(j)}`).join(' · ') || null;
+}
+
+/** What of a mail's videos needs MCR, most urgent first: [tone, words, which videos]. */
+const NEEDS = [
+  ['bad', 'mail.need.failed', (j) => tone(j) === 'bad'],
+  ['approval', 'mail.need.approval', (j) => tone(j) === 'approval'],
+  ['warn', 'mail.need.check', (j) => tone(j) === 'warn' && j.status !== 'MANUAL_DOWNLOAD'],
+  ['warn', 'mail.need.manual', (j) => j.status === 'MANUAL_DOWNLOAD'],
+];
+
+/** A row's status: `main`, the one thing to read, and `more`, dim under it. Each part has its
+ *  mark (P19.4); the colour is the row's (app.css). `titled`: the fold's name says already that
+ *  there is no video. */
+function rowStatus(e, titled) {
+  if (e.state === 'failed') return { main: [sumPart('bad', t('mail.unread_failed'))], more: [t('mail.unread_failed.hint')] };
+  if (e.state === 'ignored') return { main: [t('mail.ignored.by', { name: e.ignored_rule || '' })] };
+  if (e.state === 'archived') return { main: [archivedText(e)] };
+  if (e.advice) return { main: [t(`mail.advice.${e.advice.code}`)] };
   const js = e.jobs || [];
-  if (!js.length) return el('span', { class: 'mail-status' }, el('span', { class: 'mail-sum' }, summary(e)));
-  // A video marked «Έγινε ingest» (P18.28) is done too.
-  const ingested = js.filter((j) => rowState(j) === 'ingested').length;
-  const done = js.filter((j) => rowState(j) === 'done').length + ingested;
-  const photos = js.filter((j) => tone(j) === 'photo').length;
-  const off = js.length - done - photos;
-  // Colour is never the only signal: the mark, the count and the words.
-  const words = [];
-  if (done === js.length) words.push(tn(js.some(isDone) ? 'mail.sum.all_settled' : 'mail.sum.all_done', js.length));
-  // Each part with its mark (P19.4).
-  if (ingested > 0) words.push(' · ', sumPart('ingested', t('mail.ingest.count', { ingested, total: js.length })));
-  if (off > 0) words.push(' · ', sumPart('off', tn('mail.sum.cancelled', off)));
-  if (photos > 0) words.push(' · ', sumPart('photo', tn('mail.sum.photo', photos)));
-  const mark = row === 'done' ? 'ok' : row === 'ingested' ? 'ingested' : 'off';
-  return el('span', { class: 'mail-status' },
-    el('span', { class: 'mail-sum' }, markNode(mark), t('mail.done_count', { done, total: js.length }), ...words));
+  const total = js.length;
+  if (!total) {
+    // Links MCR may well want (P19.2): said. Unlikely ones (`other_links`, a front page): not.
+    if (e.open_links > 0) return { main: [sumPart('warn', tn('mail.sum.open_links', e.open_links))], more: [t('mail.sum.open_links.hint')] };
+    // Its links past the limit wait for MCR.
+    if (needsMcr(e)) return { main: [sumPart('warn', t('mail.need.check'))] };
+    if (e.outcome === 'PHOTOS_ONLY') return { main: [t('mail.photos_only')] };
+    return { main: titled || e.section === 'ask' ? null : [t('mail.no_video')] };
+  }
+  const c = { ok: 0, run: 0, wait: 0, off: 0, photo: 0, ingested: 0 };
+  for (const j of js) if (tone(j) in c) c[tone(j)] += 1;
+  const part = (name, key) => (c[name] ? [sumPart(name, tn(key, c[name]))] : []);
+  const working = [...part('run', 'mail.sum.run'), ...part('wait', 'mail.sum.wait')];
+  const rest = [...part('ingested', 'mail.sum.ingested'), ...part('off', 'mail.sum.cancelled'), ...part('photo', 'mail.sum.photo')];
+  const joined = (parts) => parts.flatMap((p, i) => (i ? [' · ', p] : [p]));
+
+  if (NEEDS_MCR.has(e.state)) {
+    const need = NEEDS.map(([name, key, test]) => [name, key, js.filter(test).length]).filter(([, , n]) => n > 0)
+      .map(([name, key, n]) => sumPart(name, total === 1 ? t(key) : tn(`${key}.some`, n, { total })));
+    // None of its videos: its links past the limit wait for MCR.
+    if (!need.length) need.push(sumPart('warn', t('mail.need.check')));
+    return { main: [need[0]], more: joined([...need.slice(1), ...working, ...part('ok', 'mail.sum.done'), ...rest]) };
+  }
+  if (e.state === 'active') {
+    const words = c.run ? `${Math.round(js.reduce((sum, j) => sum + progressOf(j), 0) / total)}%` : t('status.PENDING.phrase');
+    return { main: [el('span', { class: 'mail-progress' }, segbar(e), words)], more: joined([...part('ok', 'mail.sum.done'), ...rest]) };
+  }
+  if (e.to_ingest > 0) {
+    const other = c.ok - e.to_ingest;
+    const closed = other > 0 ? [sumPart('ok', tn('mail.sum.settled', other))] : [];
+    return { main: [sumPart('ok', t('mail.sum.ready', { n: e.to_ingest, total }))], more: joined([...closed, ...rest]) };
+  }
+  // Finished: nothing waits.
+  if (c.ingested === total) return { main: [sumPart('ingested', t('mail.sum.in_dalet'))] };
+  const ended = [...rest.slice(0, c.ingested ? 1 : 0), ...part('ok', js.some(isDone) ? 'mail.sum.settled' : 'mail.sum.done'), ...rest.slice(c.ingested ? 1 : 0)];
+  return { main: ended.slice(0, 1), more: joined(ended.slice(1)) };
+}
+
+/** How far a video is, 0–100: a waiting one 0, one that ended 100. */
+function progressOf(j) {
+  if (j.status === 'RUNNING') return pct(j);
+  return j.status === 'PENDING' ? 0 : 100;
+}
+
+/** An archived mail's record (P22.1): when and by whom it was rejected, or on what advice; one
+ *  taken by the nightly archive or «Καθαρισμός λίστας» says only that it is archived. */
+function archivedText(e) {
+  const d = e.dismissed;
+  if (!d) return t('mail.archived.badge');
+  const at = d.at ? timeIn(d.at, dayKey(new Date())) : '';
+  if (d.advised) return t('mail.dismissed.advised', { at, why: d.code ? t(`mail.advice.${d.code}`) : '' });
+  // The audit's «name (#3)», «open-mcr 10.0.0.5»: the name alone.
+  const who = /^open-mcr\b/.test(d.by || '') ? 'MCR' : String(d.by || 'MCR').replace(/ \(#\d+\)$/, '');
+  return t('mail.dismissed.by', { at, who });
 }
 
 /** One segment per video: the mail's progress at a glance. */
 function segbar(e) {
   const bar = el('span', { class: 'segbar', 'aria-hidden': 'true' });
-  const js = e.jobs || [];
-  if (!js.length) {
-    bar.append(el('span', { class: e.state === 'failed' ? 'seg bad' : 'seg none' }));
-    return bar;
-  }
-  for (const j of js) {
+  for (const j of e.jobs || []) {
     const family = tone(j);
-    const seg = el('span', { class: `seg ${family}`, title: `${j.index_str}: ${shortStatus(j)}` });
+    const seg = el('span', { class: `seg ${family}` });
     if (family === 'run') {
       seg.style.setProperty('--p', `${pct(j)}%`);
       seg.append(el('i'));
@@ -1271,9 +1615,9 @@ function toggle(id) {
   c.sig = '';
   paintHead(c);
   updateUnreadBadge();
-  // Its strip's «Νέο» goes at once: the operator's act (P19.2).
-  const strip = dayGroups.find((g) => g.strip && g.quiet.includes(c));
-  if (strip) paintStrip(strip);
+  // Its fold's dot goes at once: the operator's act (P19.2).
+  const fold = dayGroups.flatMap((g) => g.folds).find((f) => f.cards.includes(c));
+  if (fold) paintFold(fold);
   render(c.inner, el('div', { class: 'md-loading' }, t('loading')));
   loadDetail(c, open);
 }
@@ -1299,9 +1643,9 @@ function close({ keepDay = true } = {}) {
   const c = open && cards.get(open.id);
   const day = c ? dayGroups.find((g) => g.cards.includes(c)) : null;
   const dayWasShown = !!day && !day.day.today && dayShown(day);
-  // Its «Χωρίς βίντεο» strip (P19.2) likewise.
-  const strip = day && day.strip && day.quiet.includes(c) ? day : null;
-  const stripWasShown = !!strip && stripShown(strip);
+  // Its fold («Τελείωσαν», «Χωρίς βίντεο») likewise.
+  const fold = day ? day.folds.find((f) => f.cards.includes(c)) : null;
+  const foldWasShown = !!fold && foldShown(fold);
   open = null;
   if (subjectWatch) subjectWatch.disconnect();
   // The day showed only for this mail: it stays, remembered, so the next poll does not fold it.
@@ -1310,8 +1654,8 @@ function close({ keepDay = true } = {}) {
     saveDays();
     applyFolds();
   }
-  if (keepDay && stripWasShown && !stripShown(strip)) {
-    openedDays.add(strip.strip.key);
+  if (keepDay && foldWasShown && !foldShown(fold)) {
+    openedDays.add(fold.key);
     saveDays();
     applyFolds();
   }
@@ -1403,13 +1747,13 @@ function titleNode(d) {
 /** The opened mail's row line, watched for its width (a window resized, the rail moved). */
 const subjectWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => syncTitle()) : null;
 
-/** The heading shows while the row cuts the subject (or the row is one compact line). */
+/** The heading shows while the row cuts the subject. */
 function syncTitle() {
   const c = open && cards.get(open.id);
   const heading = c && c.inner.querySelector('.mail-title');
   const line = c && c.head.querySelector('.mail-subject');
   if (!heading || !line) return;
-  const cut = c.card.classList.contains('compact') || line.scrollWidth > line.clientWidth;
+  const cut = line.scrollWidth > line.clientWidth;
   if (heading.hidden === cut) heading.hidden = !cut;
 }
 
@@ -1431,7 +1775,7 @@ function metaNode(d) {
     add(t('mail.meta.added'), fmtTime(d.received_at));
   } else {
     add(t('mail.meta.from'), el('b', {}, d.from_name || d.from_address || '—'), d.from_name && d.from_address ? ` <${d.from_address}>` : '',
-      // «κανόνας…» (P19.4): the rule dialog, one quiet click where it always was; also in «Απόρριψη ▾».
+      // «κανόνας…» (P19.4): the rule dialog, one quiet click where it always was; also under the row's «⋯».
       ignoreOffered(d) ? el('button', {
         class: 'rule-link', type: 'button', title: t('mail.ignore.button'), 'data-act': 'rule-link',
         onClick: () => ignoreNext(d),
@@ -1528,19 +1872,19 @@ async function reprocess(button, done = 'mail.reprocess.done') {
  *  None for a link added by hand (it is not a mail); «Επαναφορά» for a mail
  *  MCR archived (none when only its videos were archived: each has its own
  *  «Επαναφορά»); «Αρχειοθέτηση» for a finished mail, which stops nothing;
- *  otherwise «Απόρριψη ▾». While a delivered video waits for «Έγινε ingest
- *  (n)», that is the row's next step and the other action goes under «⋯». */
+ *  «Έγινε ingest (n)» while a delivered video waits for it; otherwise
+ *  «Απόρριψη». What else there is goes under the row's one menu, «⋯». */
 function quickButtons(e) {
   if (e.to_ingest > 0) return [ingestMailButton(e), secondItems(e).length ? moreButton(e) : null].filter(Boolean);
   if (e.kind === 'manual') return [];
-  if (e.state === 'archived') return e.mail_archived ? mailButtons(e.kind, e.key, true) : [];
+  if (e.state === 'archived') return e.mail_archived ? [restoreButton(e.key)] : [];
   if (e.state === 'done') {
     return [el('button', {
-      class: 'btn', type: 'button', title: t('mail.archive_done.title'), 'data-act': 'archive-done',
+      class: 'btn btn-quiet', type: 'button', title: t('mail.archive_done.title'), 'data-act': 'archive-done',
       onClick: (ev) => archiveDoneMail(ev.currentTarget, e.key),
     }, t('mail.archive_done.button'))];
   }
-  return mailButtons(e.kind, e.key, false);
+  return [rejectButton(e), moreButton(e)];
 }
 
 /** The `title` of a slot button that has a key (P19.8): «Απόρριψη (E): …», so the key can be found. */
@@ -1568,7 +1912,7 @@ const ruleOffered = (e) => e.state !== 'failed' && ignoreOffered(e);
 const liveEntry = (id) => entries.find((x) => entryId(x) === id) || cards.get(id)?.entry || null;
 
 /** While an action started from the slot of `button` runs, every control of that slot is off:
- *  both halves of «Απόρριψη ▾», «⋯», «Έγινε ingest (n)» (one request per press, never two).
+ *  «Απόρριψη», «⋯», «Έγινε ingest (n)» (one request per press, never two).
  *  A failure turns them on again; a success redraws the slot (its set of buttons changed). */
 function slotBusy(button, on) {
   const slot = button.closest('.mail-quick');
@@ -1594,7 +1938,7 @@ function whenStill(id, applies, act) {
  *  journalist's mail gets the dialog only, with its preview of the videos it would drop. */
 const oneClickRule = (e) => ruleOffered(e) && noJournalist(e);
 
-/** The lines of «Απόρριψη ▾», in order. «Απόρριψη και αγνόηση…» (P19.5b) only under
+/** The lines of a mail's «⋯», in order. «Απόρριψη και αγνόηση…» (P19.5b) only under
  *  `oneClickRule`: the address, or its whole domain, as the line says (shortened in the
  *  middle when long, the whole of it in `title`). */
 function rejectMenuItems(e) {
@@ -1735,6 +2079,13 @@ async function ingestMail(button, e) {
   }, answerAt(row));
 }
 
+/** An act taken back: the slot of row `id`, switched off when it was pressed, is built again with
+ *  the row (its buttons may be the same ones as before the act). */
+function freshSlot(id) {
+  const c = cards.get(id);
+  if (c) { c.sig = ''; c.quickSig = ''; }
+}
+
 /** Where a mail action answers (P19.3): in the row `id`, with its subject. */
 function answerAt(id) {
   const c = id ? cards.get(id) : null;
@@ -1774,35 +2125,32 @@ async function archiveDoneMail(button, key) {
       // Still archived: the row is not shown as restored (undo.js, P19.3).
       return false;
     }
+    freshSlot(row);
     afterAction();
   }, answerAt(row));
 }
 
-/** The mail's «Απόρριψη ▾», or «Επαναφορά» once archived. None for a link
- *  added by hand: it is not a mail. «Απόρριψη ▾» is one control in two
- *  halves (P19.4): the word does what it always did, in one click, with no
- *  question; «▾» opens its menu. Neutral: what it does can be taken back. */
-function mailButtons(kind, key, archived) {
-  if (kind === 'manual') return [];
-  if (archived) {
-    return [el('button', {
-      class: 'btn', type: 'button', title: t('mail.unarchive.title'), 'data-act': 'restore',
-      onClick: (ev) => unarchiveMail(ev.currentTarget, key),
-    }, t('action.restore'))];
-  }
-  const id = `${kind}:${key}`;
-  return [el('div', { class: 'split menu-wrap' },
-    el('button', {
-      class: 'btn btn-split', type: 'button', title: keyTitle('mail.archive.button', 'E', 'mail.archive.title'), 'data-act': 'reject',
-      'aria-keyshortcuts': 'E',
-      onClick: (ev) => archiveMail(ev.currentTarget, key),
-    }, t('mail.archive.button')),
-    menuButton(
-      { class: 'btn btn-split btn-caret', 'aria-label': t('mail.reject.menu'), title: t('mail.reject.menu'), 'data-act': 'reject-menu' },
-      el('span', { 'aria-hidden': 'true' }, '▾'),
-      () => { const e = liveEntry(id); return e ? rejectMenuItems(e) : []; },
-      { onClose: menuClosed },
-    ))];
+/** «Επαναφορά» of a mail MCR archived. */
+function restoreButton(key) {
+  return el('button', {
+    class: 'btn btn-quiet', type: 'button', title: t('mail.unarchive.title'), 'data-act': 'restore',
+    onClick: (ev) => unarchiveMail(ev.currentTarget, key),
+  }, t('action.restore'));
+}
+
+/** The mail's «Απόρριψη», in one click with no question: a quiet word, as what it does can be
+ *  taken back. Where the desk advises it (P22.1) it is an outline that says so, with the reason in
+ *  its title, and the record keeps that it was the desk's advice. */
+function rejectButton(e) {
+  const advised = !!e.advice;
+  return el('button', {
+    class: advised ? 'btn btn-advised' : 'btn btn-quiet', type: 'button', 'data-act': 'reject',
+    title: advised
+      ? t('keys.button_title', { label: t('mail.archive.button'), key: 'E', note: t(`mail.advice.${e.advice.code}`) })
+      : keyTitle('mail.archive.button', 'E', 'mail.archive.title'),
+    'aria-keyshortcuts': 'E',
+    onClick: (ev) => archiveMail(ev.currentTarget, e.key, null, advised),
+  }, t(advised ? 'mail.reject.advised' : 'mail.archive.button'));
 }
 
 /**
@@ -1814,17 +2162,16 @@ function mailButtons(kind, key, archived) {
  * `rule` (P19.5b, «Απόρριψη και αγνόηση…»): the ignore rule the same click has
  * just saved, `{ id, name, who }`. A mail that is not archived takes it back at
  * once; the receipt says it; «Αναίρεση» brings the mail back first, then takes
- * the rule back, and says what came of each.
+ * the rule back, and says what came of each. `advised` (P22.1): the row's
+ * recommended button was pressed. The answer may carry a rule to suggest.
  */
-async function archiveMail(button, key, rule = null) {
+async function archiveMail(button, key, rule = null, advised = false) {
   const row = actOn(button);
   button.disabled = true;
   slotBusy(button, true);
-  // A plain «Απόρριψη»: its sender, for the offer on the second one today.
-  const before = rule ? null : liveEntry(row);
   let r;
   try {
-    r = await api('/api/mails/archive', { method: 'POST', body: { key } });
+    r = await api('/api/mails/archive', { method: 'POST', body: { key, advised } });
   } catch (e) {
     toast(e.message, 'bad');
     // Never a rule kept for a mail that was not rejected; the slot waits for its answer.
@@ -1836,6 +2183,8 @@ async function archiveMail(button, key, rule = null) {
   markActed(row);
   // An opened mail closes first; then its row answers in its place (P19.3).
   if (open && open.id === row) close();
+  // Its rule was just made, or the sender may be worth one.
+  if (!rule) offerTip(r?.suggestion);
   afterAction();
   if (r?.already) {
     // Archived meanwhile (another desk): the rule is all this click changed, with its own «Αναίρεση».
@@ -1848,9 +2197,6 @@ async function archiveMail(button, key, rule = null) {
   let text = removed ? tn('mail.archive.done_jobs', removed) : t('mail.archive.done');
   if (r?.delivering) text += tn('mail.archive.delivering', r.delivering);
   if (rule) text += ` ${t('mail.reject.done_rule', { who: rule.who })}`;
-  // Counted and offered only for a mail with no roster journalist (`oneClickRule`).
-  const sender = before && oneClickRule(before) ? senderOf(before).address : null;
-  const offer = sender && countReject(sender, 1) >= 2 ? ruleOffer(before) : null;
   undoToast(text, async () => {
     try {
       await unarchiveWhenStopped(key);
@@ -1861,7 +2207,6 @@ async function archiveMail(button, key, rule = null) {
       // Still archived: the row is not shown as restored (undo.js, P19.3).
       return false;
     }
-    if (sender) countReject(sender, -1);
     // Each video on its own: one that is still stopping does not keep the others back.
     let failed = null;
     for (const j of live) {
@@ -1871,8 +2216,11 @@ async function archiveMail(button, key, rule = null) {
     else if (!rule) toast(t(live.length ? 'mail.archive.undone' : 'mail.unarchive.done'), 'ok');
     // The mail is back: now its rule (P19.5b).
     if (rule) await ruleAfterMail(rule);
+    // One rejection fewer: the suggestion may no longer stand.
+    loadTips();
+    freshSlot(row);
     afterAction();
-  }, { ...answerAt(row), extra: offer });
+  }, answerAt(row));
 }
 
 /* ------------------------------------------------------------------ *
@@ -1893,36 +2241,14 @@ function senderOf(e) {
   return { address, domain: address.slice(address.lastIndexOf('@') + 1) };
 }
 
-/** Plain «Απόρριψη» per sender address today, for this page load only. */
-const rejectsToday = new Map();
-let rejectsDay = '';
-
-/** Count a plain «Απόρριψη» of `address` (`by` -1: its «Αναίρεση»); the count today. */
-function countReject(address, by) {
-  const day = new Date().toDateString();
-  if (day !== rejectsDay) {
-    rejectsToday.clear();
-    rejectsDay = day;
-  }
-  const n = Math.max(0, (rejectsToday.get(address) || 0) + by);
-  rejectsToday.set(address, n);
-  return n;
-}
-
-/** The quiet «Αγνόηση και των επόμενων» on the receipt of a second plain «Απόρριψη» of a sender
- *  today. Only an offer: no rule exists until it is pressed. */
-function ruleOffer(e) {
-  const { address } = senderOf(e);
-  return { act: 'ignore-offer', label: t('mail.reject.offer_rule'), title: t('mail.reject.offer_rule.title', { address }), run: (b) => ignoreSenderLater(b, e) };
-}
-
-/** `POST /api/mails/ignore-rule` for the sender of `e` (no phrase: the server names it).
- *  `{ rule: { id, name, who } }` when saved; `{ refused }` (400) or nothing when not, its reason shown. */
-async function saveSenderRule(e, wholeDomain) {
+/** `POST /api/mails/ignore-rule` for the sender of `e`, all its mail or only with `phrase` in the
+ *  subject (the server names it). `{ rule: { id, name, who } }` when saved; `{ refused }` (400) or
+ *  nothing when not, its reason shown. */
+async function saveSenderRule(e, wholeDomain, phrase = null) {
   const { address, domain } = senderOf(e);
   try {
     // `quick`: the server refuses a protected sender (the roster, the station's own) here; the dialog stays the way.
-    const r = await api('/api/mails/ignore-rule', { method: 'POST', body: { key: e.key, whole_domain: wholeDomain, quick: true } });
+    const r = await api('/api/mails/ignore-rule', { method: 'POST', body: { key: e.key, whole_domain: wholeDomain, subject_phrase: phrase, quick: true } });
     return { rule: { id: r.rule.id, name: r.rule.name || '', who: wholeDomain ? `@${domain}` : address } };
   } catch (err) {
     // No HTTP answer at all (api() throws code NETWORK): the rule may have been saved; said plainly.
@@ -1991,24 +2317,6 @@ function ruleReceipt(rule, where = {}) {
   }, where);
 }
 
-/** «Αγνόηση και των επόμενων» on a receipt: the sender's rule only (the mail is already rejected).
- *  Refused: its reason, and the rule dialog. */
-async function ignoreSenderLater(button, e) {
-  if (button.disabled) return;
-  button.disabled = true;
-  const saved = await saveSenderRule(e, false);
-  if (!saved.rule) {
-    button.disabled = false;
-    if (saved.refused) await ruleFromRow(button, e);
-    return;
-  }
-  const next = button.parentElement && button.parentElement.querySelector('[data-act="undo"]');
-  const had = document.activeElement === button;
-  button.remove();
-  if (had && next) next.focus({ preventScroll: true });
-  ruleReceipt(saved.rule);
-}
-
 /** The undo's unarchive. A video that ran a moment ago may still be stopping
  *  (the server answers STILL_STOPPING): ask again every second, for up to 10 s,
  *  then give up with the server's message. */
@@ -2045,40 +2353,53 @@ async function unarchiveMail(button, key) {
  * «Καθαρισμός λίστας» (P18.15): every email whose videos have all ended goes
  * to «Αρχειοθετημένα»; nothing is stopped. The server counts first, MCR
  * confirms that count, and only those emails (still finished) are archived.
- * «Αναίρεση» lists exactly that batch again.
+ * «Αναίρεση» lists exactly that batch again. `only`: the mails of the
+ * «Τελείωσαν» line («Αρχειοθέτηση όλων», P22.2), and none but them: by the
+ * server's rule a mail that waits for «Έγινε ingest», or one that made no
+ * video, has ended too.
  */
-async function cleanList(button) {
+async function cleanList(button, only = null) {
   button.disabled = true;
   try {
     const p = await api('/api/mails/archive-finished', { method: 'POST', body: { preview: true } });
-    const keys = p?.keys || [];
+    const keys = (p?.keys || []).filter((key) => !only || only.includes(key));
     if (!keys.length) {
       toast(t('mail.clean.none'), 'ok');
       return;
     }
+    const name = t(only ? 'mail.clean.fold' : 'mail.clean.button');
     if (!(await confirmDialog({
-      title: t('mail.clean.button'),
-      body: [tn('mail.clean.confirm', keys.length), p.kept_open ? tn('mail.clean.kept', p.kept_open) : null],
-      confirm: t('mail.clean.button'),
+      title: name,
+      body: [tn('mail.clean.confirm', keys.length), p.kept_open && !only ? tn('mail.clean.kept', p.kept_open) : null],
+      confirm: name,
     }))) return;
     const r = await api('/api/mails/archive-finished', { method: 'POST', body: { keys } });
-    afterAction();
     const archived = r?.keys || [];
-    if (!archived.length) return;
-    undoToast(tn('mail.clean.done', archived.length), async () => {
-      try {
-        await api('/api/mails/unarchive-batch', { method: 'POST', body: { keys: archived } });
-        toast(t('mail.clean.undone'), 'ok');
-      } catch (e) {
-        toast(e.message, 'bad');
-      }
-      afterAction();
-    });
+    for (const key of archived) markActed(`mail:${key}`);
+    afterAction();
+    if (archived.length) undoBatch(archived, tn('mail.clean.done', archived.length));
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
     button.disabled = false;
   }
+}
+
+/** «Αρχειοθέτηση όλων» of the «Τελείωσαν» line. */
+const cleanFold = (f) => cleanList(f.act, foldKeys(f));
+
+/** One receipt for several mails that left the list; its «Αναίρεση» lists exactly them again. */
+function undoBatch(keys, text) {
+  undoToast(text, async () => {
+    try {
+      await api('/api/mails/unarchive-batch', { method: 'POST', body: { keys } });
+      toast(t('mail.clean.undone'), 'ok');
+      loadTips();
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+    afterAction();
+  });
 }
 
 /* ------------------------------------------------------------------ *
@@ -2094,7 +2415,7 @@ function ignoredNode(d) {
         icon('refresh'), t('mail.ignored.reprocess'))) : null);
 }
 
-/** «Αγνόηση και των επόμενων» (since P19.4 «κανόνας…» and the line of «Απόρριψη ▾»): a real
+/** «Αγνόηση και των επόμενων» (since P19.4 «κανόνας…» and the line of the row's «⋯»): a real
  *  mail with a sender address, read. Pure; a row's entry has the same fields. */
 export function ignoreOffered(d) {
   return !!d && d.kind !== 'manual' && d.outcome !== 'FAILED' && String(d.from_address || '').includes('@');
@@ -2105,8 +2426,10 @@ export function ignoreOffered(d) {
  * stored mail, never from here); the subject phrase starts as the server's
  * proposal; a live count of the stored mails the rule matches. `d` is the
  * mail's view: the open mail's, or one a row's menu loaded (P19.4).
+ * `phrase`: a suggested rule's own (P22.2), instead of the server's proposal. Answers
+ * whether a rule was saved.
  */
-async function ignoreNext(d) {
+async function ignoreNext(d, phrase = null) {
   const key = d.key;
   const address = String(d.from_address || '').trim().toLowerCase();
   const domain = address.slice(address.lastIndexOf('@') + 1);
@@ -2146,7 +2469,8 @@ async function ignoreNext(d) {
     timer = setTimeout(() => preview(false), 300);
   };
   for (const input of [whole, subject, body]) input.addEventListener(input === whole ? 'change' : 'input', later);
-  preview(true);
+  if (phrase !== null) subject.value = phrase;
+  preview(phrase === null);
 
   let saved = null;
   const done = await formDialog({
@@ -2173,7 +2497,9 @@ async function ignoreNext(d) {
   });
   clearTimeout(timer);
   asked += 1;
-  if (done && saved) toast(t('mail.ignore.done', { name: saved.name || '' }), 'ok');
+  if (!done || !saved) return false;
+  toast(t('mail.ignore.done', { name: saved.name || '' }), 'ok');
+  return true;
 }
 
 let legendSeq = 0;
@@ -2779,10 +3105,10 @@ export async function openMail(kind, key) {
     openedDays.add(g.key);
     saveDays();
   }
-  // Likewise a mail in a folded «Χωρίς βίντεο» strip (P19.2).
-  if (g && g.strip && g.quiet.includes(c)) {
-    foldedNow.delete(g.strip.key);
-    openedDays.add(g.strip.key);
+  // Likewise a mail in a fold (P19.2, P22.2).
+  const f = g && g.folds.find((x) => x.cards.includes(c));
+  if (f) {
+    openedDays.add(f.key);
     saveDays();
   }
   if (!open || open.id !== id) toggle(id);

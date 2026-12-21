@@ -82,8 +82,18 @@ fn has_a_stem(folded: &str) -> bool {
     })
 }
 
-/// Whether a mail speaks of video or archive work, so a person should read
-/// it. Links do not count, nor quoted history, the signature, or a legal
+/// A file or folder on the station's network or a PC (`\\\\server\\share`, `D:\\…`): staff
+/// send these for MCR to import, and no link or attachment says so.
+fn names_a_path(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.windows(3).enumerate().any(|(i, w)| {
+        (w[0] == b'\\' && w[1] == b'\\' && w[2].is_ascii_alphanumeric())
+            || (w[0].is_ascii_alphabetic() && w[1] == b':' && w[2] == b'\\' && (i == 0 || !b[i - 1].is_ascii_alphanumeric()))
+    })
+}
+
+/// Whether a mail speaks of video or archive work, or names a file on the
+/// network, so a person should read it. Links do not count, nor quoted history, the signature, or a legal
 /// notice and what follows it, up to a forwarded message: a forward comes
 /// below the sender's own signature and notice.
 pub fn asks_for_something(subject: &str, body: &str) -> bool {
@@ -106,6 +116,9 @@ pub fn asks_for_something(subject: &str, body: &str) -> bool {
         }
         if skipping || line.role == LineRole::Quoted {
             continue;
+        }
+        if names_a_path(&line.text) {
+            return true;
         }
         let mut text = line.text.clone();
         for (range, _) in line.links.iter().rev() {
@@ -517,6 +530,17 @@ mod tests {
             ("Offer", "Γεια\nΑποποίηση ευθύνης\nΤα αρχεία που επισυνάπτονται"),
         ] {
             assert!(!asks_for_something(subject, body), "{subject} / {body}");
+        }
+    }
+
+    /// Negative control: without `names_a_path` every first line here fails.
+    #[test]
+    fn a_path_on_the_network_is_a_request() {
+        for path in [r"\\media1\READY\season 4", r"πάρτε το από \\10.0.0.4\Public\x", r#""C:\Users\x\READY\clip""#, r"D:\deltio"] {
+            assert!(asks_for_something("από την Ελένη", path), "{path}");
+        }
+        for no in [r"a\b", "ώρα 12:30", "http://portal.example/x", r"n\\ x", "Σχόλιο: ευχαριστώ"] {
+            assert!(!asks_for_something("Τίτλοι", no), "{no}");
         }
     }
 

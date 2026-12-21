@@ -144,6 +144,9 @@ pub struct Entry {
     /// a sign-in).
     pub added_by: Option<i64>,
     pub jobs: Vec<EntryJob>,
+    /// What its first named video is called («OFI PAOK»): the row of a mail
+    /// with no subject says this (P22.2).
+    pub video_name: Option<String>,
     /// Videos MCR removed (P18.12): left out of `jobs` and of `state`; the
     /// mail view shows them behind «Εμφάνιση αφαιρεμένων».
     pub removed: usize,
@@ -188,6 +191,10 @@ pub struct Entry {
     /// `None` when none is readable. Decides the Attention chip's today split.
     #[serde(skip)]
     waiting_from: Option<DateTime<Utc>>,
+    /// The latest `retry_from` of its listed videos, whatever they do now: a mail MCR works on
+    /// again today stays in today's list while it runs and when it is ready (P22.2).
+    #[serde(skip)]
+    retried_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -358,6 +365,9 @@ pub fn entries_advised(
         } else {
             (None, false)
         };
+        // It made or matched a video whose row is gone (retention): never folded as
+        // «Χωρίς βίντεο», nothing is known of that video any more.
+        let asks = asks || (!queued.is_empty() && js.is_empty() && removed == 0 && archived_jobs == 0);
         let dismissed = ctx.dismissals.get(&m.internet_message_id).filter(|_| m.archived_at.is_some()).map(|d| Dismissed {
             at: d.dismissed_at,
             by: d.actor.clone(),
@@ -386,6 +396,7 @@ pub fn entries_advised(
             to_ingest,
             ingested: ingest_counts(&js).1,
             jobs: js.iter().map(|j| entry_job(j)).collect(),
+            video_name: js.iter().find_map(|j| video_name(j)),
             removed,
             archived_jobs,
             mail_archived: m.archived_at.is_some(),
@@ -400,6 +411,7 @@ pub fn entries_advised(
             haystack,
             waits,
             waiting_from,
+            retried_at: js.iter().filter_map(|j| j.retry_from).max(),
         });
     }
 
@@ -436,6 +448,7 @@ pub fn entries_advised(
                 [j.journalist.as_str()].into_iter().chain(js.iter().flat_map(|x| [x.slug.as_str(), x.url.as_str()])),
             ),
             jobs: js.iter().map(|x| entry_job(x)).collect(),
+            video_name: None,
             removed,
             archived_jobs,
             mail_archived: false,
@@ -448,11 +461,19 @@ pub fn entries_advised(
             today: false,
             waits,
             waiting_from,
+            retried_at: js.iter().filter_map(|j| j.retry_from).max(),
         });
     }
 
     out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.key.cmp(&a.key)));
     out
+}
+
+/// The keyword in a house slug (`01A_SURNAME_OFI_PAOK` -> `OFI PAOK`); none for
+/// a name that says nothing.
+fn video_name(j: &InboxJobRow) -> Option<String> {
+    let (_, name) = j.slug.split_once(&format!("_{}_", j.journalist))?;
+    (!matches!(name, "" | "ASSET" | "VIDEO")).then(|| name.replace('_', " "))
 }
 
 /// The advice for the mail `m` and whether it asks for something (P22.1).
@@ -572,6 +593,12 @@ impl Entry {
         }
     }
 
+    /// The entry is listed under today: it came in today (a link sent again that points at an
+    /// older video too), or MCR retried one of its videos today, or [`Self::is_todays`].
+    fn is_listed_today(&self, since: DateTime<Utc>) -> bool {
+        self.is_todays(since) || [self.at, self.retried_at].into_iter().flatten().any(|t| t >= since)
+    }
+
     /// `mail:<Message-ID>` or `manual:<job id>`: what the desk calls it.
     pub fn id(&self) -> String {
         match self.kind {
@@ -610,7 +637,7 @@ pub fn page_with_focus(
     let mut counts = InboxCounts::default();
     let mut sections = SectionCounts::default();
     for e in &mut matching {
-        e.today = e.is_todays(today_since);
+        e.today = e.is_listed_today(today_since);
         if InboxFilter::All.admits(e.state) {
             counts.all += 1;
             if e.today {
@@ -628,7 +655,8 @@ pub fn page_with_focus(
             EntryState::Active => counts.active += 1,
             EntryState::Attention | EntryState::Approval | EntryState::Failed => {
                 counts.attention += 1;
-                if e.today {
+                // The chime's notion of today (P19.7a), not the list's.
+                if e.is_todays(today_since) {
                     counts.attention_today += 1;
                 } else {
                     counts.attention_older += 1;

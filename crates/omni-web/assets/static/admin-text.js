@@ -8,8 +8,8 @@
  *   import { t, applyText } from '/static/admin-text.js?v=24';
  */
 
-import { t, tn, applyText, addLanguage, setLanguage, language } from '/static/text.js?v=22';
-import DESK from '/static/text.el.js?v=22';
+import { t, tn, applyText, addLanguage, setLanguage, language } from '/static/text.js?v=23';
+import DESK from '/static/text.el.js?v=23';
 import ADMIN_EL from '/static/admin-text.el.js?v=14';
 import ADMIN_EN from '/static/admin-text.en.js?v=14';
 

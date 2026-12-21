@@ -26,7 +26,7 @@
  */
 
 import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=22';
+import { t } from '/static/text.js?v=23';
 
 export const MAX_ERRORS = 3;
 const PASSING_MS = 6000;
@@ -59,12 +59,6 @@ function regions() {
   document.body.append(host);
 }
 regions();
-
-/** A line is about to be drawn: the page that places the messages (the desk) measures their place
- *  again first, in the same frame (P19.12). A page that does not listen loses nothing. */
-function placeLine() {
-  window.dispatchEvent(new Event('toast:line'));
-}
 
 /** A line goes: its timer with it, and a news line's place to the next one waiting. */
 function drop(node) {
@@ -196,7 +190,6 @@ function showNews(text, opts) {
   });
   node.dataset.words = `${text}\n${opts.sub || ''}`;
   node.append(...newsBody(node, text, opts).filter(Boolean), closeButton(node));
-  placeLine();
   news.append(node);
   if (!opts.stay) leaveAfter(node, NEWS_MS);
 }
@@ -236,7 +229,6 @@ export function toast(message, kind = '', sub = null) {
     const close = el('button', { class: 'toast-close', type: 'button', 'aria-label': t('toast.close') }, '✕');
     const node = el('div', { class: 'toast bad sticky', 'data-text': text }, el('span', { class: 'toast-text' }, text, second), close);
     close.addEventListener('click', () => node.remove());
-    placeLine();
     errors.append(node);
     while (errors.children.length > MAX_ERRORS) errors.firstElementChild.remove();
     return;
@@ -245,7 +237,6 @@ export function toast(message, kind = '', sub = null) {
   const node = el('div', { class: `toast ${kind}${opts.action ? ' with-act' : ''}`.trim() });
   if (opts.action) node.append(...newsBody(node, text, opts).filter(Boolean));
   else node.append(text, ...(second ? [second] : []));
-  placeLine();
   notes.append(node);
   if (!DESK) {
     setTimeout(() => node.remove(), PASSING_MS);

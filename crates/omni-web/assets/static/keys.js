@@ -19,9 +19,9 @@
  */
 
 import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=22';
+import { t } from '/static/text.js?v=23';
 import { infoDialog, dialogOpen } from '/static/dialog.js?v=24';
-import { undoLast } from '/static/undo.js?v=25';
+import { undoLast } from '/static/undo.js?v=26';
 
 const actions = new WeakMap();
 let scope = () => null;
@@ -77,7 +77,7 @@ function keyName(ev) {
   return ev.key && ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
 }
 
-/** A menu is open (a row's «Απόρριψη ▾», a card's «Περισσότερα ▾», «Βοήθεια»): it has the keys. */
+/** A menu is open (a row's «⋯», a card's «Περισσότερα ▾», «Βοήθεια»): it has the keys. */
 function menuOpen() {
   return !!document.querySelector('[role="menu"]:not([hidden])');
 }

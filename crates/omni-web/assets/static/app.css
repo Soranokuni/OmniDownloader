@@ -565,29 +565,36 @@ body.desk-wide main { max-width: 1480px; }
 .ib-tail { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 #tab-email.stack > * + * { margin-top: 8px; }
 
+/* A chip is its words and its number (P22.2): no edge until it is pointed at; the pressed one cyan. */
 .fchip {
   appearance: none;
-  border: 1px solid var(--line);
-  background: #0e1220;
+  border: 1px solid transparent;
+  background: none;
   color: var(--text-dim);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  padding: 6px 12px;
+  min-height: 28px;
+  padding: 4px 10px;
   border-radius: 999px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
-.fchip:hover { color: var(--text); background: #141a2b; }
+.fchip:hover, .fchip[aria-expanded="true"] { color: var(--text); background: var(--line-soft); border-color: rgba(255, 255, 255, 0.12); }
 .fchip .n { font-size: 11px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
-.fchip .pip { width: 7px; height: 7px; border-radius: 50%; }
+.fchip:hover .n { color: var(--text-dim); }
+.fchip .caret { font-size: 12px; }
 .fchip[aria-pressed="true"] { background: rgba(34, 211, 238, 0.12); border-color: rgba(34, 211, 238, 0.45); color: var(--accent); }
 .fchip[aria-pressed="true"] .n { color: var(--accent); }
 /* The faint grey is under 4.5:1 on the pressed chip's cyan tint: the dim one there (P19.7). */
 .fchip[aria-pressed="true"] .tab-older { color: var(--text-dim); }
+/* The menu of «Περισσότερα ▾» hangs from its chip's right edge; once the chips wrap, the chip is near
+ * the window's left edge and the menu opens to the right. */
+.ib-filters .menu { min-width: 240px; max-width: min(300px, calc(100vw - 48px)); }
+@media (max-width: 860px) { .ib-filters .menu { right: auto; left: 0; } }
 
 .ib-day {
   font-size: 10px;
@@ -621,7 +628,6 @@ body.desk-wide main { max-width: 1480px; }
   transition: background-color 0.15s;
 }
 .new-bar:hover { background: rgba(34, 211, 238, 0.2); }
-.ib-list > .mail + .mail { margin-top: 8px; }
 
 /* Days (P19.1): today's heading with a quiet count; every earlier day is one
  * bar that opens in place. A bar is not a mail row: no panel, a faint border. */
@@ -661,41 +667,76 @@ body.desk-wide main { max-width: 1480px; }
 .day-bar[aria-expanded="true"] .db-chev { transform: rotate(90deg); }
 .day-bar .badge { text-transform: none; letter-spacing: 0; }
 .day-bar .db-act { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--text-dim); }
-.ib-list > .day-bar + .mail { margin-top: 8px; }
 /* Narrow: the counts stay, «Εμφάνιση / Απόκρυψη» goes (the chevron says it). */
 @media (max-width: 1023px) { .day-bar .db-act { display: none; } }
 @media (prefers-reduced-motion: reduce) { .day-bar, .day-bar .db-chev { transition: none; } }
 
-/* «Χωρίς βίντεο» (P19.2): a day's mail with no video, in one quiet strip at its end.
- * A day bar's shape with a dashed border, on one line: the names take the ellipsis. */
-.day-bar.novideo-bar {
+/* Today by what each mail needs (P22.2). A group of rows is ONE surface: a rounded panel whose rows
+ * a hairline parts; its heading stands above it. The panel does not clip (a row's menu opens over
+ * the next one): its first and last row carry its corners. */
+.sec-head { display: flex; align-items: baseline; gap: 8px; margin: 18px 4px 8px; min-width: 0; }
+.ib-day-head + .ib-sec > .sec-head { margin-top: 10px; }
+.sec-head .dot { width: 8px; height: 8px; flex: none; align-self: center; }
+.sec-title { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.4; color: var(--text); white-space: nowrap; }
+.sec-count { font-size: 13px; font-weight: 500; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.sec-hint { margin-left: 4px; font-size: 12px; color: var(--text-faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ib-panel {
+  --round: 13px;
+  background: var(--panel);
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+}
+.ib-panel > * + *, .fold-rows > * { border-top: 1px solid var(--line-soft); }
+.ib-panel > :first-child { border-top-left-radius: var(--round); border-top-right-radius: var(--round); }
+.ib-panel > :last-child { border-bottom-left-radius: var(--round); border-bottom-right-radius: var(--round); }
+.ib-list > .day-bar + .ib-panel, .ib-list > .ib-panel + .ib-panel { margin-top: 8px; }
+.ib-list > .ib-sec + .ib-folds { margin-top: 18px; }
+
+/* Nothing waits for MCR: one friendly line. */
+.ib-calm { margin: 18px 4px; font-size: 15px; color: var(--text-dim); }
+.ib-calm .mark { margin-right: 8px; color: var(--ok); }
+
+/* «Τελείωσαν» and «Χωρίς βίντεο»: two lines on one surface, each opening its rows under it; the
+ * names take the ellipsis, the line's one act stands at the right. */
+.fold-line { display: flex; align-items: center; gap: 8px; min-height: 44px; padding-right: 12px; border-radius: inherit; }
+.day-bar.fold-bar {
   appearance: none;
-  width: 100%;
-  min-height: 36px;
-  margin: 8px 0 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 10px;
-  padding: 5px 14px 5px 12px;
-  background: transparent;
-  border: 1px dashed rgba(255, 255, 255, 0.12);
-  border-radius: var(--radius);
+  gap: 8px;
+  padding: 0 8px 0 14px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
   font: inherit;
   font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0;
-  text-transform: none;
   color: var(--text-dim);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
-.day-bar.novideo-bar > .nv-who { flex: 0 1 auto; min-width: 6ch; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.day-bar.novideo-bar > .nv-why { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--text-faint); }
-.day-bar.novideo-bar > .nv-why::before { content: '— '; }
-.day-bar.novideo-bar > .new-pill[hidden] { display: none; }
-.novideo-rows > .mail { margin-top: 8px; }
+.day-bar.fold-bar:hover { background: rgba(255, 255, 255, 0.025); }
+.day-bar.fold-bar:focus-visible { outline-offset: -3px; }
+.day-bar.fold-bar > .fold-who { flex: 0 1 auto; min-width: 0; margin-left: 4px; font-size: 12.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fold-act { flex: none; min-height: 28px; padding: 3px 10px; font-size: 12.5px; }
+.fold-act[aria-busy="true"] { opacity: 0.6; cursor: progress; }
+.ib-fold:last-child > .fold-rows > :last-child { border-bottom-left-radius: var(--round); border-bottom-right-radius: var(--round); }
+
+/* The suggested rule (P22.2): the one line in the accent's tint. */
+.ib-tip {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px;
+  margin: 4px 0 12px; padding: 8px 10px 8px 16px;
+  background: rgba(34, 211, 238, 0.07); border: 1px solid rgba(34, 211, 238, 0.28); border-radius: 14px;
+  font-size: 13.5px; color: var(--text);
+}
+.ib-tip .tip-text { flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
+.ib-tip .tip-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.ib-tip .btn { min-height: 28px; padding: 3px 12px; }
+.ib-tip .tip-yes { color: var(--accent); background: none; border-color: rgba(34, 211, 238, 0.55); }
+.ib-tip .tip-yes:hover { background: rgba(34, 211, 238, 0.12); }
 
 /* The answer where the click was (P19.3): the row becomes a one-line receipt
  * with «Αναίρεση» for 8 s, in its own place; the bar shrinks from `--p` (the
@@ -723,11 +764,11 @@ body.desk-wide main { max-width: 1480px; }
 .row-receipt .rc-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-receipt .btn { flex: none; min-height: 24px; padding: 3px 10px; font-size: 12px; }
 .row-receipt.rc-fold { max-height: 0; min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; border-width: 0; opacity: 0; }
-.ib-list > .mail + .row-receipt,
-.ib-list > .row-receipt + .mail,
-.ib-list > .row-receipt + .row-receipt,
-.ib-list > .day-bar + .row-receipt,
-.novideo-rows > .row-receipt,
+/* In the Email list a receipt is a row of its panel: the row's height, no box of its own. */
+.ib-panel .row-receipt:not(.rc-fold) { min-height: 46px; max-height: 58px; }
+.ib-panel[data-sec="needs"] > .row-receipt:not(.rc-fold) { min-height: 58px; }
+.ib-panel .row-receipt { background: none; border-width: 1px 0 0; border-radius: 0; }
+.ib-panel > .row-receipt:first-child { border-top-width: 0; }
 .rail-sticky > .jcard + .row-receipt,
 .rail-sticky > .row-receipt + .jcard,
 .rail-sticky > .row-receipt + .row-receipt,
@@ -743,88 +784,46 @@ body.desk-wide main { max-width: 1480px; }
   .rc-secs { display: inline; }
 }
 
-/* One entry. The stripe on the left is its state: where the eye goes first. */
-.mail {
-  background: var(--panel);
-  border: 1px solid var(--line-soft);
-  border-radius: var(--radius);
-  overflow: hidden;
-  position: relative;
-  transition: border-color 0.2s;
-}
-.mail::before {
-  content: "";
-  position: absolute;
-  left: 0; top: 0; bottom: 0;
-  width: 3px;
-  background: transparent;
-  transition: background-color 0.3s;
-}
-.mail[data-state="active"]::before { background: var(--info); }
-.mail[data-state="attention"]::before { background: var(--warn); }
-.mail[data-state="approval"]::before { background: var(--busy); }
-.mail[data-state="failed"]::before { background: var(--bad); }
-.mail[data-state="done"]::before { background: rgba(52, 211, 153, 0.45); }
-.mail.open { border-color: rgba(34, 211, 238, 0.28); }
+/* One entry: a row of its panel (P22.2), no box or tint of its own. Colour is rationed: the 3 px
+ * stripe and the strong status words only on what needs MCR (amber; red: it failed; violet: for
+ * approval), green words on what is ready for ingest. Everything else is neutral, with its mark. */
+.mail { position: relative; overflow: hidden; }
+.mail::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: inherit; background: transparent; }
+.mail.needs::before { background: var(--warn); }
+.mail.needs.row-failed::before { background: var(--bad); }
+.mail.needs[data-state="approval"]::before { background: var(--busy); }
+.mail.open { background: rgba(34, 211, 238, 0.035); box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.28); }
 
-/* The state of a whole row (P18.17; status.js rowState): a light tint and the
- * stripe in the state's colour. In work keeps today's look. Done and grey
- * rows fold to one line (`compact`) until opened. The words stay --text /
- * --text-dim, and every row keeps its badge's mark and word. */
-.mail.row-done, .jcard.row-done, .card.row-done { background: rgba(52, 211, 153, 0.08); border-color: rgba(52, 211, 153, 0.26); }
-.mail.row-failed, .jcard.row-failed, .card.row-failed { background: rgba(251, 113, 133, 0.08); border-color: rgba(251, 113, 133, 0.28); }
-.mail.row-mcr, .jcard.row-mcr, .card.row-mcr { background: rgba(251, 191, 36, 0.07); border-color: rgba(251, 191, 36, 0.28); }
-.mail.row-off, .jcard.row-off, .card.row-off { background: rgba(147, 160, 181, 0.05); }
+/* The state of a video's card (P18.17; status.js rowState): a light tint and the stripe in the
+ * state's colour. In work keeps today's look. The words stay --text / --text-dim, and every card
+ * keeps its badge's mark and word. */
+.jcard.row-done, .card.row-done { background: rgba(52, 211, 153, 0.08); border-color: rgba(52, 211, 153, 0.26); }
+.jcard.row-failed, .card.row-failed { background: rgba(251, 113, 133, 0.08); border-color: rgba(251, 113, 133, 0.28); }
+.jcard.row-mcr, .card.row-mcr { background: rgba(251, 191, 36, 0.07); border-color: rgba(251, 191, 36, 0.28); }
+.jcard.row-off, .card.row-off { background: rgba(147, 160, 181, 0.05); }
 /* «Έγινε ingest» (P18.28): delivered and taken into Dalet; blue, one line like done. */
-.mail.row-ingested, .jcard.row-ingested, .card.row-ingested { background: rgba(96, 165, 250, 0.08); border-color: rgba(96, 165, 250, 0.26); }
-.mail.row-ingested::before { background: var(--info); }
+.jcard.row-ingested, .card.row-ingested { background: rgba(96, 165, 250, 0.08); border-color: rgba(96, 165, 250, 0.26); }
 .jcard.row-ingested, .card.row-ingested { border-left: 4px solid var(--info); }
-.mail.compact.row-ingested .mail-sum { color: var(--info); }
-.mail.row-done::before { background: var(--ok); }
-.mail.row-failed::before { background: var(--bad); }
-.mail.row-mcr::before { background: var(--warn); }
-.mail.row-off::before { background: var(--text-faint); }
-.mail.row-work::before { background: var(--info); }
 .jcard.row-done, .card.row-done { border-left: 4px solid var(--ok); }
 .jcard.row-failed, .card.row-failed { border-left: 4px solid var(--bad); }
 .jcard.row-mcr, .card.row-mcr { border-left: 4px solid var(--warn); }
 .jcard.row-off, .card.row-off { border-left: 4px solid var(--text-faint); }
 .jcard.row-work, .card.row-work { border-left-width: 1px; }
-/* A mail an ignore rule matched (P18.13), or one MCR archived (P18.14): quieter than a live row by
- * its grey tint, no state stripe and a lighter subject, never by transparency (P19.9): every text
- * keeps its colour. These rows are drawn only on /mcr, where status.css sets --text-faint to
- * #7a879f: the faint words read at 5.2:1 and the dim ones (#93a0b5) at 7.2:1 on the tint (app.css's
- * own #64718a would be 3.9:1; assets_tests computes it from status.css). After the state rules and
- * as specific, so it wins over a row's own tint. */
-.mail.ignored, .mail.archived { background: rgba(147, 160, 181, 0.05); border-color: var(--line-soft); }
-.mail.ignored::before, .mail.archived::before { background: var(--line-soft); }
-.mail.ignored .mail-subject, .mail.archived .mail-subject { color: var(--text); font-weight: 500; }
-.mail.compact .mail-head { padding: 6px 16px 6px 18px; grid-template-columns: 24px minmax(0, 1fr) minmax(140px, 220px) 56px 18px; }
-.mail.compact .avatar { width: 24px; height: 24px; border-radius: 7px; font-size: 12px; }
-.mail.compact .mail-main { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-.mail.compact .mail-subject { margin-top: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mail.compact .mail-preview { display: none; }
-.mail.compact .mail-sum { margin-top: 0; }
-.mail.compact.row-done .mail-sum { color: var(--ok); }
-.mail.compact .mail-quick .btn { padding: 3px 9px; font-size: 12px; }
-/* The head and the quick «Απόρριψη» / «Επαναφορά» beside it (P18.14). */
+/* The head and the action slot beside it (P18.14, P19.4): one text button and «⋯» at most; never
+ * red, never filled cyan. The slot is as wide in every row of a panel, so the columns line up;
+ * wider where a row may carry «Απόρριψη · δεν είναι βίντεο». «Έγινε ingest (n)», the row's next
+ * step, is an outline in its done colour. Every target at least 28 px high. */
 .mail-top { display: flex; align-items: center; }
+.mail-top:hover { background: rgba(255, 255, 255, 0.025); }
 .mail-top > .mail-head { flex: 1 1 auto; min-width: 0; }
-.mail-quick { flex: none; padding-right: 12px; }
-.mail-quick:empty { display: none; }
-.md-actions { gap: 12px; padding: 8px 20px 4px 74px; font-size: 13px; }
-/* The row's action slot (P19.4): one text button and one icon button at most, 12 px apart, never
- * touching; never red, never filled cyan. «Απόρριψη ▾» reads as one control: two halves on one
- * shared border, a hairline between them. «Έγινε ingest (n)», the row's next step, is an outline
- * in its done colour. Every target at least 28 px high. */
-.mail-quick { display: flex; align-items: center; gap: 12px; }
-.mail-quick .btn { min-height: 28px; }
-.split { position: relative; display: inline-flex; align-items: stretch; }
-.btn.btn-split { border-radius: 9px 0 0 9px; }
-.btn.btn-split + .btn.btn-split { margin-left: -1px; border-radius: 0 9px 9px 0; padding-left: 9px; padding-right: 9px; }
-.btn.btn-split:hover, .btn.btn-split:focus-visible, .btn.btn-split[aria-expanded="true"] { position: relative; z-index: 1; }
-.btn.btn-split[aria-expanded="true"] { color: var(--text); background: #141a2b; }
+.mail-quick { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 168px; padding-right: 12px; }
+.fold-rows[data-sec="novideo"] .mail-quick, .ib-panel:has(.btn-advised) .mail-quick { min-width: 262px; }
+.mail-quick .btn { min-height: 28px; padding: 3px 10px; font-size: 12.5px; }
+.btn.btn-advised { background: none; border-color: var(--field-border); color: var(--text); }
+.btn.btn-advised:hover { background: var(--line-soft); }
 .mail .mail-quick .btn.btn-more, .btn.btn-more { min-width: 28px; width: 28px; height: 28px; padding: 0; justify-content: center; font-size: 16px; line-height: 1; }
+.mail .mail-quick .btn.btn-more { border-color: transparent; background: none; }
+.mail .mail-quick .btn.btn-more:hover, .mail .mail-quick .btn.btn-more[aria-expanded="true"] { color: var(--text); background: var(--line-soft); }
 .btn.btn-more { border-color: var(--line); }
 .btn.btn-more[aria-expanded="true"] { color: var(--text); background: #141a2b; }
 .btn.btn-state { color: var(--ok); border-color: var(--ok); background: transparent; }
@@ -880,17 +879,17 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
   appearance: none; background: none; border: 0; margin-left: 10px; padding: 2px 4px; min-height: 24px;
   font: inherit; font-size: 12.5px; color: var(--accent); text-decoration: underline; cursor: pointer;
 }
-/* The row's status words, each with its mark; what asks MCR for something, in the strong text. */
-.mail-sum .sum-part.bad .mark { color: var(--bad); }
-.mail-sum .sum-part.warn .mark { color: var(--warn); }
-.mail-sum .sum-part.approval .mark { color: var(--busy); }
-.mail-sum .sum-part.run .mark, .mail-sum .sum-part.ingested .mark { color: var(--info); }
-.mail-sum .sum-part.ok .mark { color: var(--ok); }
-.mail-sum .need { color: var(--text); font-weight: 700; }
+/* The row's status words, each with its mark, in the row's own tone. */
+.mail.needs .mail-sum .sum-part { font-weight: 650; color: var(--warn); }
+.mail.needs .mail-sum .sum-part.bad { color: var(--bad); }
+.mail.needs .mail-sum .sum-part.approval { color: var(--busy); }
+.mail.ready .mail-sum .sum-part { font-weight: 600; color: var(--ok); }
 .mail.arrived { animation: mail-arrive 0.6s ease-out, mail-glow 2.4s ease-out; }
 @keyframes mail-arrive { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 @keyframes mail-glow { 0% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.55); } 100% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0); } }
 
+/* One line, as high in every row of its panel: the time, who, the subject and how the text starts,
+ * the status. The time's column ends where the opened mail's text starts (74 px). */
 .mail-head {
   appearance: none;
   width: 100%;
@@ -901,84 +900,59 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
   text-align: left;
   cursor: pointer;
   display: grid;
-  grid-template-columns: 40px minmax(0, 1fr) minmax(220px, 300px) 56px 18px;
+  grid-template-columns: 42px 200px minmax(0, 1fr) 220px;
   align-items: center;
-  gap: 16px;
-  padding: 12px 16px 12px 18px;
+  gap: 14px;
+  min-height: 46px;
+  padding: 4px 12px 4px 18px;
 }
-.mail-head:hover { background: rgba(20, 26, 43, 0.45); }
+.ib-panel[data-sec="needs"] .mail-head { min-height: 58px; }
+/* An archived mail's line says when, by whom and why (P22.2): more room for it. */
+.mail.archived .mail-head, .mail.ignored .mail-head { grid-template-columns: 42px 200px minmax(0, 1fr) 320px; }
 /* The one ring (status.css), drawn inside: the row clips what is outside it. As specific as
  * status.css's `[data-nav]:focus-visible` (loaded later) and more, so this offset wins. */
 .mail-head[data-nav]:focus-visible { outline-offset: -3px; }
 
-.avatar {
-  width: 40px; height: 40px;
-  border-radius: 11px;
-  display: flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 13px; letter-spacing: 0.02em;
-  background: #0c1120;
-  border: 1px solid var(--line);
-  color: var(--accent);
-}
-.avatar.manual { color: var(--busy); font-size: 18px; }
-
 /* The header is a button: its parts are spans, laid out as blocks. */
-.mail-main, .mail-status, .mail-subject, .mail-preview, .mail-sum { display: block; }
-.mail-main { min-width: 0; }
-.mail-from {
-  display: flex; align-items: center; gap: 7px; min-width: 0;
-  font-size: 12px; font-weight: 600; color: var(--text-dim);
-}
-.mail-from .who { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mail-from .badge { flex: 0 0 auto; }
-.mail-from .clip { flex: 0 0 auto; color: var(--text-faint); display: inline-flex; align-items: center; gap: 3px; font-size: 11px; }
-.mail-from .clip .icon { width: 13px; height: 13px; }
+.mail-who, .mail-status, .mail-sum, .mail-more, .who-sub { display: block; min-width: 0; }
+.mail-time { font-size: 12px; line-height: 1.25; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.who-line { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.who-line .who { min-width: 0; font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who-sub { font-size: 12px; line-height: 1.3; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who-sub .badge { text-transform: none; letter-spacing: 0; padding: 0 6px; }
+/* Not opened yet: a small cyan dot before the sender (its word is for a screen reader). */
+.new-dot { flex: none; position: relative; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.mail-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mail-line .badge { flex: none; }
 .mail-subject {
-  margin-top: 2px;
-  font-size: 14px; font-weight: 700; color: #fff;
+  flex: 0 1 auto; min-width: 0;
+  font-size: 14px; font-weight: 600; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.mail-subject.none { font-weight: 400; color: var(--text-dim); }
 .mail-preview {
-  margin-top: 1px;
-  font-size: 12px; color: var(--text-faint);
+  flex: 1 1 0; min-width: 0;
+  font-size: 13px; font-weight: 400; color: var(--text-faint);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.mail.unread .mail-subject::before {
-  content: "";
-  display: inline-block;
-  width: 8px; height: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-  margin-right: 8px;
-  vertical-align: 2px;
-}
-.new-pill {
-  flex: 0 0 auto;
-  font-size: 9.5px; font-weight: 800; letter-spacing: 0.06em;
-  color: var(--accent-ink); background: var(--accent);
-  border-radius: 5px; padding: 1px 6px; text-transform: uppercase;
-}
+.mail-line .clip { flex: none; margin-left: auto; color: var(--text-faint); display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
+.mail-line .clip .icon { width: 13px; height: 13px; }
+/* What is over, or needs nothing, is quieter than the work. */
+.fold-rows .mail-subject, .fold-rows .who-line .who,
+.mail.ignored .mail-subject, .mail.archived .mail-subject { font-weight: 500; color: var(--text-dim); }
+.mail.unread .mail-subject:not(.none), .mail.unread .who-line .who { color: var(--text); }
+.mail.unread .mail-time { color: var(--text); }
 
-.mail-status { min-width: 0; }
-.mail-sum {
-  margin-top: 7px;
-  font-size: 11.5px; color: var(--text-dim);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.mail-sum b { color: var(--text); font-weight: 600; }
-/* A mail with no video but links MCR may still want (P19.2): said in the text's own colour, with the ! mark. */
-.mail-sum .open-links { color: var(--text); }
-.mail-sum .open-links .mark { color: var(--warn); font-weight: 700; }
-.mail-time { text-align: right; font-size: 12px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
-.mail.unread .mail-time { color: var(--text); font-weight: 600; }
-.chev { color: var(--text-faint); transition: transform 0.25s ease; }
-.mail.open .chev { transform: rotate(180deg); }
+.mail-sum { font-size: 12.5px; line-height: 1.35; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mail-more { font-size: 12px; line-height: 1.35; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mail-more .mark { min-width: 0; font-weight: 400; }
+.mail-progress { display: flex; align-items: center; gap: 10px; font-variant-numeric: tabular-nums; color: var(--text); }
 
-/* One segment per video. */
-.segbar { display: flex; gap: 3px; height: 7px; }
+/* One segment per video, 96 px in all. */
+.segbar { display: flex; flex: none; gap: 2px; width: 96px; height: 6px; }
 .seg {
   flex: 1 1 0;
-  max-width: 64px;
+  min-width: 0;
   border-radius: 3px;
   /* Waiting: the field border's grey, 3.3:1 on the row (P19.9; it was 1.3:1). */
   background: var(--field-border);
@@ -1009,7 +983,6 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
   animation-play-state: paused;
 }
 .mail.in-view .seg.run::after { animation-play-state: running; }
-.seg.none { background: transparent; border: 1px dashed var(--field-border); }
 @keyframes seg-shimmer { to { transform: translateX(100%); } }
 
 /* Opening without measuring heights. */
@@ -1297,38 +1270,42 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
 
 /* ---------- narrower screens ---------- */
 
-/* A one-line (compact) row, narrow (P19.9): the sender and its badges on the first line (the badges
- * wrap, never over the name), the subject on its own line with an ellipsis and at least 12
- * characters, the status under it; the time beside the first line; the slot stays at the right. */
-@media (max-width: 1180px) {
-  .mail.compact .mail-head { grid-template-columns: 24px minmax(0, 1fr) 56px 18px; }
-  .mail.compact .mail-main { display: block; }
-  .mail.compact .mail-from { flex-wrap: wrap; row-gap: 2px; }
-  .mail.compact .mail-subject { margin-top: 2px; min-width: 12ch; }
-  .mail.compact .mail-head .mail-status { grid-column: 2 / 3; grid-row: 2; }
+/* A narrower window: the preview goes first (the subject, the status and the action stay), then
+ * the row takes three short lines with its action under them. */
+@media (max-width: 1280px) {
+  .mail-head { grid-template-columns: 42px 170px minmax(0, 1fr) 190px; gap: 12px; }
+  .mail.archived .mail-head, .mail.ignored .mail-head { grid-template-columns: 42px 170px minmax(0, 1fr) 280px; }
 }
-@media (max-width: 760px) {
-  .mail.compact .mail-head { grid-template-columns: 24px minmax(0, 1fr) 44px; gap: 10px; padding: 6px 12px 6px 14px; }
+@media (max-width: 1120px) {
+  .mail-preview { display: none; }
+  .mail-head, .mail.archived .mail-head, .mail.ignored .mail-head { grid-template-columns: 42px 130px minmax(0, 1fr) 180px; }
+  .mail-sum:only-child { white-space: normal; }
 }
 @media (max-width: 1180px) {
-  .mail-head { grid-template-columns: 40px minmax(0, 1fr) 56px 18px; }
-  .mail-head .mail-status { grid-column: 2 / 3; grid-row: 2; }
   .reader { grid-template-columns: 1fr; }
   .rail { border-left: 0; border-bottom: 1px solid var(--line); order: -1; }
   .rail-sticky { position: static; }
-  .letter-pane, .md-meta, .md-notes, .md-loading, .md-failed, .md-actions, .mail-title { padding-left: 20px; }
+  .letter-pane, .md-meta, .md-notes, .md-loading, .md-failed, .mail-title { padding-left: 20px; }
 }
 @media (max-width: 760px) {
-  .mail-head { grid-template-columns: 32px minmax(0, 1fr) 44px; gap: 10px; padding: 10px 12px 10px 14px; }
-  .mail-head .chev { display: none; }
-  .avatar { width: 32px; height: 32px; font-size: 11px; }
+  .mail-top { flex-wrap: wrap; }
+  .mail-top > .mail-head { flex: 1 1 100%; }
+  .mail-head, .mail.archived .mail-head, .mail.ignored .mail-head { grid-template-columns: 42px minmax(0, 1fr); gap: 2px 12px; padding: 8px 12px 4px 14px; }
+  .mail-head > :not(.mail-time) { grid-column: 2; }
+  .mail-time { align-self: start; padding-top: 2px; }
+  .mail .mail-quick, .fold-rows[data-sec="novideo"] .mail-quick, .ib-panel:has(.btn-advised) .mail-quick { min-width: 0; justify-content: flex-start; padding: 0 12px 8px 58px; }
+  .fold-line { flex-wrap: wrap; padding-bottom: 4px; }
+  .day-bar.fold-bar { flex: 1 1 100%; }
+  .fold-act { margin-left: 26px; }
+  .sec-head { flex-wrap: wrap; }
+  .sec-hint { white-space: normal; }
   .ib-toolbar input[type="search"] { flex-basis: 100%; max-width: none; }
   .md-meta { grid-template-columns: 1fr; }
   .md-meta dt { margin-top: 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mail-x, .seg, .seg.run > i, .lnk, .jcard, .chev, .tag { transition: none; }
+  .mail-x, .seg, .seg.run > i, .lnk, .jcard, .tag, .fchip { transition: none; }
   .seg.run::after, .mail.arrived, .lnk.pulse, .jcard.pulse, .skipcard.pulse { animation: none; }
 }
 
