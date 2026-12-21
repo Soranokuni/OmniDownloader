@@ -6,9 +6,9 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { sectionShown } from '/static/admin-common.js?v=22';
+import { sectionShown } from '/static/admin-common.js?v=25';
 import { confirmDialog, formDialog } from '/static/dialog.js?v=24';
-import { t } from '/static/admin-text.js?v=21';
+import { t } from '/static/admin-text.js?v=24';
 
 /* ------------------------------------------------------------------ *
  * Dependencies
@@ -392,7 +392,7 @@ document.getElementById('mailrules-add').addEventListener('click', () => editRul
  * Codes only, shown through the dictionary; the server keeps no text.
  * ------------------------------------------------------------------ */
 
-const ASSIST_TRIGGERS = ['routed_unresolved', 'open_for', 'group', 'keyword_missing', 'keyword_uncertain', 'keyword_polish', 'desk'];
+const ASSIST_TRIGGERS = ['routed_unresolved', 'open_for', 'group', 'keyword_missing', 'keyword_uncertain', 'keyword_polish', 'desk', 'named_phrase'];
 const ASSIST_CALLS = ['ok', 'timeout', 'unreachable', 'http_error', 'malformed', 'paused', 'disabled', 'not_called'];
 const ASSIST_JOURNALIST = ['accepted', 'not_on_roster', 'not_a_candidate', 'sender', 'empty', 'malformed', 'named_unrostered'];
 

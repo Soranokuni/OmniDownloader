@@ -897,3 +897,52 @@ fn marker_recoveries_and_a_settled_panic_write_one_delivered_row_each() -> Resul
     assert_eq!(r.outcomes(settled).iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["delivered"]);
     Ok(())
 }
+
+/// P21.4b: the worker's naming from the page title. Only the lease holder, only
+/// once (`keyword_source` becomes `page_title`), never a job a person touched,
+/// never a keyword the mail itself gave, never past EXTRACT; it never marks the
+/// job as touched.
+#[test]
+fn a_url_named_job_is_renamed_once_by_its_lease_holder() {
+    let mut r = rig();
+    let leased_from = |r: &mut Rig, source: Option<&str>| {
+        r.n += 1;
+        let n = r.n;
+        let mut new = NewJob::new(format!("https://www.site{n}.example/news/fortigo-tonon-{n}"), format!("0{n}_TESTOPOULOS_FORTIGOTONON"), "Testopoulos");
+        new.keyword = "FORTIGOTONON".into();
+        new.keyword_source = source.map(String::from);
+        let id = r.enqueue(new);
+        r.lease(id);
+        id
+    };
+    let rename = |r: &Rig, id: i64, owner: &str| r.repo.rename_leased_job_keyword(id, owner, "FORTIGOPOUKET", "01_TESTOPOULOS_FORTIGOPOUKET").unwrap();
+
+    let id = leased_from(&mut r, Some("url"));
+    assert!(!rename(&r, id, "otherhost:2:0"), "another worker's lease");
+    assert!(rename(&r, id, OWNER));
+    let j = r.repo.get_job(id).unwrap().unwrap();
+    assert_eq!((j.keyword.as_str(), j.slug.as_str()), ("FORTIGOPOUKET", "01_TESTOPOULOS_FORTIGOPOUKET"));
+    assert_eq!(j.keyword_source.as_deref(), Some("page_title"));
+    assert!(!j.human_touched, "the worker's naming is not a person's");
+    assert!(!rename(&r, id, OWNER), "once per job");
+
+    let fallback = leased_from(&mut r, Some("fallback"));
+    assert!(rename(&r, fallback, OWNER), "an ASSET job is named too");
+
+    let touched = leased_from(&mut r, Some("url"));
+    r.raw().execute("UPDATE queue SET human_touched = 1, touch_reason = 'rename' WHERE id = ?", params![touched]).unwrap();
+    assert!(!rename(&r, touched, OWNER), "a person renamed it");
+    assert_eq!(r.repo.get_job(touched).unwrap().unwrap().keyword, "FORTIGOTONON");
+
+    for source in [Some("title"), Some("llm"), None] {
+        let named = leased_from(&mut r, source);
+        assert!(!rename(&r, named, OWNER), "{source:?}: a name the mail (or a person) gave stays");
+    }
+
+    let late = leased_from(&mut r, Some("url"));
+    assert!(r.repo.set_stage(late, OWNER, JobStage::Transcode).unwrap());
+    assert!(!rename(&r, late, OWNER), "past extraction");
+    let waiting = leased_from(&mut r, Some("url"));
+    r.raw().execute("UPDATE queue SET delivery_wait = 1 WHERE id = ?", params![waiting]).unwrap();
+    assert!(!rename(&r, waiting, OWNER), "a made video waiting for the watchfolder");
+}

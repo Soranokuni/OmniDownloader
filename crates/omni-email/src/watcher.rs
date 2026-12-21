@@ -1444,6 +1444,7 @@ impl EmailWatcher {
         }
         // Urgent mail goes ahead of the journalist's usual place in the queue.
         let priority = default_priority + if parsed.urgent { URGENT_PRIORITY_BOOST } else { 0 };
+        let (folder_subject, folder_day) = mail_folder_inputs(&mail.subject, mail.received_at);
 
         let mut out = Vec::new();
         let mut same_as_earlier = Vec::new();
@@ -1478,6 +1479,10 @@ impl EmailWatcher {
                 max_videos: job.max_videos.map(i64::from),
                 parent_job_id: None,
                 queued_by_operator: false,
+                mail_subject: Some(folder_subject.clone()),
+                mail_day: Some(folder_day),
+                // After the assist: a keyword the model or the link's title gave is `llm` / `link_title` (P21.4b).
+                keyword_source: Some(job.keyword_from.as_str().to_string()),
             };
             // When the system reads a mail again by itself, a link of that mail
             // that already has a job gets no second one (P17.7): an interrupted
@@ -1703,6 +1708,19 @@ fn warning_label(w: &crate::parser::Warning) -> String {
         (Some(d), crate::parser::warnings::JOURNALIST_SUGGESTED) => format!("{}: {d}", w.code),
         _ => w.code.clone(),
     }
+}
+
+/// What a mail's job gives the repository to name and number the mail's
+/// folder (P21.1): the subject without its `RE:`/`FW:` prefixes, and the local
+/// date the mail arrived (the server is in Athens), so one mail never splits
+/// across midnight. With no received time the local date now is taken: it
+/// only places the folder and is never shown as the mail's time.
+pub fn mail_folder_inputs(subject: &str, received_at: Option<DateTime<Utc>>) -> (String, chrono::NaiveDate) {
+    let subject = crate::parser::subject_without_prefixes(&omni_core::translit::translit(subject));
+    let day = received_at
+        .map(|t| t.with_timezone(&chrono::Local).date_naive())
+        .unwrap_or_else(|| chrono::Local::now().date_naive());
+    (subject, day)
 }
 
 /// Idempotency key: the Message-ID, or the provider id for the rare message

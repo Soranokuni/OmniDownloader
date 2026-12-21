@@ -48,6 +48,7 @@ const FAMILIES: &[(&str, &[&str])] = &[
     ("vimeo", &["vimeo.com"]),
     ("dailymotion", &["dailymotion.com", "dai.ly"]),
     ("streamable", &["streamable.com"]),
+    ("telegram", &["t.me", "telegram.me"]),
 ];
 
 /// The platform family `url` is on, matched by exact host or a subdomain of it

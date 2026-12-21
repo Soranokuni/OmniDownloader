@@ -46,15 +46,15 @@ fn a_post_with_three_videos_is_three_jobs() {
     let planned = queue_post_items(&repo, OWNER, &mut job, POST, 3, &[]);
     assert_eq!(planned, vec![item(2), item(3)]);
 
-    assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "1A_MCR_SEISMOS"));
+    assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "01A_MCR_SEISMOS"));
     let row = repo.get_job(job.id).unwrap().unwrap();
-    assert_eq!((row.index_str.as_str(), row.slug.as_str()), ("1A", "1A_MCR_SEISMOS"));
+    assert_eq!((row.index_str.as_str(), row.slug.as_str()), ("1A", "01A_MCR_SEISMOS"));
 
     let kids = children(&repo, job.id);
     let summary: Vec<(&str, &str, JobStatus)> = kids.iter().map(|j| (j.url.as_str(), j.slug.as_str(), j.status)).collect();
     assert_eq!(
         summary,
-        vec![(item(2).as_str(), "1B_MCR_SEISMOS", JobStatus::Pending), (item(3).as_str(), "1C_MCR_SEISMOS", JobStatus::Pending)]
+        vec![(item(2).as_str(), "01B_MCR_SEISMOS", JobStatus::Pending), (item(3).as_str(), "01C_MCR_SEISMOS", JobStatus::Pending)]
     );
     assert!(kids.iter().all(|j| j.priority == 3 && j.email_message_id.as_deref() == Some("<m1@example.gr>")), "{kids:?}");
     assert!(kids.iter().all(|j| j.group_code.as_deref() == Some("NEWS") && j.max_videos.is_none() && j.extraction_method.is_none()));

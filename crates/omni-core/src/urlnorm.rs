@@ -423,6 +423,28 @@ pub fn registrable_domain(raw: &str) -> Option<String> {
     Some(crate::psl::registrable(host))
 }
 
+/// The key a learned player is stored under (P21.6e): the exact host,
+/// lower-case, no trailing dot, no port. Not the registrable domain: the
+/// embedded list is ICANN-only, so `abc.cloudfront.net` would become
+/// `cloudfront.net` and trust every tenant of it. An IPv6 literal keeps its
+/// brackets. `None` for anything that is not http(s) with a host.
+pub fn player_host(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host)
+}
+
+/// Whether a host (as [`player_host`] gives it) is an IP literal.
+pub fn is_ip_host(host: &str) -> bool {
+    host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok()
+}
+
 /// What MCR's «Λάθος βίντεο» remembers about a video's address (P10.13): the
 /// lowercased host (with a non-default port) and the path, no scheme, query
 /// or fragment, so a changed token does not bring the same wrong video back.
@@ -527,6 +549,24 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_host_is_the_exact_host_without_port_or_trailing_dot() {
+        assert_eq!(player_host("https://Player.Example-Video.test./e/1?x").as_deref(), Some("player.example-video.test"));
+        assert_eq!(player_host("https://player.example-video.test:8443/e/1").as_deref(), Some("player.example-video.test"));
+        assert_eq!(
+            player_host("https://abc.cloudfront.net/v.mp4").as_deref(),
+            Some("abc.cloudfront.net"),
+            "not the registrable domain"
+        );
+        assert_eq!(player_host("http://[::1]:5555/p").as_deref(), Some("[::1]"));
+        assert_eq!(player_host("ftp://x/"), None);
+        assert_eq!(player_host("not a url"), None);
+        assert!(is_ip_host("127.0.0.1"));
+        assert!(is_ip_host("[::1]"));
+        assert!(!is_ip_host("player.example-video.test"));
+        assert!(!is_ip_host("localhost"));
+    }
 
     #[test]
     fn a_skip_pattern_is_host_port_and_path_only() {

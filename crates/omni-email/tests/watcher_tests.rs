@@ -299,7 +299,7 @@ async fn a_parsed_message_queues_its_jobs_then_is_marked() {
     let mut jobs = repo.get_all_jobs().unwrap();
     jobs.sort_by_key(|j| j.id);
     let slugs: Vec<&str> = jobs.iter().map(|j| j.slug.as_str()).collect();
-    assert_eq!(slugs, vec!["1_PAPADAKI_PARELASIIRAKLEIO", "2_PAPADAKI_KAFSONAS"]);
+    assert_eq!(slugs, vec!["01_PAPADAKI_PARELASIIRAKLEIO", "02_PAPADAKI_KAFSONAS"]);
     assert_eq!(jobs[0].status, JobStatus::Pending);
     assert_eq!(jobs[1].status, JobStatus::ManualDownload);
     assert_eq!(jobs[1].extraction_method.as_deref(), Some("locker"));
@@ -412,7 +412,7 @@ async fn an_attached_video_is_saved_and_its_job_released_to_the_workers() {
     assert_eq!(job.status, JobStatus::Pending, "a saved attachment must be leasable");
     assert_eq!(job.extraction_method.as_deref(), Some("attachment"));
     assert_eq!(job.url, "attachment://m1@example.gr/att/1+x=");
-    assert_eq!(job.slug, "1_PAPADAKI_LIMANIKATAPLOUS");
+    assert_eq!(job.slug, "01_PAPADAKI_LIMANIKATAPLOUS");
     let saved = PathBuf::from(job.source_path.clone().expect("source_path recorded"));
     assert_eq!(saved, dir.path().join("attachments").join(job.id.to_string()).join("source.mp4"));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "video att/1+x=");
@@ -597,7 +597,7 @@ async fn a_queued_job_carries_its_group_label_and_the_same_slug() {
     let mut jobs = repo.get_all_jobs().unwrap();
     jobs.sort_by_key(|j| j.id);
     assert!(jobs.iter().all(|j| j.group_code.as_deref() == Some("MORNING")), "{jobs:?}");
-    assert_eq!(jobs[0].slug, "1_PAPADAKI_PARELASIIRAKLEIO", "the group must not change the slug");
+    assert_eq!(jobs[0].slug, "01_PAPADAKI_PARELASIIRAKLEIO", "the group must not change the slug");
 }
 
 
@@ -683,7 +683,7 @@ async fn a_suggested_recipient_reaches_the_job_notes_by_name() {
     watcher.poll_once().await.unwrap();
     let job = repo.get_all_jobs().unwrap().pop().unwrap();
     assert!(job.notes.as_deref().unwrap_or("").contains("JOURNALIST_SUGGESTED: ΕΥΗ"), "{:?}", job.notes);
-    assert_eq!(job.slug, "1_MCR_VIRAL", "the recipient's name leaked into the slug");
+    assert_eq!(job.slug, "01_MCR_VIRAL", "the recipient's name leaked into the slug");
 }
 
 /// Plan P7.6: what a handled mail said stays with it, for the MCR mail view.
@@ -2550,4 +2550,67 @@ async fn a_forward_with_only_new_items_queues_them_all() {
     assert!(new.contains(&"https://we.tl/t-Fresh0002".to_string()));
     assert!(new.contains(&"attachment://fixture-50@example.gr/a50".to_string()));
     assert!(same_as_earlier(&repo, FORWARD).is_empty());
+}
+
+/// P21.1: every job of one mail shares the mail's folder, named by its subject
+/// without `FW:`, and the day it arrived (local time); a mail with no received
+/// time takes today's local date. The next mail of the day is `02`.
+#[tokio::test]
+async fn the_jobs_of_a_mail_share_one_numbered_folder_and_the_mails_day() {
+    let (_dir, repo) = repo();
+    let mut first = mail("m1", "FW: Επίθεση στη Ριαζάν", BODY);
+    first.received_at = Some(test_now() - Duration::minutes(5));
+    let second = mail("m2", "ΘΕΜΑΤΑ", "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=w0003");
+    assert!(second.received_at.is_none());
+    let source = FakeSource::with(vec![first.clone(), second]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+
+    let mut jobs = repo.get_all_jobs().unwrap();
+    jobs.sort_by_key(|j| j.id);
+    let of = |key: &str| jobs.iter().filter(|j| j.email_message_id.as_deref() == Some(key)).collect::<Vec<_>>();
+    let m1 = of("<m1@example.gr>");
+    assert_eq!(m1.len(), 2, "two links, two jobs");
+    let arrived = first.received_at.unwrap().with_timezone(&chrono::Local).date_naive();
+    for j in &m1 {
+        assert_eq!(j.mail_folder.as_deref(), Some("01_EPITHESI_STI_RIAZAN"), "{}", j.slug);
+        assert_eq!(j.mail_day, Some(arrived), "{}", j.slug);
+    }
+    let m2 = of("<m2@example.gr>");
+    assert_eq!(m2.len(), 1);
+    assert_eq!(m2[0].mail_day, Some(chrono::Local::now().date_naive()), "no received time: today's local date");
+    if m2[0].mail_day == Some(arrived) {
+        assert_eq!(m2[0].mail_folder.as_deref(), Some("02_THEMATA"));
+    } else {
+        assert_eq!(m2[0].mail_folder.as_deref(), Some("01_THEMATA"), "a run across midnight");
+    }
+}
+
+/// P21.4b: a mail job stores where its keyword came from, so the worker can
+/// later name it from its page's title only when its link (or nothing) named
+/// it. A job a person queues stores nothing and is never renamed.
+#[tokio::test]
+async fn a_mail_job_stores_where_its_keyword_came_from() {
+    let (_dir, repo) = repo();
+    let link_only = mail("m1", "Fw:", "1.\nhttps://www.portal.example/world/fortigo-tonon-epese-sto-pouket");
+    let titled = mail("m2", "ΘΕΜΑΤΑ", "1. ΣΕΙΣΜΟΣ ΣΤΗ ΣΗΤΕΙΑ\nhttps://www.youtube.com/watch?v=w0451");
+    let source = FakeSource::with(vec![link_only, titled]);
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone());
+    watcher.poll_once().await.unwrap();
+
+    let jobs = repo.get_all_jobs().unwrap();
+    let of = |key: &str| jobs.iter().find(|j| j.email_message_id.as_deref() == Some(key)).unwrap();
+    let url_named = of("<m1@example.gr>");
+    assert_eq!(url_named.keyword_source.as_deref(), Some("url"), "{}", url_named.slug);
+    let numbered = of("<m2@example.gr>");
+    assert_eq!(numbered.keyword_source.as_deref(), Some("title"), "{}", numbered.slug);
+
+    let by_hand = repo
+        .enqueue(
+            &omni_core::models::NewJob::new("https://www.portal.example/world/other-story", "01_PAPADAKI_OTHER", "PAPADAKI"),
+            omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
+        )
+        .unwrap()
+        .job_id();
+    assert_eq!(repo.get_job(by_hand).unwrap().unwrap().keyword_source, None, "a person's job is never renamed");
 }

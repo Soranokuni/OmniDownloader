@@ -1093,6 +1093,8 @@ pub async fn api_queue_offer(
         job.journalist.clone(),
     );
     new.keyword = job.keyword.clone();
+    // Never renamed from its own page (P21.4b): it keeps the article's name.
+    new.keyword_source = None;
     new.index_str = offer.index_str.clone();
     new.priority = job.priority;
     new.email_source = job.email_source.clone();
@@ -3483,6 +3485,11 @@ pub async fn api_mail_queue_link(
     new.submitted_by_user_id = principal.user().map(|u| u.id);
     new.notes = Some(format!("Queued by MCR from the email: {subject}"));
     new.queued_by_operator = true;
+    // The mail's folder (P21.1): the one its other jobs have, or a new number when all its
+    // links were skipped.
+    let (folder_subject, folder_day) = omni_email::watcher::mail_folder_inputs(&subject, mail.received_at);
+    new.mail_subject = Some(folder_subject);
+    new.mail_day = Some(folder_day);
     let result = state
         .repo
         .enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
@@ -4298,7 +4305,8 @@ pub async fn api_admin_save_llm(
     }
     cfg.llm = llm;
     cfg.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;
-    let assist = omni_email::assist::Assist::from_config(&cfg);
+    // The daemon's assist: page titles with the model off too (P21.4).
+    let assist = omni_email::assist::Assist::from_config(&cfg).with_titles_when_off();
     let described = assist.describe();
     state.llm.replace(assist);
     let _ = state.repo.log_audit(

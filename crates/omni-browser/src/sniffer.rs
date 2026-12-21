@@ -243,18 +243,41 @@ pub struct StreamMeta {
     /// only inside the article body.
     #[serde(default)]
     pub link: bool,
+    /// Found inside a card that links to another article of the same site:
+    /// never this job's video (P21.5).
+    #[serde(default)]
+    pub elsewhere: bool,
+    /// Named by the page as its video (JSON-LD `VideoObject.contentUrl`,
+    /// `og:video`, a `…:video` meta), not found as an element: stands in for
+    /// a smaller rendition of the same file the page plays (P21.7). An
+    /// address also found as an element or stream is not declared.
+    #[serde(default)]
+    pub declared: bool,
+    /// The page's declared file beside its Dailymotion player: the same
+    /// video, kept last only as the job's fallback when Dailymotion is gone,
+    /// never queued or offered as a second video (P21.7).
+    #[serde(default)]
+    pub fallback: bool,
+    /// An unnamed cross-site player page from an iframe in the article body
+    /// (P21.6a): handed to yt-dlp only when the page has no video of its own.
+    #[serde(default)]
+    pub frame: bool,
 }
 
 impl StreamMeta {
     /// Rank for choosing the primary, lower first: 0 for anything that is
     /// not demoted (in the article, unknown, a network stream), 1 for a video
     /// found outside the article, but only when `article_has_own` (some
-    /// non-contextual candidate is inside it), 2 for a contextual glomex
+    /// candidate inside it that is neither contextual nor another article's
+    /// card), 1 for a video of another
+    /// article's card whatever else is on the page, 2 for a contextual glomex
     /// playlist (a live match, an unrelated reel), always last. Within a rank
     /// the score decides.
     pub fn rank(&self, article_has_own: bool) -> u8 {
         if self.contextual {
             2
+        } else if self.elsewhere {
+            1
         } else if self.link && self.in_article != Some(true) {
             // A link outside the article body (a site's own show in its
             // header) is behind every embed and stream, whatever the score.
@@ -275,26 +298,45 @@ impl StreamMeta {
             },
             contextual: self.contextual && other.contextual,
             link: self.link && other.link,
+            elsewhere: self.elsewhere && other.elsewhere,
+            declared: self.declared && other.declared,
+            fallback: self.fallback && other.fallback,
+            frame: self.frame && other.frame,
+        }
+    }
+
+    /// Another sighting of an address merged into what is known of it
+    /// (P21.7). A declared sighting has no placement of its own, so it never
+    /// changes one; an element's sighting of an address known only as
+    /// declared gives it the element's placement.
+    fn merge_sighting(old: Option<StreamMeta>, seen: StreamMeta) -> StreamMeta {
+        match old {
+            None => seen,
+            Some(old) if seen.declared => old,
+            Some(old) if old.declared => seen,
+            Some(old) => old.merged(seen),
         }
     }
 }
 
 /// Whether `url` is one the sniffer ranks below the page's own videos: a
-/// contextual list, a link outside the article body, or an embed outside the
-/// article while some video is inside it. Exactly the candidates [`final_candidates`]
-/// sorts behind the others, so `meta` and this agree.
+/// contextual list, a link outside the article body, a video of another
+/// article's card, or an embed outside the article while some video is inside
+/// it. Exactly the candidates [`final_candidates`] sorts behind the others, so
+/// `meta` and this agree.
 pub fn is_demoted(meta: &HashMap<String, StreamMeta>, url: &str) -> bool {
-    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual);
+    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual && !m.elsewhere);
     meta.get(url).is_some_and(|m| m.rank(article_has_own) > 0)
 }
 
 /// Whether a sniff found a real story video (P18.20): a candidate that is not
 /// demoted and is not a plain link anchor (an `<a href>` to a platform page,
 /// such as a promotional banner in the article column). An embedded player,
-/// a `<video>`, or a network stream counts. Without one, an article's
-/// Connatix editorial embed gets the vendor pass.
+/// a `<video>`, or a network stream counts; an unnamed player page from an
+/// iframe (P21.6a) does not. Without one, an article's Connatix editorial
+/// embed gets the vendor pass.
 fn has_story_video<'a>(meta: &HashMap<String, StreamMeta>, mut urls: impl Iterator<Item = &'a String>) -> bool {
-    urls.any(|u| !is_demoted(meta, u) && !meta.get(u).is_some_and(|m| m.link))
+    urls.any(|u| !is_demoted(meta, u) && !meta.get(u).is_some_and(|m| m.link || m.frame))
 }
 
 /// A sniff's outcome together with what the browser saw (plan P10.1). The
@@ -372,8 +414,12 @@ struct DiagFacts {
 
 /// StreamSniffer uses headless Chrome via CDP to navigate complex news websites,
 /// bypass cookie consent banners, detect embedded platform players (Twitter/X, Glomex,
-/// YouTube, Dailymotion, TikTok), filter out ad networks via UnifiedAdBlocker (HaGeZi + Greek),
-/// trigger programmatic lazy hydration, and extract broadcast-grade video streams.
+/// YouTube, Dailymotion, the Daily Mail player, TikTok, Telegram posts), filter out ad
+/// networks via UnifiedAdBlocker (HaGeZi + Greek), trigger programmatic lazy hydration,
+/// and extract broadcast-grade video streams. The file a page declares as its video
+/// (JSON-LD, `og:video`) stands in for the smaller rendition its player plays (P21.7).
+/// An unnamed player of another site in the article body (an iframe no rule knows) is
+/// handed to yt-dlp as the last resort, only when the page has no video of its own (P21.6a).
 pub struct StreamSniffer;
 
 /// The context [`StreamSniffer::self_test`] puts on a browser that would not start (P2.13).
@@ -1035,7 +1081,9 @@ impl StreamSniffer {
         // Every script run in the page is bounded: a page whose thread is busy never answers (P17.16).
         let _ = tokio::time::timeout(LAZY_SCROLL_LIMIT, page.evaluate(LAZY_SCROLL_JS)).await;
 
-        // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion, TikTok, Inline Script HLS)
+        // 6. Inspect DOM for Embedded Media Platforms (Twitter/X, Glomex, YouTube, Dailymotion,
+        // the Daily Mail player, TikTok, Telegram posts, Inline Script HLS, the page's declared video,
+        // an unnamed player iframe in the article body as the last resort)
         let dom_embed_js = r#"
             (() => {
                 const found = [];
@@ -1053,7 +1101,8 @@ impl StreamSniffer {
                 // read, nothing from it is run or spliced.
                 const ARTICLE_SEL = 'article, [itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body';
                 const STRONG_SEL = '[itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body';
-                const COMMENT_SEL = '.comment, .comment-body, .comments, #comments, [id^="comment-"]';
+                // Ids in any case: protothema's comments are `#Comments`.
+                const COMMENT_SEL = '.comment, .comment-body, .comments, [id="comments" i], [id^="comment-" i]';
                 const OUTSIDE_TAGS = new Set(['ASIDE', 'NAV', 'FOOTER']);
                 // A whole class token (or the id): a marker word at its start or
                 // end between - or _, not a state or category label.
@@ -1102,10 +1151,10 @@ impl StreamSniffer {
                     return !outer || !b.contains(outer);
                 }).length;
                 const widget = (b) => {
-                    if (!namedOutside(b) || b.querySelector(STORY_PART)) return false;
+                    if (!namedOutside(b) || b.querySelector(STORY_PART) || holdsStrong(b)) return false;
                     return markerWords(b).some((w) => w !== 'sidebar') || topArticles(b) >= 2;
                 };
-                const namedAbove = (a) => !a.querySelector(STRONG_SEL) && above(a, widget);
+                const namedAbove = (a) => !holdsStrong(a) && above(a, widget);
                 const eligibility = new Map();
                 const eligible = (a) => {
                     if (!eligibility.has(a)) eligibility.set(a, !inComment(a) && !above(a, outsideRole) && !namedAbove(a));
@@ -1142,6 +1191,27 @@ impl StreamSniffer {
                     }
                     return n;
                 };
+                // A story body the selectors above do not name (P21.6c): a
+                // div, section, main or article whose whole class token says
+                // "article/story/post/entry/news body" (`articleContainer__main`,
+                // `c-article-content`) and holds 400 characters of text counts
+                // as the strong container. Read once per evaluation.
+                const BODY_TOKEN = /^(article|story|post|entry|news)(container|wrapper)?[-_]{1,2}(body|content|main|text)$/;
+                const BODY_EXACT = new Set(['c-article-content']);
+                let extra;
+                const extraStrong = () => {
+                    if (extra) return extra;
+                    extra = new Set();
+                    for (const b of Array.from(document.querySelectorAll('div[class], section[class], main[class], article[class]'))) {
+                        if (b.matches(STRONG_SEL)) continue;
+                        const hit = String(b.getAttribute('class') || '').split(/\s+/).some((t) => { t = t.toLowerCase(); return BODY_EXACT.has(t) || BODY_TOKEN.test(t); });
+                        if (hit && textLen(b) >= 400) extra.add(b);
+                    }
+                    return extra;
+                };
+                const isStrong = (b) => b.matches(STRONG_SEL) || extraStrong().has(b);
+                const holdsStrong = (a) => a.querySelector(STRONG_SEL) !== null || Array.from(extraStrong()).some((x) => x !== a && a.contains(x));
+                const anyStrong = () => document.querySelector(STRONG_SEL) !== null || extraStrong().size > 0;
                 let dominant;
                 const dominantArticle = () => {
                     if (dominant !== undefined) return dominant;
@@ -1149,12 +1219,12 @@ impl StreamSniffer {
                     dominant = sizes.length > 0 && (sizes.length === 1 || sizes[0][1] >= 2 * sizes[1][1]) ? sizes[0][0] : null;
                     return dominant;
                 };
-                const isStory = (a) => !inList(a) || a === dominantArticle() || a.querySelector(STRONG_SEL) !== null;
+                const isStory = (a) => !inList(a) || a === dominantArticle() || holdsStrong(a);
                 // Whether the page has a story at all: else a card says nothing (null).
                 let storySeen;
                 const pageHasStory = () => {
                     if (storySeen === undefined) {
-                        storySeen = document.querySelector(STRONG_SEL) !== null || counted().some(isStory);
+                        storySeen = anyStrong() || counted().some(isStory);
                     }
                     return storySeen;
                 };
@@ -1162,12 +1232,19 @@ impl StreamSniffer {
                 // items in the body) is the story, unless a named widget or
                 // an outside tag stands between them.
                 const inStory = (a) => {
-                    const outer = a.parentElement && a.parentElement.closest(ARTICLE_SEL);
+                    let outer = null;
+                    for (let b = a.parentElement; b; b = b.parentElement) {
+                        if (b.matches(ARTICLE_SEL) || extraStrong().has(b)) { outer = b; break; }
+                    }
                     if (!outer) return false;
                     for (let b = a.parentElement; b && b !== outer; b = b.parentElement) {
                         if (outsideRole(b) || namedOutside(b)) return false;
                     }
-                    return outer.tagName !== 'ARTICLE' || outer.matches(STRONG_SEL) || isStory(outer);
+                    // A body known only by its class token and length may also
+                    // hold a feed of other stories' cards: the article must
+                    // then be a story of its own.
+                    if (!outer.matches(ARTICLE_SEL)) return isStory(a);
+                    return outer.tagName !== 'ARTICLE' || isStrong(outer) || isStory(outer);
                 };
                 const inArticle = (el) => {
                     try {
@@ -1175,17 +1252,21 @@ impl StreamSniffer {
                         for (let a = el.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
                             // A comment is never the article, even as an <article> element.
                             if (a.matches(COMMENT_SEL)) { marker = true; continue; }
-                            if (a.matches(ARTICLE_SEL)) {
+                            if (a.matches(ARTICLE_SEL) || extraStrong().has(a)) {
                                 if (marker) return false;
+                                // A body known only by its class token and length is
+                                // checked like a bare <article>: it may be a card in a sidebar.
+                                const byText = !a.matches(STRONG_SEL) && extraStrong().has(a);
                                 // A bare <article> may be a card in a sidebar: tags and
                                 // roles above it can still say so (not class names).
-                                if (a.tagName !== 'ARTICLE' || a.matches(STRONG_SEL)) return true;
+                                if (!byText && (a.tagName !== 'ARTICLE' || a.matches(STRONG_SEL))) return true;
                                 for (let b = a.parentElement; b && b !== document.body && b !== document.documentElement; b = b.parentElement) {
                                     const r = (b.getAttribute('role') || '').toLowerCase();
                                     if (OUTSIDE_TAGS.has(b.tagName) || r === 'navigation' || r === 'complementary') return false;
                                 }
                                 // A comment, even a bare <article> under the comments.
                                 if (inComment(a)) return false;
+                                if (byText) return true;
                                 if (inStory(a)) return true;
                                 // A card under a named widget ("related"): outside when the page has its story elsewhere.
                                 if (namedAbove(a) && pageHasStory()) return false;
@@ -1199,8 +1280,60 @@ impl StreamSniffer {
                         return marker ? false : null;
                     } catch (e) { return null; }
                 };
+                // A card of another article (P21.5): a small box around the
+                // element, with a picture, a heading or a card element, that
+                // links to another article of this site. Its video is that
+                // article's, never this one's. The walk stops at the story
+                // (its body container, main, the story <article>, anything
+                // holding the h1 or over 400 characters of text). Only markup
+                // is read; nothing from it is run or spliced.
+                const pathOf = (p) => p.replace(/\/+$/, '');
+                const bareHost = (h) => String(h || '').toLowerCase().replace(/^www\./, '');
+                const articleLike = (p) => p.split('/').some((s) => /^\d{4,}$/.test(s) || (s.match(/-/g) || []).length >= 3);
+                // A link in a box of its own inside `b` (a card with its own
+                // picture, an article or a list item that does not hold the
+                // element) is that box's, not the element's: a video page's
+                // player wrapper with an "up next" strip is not a card.
+                const ownCard = (a, b, el) => {
+                    for (let n = a.parentElement; n && n !== b; n = n.parentElement) {
+                        if (n.contains(el)) return false;
+                        if (n.tagName === 'ARTICLE' || n.tagName === 'LI' || n.querySelector('img, picture') !== null) return true;
+                    }
+                    return false;
+                };
+                const linksElsewhere = (b, el) => {
+                    const here = pathOf(location.pathname);
+                    const host = bareHost(location.hostname);
+                    for (const a of Array.from(b.querySelectorAll('a[href]')).slice(0, 20)) {
+                        if (ownCard(a, b, el)) continue;
+                        let u;
+                        try { u = new URL(a.getAttribute('href'), location.href); } catch (e) { continue; }
+                        if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+                        if (bareHost(u.hostname) !== host) continue;
+                        const p = pathOf(u.pathname);
+                        if (p !== here && articleLike(p)) return true;
+                    }
+                    return false;
+                };
+                const elsewhereCard = (el) => {
+                    try {
+                        let b = el.parentElement;
+                        for (let i = 0; i < 6 && b && b !== document.body && b !== document.documentElement; i++, b = b.parentElement) {
+                            if (isStrong(b) || b.matches('main, [role="main"]')) return false;
+                            if (b.tagName === 'ARTICLE' && isStory(b)) return false;
+                            if (b.querySelector('h1') || textLen(b) > 400) return false;
+                            const cardish = b.tagName === 'ARTICLE' || b.tagName === 'LI' || b.querySelector('img, picture, h2, h3, h4, h5, h6') !== null;
+                            if (cardish && linksElsewhere(b, el)) return true;
+                        }
+                        return false;
+                    } catch (e) { return false; }
+                };
+                // Elements a rule below has taken: never an unnamed player too (10g).
+                const namedEls = new Set();
                 const add = (item, el) => {
+                    if (el) namedEls.add(el);
                     item.in_article = el ? inArticle(el) : null;
+                    item.elsewhere = el ? elsewhereCard(el) : false;
                     found.push(item);
                 };
 
@@ -1362,8 +1495,27 @@ impl StreamSniffer {
                 ));
                 for (const d of dmIframes) {
                     const src = getSrc(d);
-                    const m = src.match(/embed\/video\/([a-zA-Z0-9]+)/);
+                    // The older embed address, then the current player (P21.7):
+                    // geo.dailymotion.com/player/<pid>.html?video=<id>.
+                    const m = src.match(/embed\/video\/([a-zA-Z0-9]+)/)
+                        || src.match(/dailymotion\.com\/player(?:\/[A-Za-z0-9]+)?\.html\?(?:[^#]*&)?video=([A-Za-z0-9]{5,12})(?![A-Za-z0-9])/i);
                     if (m) add({ type: 'dailymotion', url: 'https://www.dailymotion.com/video/' + m[1] }, d);
+                }
+                // Dailymotion's script embed: <script src=".../player/<pid>.js" data-video="<id>">.
+                for (const s of qa('script[src*="dailymotion.com/player/"][data-video]')) {
+                    const id = String(s.getAttribute('data-video') || '').trim();
+                    if (/^[A-Za-z0-9]{5,12}$/.test(id)) add({ type: 'dailymotion', url: 'https://www.dailymotion.com/video/' + id }, s);
+                }
+
+                // 8b. The Daily Mail player (P21.5), often lazy (data-src).
+                // yt-dlp's DailyMail extractor knows only the .co.uk address:
+                // host and path are fixed text, only the digits come from the page.
+                const mailIframes = Array.from(qa(
+                    'iframe[src*="dailymail.co"], iframe[data-src*="dailymail.co"], iframe[data-lazy-src*="dailymail.co"]'
+                ));
+                for (const f of mailIframes) {
+                    const m = getSrc(f).match(/dailymail\.(?:co\.uk|com)\/(?:embed\/video\/|video\/[^\/?#]+\/video-)(\d{1,12})\.html/i);
+                    if (m) add({ type: 'dailymail', url: 'https://www.dailymail.co.uk/embed/video/' + m[1] + '.html' }, f);
                 }
 
                 // 9. Vimeo embeds
@@ -1435,6 +1587,29 @@ impl StreamSniffer {
                     const id = ampId(n.getAttribute('data-tweetid'), 25);
                     if (id && /^[0-9]+$/.test(id)) addTweet(id, 'https://x.com/i/status/' + id, n);
                 }
+
+                // 10f. Telegram posts (P21.5): the widget script
+                // (data-telegram-post="channel/id") and the t.me iframe it
+                // renders. Keyed on the lower-cased channel and the id, so
+                // the script and its iframe count once and the better
+                // placement wins. The host is fixed text; channel and id are
+                // checked by the patterns before they go into the address.
+                const tgPosts = new Map();
+                const addTelegram = (chan, id, el) => {
+                    const key = chan.toLowerCase() + '/' + id;
+                    const seen = tgPosts.get(key);
+                    if (!seen) { const item = { type: 'telegram', url: 'https://t.me/' + chan + '/' + id }; tgPosts.set(key, item); add(item, el); }
+                    else if (seen.in_article !== true && inArticle(el) === true) seen.in_article = true;
+                };
+                const TG_NOT_A_CHANNEL = new Set(['s', 'share']);
+                for (const n of qa('script[data-telegram-post], blockquote[data-telegram-post], [data-telegram-post]')) {
+                    const m = String(n.getAttribute('data-telegram-post') || '').trim().match(/^([A-Za-z][A-Za-z0-9_]{3,31})\/(\d{1,12})$/);
+                    if (m && !TG_NOT_A_CHANNEL.has(m[1].toLowerCase())) addTelegram(m[1], m[2], n);
+                }
+                for (const f of qa('iframe[src*="t.me/"], iframe[data-src*="t.me/"], iframe[src*="telegram.me/"]')) {
+                    const m = getSrc(f).match(/(?:^|[\/.])(?:t|telegram)\.me\/([A-Za-z][A-Za-z0-9_]{3,31})\/(\d{1,12})(?:[?#\/]|$)/i);
+                    if (m && !TG_NOT_A_CHANNEL.has(m[1].toLowerCase())) addTelegram(m[1], m[2], f);
+                }
                 for (const n of qa('amp-facebook[data-href]')) {
                     const h = n.getAttribute('data-href') || '';
                     const isVideoUrl = /^https?:\/\/(?:(?:www\.|m\.|web\.)?facebook\.com\/(?:[^?#]*\/videos\/|watch|reel)|fb\.watch\/)/i.test(h);
@@ -1448,6 +1623,27 @@ impl StreamSniffer {
                     } catch (e) {}
                 }
 
+                // 10g. An unnamed player (P21.6a): an iframe no rule above
+                // took, of a visible size, in the article body and not in
+                // another article's card. Its address goes to yt-dlp only as
+                // the last resort; the Rust side checks it (frame_page_ok).
+                let frames = 0;
+                for (const f of Array.from(document.querySelectorAll('iframe, amp-iframe'))) {
+                    if (frames >= 8 || namedEls.has(f)) continue;
+                    const raw = getSrc(f);
+                    if (!raw || raw.length > 2048) continue;
+                    let u;
+                    try { u = new URL(raw, location.href); } catch (e) { continue; }
+                    if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+                    const r = f.getBoundingClientRect();
+                    const w = Math.max(r.width, +f.getAttribute('width') || 0), h = Math.max(r.height, +f.getAttribute('height') || 0);
+                    // Tracking pixels and hidden frames.
+                    if (w < 200 || h < 100) continue;
+                    if (inArticle(f) !== true || elsewhereCard(f)) continue;
+                    frames++;
+                    add({ type: 'iframe_page', url: u.href }, f);
+                }
+
                 // 11. Direct HTML5 <video> and <source> elements (In.gr, Star.gr, ERT)
                 const videoElements = Array.from(qa('video, video source, source'));
                 for (const el of videoElements) {
@@ -1456,6 +1652,55 @@ impl StreamSniffer {
                         add({ type: 'source_src', url: src }, el);
                     }
                 }
+                // A player may fetch a video's other sources (a card's
+                // responsive one) once it plays: their placement only, never
+                // a candidate of its own (P21.5).
+                for (const v of Array.from(document.querySelectorAll('video'))) {
+                    for (const attr of ['data-src', 'data-responsive-src', 'data-lazy-src']) {
+                        const value = v.getAttribute(attr);
+                        if (!value) continue;
+                        try {
+                            const u = new URL(value, location.href);
+                            if (u.protocol === 'http:' || u.protocol === 'https:') add({ type: 'placement', url: u.href }, v);
+                        } catch (e) {}
+                    }
+                }
+
+                // 11c. The page's declared video (P21.7): the file its JSON-LD
+                // VideoObject or its video metas name, often the full-quality
+                // master of the small rendition the player plays. Markup is
+                // only read and parsed, never run; no DOM position.
+                const declared = [];
+                const pushDeclared = (v) => {
+                    if (typeof v !== 'string' || v.length === 0 || v.length > 2048) return;
+                    try {
+                        const u = new URL(v, location.href);
+                        if ((u.protocol === 'https:' || u.protocol === 'http:') && /\.(mp4|m4v|mov|webm|m3u8|mpd)$/i.test(u.pathname)
+                            && !declared.includes(u.href)) declared.push(u.href);
+                    } catch (e) {}
+                };
+                for (const s of Array.from(document.querySelectorAll('script[type="application/ld+json"]'))) {
+                    let root;
+                    try { root = JSON.parse(s.textContent || ''); } catch (e) { continue; }
+                    let nodes = 0;
+                    const walk = (v, depth) => {
+                        if (depth > 6 || nodes >= 500 || v === null || typeof v !== 'object') return;
+                        nodes++;
+                        if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+                        const t = v['@type'];
+                        const isVideo = t === 'VideoObject' || (Array.isArray(t) && t.includes('VideoObject'));
+                        if (isVideo && typeof v.contentUrl === 'string') pushDeclared(v.contentUrl);
+                        for (const k of Object.keys(v)) walk(v[k], depth + 1);
+                    };
+                    walk(root, 0);
+                }
+                for (const sel of ['meta[property="og:video"]', 'meta[property="og:video:url"]', 'meta[property="og:video:secure_url"]',
+                                   'meta[name="twitter:player:stream"]', '[itemprop="contentUrl"]', 'meta[name$=":video"]']) {
+                    for (const n of Array.from(document.querySelectorAll(sel))) {
+                        pushDeclared(n.getAttribute('content') || n.getAttribute('href') || '');
+                    }
+                }
+                for (const href of declared) found.push({ type: 'declared', url: href, in_article: null });
 
                 // 12. Full-page markup scan for .m3u8 and .mpd manifests (KwikMotion, JWPlayer, Plyr, VideoJS)
                 try {
@@ -1606,8 +1851,20 @@ impl StreamSniffer {
             }
         }
 
-        // 10. Compile all streams and primary stream
-        let (sorted_candidates, meta) = final_candidates(candidates.lock().await.clone(), &*dom_meta.lock().await);
+        // 10. Compile all streams and primary stream; the page's declared
+        // video first takes the place of its smaller renditions (P21.7).
+        let played: HashSet<String> =
+            net_log.lock().map(|log| log.entries().into_iter().map(|e| e.url).collect()).unwrap_or_default();
+        let (declared_list, declared_meta) =
+            supersede_renditions(candidates.lock().await.clone(), &*dom_meta.lock().await, &page_url, &played);
+        // The card names the article's unnamed players by host (P21.6d),
+        // whether or not one is taken.
+        snapshot.frame_hosts = crate::evidence::frame_hosts(
+            declared_list.iter().filter(|(_, u)| declared_meta.get(u).is_some_and(|m| m.frame)).map(|(_, u)| u.as_str()),
+        );
+        // An unnamed player page is only the last resort (P21.6a).
+        let (alone_list, alone_meta) = frames_only_alone(declared_list, declared_meta);
+        let (sorted_candidates, meta) = final_candidates(alone_list, &alone_meta);
 
         // No story video (P18.20): does the article have a Connatix editorial
         // embed the blocker stopped? Read-only, fixed text; never fails the
@@ -1796,19 +2053,67 @@ impl StreamSniffer {
             };
             let in_article = obj.get("in_article").and_then(Value::as_bool);
             let link = obj.get("link").and_then(Value::as_bool).unwrap_or(false);
+            let elsewhere = obj.get("elsewhere").and_then(Value::as_bool).unwrap_or(false);
+            let embed_type = obj.get("type").and_then(Value::as_str).unwrap_or("embed");
+            let declared = embed_type == "declared";
+            if embed_type == "placement" {
+                // A video element's other source (P21.5): where it sits, for a
+                // stream the network may capture under that address. Never a
+                // candidate itself, and never marked handled with an address,
+                // so a real candidate with the same address is still added.
+                let seen = StreamMeta { in_article, link, elsewhere, ..Default::default() };
+                let mut m = meta.lock().await;
+                let old = m.get(raw).copied();
+                let merged = StreamMeta::merge_sighting(old, StreamMeta { contextual: old.is_some_and(|o| o.contextual), ..seen });
+                m.insert(raw.to_string(), merged);
+                continue;
+            }
             if let Some(known) = handled.get(raw) {
                 // The same address seen again, perhaps inside the article after
                 // a sidebar strip: the better placement wins, whatever came first.
                 if let Some(url) = known {
                     let mut m = meta.lock().await;
                     if let Some(old) = m.get(url).copied() {
-                        m.insert(url.clone(), old.merged(StreamMeta { in_article, contextual: old.contextual, link }));
+                        let seen = StreamMeta {
+                            in_article,
+                            contextual: old.contextual,
+                            link,
+                            elsewhere,
+                            declared,
+                            fallback: false,
+                            frame: embed_type == "iframe_page",
+                        };
+                        m.insert(url.clone(), StreamMeta::merge_sighting(Some(old), seen));
                     }
                 }
                 continue;
             }
             handled.insert(raw.to_string(), None);
-            let embed_type = obj.get("type").and_then(Value::as_str).unwrap_or("embed");
+
+            if embed_type == "iframe_page" {
+                // An unnamed player page (P21.6a): the last resort, never a
+                // named embed's 95. Only in the article body, not another
+                // article's card, and only an address frame_page_ok admits.
+                if in_article != Some(true) || elsewhere || !frame_page_ok(raw, page_url) {
+                    continue;
+                }
+                let seen = StreamMeta { in_article, elsewhere, frame: true, ..Default::default() };
+                {
+                    let mut m = meta.lock().await;
+                    let merged = StreamMeta::merge_sighting(m.get(raw).copied(), seen);
+                    m.insert(raw.to_string(), merged);
+                }
+                let mut list = candidates.lock().await;
+                if !list.iter().any(|(_, u)| u == raw) {
+                    info!(
+                        "StreamSniffer: an unnamed player page in the article (score: {FRAME_PAGE_SCORE}), the last resort: {}",
+                        log_addr(raw)
+                    );
+                    list.push((FRAME_PAGE_SCORE, raw.to_string()));
+                }
+                handled.insert(raw.to_string(), Some(raw.to_string()));
+                continue;
+            }
 
             let mut contextual = false;
             let (score, url) = if let Some(embed) = glomex::parse_embed(raw) {
@@ -1835,19 +2140,25 @@ impl StreamSniffer {
                 }
             } else if embed_type == "script_hls" || embed_type == "ert_hls" {
                 (100, raw.to_string())
-            } else if embed_type == "video_src" || embed_type == "source_src" {
-                (Self::score_stream_url(raw), raw.to_string())
+            } else if embed_type == "video_src" || embed_type == "source_src" || declared {
+                // A declared progressive file is a little ahead of a plain
+                // `<video>` file (P21.7); a declared manifest scores as one.
+                match Self::score_stream_url(raw) {
+                    40 if declared => (45, raw.to_string()),
+                    s => (s, raw.to_string()),
+                }
             } else {
-                // Embedded platform URL (Twitter, JWPlayer, YouTube, Dailymotion, TikTok, Brightcove, Vimeo)
+                // Embedded platform URL (Twitter, JWPlayer, YouTube, Dailymotion, the Daily Mail
+                // player, TikTok, Telegram, Brightcove, Vimeo)
                 (95, raw.to_string())
             };
 
             if score > 0 {
                 handled.insert(raw.to_string(), Some(url.clone()));
-                let seen = StreamMeta { in_article, contextual, link };
+                let seen = StreamMeta { in_article, contextual, link, elsewhere, declared, fallback: false, frame: false };
                 {
                     let mut m = meta.lock().await;
-                    let merged = m.get(&url).map_or(seen, |old| old.merged(seen));
+                    let merged = StreamMeta::merge_sighting(m.get(&url).copied(), seen);
                     m.insert(url.clone(), merged);
                 }
                 let mut list = candidates.lock().await;
@@ -1979,12 +2290,15 @@ fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
     let mut meta: HashMap<String, StreamMeta> = m2.meta.get(&best).map(|m| (best.clone(), *m)).into_iter().collect();
     let mut all_streams = vec![best];
     if let Ok(m1) = &first.media {
+        // The pass supplied the article's own video: an unnamed player page
+        // of the first sniff, only ever the last resort (P21.6a), goes.
+        let is_frame = |u: &String| m1.meta.get(u).is_some_and(|m| m.frame);
         for u in &m1.all_streams {
-            if !all_streams.contains(u) {
+            if !all_streams.contains(u) && !is_frame(u) {
                 all_streams.push(u.clone());
             }
         }
-        for (u, m) in &m1.meta {
+        for (u, m) in m1.meta.iter().filter(|(_, m)| !m.frame) {
             // A link already outside (`Some(false)`) or unplaced is held as it is.
             let m = if m.link && m.in_article == Some(true) { StreamMeta { in_article: None, ..*m } } else { *m };
             meta.entry(u.clone()).or_insert(m);
@@ -2180,9 +2494,354 @@ fn final_candidates(
         }
     }
     // Stable: among equal ranks and scores the one found first stays first.
-    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual);
+    let article_has_own = meta.values().any(|m| m.in_article == Some(true) && !m.contextual && !m.elsewhere);
     let rank = |u: &str| meta.get(u).map_or(0, |m| m.rank(article_has_own));
     list.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(b.0.cmp(&a.0)));
+    (list, meta)
+}
+
+/// The score of an unnamed player page (P21.6a): below a `<video>` file (40)
+/// and a declared orphan (at most [`ORPHAN_DECLARED_MAX_SCORE`]), above 0.
+/// Below 95, so the poll never stops early for one.
+const FRAME_PAGE_SCORE: u32 = 35;
+
+/// Hosts whose frames are never an unnamed player (P21.6a): the host or any
+/// subdomain of it. Whole labels only (`not-youtube.com` is not youtube.com).
+const NOT_A_PLAYER_HOSTS: &[&str] = &[
+    // Platforms a named rule reads; a frame of theirs no rule took is not a video.
+    "youtube.com", "youtu.be", "youtube-nocookie.com", "x.com", "twitter.com", "facebook.com", "fb.watch",
+    "instagram.com", "tiktok.com", "vimeo.com", "dailymotion.com", "dai.ly", "streamable.com", "t.me",
+    "telegram.me", "telegram.org", "glomex.com", "jwplayer.com", "jwplatform.com", "brightcove.net",
+    "brightcove.com", "ert.gr", "ertflix.gr", "dailymail.co.uk", "dailymail.com",
+    // Advertising and outstream video.
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "amazon-adsystem.com", "adnxs.com",
+    "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "teads.tv", "smartadserver.com",
+    "rubiconproject.com", "pubmatic.com", "openx.net", "adform.net", "connatix.com", "primis.tech",
+    "anyclip.com", "ex.co", "playbuzz.com", "vidazoo.com", "aniview.com", "sekindo.com", "springserve.com",
+    "spotxchange.com", "spotx.tv",
+    // Comments.
+    "disqus.com", "disquscdn.com", "spot.im", "openweb.com", "viafoura.co", "viafoura.net", "insticator.com",
+    "hyvor.com",
+    // Maps.
+    "openstreetmap.org", "openstreetmap.fr", "mapbox.com", "arcgis.com", "here.com", "windy.com",
+    "maps.google.com",
+    // Polls and forms.
+    "crowdsignal.com", "polldaddy.com", "poll.fm", "strawpoll.com", "opinary.com", "apester.com", "riddle.com",
+    "typeform.com", "surveymonkey.com", "jotform.com", "qualtrics.com", "tally.so", "outgrow.co",
+    "docs.google.com",
+    // Newsletters.
+    "list-manage.com", "mailchi.mp", "eepurl.com", "substack.com", "sibforms.com", "brevo.com", "mailerlite.com",
+    "convertkit.com", "ck.page", "hsforms.com", "hsforms.net", "hubspot.com", "getresponse.com", "beehiiv.com",
+    // Charts and documents.
+    "dwcdn.net", "datawrapper.de", "flo.uri.sh", "flourish.studio", "infogram.com", "tableau.com", "scribd.com",
+    "issuu.com", "slideshare.net", "documentcloud.org",
+    // Audio only.
+    "spotify.com", "soundcloud.com", "mixcloud.com", "podbean.com", "anchor.fm", "acast.com", "spreaker.com",
+    // Consent, captcha and paywall.
+    "consensu.org", "cookiebot.com", "onetrust.com", "cookielaw.org", "didomi.io", "privacy-mgmt.com",
+    "quantcast.com", "trustarc.com", "usercentrics.eu", "recaptcha.net", "hcaptcha.com",
+    "challenges.cloudflare.com", "piano.io", "tinypass.com", "paypal.com", "stripe.com",
+];
+
+/// Path segments (lower-cased, `.php`/`.html`/`.htm` cut) that say a frame is
+/// not a player (P21.6a): sharing, comments, polls, forms, sign-up, consent,
+/// maps, ads, weather.
+const NOT_A_PLAYER_SEGMENTS: &[&str] = &[
+    "share", "sharer", "like", "comments", "comment", "poll", "polls", "survey", "newsletter", "subscribe",
+    "signup", "login", "consent", "cmp", "recaptcha", "captcha", "maps", "map", "forms", "form", "ads",
+    "adserver", "banner", "weather",
+];
+
+/// Host suffixes of internal networks: never a player page (P21.6a).
+const INTERNAL_SUFFIXES: &[&str] = &[".local", ".lan", ".internal", ".home.arpa", ".corp"];
+
+/// Whether an iframe's address may be handed to yt-dlp as an unnamed player
+/// page of `page_url` (P21.6a). True only when every check holds: at most
+/// 2048 characters; a public http(s) address (no userinfo, not localhost, no
+/// private or reserved address literal unless the admin's
+/// `security.egress_allow` holds it); a host of more than one label and not
+/// an internal suffix; another site than the page; not a host of
+/// [`NOT_A_PLAYER_HOSTS`]; no path segment of [`NOT_A_PLAYER_SEGMENTS`] (and
+/// not Google's or Bing's maps, recaptcha or forms); not an ad or tracker.
+pub fn frame_page_ok(url: &str, page_url: &str) -> bool {
+    frame_page_ok_with(url, page_url, &omni_core::egress_proxy::allow())
+}
+
+/// [`frame_page_ok`] with the admitted internal networks given.
+fn frame_page_ok_with(url: &str, page_url: &str, allow: &omni_core::net::CidrSet) -> bool {
+    if url.len() > 2048 {
+        return false;
+    }
+    let ip_of = |u: &reqwest::Url| -> Option<std::net::IpAddr> {
+        match u.host()? {
+            url::Host::Ipv4(a) => Some(std::net::IpAddr::V4(a)),
+            url::Host::Ipv6(a) => Some(std::net::IpAddr::V6(a)),
+            url::Host::Domain(_) => None,
+        }
+    };
+    let parsed = match omni_core::net::parse_public_url(url) {
+        Ok((u, _)) => u,
+        Err(_) => {
+            // Only a refused address literal the admin admits passes.
+            let Ok(u) = reqwest::Url::parse(url) else { return false };
+            let admitted = matches!(u.scheme(), "http" | "https")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && ip_of(&u).is_some_and(|ip| allow.contains(omni_core::net::unmap_v4(ip)));
+            if !admitted {
+                return false;
+            }
+            u
+        }
+    };
+    let Some(host) = parsed.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return false;
+    };
+    let is_ip = ip_of(&parsed).is_some();
+    if !is_ip && (!host.contains('.') || INTERNAL_SUFFIXES.iter().any(|s| host.ends_with(s))) {
+        return false;
+    }
+    // Another site than the page's.
+    let site = |u: &reqwest::Url| -> Option<String> {
+        if let Some(ip) = ip_of(u) {
+            return Some(ip.to_string());
+        }
+        let h = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        Some(omni_core::psl::registrable(&h))
+    };
+    let Ok(page) = reqwest::Url::parse(page_url) else { return false };
+    if site(&parsed).is_none() || site(&parsed) == site(&page) {
+        return false;
+    }
+    let under = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    if NOT_A_PLAYER_HOSTS.iter().any(|d| under(d)) {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    let not_a_player_segment = path.split('/').any(|s| {
+        let s = s.strip_suffix(".php").or_else(|| s.strip_suffix(".html")).or_else(|| s.strip_suffix(".htm")).unwrap_or(s);
+        NOT_A_PLAYER_SEGMENTS.contains(&s)
+    });
+    if not_a_player_segment {
+        return false;
+    }
+    if (under("google.com") || under("bing.com")) && ["/maps", "/recaptcha", "/forms"].iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    !StreamSniffer::is_ad_or_tracking(url)
+}
+
+/// An unnamed player page (P21.6a) only when the page has no video of its
+/// own: if any candidate is the page's own (a network stream, or a DOM find
+/// that is not a frame, a link, a contextual list or another article's card,
+/// and not outside the article), every frame goes from `list` and `meta`. A
+/// video outside the article (`Some(false)`) is not the page's own: the frame
+/// then stays, ahead of it.
+fn frames_only_alone(
+    mut list: Vec<(u32, String)>,
+    mut meta: HashMap<String, StreamMeta>,
+) -> (Vec<(u32, String)>, HashMap<String, StreamMeta>) {
+    let is_frame = |meta: &HashMap<String, StreamMeta>, u: &str| meta.get(u).is_some_and(|m| m.frame);
+    let own = |m: Option<&StreamMeta>| {
+        m.is_none_or(|m| !m.frame && !m.link && !m.contextual && !m.elsewhere && m.in_article != Some(false))
+    };
+    if !list.iter().any(|(_, u)| own(meta.get(u))) {
+        return (list, meta);
+    }
+    let frames: Vec<String> = list.iter().filter(|(_, u)| is_frame(&meta, u)).map(|(_, u)| u.clone()).collect();
+    for u in &frames {
+        info!("StreamSniffer: the page has its own video; the player page {} is not taken", log_addr(u));
+        meta.remove(u);
+    }
+    list.retain(|(_, u)| !frames.contains(u));
+    (list, meta)
+}
+
+/// What is left of a progressive file's address when every path token that
+/// names a rendition (`SHD`, `fhd`, `720p`, `1280x720`) is `*` (P21.7): the
+/// lower-cased host, `/`, the path, and the query without the parameters that
+/// only sign or expire an address ([`VOLATILE_QUERY_KEYS`]), sorted. Whole
+/// tokens only, split on `/`, `_`, `-` and `.`; the fragment is ignored. Two
+/// addresses whose other parameters differ (`?id=111`, `?id=222`) are other
+/// files. `None` for anything but an http(s) `.mp4`, `.m4v`, `.mov` or `.webm`.
+pub fn rendition_key(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let path = u.path();
+    let lower = path.to_ascii_lowercase();
+    if ![".mp4", ".m4v", ".mov", ".webm"].iter().any(|ext| lower.ends_with(ext)) {
+        return None;
+    }
+    let is_rendition = |t: &str| {
+        let t = t.to_ascii_lowercase();
+        let digits = |s: &str| (3..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        matches!(t.as_str(), "ld" | "sd" | "hd" | "shd" | "fhd" | "uhd" | "hq" | "mq" | "lq")
+            || t.strip_suffix('p').is_some_and(digits)
+            || t.split_once('x').is_some_and(|(w, h)| digits(w) && digits(h))
+    };
+    let mut key = host;
+    key.push('/');
+    let mut token = String::new();
+    for c in path.trim_start_matches('/').chars().chain(std::iter::once('/')) {
+        if matches!(c, '/' | '_' | '-' | '.') {
+            key.push_str(if is_rendition(&token) { "*" } else { &token });
+            token.clear();
+            key.push(c);
+        } else {
+            token.push(c);
+        }
+    }
+    key.pop();
+    let mut query: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| {
+            let k = k.to_ascii_lowercase();
+            !VOLATILE_QUERY_KEYS.contains(&k.as_str()) && !k.starts_with("x-amz-")
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    query.sort();
+    for (i, (k, v)) in query.iter().enumerate() {
+        key.push(if i == 0 { '?' } else { '&' });
+        key.push_str(k);
+        key.push('=');
+        key.push_str(v);
+    }
+    Some(key)
+}
+
+/// The highest score of a declared file that replaces nothing (P21.7): below
+/// a `<video>` file (40) and every embed.
+const ORPHAN_DECLARED_MAX_SCORE: u32 = 39;
+
+/// Query parameters (lower-cased) that only sign, time-limit or cache-bust an
+/// address, never name another file: left out of [`rendition_key`]. Every
+/// `x-amz-…` parameter is left out too.
+const VOLATILE_QUERY_KEYS: &[&str] = &[
+    "token", "t", "e", "exp", "expires", "signature", "sig", "key-pair-id", "policy", "hdnts", "hdnea", "st", "md5",
+    "hash", "auth", "_",
+];
+
+/// The page's declared videos (P21.7) against what it plays. A declared file
+/// with the [`rendition_key`] of other candidates (the player's smaller
+/// rendition, found as an element and on the network) takes their place:
+/// their best score and their placement (so a card's video stays another
+/// story's), and they go. Of two declared with one key the first stays
+/// (JSON-LD before the metas). A declared file that replaces nothing stays
+/// only when it is the page's one declared address and on the page's own
+/// site, scored behind every element and embed; a hub's list of clips is
+/// never taken. When a Dailymotion video that is not demoted is on the list,
+/// every declared file is the same video: it stays last, marked
+/// [`StreamMeta::fallback`], so the job takes it only when Dailymotion is
+/// gone and never offers it as a second video. An address the browser
+/// requested (`played`) is a stream of its own, not declared.
+fn supersede_renditions(
+    mut list: Vec<(u32, String)>,
+    meta: &HashMap<String, StreamMeta>,
+    page_url: &str,
+    played: &HashSet<String>,
+) -> (Vec<(u32, String)>, HashMap<String, StreamMeta>) {
+    let mut meta = meta.clone();
+    let is_declared = |meta: &HashMap<String, StreamMeta>, u: &str| meta.get(u).is_some_and(|m| m.declared);
+    let mut gone: HashSet<String> = HashSet::new();
+
+    // 1. One declared address per rendition family, the first. One the page
+    // requested counts as declared but stays as the stream it is, and takes
+    // no family: a declared larger rendition of it replaces it in step 2.
+    let mut keys: HashSet<String> = HashSet::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut distinct = 0usize;
+    for (_, u) in list.iter().filter(|(_, u)| is_declared(&meta, u)) {
+        if played.contains(u) {
+            distinct += 1;
+            continue;
+        }
+        if rendition_key(u).is_some_and(|k| !keys.insert(k)) {
+            gone.insert(u.clone());
+        } else {
+            distinct += 1;
+            kept.push(u.clone());
+        }
+    }
+    for (_, u) in &list {
+        if played.contains(u) {
+            if let Some(m) = meta.get_mut(u) {
+                m.declared = false;
+            }
+        }
+    }
+
+    // 2. Each takes the place of its smaller renditions.
+    let mut orphans = Vec::new();
+    for d in &kept {
+        let Some(key) = rendition_key(d) else {
+            orphans.push(d.clone());
+            continue;
+        };
+        let replaced: Vec<(u32, String)> = list
+            .iter()
+            .filter(|(_, u)| u != d && !is_declared(&meta, u) && rendition_key(u).as_deref() == Some(key.as_str()))
+            .cloned()
+            .collect();
+        if replaced.is_empty() {
+            orphans.push(d.clone());
+            continue;
+        }
+        let best = replaced.iter().map(|(s, _)| *s).max().unwrap_or(0);
+        let placement = replaced
+            .iter()
+            .map(|(_, u)| meta.get(u).copied().unwrap_or_default())
+            .reduce(StreamMeta::merged)
+            .unwrap_or_default();
+        meta.insert(d.clone(), StreamMeta { declared: true, ..placement });
+        for (s, u) in list.iter_mut() {
+            if u == d {
+                *s = (*s).max(best);
+            }
+        }
+        for (_, u) in replaced {
+            info!("StreamSniffer: {} stands in for its smaller rendition {}", log_addr(d), log_addr(&u));
+            gone.insert(u);
+        }
+    }
+
+    // 3. A declared file that replaces nothing: only the page's one, on its own site.
+    let site = omni_core::urlnorm::registrable_domain(page_url);
+    for d in orphans {
+        let own_site = site.is_some() && omni_core::urlnorm::registrable_domain(&d) == site;
+        if distinct != 1 || !own_site {
+            info!("StreamSniffer: the page declares {} but does not play it; not taken", log_addr(&d));
+            gone.insert(d);
+        } else {
+            // Behind every element (40) and embed: a declared manifest is
+            // not the page's player.
+            for (s, u) in list.iter_mut() {
+                if *u == d {
+                    *s = (*s).min(ORPHAN_DECLARED_MAX_SCORE);
+                }
+            }
+        }
+    }
+    list.retain(|(_, u)| !gone.contains(u));
+    meta.retain(|u, _| !gone.contains(u));
+
+    // 4. Beside a Dailymotion video, a declared file is the same video again:
+    // last, and only the fallback.
+    let dailymotion = list
+        .iter()
+        .any(|(_, u)| u.starts_with("https://www.dailymotion.com/video/") && !is_demoted(&meta, u));
+    if dailymotion {
+        for (s, u) in list.iter_mut() {
+            if let Some(m) = meta.get_mut(u.as_str()).filter(|m| m.declared) {
+                info!("StreamSniffer: {} is the Dailymotion video's own file; only its fallback", log_addr(u));
+                m.fallback = true;
+                *s = 1;
+            }
+        }
+    }
     (list, meta)
 }
 
@@ -2836,7 +3495,7 @@ mod tests {
         let cl = "https://player.glomex.com/integration/1/iframe-player.html?integrationId=i1&playlistId=cl-abc";
         let link = "https://www.youtube.com/watch?v=sTuDiOsHoW1";
         let net = "https://cdn.news.example/master.m3u8";
-        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link };
+        let m = |in_article, contextual, link| StreamMeta { in_article, contextual, link, elsewhere: false, declared: false, fallback: false, frame: false };
         let all: Vec<(u32, String)> = vec![
             (95, cl.into()), (95, link.into()), (95, yt_out.into()), (100, net.into()), (95, fb.into()),
         ];
@@ -3332,6 +3991,415 @@ mod tests {
             for bad in ["format!", ".replace(", "concat!", " + ", "push_str"] {
                 assert!(!line.contains(bad), "`{bad}` on a line with the embed script: {line}");
             }
+        }
+    }
+
+    /// P21.5 KEY: a video of another article's card is behind the page's
+    /// others whether or not the article has a video of its own, and a merge
+    /// keeps the mark only when both sightings had it.
+    #[test]
+    fn an_elsewhere_card_is_ranked_behind_even_without_an_in_article_video() {
+        let card = StreamMeta { elsewhere: true, ..Default::default() };
+        assert_eq!(card.rank(false), 1);
+        assert_eq!(card.rank(true), 1);
+        assert_eq!(StreamMeta { in_article: Some(true), ..card }.rank(false), 1, "a card inside a story box is still another story's");
+        assert_eq!(StreamMeta { contextual: true, ..card }.rank(false), 2, "contextual stays last");
+        // Found first, same score: the card's mp4 goes behind an unknown one found later.
+        let card_mp4 = "https://media.news.example/cards/other-story-hor.mp4";
+        let unknown = "https://media.news.example/clip.mp4";
+        let dom: HashMap<String, StreamMeta> = [(card_mp4.to_string(), card)].into();
+        let (out, meta) = final_candidates(vec![(40, card_mp4.into()), (40, unknown.into())], &dom);
+        assert_eq!(out[0].1, unknown, "{out:?}");
+        assert!(is_demoted(&meta, card_mp4) && !is_demoted(&meta, unknown));
+        // Alone, it is still listed (the worker decides it is not the job's).
+        let (out, _) = final_candidates(vec![(40, card_mp4.into())], &dom);
+        assert_eq!(out.len(), 1);
+        // Merged: elsewhere only when both sightings say so.
+        assert!(card.merged(card).elsewhere);
+        assert!(!card.merged(StreamMeta::default()).elsewhere);
+        assert!(!StreamMeta::default().merged(card).elsewhere);
+    }
+
+    /// P21.5: a card of another article inside the story box is not the
+    /// article's own video, so it does not push an outside embed behind it.
+    #[test]
+    fn an_elsewhere_card_in_the_article_does_not_count_as_its_own_video() {
+        let card_mp4 = "https://media.news.example/cards/other-story-hor.mp4";
+        let side = "https://www.youtube.com/watch?v=sIdEbAr0009";
+        let dom: HashMap<String, StreamMeta> = [
+            (card_mp4.to_string(), StreamMeta { in_article: Some(true), elsewhere: true, ..Default::default() }),
+            (side.to_string(), StreamMeta { in_article: Some(false), ..Default::default() }),
+        ]
+        .into();
+        let (out, meta) = final_candidates(vec![(40, card_mp4.into()), (95, side.into())], &dom);
+        assert!(!is_demoted(&meta, side), "no own video: the outside embed is not held");
+        assert!(is_demoted(&meta, card_mp4));
+        assert_eq!(out[0].1, side, "{out:?}");
+    }
+
+    /// The DOM embed script as the sniffer runs it.
+    fn dom_embed_script() -> &'static str {
+        let production = production_source();
+        let s = production.find("let dom_embed_js = r#\"").expect("the DOM embed script");
+        let e = production[s..].find("\"#;").expect("its end") + s;
+        &production[s..e]
+    }
+
+    /// P21.5 (HANDOFF 4.12): the Telegram and Daily Mail addresses are fixed
+    /// text with only checked ids appended, never a template.
+    #[test]
+    fn the_telegram_and_daily_mail_addresses_are_fixed_text() {
+        let script = dom_embed_script();
+        for fixed in ["'https://t.me/' + ", "'https://www.dailymail.co.uk/embed/video/' + "] {
+            let lines: Vec<&str> = script.lines().filter(|l| l.contains(fixed)).collect();
+            assert!(!lines.is_empty(), "{fixed} not in the script");
+            for l in lines {
+                assert!(!l.contains("${"), "a template on: {l}");
+            }
+        }
+        // The card test is in the script and every item gets its answer.
+        assert!(script.contains("item.elsewhere = el ? elsewhereCard(el) : false;"));
+    }
+
+    // P21.7: the page's declared video against the renditions it plays.
+    const SHD: &str = "https://video.example-news.test/mp4/SHD/12/34/56/01/SHD_NEWS_1234567_20261201120000.mp4";
+    const FHD: &str = "https://video.example-news.test/mp4/FHD/12/34/56/01/FHD_NEWS_1234567_20261201120000.mp4";
+    const FHDV: &str = "https://video.example-news.test/mp4/FHDV/76/54/32/01/FHDV_NEWS_7654321_20261201120500.mp4";
+    const NEWS_PAGE: &str = "https://www.example-news.test/video/2026/12/01/a-story";
+
+    #[test]
+    fn rendition_key_pairs_two_renditions_of_one_file() {
+        assert_eq!(rendition_key(SHD), rendition_key(FHD));
+        assert_eq!(
+            rendition_key(SHD).as_deref(),
+            Some("video.example-news.test/mp4/*/12/34/56/01/*_NEWS_1234567_20261201120000.mp4")
+        );
+        assert_eq!(rendition_key("https://cdn.example.test/v/720p/clip.mp4"), rendition_key("https://cdn.example.test/v/1080p/clip.mp4"));
+        assert_eq!(rendition_key("https://cdn.example.test/v/clip-1280x720.mp4"), rendition_key("https://cdn.example.test/v/clip-1920x1080.mp4"));
+        assert_eq!(rendition_key(&format!("{SHD}?t=1")), rendition_key(&format!("{FHD}?t=2")), "the query is ignored");
+    }
+
+    #[test]
+    fn rendition_key_keeps_other_files_apart() {
+        assert_ne!(rendition_key(FHDV), rendition_key(FHD), "a vertical short edit is another file");
+        assert_ne!(rendition_key(SHD), rendition_key(&SHD.replace("video.example-news.test", "video.other.test")));
+        assert_ne!(rendition_key(SHD), rendition_key(&FHD.replace("1234567", "1234568")));
+        assert_eq!(rendition_key("https://cdn.example.test/v/index.m3u8"), None);
+        assert_eq!(rendition_key("https://cdn.example.test/v/page.html"), None);
+        assert_eq!(rendition_key("ftp://cdn.example.test/v/clip.mp4"), None);
+        // Whole tokens only: a rendition word inside a longer one is not a rendition.
+        assert_ne!(rendition_key("https://cdn.example.test/shdmovie/clip.mp4"), rendition_key("https://cdn.example.test/fhdmovie/clip.mp4"));
+    }
+
+    fn declared_meta() -> StreamMeta {
+        StreamMeta { declared: true, ..Default::default() }
+    }
+
+    #[test]
+    fn supersede_renditions_a_declared_file_takes_its_renditions_place() {
+        let meta: HashMap<String, StreamMeta> =
+            [(SHD.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }), (FHD.to_string(), declared_meta())].into();
+        // The SHD file found twice is one candidate (the list is deduplicated); its network copy is the same address.
+        let list = vec![(40, SHD.to_string()), (45, FHD.to_string())];
+        let (out, m) = supersede_renditions(list, &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out, vec![(45, FHD.to_string())]);
+        assert_eq!(m[FHD], StreamMeta { in_article: Some(true), declared: true, ..Default::default() });
+        assert!(!m.contains_key(SHD));
+        // An HLS rendition outscores it: the declared file takes the best score.
+        let hls_list = vec![(40, SHD.to_string()), (45, FHD.to_string()), (100, "https://video.example-news.test/a.m3u8".to_string())];
+        let (out, _) = supersede_renditions(hls_list, &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn supersede_renditions_drops_several_declared_files_that_replace_nothing() {
+        let other = "https://video.example-news.test/mp4/FHD/99/FHD_NEWS_9999999_20261201120000.mp4";
+        let meta: HashMap<String, StreamMeta> = [(FHD.to_string(), declared_meta()), (other.to_string(), declared_meta())].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (45, other.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert!(out.is_empty(), "{out:?}");
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_the_pages_one_declared_file_behind_an_embed() {
+        let yt = "https://www.youtube.com/watch?v=aBcDeFgHiJk";
+        let meta: HashMap<String, StreamMeta> =
+            [(FHD.to_string(), declared_meta()), (yt.to_string(), StreamMeta { in_article: Some(true), ..Default::default() })].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (95, yt.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out.len(), 2, "{out:?}");
+        let (sorted, _) = final_candidates(out, &m);
+        assert_eq!(sorted[0].1, yt);
+        // The same one file on another site is not taken.
+        let (out, _) = supersede_renditions(vec![(45, FHD.to_string())], &meta, "https://www.elsewhere.test/story", &HashSet::new());
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_the_placement_of_the_file_it_replaces() {
+        let own = "https://www.youtube.com/watch?v=0wnSt0ryVid";
+        let meta: HashMap<String, StreamMeta> = [
+            (SHD.to_string(), StreamMeta { in_article: Some(false), elsewhere: true, ..Default::default() }),
+            (FHD.to_string(), declared_meta()),
+            (own.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+        ]
+        .into();
+        let list = vec![(40, SHD.to_string()), (45, FHD.to_string()), (95, own.to_string())];
+        let (out, m) = supersede_renditions(list, &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(m[FHD].in_article, Some(false), "{m:?}");
+        assert!(m[FHD].elsewhere && m[FHD].declared, "{m:?}");
+        assert!(is_demoted(&m, FHD));
+        assert_eq!(final_candidates(out, &m).0[0].1, own);
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_the_first_of_two_declared_renditions() {
+        let meta: HashMap<String, StreamMeta> = [(FHD.to_string(), declared_meta()), (SHD.to_string(), declared_meta())].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (45, SHD.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out, vec![(ORPHAN_DECLARED_MAX_SCORE, FHD.to_string())], "one declared file, replacing nothing: behind every element");
+        assert!(!m.contains_key(SHD));
+    }
+
+    #[test]
+    fn supersede_renditions_treats_a_requested_address_as_a_stream() {
+        // A hub that plays one of the clips it declares: the played one stays.
+        let other = "https://video.example-news.test/mp4/FHD/99/FHD_NEWS_9999999_20261201120000.mp4";
+        let meta: HashMap<String, StreamMeta> = [(FHD.to_string(), declared_meta()), (other.to_string(), declared_meta())].into();
+        let played: HashSet<String> = [FHD.to_string()].into();
+        let (out, m) = supersede_renditions(vec![(45, FHD.to_string()), (45, other.to_string())], &meta, NEWS_PAGE, &played);
+        assert_eq!(out, vec![(45, FHD.to_string())]);
+        assert!(!m[FHD].declared);
+    }
+
+    #[test]
+    fn supersede_renditions_keeps_a_declared_file_only_as_dailymotions_fallback() {
+        let dm = "https://www.dailymotion.com/video/x9zzzz1";
+        let meta: HashMap<String, StreamMeta> = [
+            (SHD.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+            (FHD.to_string(), declared_meta()),
+            (dm.to_string(), StreamMeta { in_article: Some(true), ..Default::default() }),
+        ]
+        .into();
+        let list = vec![(40, SHD.to_string()), (45, FHD.to_string()), (95, dm.to_string())];
+        let (out, m) = supersede_renditions(list.clone(), &meta, NEWS_PAGE, &HashSet::new());
+        assert_eq!(out, vec![(1, FHD.to_string()), (95, dm.to_string())]);
+        assert!(m[FHD].fallback && !m[dm].fallback, "{m:?}");
+        assert!(!m.contains_key(SHD));
+        let (sorted, _) = final_candidates(out, &m);
+        assert_eq!(sorted.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), vec![dm, FHD], "Dailymotion first, its fallback last");
+        // A Dailymotion video in another story's card does not count.
+        let mut card = meta.clone();
+        card.insert(dm.to_string(), StreamMeta { in_article: Some(false), elsewhere: true, ..Default::default() });
+        let (out, m) = supersede_renditions(list, &card, NEWS_PAGE, &HashSet::new());
+        assert!(out.contains(&(45, FHD.to_string())) && !m[FHD].fallback, "{out:?}");
+    }
+
+    #[test]
+    fn a_declared_sighting_never_changes_an_elements_placement() {
+        let card = StreamMeta { in_article: Some(false), elsewhere: true, ..Default::default() };
+        let declared = StreamMeta { declared: true, ..Default::default() };
+        // The card's element first, then og:video names the same file.
+        assert_eq!(StreamMeta::merge_sighting(Some(card), declared), card);
+        // og:video first, then the card's element: the element's placement, not declared.
+        assert_eq!(StreamMeta::merge_sighting(Some(declared), card), card);
+        // Two elements still merge as before.
+        let inside = StreamMeta { in_article: Some(true), ..Default::default() };
+        assert_eq!(StreamMeta::merge_sighting(Some(card), inside).in_article, Some(true));
+    }
+
+    #[test]
+    fn a_declared_full_file_replaces_a_played_rendition_the_json_ld_names() {
+        // JSON-LD names the SHD file the player requested; og:video names the FHD.
+        let meta: HashMap<String, StreamMeta> =
+            [(SHD.to_string(), StreamMeta { in_article: Some(true), declared: true, ..Default::default() }), (FHD.to_string(), declared_meta())].into();
+        let played: HashSet<String> = [SHD.to_string()].into();
+        let (out, m) = supersede_renditions(vec![(40, SHD.to_string()), (45, FHD.to_string())], &meta, NEWS_PAGE, &played);
+        assert_eq!(out, vec![(45, FHD.to_string())]);
+        assert_eq!(m[FHD].in_article, Some(true));
+    }
+
+    #[test]
+    fn a_declared_manifest_alone_is_behind_an_article_embed() {
+        let hls = "https://video.example-news.test/hls/1234567/master.m3u8";
+        let yt = "https://www.youtube.com/watch?v=aBcDeFgHiJk";
+        let meta: HashMap<String, StreamMeta> =
+            [(hls.to_string(), declared_meta()), (yt.to_string(), StreamMeta { in_article: Some(true), ..Default::default() })].into();
+        let (out, m) = supersede_renditions(vec![(100, hls.to_string()), (95, yt.to_string())], &meta, NEWS_PAGE, &HashSet::new());
+        assert!(out.contains(&(ORPHAN_DECLARED_MAX_SCORE, hls.to_string())), "{out:?}");
+        assert_eq!(final_candidates(out, &m).0[0].1, yt);
+    }
+
+    #[test]
+    fn rendition_key_keeps_files_that_differ_by_their_query() {
+        assert_ne!(rendition_key("https://cdn.example.test/v/hd.mp4?id=111"), rendition_key("https://cdn.example.test/v/sd.mp4?id=222"));
+        assert_eq!(rendition_key("https://cdn.example.test/v/hd.mp4?id=111"), rendition_key("https://cdn.example.test/v/sd.mp4?id=111"));
+        // Signing and expiry parameters are not the file.
+        assert_eq!(
+            rendition_key("https://cdn.example.test/v/hd.mp4?id=1&token=a&Expires=5&X-Amz-Signature=s"),
+            rendition_key("https://cdn.example.test/v/sd.mp4?Signature=z&id=1&token=b")
+        );
+    }
+
+    /// P21.7 (HANDOFF 4.12): the declared-video block only parses markup,
+    /// and the Dailymotion address is fixed text with a checked id.
+    #[test]
+    fn the_declared_video_block_only_reads_markup() {
+        let script = dom_embed_script();
+        assert!(script.contains("JSON.parse("));
+        assert!(script.contains("'https://www.dailymotion.com/video/' + "));
+        let s = script.find("// 11c.").expect("the 11c block");
+        let e = script[s..].find("// 12.").expect("its end") + s;
+        let block = &script[s..e];
+        for bad in ["eval(", "new Function", "${", "short"] {
+            assert!(!block.contains(bad), "{bad} in the 11c block");
+        }
+        assert!(block.contains(r#"meta[name$=":video"]"#));
+    }
+
+    // P21.6a: an unnamed cross-site player page as the last resort.
+    const FRAME_NEWS_PAGE: &str = "https://www.example-news.gr/a";
+    const FRAME: &str = "https://player.example-video.test/e/1";
+
+    fn loopback() -> omni_core::net::CidrSet {
+        omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string(), "::1/128".to_string()]).unwrap()
+    }
+
+    #[test]
+    fn frame_page_ok_admits_only_a_public_player_of_another_site() {
+        init_blocker();
+        let none = omni_core::net::CidrSet::default();
+        let ok = |u: &str| frame_page_ok_with(u, FRAME_NEWS_PAGE, &none);
+        assert!(ok(FRAME));
+        assert!(ok("https://not-youtube.com/e/1"), "a host that only ends like youtube.com is not youtube");
+        assert!(ok("https://youtube.com.evil.test/e/1"), "youtube.com as a left label is not youtube");
+        let long = format!("{FRAME}?{}", "a".repeat(2049 - FRAME.len() - 1));
+        assert_eq!(long.len(), 2049);
+        for bad in [
+            "https://video.example-news.gr/e/1",
+            "http://192.168.1.5/p",
+            "http://localhost/p",
+            "http://intranet/p",
+            "https://x.local/p",
+            "https://box.home.arpa/p",
+            "https://u:pw@player.example-video.test/e/1",
+            "ftp://player.example-video.test/e/1",
+            long.as_str(),
+            "https://www.youtube.com/embed/videoseries",
+            "https://w.soundcloud.com/player",
+            "https://www.google.com/maps/embed",
+            "https://docs.google.com/forms/x",
+            "https://player.example.test/share/1",
+            "https://example.test/poll.php",
+            "https://comments.example-video.test/Comments/1",
+            "http://[::1]:5555/p",
+        ] {
+            assert!(!ok(bad), "{bad} must not be taken");
+        }
+        // The admin's admitted networks (the fixture tests' loopback).
+        let lo = loopback();
+        assert!(frame_page_ok_with("http://[::1]:5555/p", "http://127.0.0.1:4444/a", &lo));
+        assert!(!frame_page_ok_with("http://127.0.0.1:5555/p", "http://127.0.0.1:4444/a", &lo), "same site");
+        assert!(!frame_page_ok_with("http://192.168.1.5/p", "http://127.0.0.1:4444/a", &lo), "not admitted");
+    }
+
+    #[tokio::test]
+    async fn an_iframe_page_item_is_never_scored_as_a_named_embed() {
+        init_blocker();
+        let frame = |url: &str, in_article: Value, elsewhere: bool| {
+            serde_json::json!({ "type": "iframe_page", "url": url, "in_article": in_article, "elsewhere": elsewhere })
+        };
+        let items = vec![
+            frame(FRAME, Value::Bool(true), false),
+            frame("https://player.example-video.test/e/unplaced", Value::Null, false),
+            frame("https://player.example-video.test/e/card", Value::Bool(true), true),
+            frame("https://cdn.example-news.gr/player/1", Value::Bool(true), false),
+        ];
+        let candidates = Mutex::new(Vec::new());
+        let meta = Mutex::new(HashMap::new());
+        let mut handled: HashMap<String, Option<String>> = HashMap::new();
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        StreamSniffer::add_dom_items_until(&items, &candidates, &meta, &mut handled, FRAME_NEWS_PAGE, until).await;
+        // Seen again on the next poll: still a frame.
+        StreamSniffer::add_dom_items_until(&items[..1], &candidates, &meta, &mut handled, FRAME_NEWS_PAGE, until).await;
+        assert_eq!(*candidates.lock().await, vec![(FRAME_PAGE_SCORE, FRAME.to_string())]);
+        let m = meta.lock().await;
+        assert!(m[FRAME].frame && m[FRAME].in_article == Some(true), "{m:?}");
+        assert_eq!(m.len(), 1, "{m:?}");
+    }
+
+    #[test]
+    fn frames_are_dropped_beside_the_pages_own_video() {
+        let frame_meta = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let own = "https://www.example-news.gr/media/own/clip.mp4";
+        let side = "https://www.youtube.com/watch?v=sIdEbArViD1";
+        let net = "https://cdn.example-news.gr/hls/master.m3u8";
+
+        // The article's own <video>: the frame goes.
+        let meta: HashMap<String, StreamMeta> =
+            [(FRAME.to_string(), frame_meta), (own.to_string(), StreamMeta { in_article: Some(true), ..Default::default() })].into();
+        let (list, m) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string()), (40, own.to_string())], meta);
+        assert_eq!(list, vec![(40, own.to_string())]);
+        assert!(!m.contains_key(FRAME));
+
+        // A sidebar embed is not the page's own: the frame stays and comes first.
+        let meta: HashMap<String, StreamMeta> =
+            [(FRAME.to_string(), frame_meta), (side.to_string(), StreamMeta { in_article: Some(false), ..Default::default() })].into();
+        let (list, m) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string()), (95, side.to_string())], meta);
+        assert_eq!(list.len(), 2);
+        let (sorted, m) = final_candidates(list, &m);
+        assert_eq!(sorted[0].1, FRAME, "{sorted:?}");
+        assert!(is_demoted(&m, side));
+
+        // A network stream (no meta) is the page's own.
+        let meta: HashMap<String, StreamMeta> = [(FRAME.to_string(), frame_meta)].into();
+        let (list, m) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string()), (100, net.to_string())], meta);
+        assert_eq!(list, vec![(100, net.to_string())]);
+        assert!(m.is_empty());
+
+        // Alone, the frame is the candidate.
+        let meta: HashMap<String, StreamMeta> = [(FRAME.to_string(), frame_meta)].into();
+        let (list, _) = frames_only_alone(vec![(FRAME_PAGE_SCORE, FRAME.to_string())], meta);
+        assert_eq!(list, vec![(FRAME_PAGE_SCORE, FRAME.to_string())]);
+    }
+
+    #[test]
+    fn a_frame_is_no_story_video_and_stays_a_frame_only_with_another_frame() {
+        let frame_meta = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let meta: HashMap<String, StreamMeta> = [(FRAME.to_string(), frame_meta)].into();
+        assert!(!has_story_video(&meta, [FRAME.to_string()].iter()));
+        let embed = StreamMeta { in_article: Some(true), ..Default::default() };
+        assert!(frame_meta.merged(frame_meta).frame);
+        assert!(!frame_meta.merged(embed).frame);
+        assert!(!embed.merged(frame_meta).frame);
+    }
+
+    #[test]
+    fn a_vendor_pass_drops_the_first_sniffs_frames() {
+        let frame_meta = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let pass = cnx_pass();
+        let header = "https://www.youtube.com/watch?v=hEaDeRsHoW2";
+        let header_meta = StreamMeta { link: true, ..Default::default() };
+        let first = sniffed_with(&[FRAME, header], [(FRAME.to_string(), frame_meta), (header.to_string(), header_meta)].into());
+        let hi = format!("https://vid.connatix.com/{CNX_ID}/v3/1080_h264.mp4");
+        let second = sniffed_with(&[hi.as_str()], HashMap::new());
+        let out = pick_pass(first, second, &pass).media.unwrap();
+        assert_eq!(out.all_streams, vec![hi, header.to_string()], "the frame must go beside the pass's video");
+        assert!(!out.meta.contains_key(FRAME));
+    }
+
+    /// P21.6a (HANDOFF 4.12): the unnamed-player block reads markup only and
+    /// never builds an address from a template.
+    #[test]
+    fn the_unnamed_player_block_reads_markup_only() {
+        let script = dom_embed_script();
+        assert!(script.contains("namedEls.add(el)"));
+        let s = script.find("// 10g.").expect("the 10g block");
+        let e = script[s..].find("// 11.").expect("its end") + s;
+        let block = &script[s..e];
+        assert!(block.contains("type: 'iframe_page'"));
+        assert!(block.contains("inArticle(f) !== true || elsewhereCard(f)"));
+        assert!(block.contains("namedEls.has(f)"));
+        for bad in ["${", "eval(", "new Function"] {
+            assert!(!block.contains(bad), "{bad} in the 10g block");
         }
     }
 }

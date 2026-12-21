@@ -548,3 +548,115 @@ fn the_remembered_rejections_are_capped_oldest_first() -> Result<()> {
     assert_eq!(r.remembered("steps-cap"), Some(1), "the newest is kept");
     Ok(())
 }
+
+/// P21.6e: a held video from an unnamed in-article player teaches its host, never
+/// a ladder attempt of the same job that held nothing in the end (a stale attempt
+/// would take the approval and move its recipe toward delivering without MCR).
+#[test]
+fn a_player_hold_never_teaches_a_stale_repair_attempt() -> Result<()> {
+    let r = rig();
+    let (rid, hash) = r.recipe("stale", Origin::Llm);
+    let attempt_decision = |job: i64| -> Option<String> {
+        r.raw()
+            .query_row("SELECT mcr_decision FROM repair_attempts WHERE job_id = ?", params![job], |row| row.get(0))
+            .unwrap()
+    };
+    let player_hold = |n: u32| -> i64 {
+        let id = r
+            .repo
+            .enqueue(&NewJob::new(format!("https://news.example/story-{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        assert!(r.repo.lease_job_by_id(id, "w", 180).unwrap());
+        // A ladder attempt that ended `held` but wrote no hold of its own.
+        let at = r.repo.start_attempt(id, "hold", Utc::now()).unwrap();
+        let end = AttemptEnd {
+            rung: Some("recipes".into()),
+            outcome: Some("held".into()),
+            recipe_id: Some(rid),
+            recipe_hash: Some(hash.clone()),
+            domain: Some(DOMAIN.into()),
+            candidates_json: Some(serde_json::json!([{ "url": A, "origin": "recipe:x" }]).to_string()),
+            held_url: Some(A.to_string()),
+            next_index: 0,
+            ..Default::default()
+        };
+        r.repo.finish_attempt(at, &end, Utc::now()).unwrap();
+        // The normal path then held the player's video.
+        assert!(r.repo.hold_output(id, "w", "temp/held/x/clip.mxf", 10, &sha(), Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        assert!(r.repo.mark_held_frame(id, "w", "player.example-video.test").unwrap());
+        assert!(r.repo.finish(id, "w", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        id
+    };
+    let a = player_hold(1);
+    assert!(r.repo.approve_held(a, &sha(), "desk")?);
+    assert_eq!(r.repo.recipe_site_approvals(rid, DOMAIN)?, 0, "the recipe learned nothing");
+    assert_eq!(attempt_decision(a), None, "the stale attempt has no decision");
+    assert!(r.repo.player_host_trusted("player.example-video.test")?);
+    let b = player_hold(2);
+    assert!(r.repo.reject_held(b, "wrong_video", "no", "desk")?);
+    assert_eq!(attempt_decision(b), None);
+    assert!(r.skips().is_empty(), "no skip from a player hold");
+    assert!(r.site(rid).is_none(), "no recipe row, no rejection on the site");
+    Ok(())
+}
+
+/// P21.6e2: «Επόμενη επιλογή» on a held video from an unnamed player is a
+/// rejection of that player (its next videos wait again) and teaches the
+/// recipe store and the skip list nothing; on a recipe hold it is unchanged.
+#[test]
+fn next_on_a_player_hold_untrusts_the_player_and_teaches_no_recipe() -> Result<()> {
+    const PLAYER: &str = "player.example-video.test";
+    let r = rig();
+    let (rid, hash) = r.recipe("next-player", Origin::Llm);
+    let player_hold = |n: u32| -> i64 {
+        let id = r
+            .repo
+            .enqueue(&NewJob::new(format!("https://news.example/story-{n}"), format!("{n}_ANNA_TEST"), "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        assert!(r.repo.lease_job_by_id(id, "w", 180).unwrap());
+        // A ladder attempt with verified candidates, so «next» has one to pick.
+        let at = r.repo.start_attempt(id, "hold", Utc::now()).unwrap();
+        let list = serde_json::json!([{ "url": A, "origin": "recipe:x" }, { "url": C, "origin": "recipe:x" }]).to_string();
+        let end = AttemptEnd {
+            rung: Some("recipes".into()),
+            outcome: Some("held".into()),
+            recipe_id: Some(rid),
+            recipe_hash: Some(hash.clone()),
+            domain: Some(DOMAIN.into()),
+            candidates_json: Some(list),
+            held_url: Some(A.to_string()),
+            next_index: 0,
+            ..Default::default()
+        };
+        r.repo.finish_attempt(at, &end, Utc::now()).unwrap();
+        assert!(r.repo.hold_output(id, "w", "temp/held/x/clip.mxf", 10, &sha(), Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        assert!(r.repo.mark_held_frame(id, "w", PLAYER).unwrap());
+        assert!(r.repo.finish(id, "w", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        id
+    };
+    let a = player_hold(1);
+    assert!(r.repo.approve_held(a, &sha(), "desk")?);
+    assert!(r.repo.player_host_trusted(PLAYER)?, "trusted before «next»");
+
+    let b = player_hold(2);
+    assert_eq!(r.repo.next_candidate(b, &sha(), "desk", Utc::now())?, Some(1));
+    assert_eq!(r.repo.get_job(b)?.unwrap().status, JobStatus::Pending);
+    assert!(!r.repo.player_host_trusted(PLAYER)?, "«next» untrusts the player");
+    let h = r.repo.list_player_hosts()?.remove(0);
+    assert_eq!((h.approvals, h.rejections, h.last_decision.as_str(), h.last_job_id), (1, 1, "rejected", Some(b)));
+    assert!(r.skips().is_empty(), "no skip from a player hold");
+    assert!(r.site(rid).is_none(), "no recipe row, no rejection on the site");
+    assert_eq!(r.tombstones(), 0, "the recipe is not tombstoned");
+
+    // A recipe hold (no player): «next» rejects the recipe as before, and no player is touched.
+    let c = r.held(3, Some((rid, &hash)), &[B, D], 0);
+    assert_eq!(r.repo.next_candidate(c, &sha(), "desk", Utc::now())?, Some(1));
+    let (state, _, rejections, _) = r.site(rid).expect("the recipe learned the rejection");
+    assert_eq!((state.as_str(), rejections), ("suspended", 1));
+    assert_eq!(r.skips(), vec!["cdn.news.example/v/b.mp4".to_string()]);
+    let h = r.repo.list_player_hosts()?.remove(0);
+    assert_eq!((h.approvals, h.rejections, h.last_job_id), (1, 1, Some(b)), "the player is not touched");
+    Ok(())
+}

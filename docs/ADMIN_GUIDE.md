@@ -241,7 +241,22 @@ journalist and day** («Υποφάκελος ανά δημοσιογράφο κ�
   `\\nas01\ingest\PAPADAKI_2026-12-09\`. The journalist part is the same as
   in the file name. A surname with `-` gets `_` there: `NEA-KRITI` gives
   `NEA_KRITI_2026-12-09`.
-- The date is the local date of the server at delivery.
+- Each mail gets its own mail folder in the day folder:
+  `<day folder>\<NN>_<SUBJECT>\`, for example
+  `PAPADAKI_2026-12-18\01_EPITHESI_STI_RIAZAN\`. NN is the number of the
+  mail among the mails of that journalist on that day: `01`, `02`, … Each day
+  starts again at `01`. SUBJECT is the subject of the mail without `RE:`,
+  `FW:`, `ΠΡΘ:` or `ΣΧΕΤ:`, in Latin letters, with 32 characters or less
+  (`EMAIL` if nothing stays). Two mails with the same subject get `01_X` and
+  `02_X`. A mail with one video also gets a mail folder.
+- The service gives the number when it queues the first job of the mail.
+  All jobs of the mail use the same folder: the other videos of the article,
+  the links that MCR queues from the mail, a new reading of the mail and each
+  retry.
+- The date of a mail folder is the date the mail arrived (local time of the
+  server). Thus a video that you get after midnight goes into the folder of
+  its mail. A video with no mail (MCR, `/user`, the browser extension) uses the
+  date of the delivery and goes directly into the day folder.
 - A job with no journalist goes into `MCR_<YYYY-MM-DD>`.
 - The service makes the folder when it needs it. The hidden `.tmp` file and
   the rename stay in that folder. A second file with the same name gets `_2`
@@ -257,16 +272,17 @@ folders only for a plain folder that persons open manually.
 - With the switch on, **Test** also makes and removes a test subfolder. If
   the service account cannot make folders, the test tells you.
 - The nightly task `watchfolder_staging` (§7) also looks into the day folders
-  of the last 14 days. It does not look deeper.
-- A person can delete a day folder while the service does not yet know if a
-  delivery into it arrived (for example after a restart). The service then
-  reads the file as missing. The job goes to review with
+  of the last 14 days and into the mail folders in them. It does not look
+  deeper. It never deletes a folder. An empty mail folder stays.
+- A person can delete a day folder or a mail folder while the service does
+  not yet know if a delivery into it arrived (for example after a restart).
+  The service then reads the file as missing. The job goes to review with
   `DELIVERY_UNCONFIRMED` (§11.1).
 
 **The `Ingested` subfolder.** On the MCR desk, **Έγινε ingest** moves the file
 of a delivered video into a subfolder `Ingested` in its own folder:
-`<day folder>\Ingested\`, or `<watchfolder>\Ingested\` for a file at the top
-level.
+`<mail folder>\Ingested\`, `<day folder>\Ingested\`, or
+`<watchfolder>\Ingested\` for a file at the top level.
 
 - The service makes the folder when it needs it. Nothing watches it.
 - The move never replaces a file. A name that is taken gets `_2`, `_3`.
@@ -407,7 +423,7 @@ English (§6). This guide quotes the English screens.
     - A known-good link goes through all stages, as each video does. The screen
       shows the stages and the last lines of the job.
     - At the end, the screen shows the file name in the watchfolder:
-      `1_MCR_OMNIINGEST_TEST.mxf`, or `_2`, `_3`… if that name exists.
+      `01_MCR_OMNIINGEST_TEST.mxf`, or `_2`, `_3`… if that name exists.
     - Dalet imports the file as it imports all files. If you do not want to
       keep it, remove it in Dalet.
     - The link is `setup_test_url` in `config.json`. By default it is the first
@@ -985,7 +1001,10 @@ NOTE: The log never contains a web address from a Graph error or from the yt-dlp
 update check. It does not contain the answer of the language model.
 
 **Delivered files.** Delivered files go into the watchfolder as
-`<index>_<JOURNALIST>_<KEYWORD>.mxf` (for example `1A_PAPADAKI_FOTIA.mxf`).
+`<index>_<JOURNALIST>_<KEYWORD>.mxf` (for example `01A_PAPADAKI_FOTIA.mxf`).
+
+- The index has a minimum of two digits: 1 becomes `01`. Files that a
+  version before this rule delivered keep their names (`1A_…`).
 
 - The service writes the file as a hidden `.…tmp` file. It renames the file
   when it is complete. Thus Dalet never sees a partial file.
@@ -1401,6 +1420,18 @@ The service keeps the keys encrypted. Online providers need https. They never
 receive email addresses or phone numbers. When the LLM is off or does not
 answer, the jobs are the same.
 
+When the LLM is off, the service still reads the headline of a linked page if
+the mail gives no keyword for that link (USER_GUIDE, file names). It uses the
+same address rules as the LLM assist: never an internal address, at most 6
+seconds for each page. If the page does not answer, the keyword comes from the
+link.
+
+When a worker starts a mail job that only its link named (or `ASSET`), it
+reads the headline one more time. If there is no headline, it asks yt-dlp for
+the title. This step takes at most 20 seconds and never stops the job. It
+occurs one time for each job and only before the download. It also occurs when
+the repair mode is off.
+
 After a call fails (no answer in the time limit, or an error), the service does
 not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
 the queue behind it. The service marks each mail in that time
@@ -1463,6 +1494,27 @@ Dalet. After a rejection, check the deliveries from that site for the next few
 minutes.
 
 To go back to "nothing repaired gets to Dalet without MCR", set `0`.
+
+**Players learned from MCR.** An article can show its video in a player from a
+different site that the service does not know. The video from such a player
+waits for MCR approval.
+
+- When MCR approves it, the next videos from that exact player host go
+  directly to the watchfolder. The job log shows a line that names the host.
+- Each rejection, for any reason, makes the videos from that host wait again.
+  «Επόμενη επιλογή» is also a rejection. A later approval trusts the host
+  again.
+- **Admin → Sites → Video players learned from MCR** lists the hosts. Use
+  **Forget** to remove one. Its next video then waits for MCR again.
+- Repaired videos and «Επόμενη επιλογή» always wait for approval.
+
+The `0` setting above does not stop the learned players. Only an MCR rejection
+or **Forget** (Admin → Sites → Video players learned from MCR) makes the videos
+of a player wait for MCR again.
+
+CAUTION: The service checks the trust when the browser chooses the video. A job
+from the same player that already downloads when MCR rejects a different job
+still goes to Dalet.
 
 ### 5.6 Secrets
 
@@ -1594,6 +1646,7 @@ The action button tells you what it does.
 | **Self-heal** | The overnight retries of the last 30 days on news sites that stopped to give video. The service downloads nothing. |
 | **Self-check** | The daily check links ("a link that has a video" for each site). **Add link**, remove, **Run the check now**. |
 | **Sites** | The health of each site (healthy, degraded, broken): recent success, last error, canary checks, **Run now**. |
+| **Video players** | Players that MCR approved or rejected: **Forget**. |
 | **Recipes** | Learned extraction recipes: **Export recipes.json** / import, **Suspend**, **Retire for good**. |
 | **Repair report (30 days)** | What the repair route did, or can have done. |
 | **Test URL** | Send a page through extraction and the repair ladder. The service queues nothing (**Run**). |
@@ -1710,6 +1763,7 @@ MCR, and the usual answer time (median).
 | The keyword of a video is not certain | The keyword of a video has a low score. |
 | Keyword polish (setting) | The setting that lets the model write each keyword is on. |
 | MCR changed the name | MCR changed the name of a video. The service did not ask the model. |
+| “STO ONOMA” (in the name of), “GIA TON/TIN” (for), “ek merous” (on behalf of) or “gia logariasmo” (for) in an email from a known sender | The mail has such a phrase with a name of a different journalist on the roster, but the rules gave the sender (or the writer of a forwarded mail). The service uses the answer only if the phrase names that journalist. |
 
 | Call | Meaning |
 |---|---|
@@ -1726,7 +1780,7 @@ MCR, and the usual answer time (median).
 |---|---|
 | Accepted | The service used the journalist of the answer. |
 | Not on the roster | The answer gave a journalist that is not on the roster. The service did not use it. |
-| Does not agree with the “GIA” (for) name | The answer gave a journalist that the «ΓΙΑ» of the mail cannot mean. The service did not use it. |
+| Does not agree with the “GIA” (for) name | The answer gave a journalist that the «ΓΙΑ» (or the «ΣΤΟ ΟΝΟΜΑ», «εκ μέρους», «για λογαριασμό») of the mail cannot mean. The service did not use it. |
 | The sender | The answer gave the sender. The journalist stays the same. |
 | No answer | The answer gave no journalist. |
 | Incorrect format | The journalist part of the answer was not in the correct format. |
@@ -1819,7 +1873,7 @@ Latin form.
 - The import refuses two surnames that are different only by `-` or `_`
   (`NEA-KRITI` and `NEA_KRITI`). The two names give the same file names.
   Keep one of the two.
-- File names and day folders use `_`: `1A_NEA_KRITI_FOTIA.mxf` and
+- File names and day folders use `_`: `01A_NEA_KRITI_FOTIA.mxf` and
   `NEA_KRITI_2026-12-10` (§2.1a).
 
 ### 6.4 Mail ignore rules
@@ -1916,7 +1970,7 @@ senders, MCR must use the rule window.
 | `ytdl_update` | each day 03:00 | Checks, verifies and prepares a new yt-dlp. It also runs early when a platform starts to fail, with the note `early: …` (§3). |
 | `adblock_update` | each day 03:30 | Updates the blocklists. It checks each list before it replaces the list in use (see *The adblock lists* below). |
 | `retention` | each day 04:00 | Deletes expired archive copies, orphaned temp files, old login records, old mail text, old log files above `log.max_total_mb`, and the old database records below. |
-| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder, and from the day folders of the last 14 days (§2.1a): hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
+| `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder, from the day folders of the last 14 days and from the mail folders in them (§2.1a): hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
 | `selfcheck` | each day 05:15 | Browser check and the check links of each site. |
 | `cookie_test` | each day 05:30 | Tests each cookie jar. |
 | `vacuum` | every 30 days, 04:30 | Compacts the database. See *The vacuum* below. |
@@ -2329,7 +2383,7 @@ the file is already there. A retry of a delivered video puts a second copy on
 air.
 
 1. Get the file name of the job, from the card or the job history (for example
-   `3_PAPADAKI_FOTIA.mxf`).
+   `03_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
 3. If the file is there, click «Ολοκληρώθηκε».
 4. If the file is not there, click «Δοκιμή ξανά».
@@ -2392,5 +2446,6 @@ This guide uses these terms with one meaning each.
 | twin | δίδυμη εργασία | A different job with the same link. |
 | tray icon | εικονίδιο ειδοποιήσεων | The icon of the service in the notification area of the server (§2.6). |
 | day folder | υποφάκελος ημέρας | The subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§2.1a). |
+| mail folder | υποφάκελος email | The subfolder `<NN>_<SUBJECT>` of one mail in a day folder (§2.1a). |
 | ignore rule | κανόνας αγνόησης | A rule that stops a mail before it makes jobs. The mail goes to «Αγνοημένα» (§6.4). |
 | egress proxy | proxy εξόδου | The local proxy that checks each connection of a job to a mailed link (§5.1). |

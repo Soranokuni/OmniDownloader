@@ -73,11 +73,11 @@ impl Rig {
     /// downloaded source, parked by an earlier run (with `marker` as the rename
     /// it attempted) and leased again for the delivery after the wait.
     fn waiting_job(&self, marker: Option<(&Path, u64)>) -> Job {
-        let id = self
-            .repo
-            .enqueue(&NewJob::new("https://news.example.invalid/story/1", SLUG, "ANNA"), DEFAULT_DEDUP_WINDOW_HOURS)
-            .unwrap()
-            .job_id();
+        self.waiting_job_of(&NewJob::new("https://news.example.invalid/story/1", SLUG, "ANNA"), marker)
+    }
+
+    fn waiting_job_of(&self, new: &NewJob, marker: Option<(&Path, u64)>) -> Job {
+        let id = self.repo.enqueue(new, DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
         assert_eq!(self.repo.lease_job(OWNER, 3600).unwrap().unwrap().id, id);
         assert!(self.repo.set_stage(id, OWNER, JobStage::Deliver).unwrap());
         let ws = self.workspace(id);
@@ -461,6 +461,37 @@ async fn an_approved_held_video_whose_rename_landed_is_not_copied_again() {
     assert_eq!(row.file_path.as_deref(), Some(landed.to_string_lossy().as_ref()));
     assert!(!row.delivery_wait);
     assert_eq!(r.repo.get_held(id).unwrap().unwrap().decision.as_deref(), Some("delivered"));
+}
+
+/// P21.1: with the switch on, a mail's video goes into the mail's folder in the
+/// day folder of the mail's date (an older day here: no midnight split); the
+/// full path is the job's file. With the switch off, the same job lands flat.
+#[tokio::test]
+async fn a_mails_video_goes_into_its_mail_folder_only_with_the_switch_on() {
+    let mail_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+    let mail_job = |url: &str, key: &str| {
+        let mut new = NewJob::new(url, SLUG, "ANNA");
+        new.email_message_id = Some(key.to_string());
+        new.mail_subject = Some("Επίθεση στη Ριαζάν".to_string());
+        new.mail_day = Some(mail_day);
+        new
+    };
+
+    let r = rig(false, false);
+    r.engine.delivery_paths().set_per_journalist_day(true);
+    let job = r.waiting_job_of(&mail_job("https://news.example.invalid/story/1", "<k1@example.invalid>"), None);
+    assert_eq!(job.mail_folder.as_deref(), Some("01_EPITHESI_STI_RIAZAN"));
+    assert_eq!(r.engine.deliver_ready(&job, OWNER, None).await.unwrap(), ReadyOutcome::Delivered);
+    let expected = r.watch.join("ANNA_2026-12-09").join("01_EPITHESI_STI_RIAZAN").join(format!("{SLUG}.mxf"));
+    assert_eq!(std::fs::read(&expected).unwrap(), VIDEO);
+    let row = r.repo.get_job(job.id).unwrap().unwrap();
+    assert_eq!(row.file_path.as_deref(), Some(expected.to_string_lossy().as_ref()));
+    assert_eq!(r.watch_files(), vec!["ANNA_2026-12-09".to_string()], "something went to the root");
+
+    let r = rig(false, false);
+    let job = r.waiting_job_of(&mail_job("https://news.example.invalid/story/1", "<k1@example.invalid>"), None);
+    assert_eq!(r.engine.deliver_ready(&job, OWNER, None).await.unwrap(), ReadyOutcome::Delivered);
+    assert_eq!(r.watch_files(), vec![format!("{SLUG}.mxf")], "the switch off is flat, as before");
 }
 
 /// Every file name under `dir`, recursively.

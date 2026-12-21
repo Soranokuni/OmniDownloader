@@ -23,7 +23,7 @@ or attached files. OmniDownloader does these steps for each link:
    1080i50 MXF, 8 audio tracks, −23 LUFS.
 4. It checks the result.
 5. It puts the file into the Dalet watchfolder, with a name such as
-   `1A_PAPADAKI_FOTIA.mxf`.
+   `01A_PAPADAKI_FOTIA.mxf`.
 
 If a check fails, the system does **not** deliver the file. The job then waits
 on the MCR desk, and its card shows the reason.
@@ -38,10 +38,22 @@ on the MCR desk, and its card shows the reason.
   (`PAPA-DAKI` → `PAPA_DAKI`, `fire in the hills` → `FIRE_IN_THE_HILLS`).
 - If a name is too long, the system first removes letters from the end of the
   keyword. Then it removes letters from the end of the journalist's name.
+- The story number has a minimum of two digits: 1 becomes `01`, 3A becomes
+  `03A`. The number 12 stays `12`.
 - The story number that you type has a maximum of 9 characters. Thus the A,
   B, C of the other videos of a story always stay in their names.
 - If a file with the same name is already in the watchfolder, the new file
   gets `…_2.mxf`. The system never overwrites a file.
+- If the mail gives no keyword for a link, the system reads the headline of
+  the linked page. The keyword is the first word of the headline and the
+  first name in it (Ρωσία … Ζαπορίζια → `ROSIAZAPORIZIA`). The system removes
+  the name of the site and words such as «Δείτε βίντεο» first. If the system
+  cannot read the page, the keyword comes from the link itself.
+- If the page did not answer then, the system tries again one time when the
+  job starts: first the headline, then the title that yt-dlp gives. The card
+  shows the new name, and the job history tells why ("Named from the page
+  title"). The system does not change a name that you typed or changed. It
+  does not change a video that is ready or in the watchfolder.
 
 Each form (add a link, `/user`, rename) shows the name of the video while you
 type.
@@ -51,9 +63,17 @@ subfolder for each journalist and day. This setting is usually off. When it
 is on:
 
 - The file goes into `<watchfolder>\<JOURNALIST>_<YYYY-MM-DD>\`, for example
-  `PAPADAKI_2026-12-09\1A_PAPADAKI_FOTIA.mxf`.
-- The date is the local date at delivery. A video that is delivered after
-  midnight goes into the folder of the new day.
+  `PAPADAKI_2026-12-09\01A_PAPADAKI_FOTIA.mxf`.
+- The videos of each mail go into their own mail folder in the day folder:
+  `<NN>_<SUBJECT>\`, for example
+  `PAPADAKI_2026-12-18\01_EPITHESI_STI_RIAZAN\01_PAPADAKI_RIAZAN.mxf`. NN is
+  the number of the mail among the mails of that journalist on that day
+  (`01`, `02`, …). SUBJECT is the subject of the mail in Latin letters,
+  without `RE:` or `FW:`. A mail with one video also gets a mail folder.
+- The date of a mail folder is the date the mail arrived. A video of that
+  mail that is delivered after midnight also goes into that folder. A video
+  with no mail uses the date of the delivery and goes directly into the day
+  folder.
 - A video with no journalist goes into `MCR_<YYYY-MM-DD>`.
 - A second file with the same name gets `…_2.mxf` in the same folder.
 
@@ -352,6 +372,16 @@ you check a mail:
   first name alone, a place name, «κ.» (Mr / Ms) with a name, or two possible
   persons. The open mail shows where the name came from, for example «από το
   κείμενο («ΓΙΑ …»)» (from the text).
+- «εκ μέρους …» (on behalf of …) and «για λογαριασμό …» (for …) in the text
+  have the same function as «ΓΙΑ …». «ΣΤΟ ΟΝΟΜΑ …» (in the name of …) has
+  the same function in the subject and in the text. The text has priority.
+- If the system cannot find the person of such a phrase («ΣΤΟ ΟΝΟΜΑ ΤΗΣ …»,
+  «ΓΙΑ ΤΟΝ/ΤΗΝ …», «εκ μέρους …», «για λογαριασμό …») on the roster, and
+  the LLM assist is on, the system asks the model. The system uses the answer
+  only if it is a person on the roster and the phrase names that person. The
+  videos then go to that person immediately, and the open mail shows the note
+  of the LLM assist. If the model is off or does not answer, the mail stays
+  with the sender.
 - A mail that a person forwards again does not queue the same videos again
   for the same journalist. The new links in it go into the queue. A
   different journalist who sends the same video always gets a separate
@@ -700,6 +730,10 @@ under «Για έγκριση» on the «Χρειάζονται έλεγχο» t
   and push **«Απόρριψη»** to confirm. The system uses the reason to learn
   what not to select again.
 
+A video from a player that the system does not know also waits under «Για
+έγκριση». When you approve it, the next videos from the same player do not
+wait. When you reject it, they wait again.
+
 **Exception: a trusted recipe.** MCR approved a recipe five times on a site
 and never rejected it there. That recipe can then deliver automatically. Its
 card is not under «Για έγκριση». It is with the delivered videos and has the
@@ -916,7 +950,7 @@ itself, because Dalet can have the file already. Only you can do the check.
 (`…_2.mxf`) on air. Do the check first.
 
 1. Get the file name of the job from the card or from «Ιστορικό» (for example
-   `3_PAPADAKI_FOTIA.mxf`).
+   `03_PAPADAKI_FOTIA.mxf`).
 2. Look for that file name in Dalet.
 3. If the video is in Dalet, push «Ολοκληρώθηκε».
 4. If the video is not in Dalet, push «Δοκιμή ξανά».
@@ -1048,6 +1082,7 @@ there only when it is complete.
 | card | κάρτα | one job on the desk |
 | cookies | cookies | the sign-in data of the station for a site |
 | day folder | υποφάκελος ημέρας | a subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§1) |
+| mail folder | υποφάκελος email | a subfolder `<NN>_<SUBJECT>` of one mail in a day folder (§1) |
 | delivery | παράδοση | the copy of a complete file into the watchfolder |
 | desk | γραφείο ελέγχου | the MCR page `/mcr` |
 | file locker | υπηρεσία αποστολής αρχείων | a file transfer site (WeTransfer, MEGA, …) |

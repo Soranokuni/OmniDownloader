@@ -164,14 +164,21 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 /// Whether `folder` (a delivery marker's parent) is `watchfolder` itself or one
-/// of its per-journalist day folders (P18.3), whatever the switch says now: a
-/// video delivered before the switch was turned either way is still in it.
+/// of its per-journalist day folders (P18.3), or a mail's folder inside one of
+/// those (P21.1), whatever the switch says now: a video delivered before the
+/// switch was turned either way is still in it. Every level is checked by its
+/// name, never deeper.
 pub fn in_watchfolder(folder: &Path, watchfolder: &Path) -> bool {
     if same_folder(folder, watchfolder) {
         return true;
     }
-    let day = folder.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| crate::delivery::is_day_folder_name(&n));
-    day && folder.parent().is_some_and(|p| same_folder(p, watchfolder))
+    let named = |p: &Path, test: fn(&str) -> bool| p.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| test(&n));
+    let is_day_of_wf =
+        |p: &Path| named(p, crate::delivery::is_day_folder_name) && p.parent().is_some_and(|wf| same_folder(wf, watchfolder));
+    if is_day_of_wf(folder) {
+        return true;
+    }
+    named(folder, crate::delivery::is_mail_folder_name) && folder.parent().is_some_and(is_day_of_wf)
 }
 
 /// The cause when `e` is a watchfolder that could not be written (P11.2a).
@@ -398,6 +405,17 @@ mod waiting_rule_tests {
         assert!(!in_watchfolder(&wf.join("sub"), wf));
         assert!(!in_watchfolder(&wf.join("ANNA_2026-12-09").join("ANNA_2026-12-09"), wf));
         assert!(!in_watchfolder(Path::new(r"\\fileserver\dalet\watch-old\ANNA_2026-12-09"), wf));
+        // P21.1: a mail's folder inside a day folder, and nothing else at that depth.
+        let day = wf.join("ANNA_2026-12-09");
+        assert!(in_watchfolder(&day.join("01_X"), wf));
+        assert!(in_watchfolder(&day.join("100_EPITHESI_STI_RIAZAN"), wf));
+        assert!(!in_watchfolder(&wf.join("01_X"), wf), "a mail folder outside a day folder");
+        assert!(!in_watchfolder(&day.join("01_X").join("01_X"), wf));
+        assert!(!in_watchfolder(&day.join("Ingested"), wf));
+        assert!(!in_watchfolder(&day.join("sub"), wf));
+        assert!(!in_watchfolder(&day.join("01_X").join("Ingested"), wf));
+        assert!(!in_watchfolder(&wf.join("sub").join("01_X"), wf));
+        assert!(!in_watchfolder(Path::new(r"\\fileserver\dalet\watch-old\ANNA_2026-12-09\01_X"), wf));
     }
 
     /// B2 of P11.2a: 30 s, 60 s, 2 min, then 5 min for every later wait.
@@ -662,10 +680,12 @@ impl DeliveryPaths {
     }
 
     /// Where a video of `journalist` delivered now goes: the watchfolder, or
-    /// its day folder for the server's local date (P18.3).
-    pub fn delivery_dir(&self, journalist: &str) -> PathBuf {
+    /// its day folder for the server's local date (P18.3), or for a mail's job
+    /// (`mail`: the job's `mail_folder` and `mail_day`) that mail's folder in
+    /// the day folder of the mail's date (P21.1).
+    pub fn delivery_dir(&self, journalist: &str, mail: Option<(&str, chrono::NaiveDate)>) -> PathBuf {
         let t = self.current();
-        crate::delivery::delivery_dir(&t.watchfolder, t.per_journalist_day, journalist, chrono::Local::now().date_naive())
+        crate::delivery::delivery_dir(&t.watchfolder, t.per_journalist_day, journalist, mail, chrono::Local::now().date_naive())
     }
 
     pub fn current(&self) -> DeliveryTargets {
@@ -1943,7 +1963,7 @@ impl BroadcastEngine {
 
         // 5. Atomic Delivery to Dalet Watchfolder
         self.enter_stage(job_id, owner, JobStage::Deliver, &job_temp).await?;
-        let dir = self.delivery.delivery_dir(&job.journalist);
+        let dir = self.delivery.delivery_dir(&job.journalist, job.mail_folder.as_deref().zip(job.mail_day));
         let delivered = match self.deliver_to_watchfolder(job_id, owner, &final_temp_mxf, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
             Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Err(e),
@@ -2335,7 +2355,7 @@ impl BroadcastEngine {
             drop(guard);
             return Err(e);
         }
-        let dir = self.delivery.delivery_dir(&job.journalist);
+        let dir = self.delivery.delivery_dir(&job.journalist, job.mail_folder.as_deref().zip(job.mail_day));
         self.reclaim_own_staging(job_id, &dir, &slug, run_started).await;
         let delivered = match self.deliver_to_watchfolder(job_id, owner, &ready, &dir, &slug, &job_temp).await {
             Ok(dest) => dest,
@@ -2665,7 +2685,7 @@ impl BroadcastEngine {
             return Err(self.held_changed(job_id, "its SHA-256 is not the one that was approved"));
         }
         // An approved video that waited, and a share that answers but has no room for it (P11.2a).
-        let dir = self.delivery.delivery_dir(&job.journalist);
+        let dir = self.delivery.delivery_dir(&job.journalist, job.mail_folder.as_deref().zip(job.mail_day));
         if job.delivery_wait {
             if let Err(e) = self.room_in_watchfolder(job_id, &slug, held.bytes.max(0) as u64).await {
                 drop(guard);
@@ -2981,7 +3001,7 @@ mod stopping_tests {
         let job = repo.get_job(id).unwrap().unwrap();
         let before = chrono::Local::now().date_naive();
 
-        let target = engine.delivery.delivery_dir(&job.journalist);
+        let target = engine.delivery.delivery_dir(&job.journalist, None);
         let delivered = engine
             .deliver_to_watchfolder(id, "host:1:0", &source, &target, "2_PAPADAKI_LIMANI", &job_temp)
             .await
@@ -3004,7 +3024,7 @@ mod stopping_tests {
 
         // The switch off again: the next delivery goes to the root, as before.
         engine.delivery.set_per_journalist_day(false);
-        assert_eq!(engine.delivery.delivery_dir(&job.journalist), watchfolder);
+        assert_eq!(engine.delivery.delivery_dir(&job.journalist, None), watchfolder);
     }
 }
 

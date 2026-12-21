@@ -528,7 +528,7 @@ async fn an_offered_article_video_can_be_queued_once_and_nothing_else() -> Resul
     assert_eq!(status, StatusCode::OK, "{body}");
     let new_id = body["job_id"].as_i64().unwrap();
     let queued = app.repo.get_job(new_id)?.unwrap();
-    assert_eq!((queued.url.as_str(), queued.slug.as_str()), (raw, "1D_MCR_SEISMOS"));
+    assert_eq!((queued.url.as_str(), queued.slug.as_str()), (raw, "01D_MCR_SEISMOS"));
     assert_eq!(queued.status, JobStatus::Pending);
     assert_eq!(queued.parent_job_id, Some(id), "the mail view files it under its article (plan P7.6)");
     // MCR had to queue it by hand (P11.0), and so acted on the article's own job too
@@ -690,7 +690,7 @@ async fn a_skipped_link_can_be_queued_from_its_mail_once() -> Result<()> {
         .send("POST", "/api/mails/queue-link", &app.mcr_token, Some(send("https://www.portal-news.example/")))
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["slug"], "2_GEORGIOU_SEISMOS", "next number, the mail's journalist, the story next to it");
+    assert_eq!(body["slug"], "02_GEORGIOU_SEISMOS", "next number, the mail's journalist, the story next to it");
     let job = app.repo.get_job(body["job_id"].as_i64().unwrap())?.unwrap();
     assert_eq!(job.email_message_id.as_deref(), Some("<m3@example.gr>"));
     assert_eq!(job.status, JobStatus::Pending);
@@ -1883,7 +1883,7 @@ async fn the_mcr_form_keeps_the_journalist_identity_and_the_slug_matches_the_sto
     assert_eq!((job.index_str.as_str(), job.keyword.as_str()), ("2-B", "FIRE-IN-THE-HILLS"));
     // The invariant the article code (`house_slug`) relies on.
     assert_eq!(job.slug, omni_core::slug::compose(&job.index_str, &job.journalist, &job.keyword));
-    assert_eq!(job.slug, "2_B_PAPA_DAKI_FIRE_IN_THE_HILLS");
+    assert_eq!(job.slug, "02_B_PAPA_DAKI_FIRE_IN_THE_HILLS");
     Ok(())
 }
 
@@ -1952,7 +1952,7 @@ async fn the_file_name_preview_is_the_name_the_job_gets() -> Result<()> {
         assert!(preview["slug"].as_str().unwrap().len() <= omni_core::slug::MAX_LEN);
     }
     let (_, r) = app.send("GET", "/api/slug-preview?index=1&journalist=MCR&keyword=fire%20in&for=rename", &app.mcr_token, None).await?;
-    assert_eq!(r["slug"], "1_MCR_FIREIN", "a rename's keyword keeps letters and digits only");
+    assert_eq!(r["slug"], "01_MCR_FIREIN", "a rename's keyword keeps letters and digits only");
     let (_, r) = app.send("GET", "/api/slug-preview?index=1&journalist=MCR&keyword=x&for=rename", &app.mcr_token, None).await?;
     assert!(r["slug"].is_null(), "a rename of one letter promises a name");
     Ok(())

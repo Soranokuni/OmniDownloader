@@ -63,6 +63,9 @@ pub const AUDIT_KEEP_DAYS: i64 = 365;
 /// Days a handled-mail record is kept (P1.21). Must stay above the mail watcher's
 /// `MAX_MAIL_AGE`, or a purged record could let an old mail in again.
 pub const MAIL_KEEP_DAYS: i64 = 90;
+/// Days a mail folder's number is kept in `mail_folders` (P21.1), by its mail day. As long
+/// as the handled-mail record, so a mail MCR can still read again keeps its folder.
+pub const MAIL_FOLDER_KEEP_DAYS: i64 = MAIL_KEEP_DAYS;
 /// Rows removed per transaction by the scheduled retention, so a lease heartbeat never waits long.
 pub const RETENTION_BATCH: i64 = 5000;
 /// The `mail_auto_retries.cause` of a mail a person asked to read again (P11.11b).
@@ -155,6 +158,9 @@ pub const PURGE_ORPHAN_HELD_SQL: &str = "DELETE FROM held_outputs WHERE job_id I
 /// an empty audit table would let `ensure_default_admin` create Admin / Admin again.
 pub const PURGE_AUDIT_SQL: &str = "DELETE FROM audit_logs WHERE id IN
      (SELECT id FROM audit_logs WHERE timestamp < ?1 AND id < (SELECT MAX(id) FROM audit_logs) LIMIT ?2)";
+/// Mail folder numbers of a mail day before ?1 (`YYYY-MM-DD`, P21.1), in batches of ?2.
+pub const PURGE_MAIL_FOLDERS_SQL: &str = "DELETE FROM mail_folders WHERE rowid IN
+     (SELECT rowid FROM mail_folders WHERE mail_day < ?1 LIMIT ?2)";
 /// One batch of old handled-mail records (?1 = cutoff, ?2 = batch).
 pub const PURGE_MAIL_SQL: &str = "DELETE FROM processed_mail WHERE rowid IN
      (SELECT rowid FROM processed_mail WHERE COALESCE(received_at, processed_at) < ?1 LIMIT ?2)";
@@ -259,11 +265,13 @@ pub struct RetentionCounts {
     pub sessions: usize,
     /// Autonomy outcome rows older than [`OUTCOME_KEEP_DAYS`] (P11.0).
     pub outcomes: usize,
+    /// Mail folder numbers whose mail day is older than [`MAIL_FOLDER_KEEP_DAYS`] (P21.1).
+    pub mail_folders: usize,
 }
 
 impl RetentionCounts {
     pub fn total(&self) -> usize {
-        self.jobs + self.job_events + self.evidence + self.held + self.audit + self.mail + self.sessions + self.outcomes
+        self.jobs + self.job_events + self.evidence + self.held + self.audit + self.mail + self.sessions + self.outcomes + self.mail_folders
     }
 }
 
@@ -978,15 +986,9 @@ fn inspect_marker_file(path: String, expected: u64) -> MarkerCheck {
             // An unreachable share reads as "not found" on Windows, so a missing
             // file only counts when its folder answers. A per-journalist day
             // folder (P18.3) MCR emptied and removed answers through the
-            // watchfolder above it: gone, not unreachable.
-            let is_dir = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
-            let parent = std::path::Path::new(&path).parent();
-            let parent_ok = parent.is_some_and(is_dir)
-                || parent.is_some_and(|p| {
-                    let day = p.file_name().is_some_and(|n| crate::slug::is_day_folder_name(&n.to_string_lossy()));
-                    let gone = matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-                    day && gone && p.parent().is_some_and(is_dir)
-                });
+            // watchfolder above it: gone, not unreachable. So does a mail's folder
+            // (P21.1) inside a day folder, with or without that day folder.
+            let parent_ok = std::path::Path::new(&path).parent().is_some_and(folder_answers);
             if e.kind() == std::io::ErrorKind::NotFound && parent_ok {
                 MarkerCheck::Missing
             } else {
@@ -994,6 +996,33 @@ fn inspect_marker_file(path: String, expected: u64) -> MarkerCheck {
             }
         }
     }
+}
+
+/// Whether the folder of a missing delivered file answers (blocking): it is a
+/// directory, or it is a mail folder (P21.1) and/or a day folder (P18.3) that
+/// is not found while the first folder above them that exists is a directory.
+/// Every level is checked by its name; never more than those two levels up.
+fn folder_answers(dir: &std::path::Path) -> bool {
+    let is_dir = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+    let gone = |p: &std::path::Path| matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let named = |p: &std::path::Path, test: fn(&str) -> bool| p.file_name().is_some_and(|n| test(&n.to_string_lossy()));
+    if is_dir(dir) {
+        return true;
+    }
+    let mut dir = dir;
+    if named(dir, crate::slug::is_mail_folder_name) {
+        let Some(day) = dir.parent().filter(|d| named(d, crate::slug::is_day_folder_name)) else {
+            return false;
+        };
+        if !gone(dir) {
+            return false;
+        }
+        if is_dir(day) {
+            return true;
+        }
+        dir = day;
+    }
+    named(dir, crate::slug::is_day_folder_name) && gone(dir) && dir.parent().is_some_and(is_dir)
 }
 
 /// A marker from its columns (`delivering_to`, `delivering_bytes`,
@@ -1606,6 +1635,9 @@ impl Repository {
             max_videos: None,
             parent_job_id: None,
             queued_by_operator: false,
+            mail_subject: None,
+            mail_day: None,
+            keyword_source: None,
         };
         Ok(self.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id())
     }
@@ -1798,6 +1830,12 @@ impl Repository {
             None
         };
 
+        // The mail's folder in the journalist's day folder (P21.1). Decided here, inside the
+        // Immediate transaction: it holds SQLite's write lock, so two enqueues (two workers, the
+        // watcher, a `mail-ingest` process) never read the same highest number. A duplicate
+        // returned above consumes no number.
+        let (mail_folder, mail_day) = Self::mail_folder_for(&tx, job, &journalist)?;
+
         let now = timestamps::now_string();
         tx.execute(
             r#"
@@ -1805,8 +1843,9 @@ impl Repository {
                 url, url_normalized, slug, journalist, keyword, index_str, priority,
                 status, stage, submitted_by_user_id, notes, email_source,
                 email_message_id, extraction_method, group_code, max_videos, parent_job_id,
-                created_at, updated_at, human_touched, touch_reason, same_video_as
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, human_touched, touch_reason, same_video_as,
+                mail_folder, mail_day, keyword_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 job.url,
@@ -1830,7 +1869,10 @@ impl Repository {
                 // MCR queued an offered video or a skipped mail link by hand (P11.0).
                 job.queued_by_operator,
                 job.queued_by_operator.then_some("queued"),
-                same_video_as
+                same_video_as,
+                mail_folder,
+                mail_day,
+                job.keyword_source
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1846,6 +1888,52 @@ impl Repository {
             &format!("Added Job #{id} ({}) status {}", job.slug, job.status.as_str()),
         )?;
         Ok(Enqueued::Created { id })
+    }
+
+    /// The `(mail_folder, mail_day)` a new job is stored with (P21.1), on the enqueue
+    /// transaction (its write lock serializes two enqueues, so no number is given twice).
+    /// Every number given is kept in `mail_folders`, a table no job discard or clear touches:
+    /// a job of a mail that already has a row for this journalist (a sibling, an offer, a
+    /// mail-view link, a re-read, a retry, even after its jobs were discarded) takes that
+    /// folder and day, so a mail is never split and never numbered twice. A mail's first job
+    /// with its received day gets the highest number of that journalist and day in the table
+    /// plus one, so a number is never handed out again while its row is kept (the nightly
+    /// retention prunes rows after [`MAIL_FOLDER_KEEP_DAYS`]). No mail key: none.
+    fn mail_folder_for(
+        conn: &rusqlite::Connection,
+        job: &NewJob,
+        journalist: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let Some(key) = job.email_message_id.as_deref() else {
+            return Ok((None, None));
+        };
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT folder, mail_day FROM mail_folders
+                 WHERE journalist = ?1 AND mail_key = ?2 ORDER BY rowid ASC LIMIT 1",
+                params![journalist, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((folder, day)) = existing {
+            return Ok((Some(folder), Some(day)));
+        }
+        let Some(day) = job.mail_day else {
+            return Ok((None, None));
+        };
+        let day = day.format("%Y-%m-%d").to_string();
+        let highest: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(number), 0) FROM mail_folders WHERE journalist = ?1 AND mail_day = ?2",
+            params![journalist, day],
+            |r| r.get(0),
+        )?;
+        let number = u32::try_from(highest).unwrap_or(0).saturating_add(1);
+        let folder = crate::slug::mail_folder_name(number, job.mail_subject.as_deref().unwrap_or_default());
+        conn.execute(
+            "INSERT INTO mail_folders (journalist, mail_day, mail_key, folder, number) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![journalist, day, key, folder, number],
+        )?;
+        Ok((Some(folder), Some(day)))
     }
 
     /// Finish a leased job in a terminal state and release the lease.
@@ -2673,6 +2761,44 @@ impl Repository {
                 params![job_id, now, format!("Renamed to {slug}: the article has more videos")],
             )?;
         }
+        Ok(changed == 1)
+    }
+
+    /// The worker holding the lease names a mail job that only its link (or
+    /// nothing) named from its page's title (P21.4b): `keyword`, `slug`, and
+    /// `keyword_source = 'page_title'`, so it happens at most once per job,
+    /// across retries. Only before extraction ends (stage QUEUED or EXTRACT), on
+    /// a job no person has renamed or acted on (`human_touched = 0`; this does not
+    /// set it), with no video held or waiting for the watchfolder. One statement:
+    /// a person's rename, a cancel or a reaped lease meanwhile makes it `false`
+    /// and nothing is written.
+    pub fn rename_leased_job_keyword(&self, job_id: i64, owner: &str, keyword: &str, slug: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE queue SET keyword = ?, slug = ?, keyword_source = 'page_title', updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND human_touched = 0
+               AND keyword_source IN ('url', 'fallback')
+               AND status = 'RUNNING' AND stage IN ('QUEUED', 'EXTRACT')
+               AND delivery_wait = 0
+               AND NOT EXISTS (SELECT 1 FROM held_outputs h
+                               WHERE h.job_id = queue.id AND (h.decision IS NULL OR h.decision = 'approved'))",
+            params![keyword.to_uppercase(), slug, timestamps::now_string(), job_id, owner],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// The worker holding the lease asked the page for a name and found none
+    /// new (P21.4b): `keyword_source = 'page_title_none'`, so no retry asks
+    /// again. The name stays. `false` when the job is no longer this worker's
+    /// or no longer named by its link only.
+    pub fn mark_leased_job_title_tried(&self, job_id: i64, owner: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE queue SET keyword_source = 'page_title_none', updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'
+               AND keyword_source IN ('url', 'fallback')",
+            params![timestamps::now_string(), job_id, owner],
+        )?;
         Ok(changed == 1)
     }
 
@@ -5864,6 +5990,13 @@ impl Repository {
             touch_reason: row.get("touch_reason").ok().flatten(),
             first_error_code: row.get("first_error_code").ok().flatten(),
             same_video_as: row.get("same_video_as").ok().flatten(),
+            mail_folder: row.get("mail_folder").ok().flatten(),
+            mail_day: row
+                .get::<_, Option<String>>("mail_day")
+                .ok()
+                .flatten()
+                .and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()),
+            keyword_source: row.get("keyword_source").ok().flatten(),
 
             created_at: timestamps::parse_opt(row.get("created_at").ok()),
             updated_at: timestamps::parse_opt(row.get("updated_at").ok()),
@@ -8420,7 +8553,10 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(false);
         }
-        note_mcr_decision(&tx, job_id, "approved", None, Learn::Approved, chrono::Utc::now())?;
+        // A player hold (P21.6e) teaches its host, never a stale repair attempt of the job.
+        if !learn_player(&tx, job_id, true, &now)? {
+            note_mcr_decision(&tx, job_id, "approved", None, Learn::Approved, chrono::Utc::now())?;
+        }
         tx.execute(
             "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
             params![job_id, now, format!("Approved by {by}; delivering the held file")],
@@ -8456,7 +8592,10 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(false);
         }
-        note_mcr_decision(&tx, job_id, "rejected", Some(reason), if reason == "wrong_video" { Learn::WrongVideo } else { Learn::Nothing }, chrono::Utc::now())?;
+        // Any reason untrusts a player (P21.6e).
+        if !learn_player(&tx, job_id, false, &now)? {
+            note_mcr_decision(&tx, job_id, "rejected", Some(reason), if reason == "wrong_video" { Learn::WrongVideo } else { Learn::Nothing }, chrono::Utc::now())?;
+        }
         tx.execute(
             "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
             params![job_id, now, format!("Rejected by {by} ({reason}): {message}")],
@@ -8555,7 +8694,11 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(None);
         }
-        note_mcr_decision(&tx, job_id, "rejected", Some("wrong_video"), Learn::WrongVideo, now)?;
+        // A player hold (P21.6e2): «next» is a rejection of the player; the
+        // repair ladder's notes are left alone, as in `reject_held`.
+        if !learn_player(&tx, job_id, false, &at)? {
+            note_mcr_decision(&tx, job_id, "rejected", Some("wrong_video"), Learn::WrongVideo, now)?;
+        }
         tx.execute(
             "INSERT INTO repair_attempts (job_id, started_at, mode, rung, candidates_json, next_index, domain)
              VALUES (?, ?, 'hold', 'next', ?, ?, ?)",
@@ -8734,7 +8877,8 @@ impl Repository {
     }
 
     /// Scheduled retention (P1.21): finished jobs 90 days after they finished,
-    /// audit entries 365 days, handled-mail records 90 days, expired sessions.
+    /// audit entries 365 days, handled-mail records 90 days, mail folder numbers 90 days
+    /// after their mail day (P21.1), expired sessions.
     ///
     /// Jobs are removed in batches of `RETENTION_BATCH`, one immediate
     /// transaction each. Their events and repair attempts go by CASCADE; the
@@ -8766,6 +8910,16 @@ impl Repository {
             "mail",
             self.delete_in_batches(PURGE_MAIL_SQL, &timestamps::format(now - Duration::days(MAIL_KEEP_DAYS)), &mut counts.mail),
         );
+        note(
+            "mail folders",
+            self.delete_in_batches(
+                PURGE_MAIL_FOLDERS_SQL,
+                &(now.with_timezone(&chrono::Local).date_naive() - Duration::days(MAIL_FOLDER_KEEP_DAYS))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                &mut counts.mail_folders,
+            ),
+        );
         note("sessions", self.purge_expired_sessions().map(|n| counts.sessions = n));
         note(
             "outcomes",
@@ -8783,8 +8937,8 @@ impl Repository {
                 "INFO",
                 "retention",
                 &format!(
-                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s){}",
-                    counts.jobs, counts.job_events, counts.evidence, counts.held, counts.audit, counts.mail, counts.sessions, counts.outcomes,
+                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} mail folder number(s), {} expired session(s), {} outcome row(s){}",
+                    counts.jobs, counts.job_events, counts.evidence, counts.held, counts.audit, counts.mail, counts.mail_folders, counts.sessions, counts.outcomes,
                     if counts.errors.is_empty() { String::new() } else { format!("; {} part(s) failed", counts.errors.len()) }
                 ),
             ) {
@@ -9307,6 +9461,138 @@ pub struct HeldWaiting {
     pub count: i64,
     pub oldest_held_at: Option<DateTime<Utc>>,
     pub soonest_expires_at: Option<DateTime<Utc>>,
+}
+
+// ---- players learned from MCR (P21.6e) ----
+
+/// A host of an unnamed in-article player that MCR decided on. Trusted (its
+/// videos are delivered without waiting) while the last decision is an approval.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlayerHost {
+    pub host: String,
+    pub approvals: i64,
+    pub rejections: i64,
+    pub last_decision: String,
+    /// `None` when the stored text does not parse; never shown as "now".
+    pub first_at: Option<DateTime<Utc>>,
+    pub last_at: Option<DateTime<Utc>>,
+    pub last_job_id: Option<i64>,
+}
+
+impl PlayerHost {
+    pub fn trusted(&self) -> bool {
+        self.last_decision == "approved"
+    }
+}
+
+impl Repository {
+    /// The held video of a job this worker still leases came from the unnamed
+    /// player at `host`: MCR's decision on it teaches that host. `false` (nothing
+    /// written) when the lease is gone or the job has no waiting hold.
+    pub fn mark_held_frame(&self, job_id: i64, owner: &str, host: &str) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ours: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM queue WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+                params![job_id, owner],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ours.is_none() {
+            return Ok(false);
+        }
+        let n = tx.execute(
+            "UPDATE held_outputs SET frame_host = ? WHERE job_id = ? AND decision IS NULL",
+            params![host, job_id],
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// Whether MCR's last decision on a video from the player at `host` was an
+    /// approval. Never for an IP literal or an empty host.
+    pub fn player_host_trusted(&self, host: &str) -> Result<bool> {
+        if host.is_empty() || crate::urlnorm::is_ip_host(host) {
+            return Ok(false);
+        }
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM player_hosts WHERE host = ? AND last_decision = 'approved' AND approvals >= 1",
+                params![host],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The learned players, the most recently decided first (at most 500).
+    pub fn list_player_hosts(&self) -> Result<Vec<PlayerHost>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT host, approvals, rejections, last_decision, first_at, last_at, last_job_id
+               FROM player_hosts ORDER BY last_at DESC, host LIMIT 500",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PlayerHost {
+                host: r.get(0)?,
+                approvals: r.get(1)?,
+                rejections: r.get(2)?,
+                last_decision: r.get(3)?,
+                first_at: timestamps::parse_opt(r.get(4)?),
+                last_at: timestamps::parse_opt(r.get(5)?),
+                last_job_id: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Admin's «Forget»: the host is removed; its next video waits again.
+    /// `false` when it was not there.
+    pub fn forget_player_host(&self, host: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute("DELETE FROM player_hosts WHERE host = ?", params![host])?;
+        Ok(n == 1)
+    }
+}
+
+/// MCR decided on a held video: when it came from an unnamed player
+/// (`frame_host` set), the host learns the decision, in the decision's own
+/// transaction. Returns whether the hold was such a player hold; the caller
+/// then leaves the repair ladder's notes alone. An IP literal is a player hold
+/// that is never recorded.
+fn learn_player(tx: &rusqlite::Transaction<'_>, job_id: i64, approved: bool, now: &str) -> Result<bool> {
+    let host: Option<String> = tx
+        .query_row("SELECT frame_host FROM held_outputs WHERE job_id = ?", params![job_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(host) = host else { return Ok(false) };
+    if crate::urlnorm::is_ip_host(&host) {
+        return Ok(true);
+    }
+    let (approvals, rejections, decision) = if approved { (1_i64, 0_i64, "approved") } else { (0, 1, "rejected") };
+    tx.execute(
+        "INSERT INTO player_hosts (host, approvals, rejections, last_decision, first_at, last_at, last_job_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host) DO UPDATE SET
+            approvals = approvals + excluded.approvals,
+            rejections = rejections + excluded.rejections,
+            last_decision = excluded.last_decision,
+            last_at = excluded.last_at,
+            last_job_id = excluded.last_job_id",
+        params![host, approvals, rejections, decision, now, now, job_id],
+    )?;
+    let (level, message) = if approved {
+        ("INFO", format!("MCR approved a video from the player at {host}: its next videos go to the watchfolder without waiting"))
+    } else {
+        ("WARN", format!("MCR rejected a video from the player at {host}: its next videos wait for approval again"))
+    };
+    tx.execute(
+        "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, ?, ?)",
+        params![job_id, now, level, message],
+    )?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

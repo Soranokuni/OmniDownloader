@@ -442,6 +442,21 @@
       </div>
       <div class="row"><button class="btn" type="button" id="sites-more" hidden data-t="admin.more"></button></div>
     </section>
+    <section class="card stack" id="player-hosts" data-keywords="player players iframe trusted">
+      <div class="section-head">
+        <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.players.title"></h2>
+        <button class="btn" type="button" id="player-hosts-refresh" data-t="admin.refresh"></button>
+      </div>
+      <p class="note" data-t="admin.players.about"></p>
+      <div class="card flush">
+        <table>
+          <thead>
+            <tr><th data-t="admin.players.col.host"></th><th data-t="admin.col.state"></th><th class="right" data-t="admin.players.approvals"></th><th class="right" data-t="admin.players.rejections"></th><th data-t="admin.players.last"></th><th class="right"></th></tr>
+          </thead>
+          <tbody id="player-hosts-body"><tr><td colspan="6" class="empty" data-t="admin.loading"></td></tr></tbody>
+        </table>
+      </div>
+    </section>
     <section class="card stack" id="cookies" data-keywords="cookies login sign in">
       <div class="section-head">
         <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.cookies.title"></h2>
@@ -766,6 +781,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=63"></script>
+<script type="module" src="/static/admin.js?v=66"></script>
 </body>
 </html>

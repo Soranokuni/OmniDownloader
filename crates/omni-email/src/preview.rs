@@ -65,10 +65,9 @@ pub fn render(mail: &InboundMail, parsed: &ParsedEmail, seen: Option<&str>) -> S
         for j in &s.jobs {
             let _ = writeln!(
                 out,
-                "      {}_{}_{}  {}  [{}, {}, confidence {:.2}{}]",
-                j.index_str,
-                parsed.journalist.surname,
-                j.keyword,
+                "      {}  {}  [{}, {}, confidence {:.2}{}]",
+                // The name the watcher gives the job (P21.2: `01_…`).
+                omni_core::slug::compose(&j.index_str, &parsed.journalist.surname, &j.keyword),
                 j.url,
                 tier_label(j.tier),
                 j.status.as_str(),

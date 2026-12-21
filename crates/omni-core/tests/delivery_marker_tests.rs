@@ -493,3 +493,65 @@ fn a_removed_day_folder_reads_as_a_missing_file_not_a_share_that_is_down() {
     assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")));
     assert!(!job.delivery_wait, "it waits for a watchfolder that answers");
 }
+
+/// P21.1: a video delivered into a mail's folder inside a day folder is found by
+/// the restart's marker check at its full path; the job finishes with it.
+#[test]
+fn a_crash_after_the_rename_into_a_mail_folder_finishes_the_job_with_the_full_path() {
+    let fx = Fixture::new();
+    let id = fx.at_deliver(20);
+    let mail = fx.watchfolder().join("ANNA_2026-12-09").join("01_X");
+    std::fs::create_dir_all(&mail).unwrap();
+    let file = mail.join("20_ANNA_TEST.mxf");
+    std::fs::write(&file, vec![7u8; 512]).unwrap();
+    assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&file), 512).unwrap());
+
+    assert_eq!(fx.repo.recover_on_startup(HOST).unwrap(), 0, "a video in a mail folder was requeued");
+
+    let job = fx.repo.get_job(id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(job.file_path.as_deref(), Some(path_str(&file).as_str()));
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 512, "the delivered file was touched");
+}
+
+/// P21.1: MCR removed an emptied mail folder (its day folder still there), or
+/// the whole day folder with it: the folder above answers, so the file is gone,
+/// not the share down. Negative control: the mail-folder level removed from
+/// `folder_answers` → the job waits for a share that is up.
+#[test]
+fn a_removed_mail_folder_reads_as_a_missing_file_with_or_without_its_day_folder() {
+    let fx = Fixture::new();
+    std::fs::create_dir_all(fx.watchfolder().join("ANNA_2026-12-09")).unwrap();
+    let cases = [
+        (21, fx.watchfolder().join("ANNA_2026-12-09").join("01_X").join("21_ANNA_TEST.mxf")),
+        (22, fx.watchfolder().join("ANNA_2026-12-10").join("02_X").join("22_ANNA_TEST.mxf")),
+    ];
+    for (n, gone) in cases {
+        let id = fx.at_deliver(n);
+        assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&gone), 4096).unwrap());
+
+        let report = fx.repo.recover_on_startup_report(HOST).unwrap();
+        assert_eq!((report.requeued, report.reviewed), (0, 1), "{gone:?}: {report:?}");
+        let job = fx.repo.get_job(id).unwrap().unwrap();
+        assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")), "{gone:?}");
+        assert!(!job.delivery_wait, "{gone:?}: it waits for a watchfolder that answers");
+    }
+}
+
+/// P21.1: only a mail folder's name inside a day folder's name is walked up
+/// through; any other missing folder still reads as a share that may be down.
+#[test]
+fn a_removed_folder_that_is_not_a_mail_folder_is_not_taken_as_missing() {
+    let fx = Fixture::new();
+    std::fs::create_dir_all(fx.watchfolder().join("ANNA_2026-12-09")).unwrap();
+    let cases = [
+        (23, fx.watchfolder().join("ANNA_2026-12-09").join("notamail").join("23_ANNA_TEST.mxf")),
+        (24, fx.watchfolder().join("01_X").join("24_ANNA_TEST.mxf")),
+    ];
+    for (n, gone) in cases {
+        let id = fx.at_deliver(n);
+        assert!(fx.repo.mark_delivering(id, OWNER, &path_str(&gone), 4096).unwrap());
+        let report = fx.repo.recover_on_startup_report(HOST).unwrap();
+        assert_eq!(report.reviewed, 0, "{gone:?}: {report:?}");
+    }
+}

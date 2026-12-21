@@ -1851,7 +1851,8 @@ async fn run_daemon(
         // them, and the admin panel's tool installs wait for them (`startup_hold`).
         // One LLM assist for the watcher, the admin panel and the health check;
         // the panel swaps it when the settings are saved (plan P4.22).
-        let live_llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
+        let live_llm =
+            omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config).with_titles_when_off());
         // The mailbox the watcher reads, which the admin panel swaps when the mail settings
         // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
         let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));

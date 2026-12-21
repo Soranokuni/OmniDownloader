@@ -1,14 +1,16 @@
 //! MCR's «Έγινε ingest» (P18.28): MCR dragged a delivered video into Dalet by
 //! hand, and the file is moved into the sub-folder `Ingested` of the folder
-//! it was delivered to (a journalist's day folder, or the watchfolder's top
-//! level). An operator who opens the folder sees only what still waits.
+//! it was delivered to (a mail's folder in a journalist's day folder (P21.1),
+//! a day folder, or the watchfolder's top level). An operator who opens the
+//! folder sees only what still waits.
 //!
 //! "Never delete or overwrite a file in the watchfolder": the move is only
 //! [`rename_no_replace`] (same volume, never replaces; a clash takes the next
 //! `_N`), never a copy, a delete or a plain rename. Only the job's own
-//! recorded file moves, and only when it lies in the current watchfolder or
-//! one day folder of it. The order is: the intent (`ingest_to`) is written,
-//! the file is renamed, then the job is marked in one transaction. A crash
+//! recorded file moves, and only when it lies in the current watchfolder, one
+//! day folder of it or one mail folder of such a day folder. The order is:
+//! the intent (`ingest_to`) is written, the file is renamed, then the job is
+//! marked in one transaction. A crash
 //! between the rename and the mark leaves the intent, and the next press
 //! finishes it from what the folder shows; nothing is moved twice.
 
@@ -343,8 +345,10 @@ fn newer_job_owns(repo: &Repository, id: i64, mine: Option<DateTime<Utc>>, path:
 }
 
 /// A delivered file the press may move: a plain, absolute-or-not path with
-/// no `..` or `.`, not a staging or probe name, in the watchfolder itself or
-/// one day folder of it, with no link on the way. Asks the share (links).
+/// no `..` or `.`, not a staging or probe name, in the watchfolder itself, one
+/// day folder of it or one mail folder of such a day folder (P21.1), with no
+/// link on the way (the file, its folder, and the day folder above a mail
+/// folder). Asks the share (links).
 fn movable(path: &Path, watchfolder: &Path) -> bool {
     if path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
         return false;
@@ -356,7 +360,9 @@ fn movable(path: &Path, watchfolder: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
-    in_watchfolder(parent, watchfolder) && !is_link(parent) && !is_link(path)
+    // Above a mail folder is its day folder, below the watchfolder: not a link either.
+    let day_above = parent.parent().filter(|day| !same_folder(parent, watchfolder) && !same_folder(day, watchfolder));
+    in_watchfolder(parent, watchfolder) && !is_link(parent) && !day_above.is_some_and(is_link) && !is_link(path)
 }
 
 /// An error kind a rename gives when the file is open or the account may not move it.

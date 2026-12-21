@@ -32,9 +32,9 @@ fn platform_videos_become_sibling_jobs_and_raw_streams_are_offered() {
 
     // The job being processed is renamed 1 -> 1A, in the row and in memory
     // (the pipeline delivers under the in-memory slug).
-    assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "1A_MCR_SEISMOS"));
+    assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "01A_MCR_SEISMOS"));
     let row = repo.get_job(job.id).unwrap().unwrap();
-    assert_eq!(row.slug, "1A_MCR_SEISMOS");
+    assert_eq!(row.slug, "01A_MCR_SEISMOS");
 
     // Siblings: queued, same journalist/keyword/priority/mail, own URL.
     let mut jobs = repo.get_all_jobs().unwrap();
@@ -44,7 +44,7 @@ fn platform_videos_become_sibling_jobs_and_raw_streams_are_offered() {
         siblings.iter().map(|j| (j.url.as_str(), j.slug.as_str(), j.status)).collect();
     assert_eq!(
         summary,
-        vec![(X2, "1B_MCR_SEISMOS", JobStatus::Pending), (X3, "1C_MCR_SEISMOS", JobStatus::Pending)]
+        vec![(X2, "01B_MCR_SEISMOS", JobStatus::Pending), (X3, "01C_MCR_SEISMOS", JobStatus::Pending)]
     );
     assert!(siblings.iter().all(|j| j.priority == 3 && j.email_message_id.as_deref() == Some("<m1@example.gr>")));
     // The MCR mail view files them under the article's link (plan P7.6),
@@ -279,4 +279,24 @@ fn an_offer_mcr_already_queued_keeps_its_index_when_a_sibling_is_planned() {
     let kept = offers(&repo, job.id);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].index_str, "1B", "a queued offer's label matches its child job");
+}
+
+/// P21.4b: a sibling takes its parent's name as it is when queued and never a
+/// source the worker would rename from (`url`, `fallback`): one article, one
+/// name, whatever its parent was named by.
+#[test]
+fn a_sibling_never_inherits_a_renamable_source() {
+    for parent in [Some("url"), Some("fallback"), Some("page_title"), Some("title"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::new(dir.path().join("omni.db")).unwrap();
+        let mut j = NewJob::new(ARTICLE, "01_MCR_SEISMOS", "MCR");
+        j.keyword = "SEISMOS".into();
+        j.keyword_source = parent.map(String::from);
+        repo.enqueue(&j, DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+        let mut job = repo.lease_job("host:1:1", 180).unwrap().unwrap();
+        queue_article_siblings(&repo, "host:1:1", &mut job, X1, &[X1.to_string(), X2.to_string()], &Default::default());
+        let queued = repo.get_all_jobs().unwrap().into_iter().find(|s| s.url == X2).expect("a sibling");
+        assert_eq!(queued.keyword_source, None, "parent {parent:?}");
+        assert_eq!(queued.keyword, "SEISMOS", "the article's name");
+    }
 }

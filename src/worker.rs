@@ -559,6 +559,21 @@ pub(crate) fn finish_held(repo: &Repository, job_id: i64, owner: &str) -> Result
     repo.finish(job_id, owner, JobStatus::AwaitingApproval, None, None, None)
 }
 
+/// The held video's player (`frame_host`, P21.6e) is marked, then the job is
+/// parked: after the park, MCR could decide before the mark lands. A mark
+/// that fails is logged and the job is still parked (P21.6e2): the video
+/// waits and nothing is learned.
+fn park_held(repo: &Repository, job_id: i64, owner: &str, frame_host: Option<&str>) -> Result<bool> {
+    if let Some(h) = frame_host {
+        match repo.mark_held_frame(job_id, owner, h) {
+            Ok(true) => {}
+            Ok(false) => warn!("Job #{job_id}: no longer ours; the held video's player is not recorded"),
+            Err(_) => warn!("Job #{job_id}: the held video's player at {h} could not be recorded; it waits for MCR"),
+        }
+    }
+    finish_held(repo, job_id, owner)
+}
+
 /// The review card's text when the article's own video player could not be
 /// read (P18.20c).
 pub const VENDOR_UNREAD_EL: &str = "Το βίντεο του άρθρου είναι σε player που δεν διαβάστηκε αυτόματα· δεν παραδόθηκε τίποτα, για να μην πάει λάθος βίντεο. Ανοίξτε τον σύνδεσμο και ελέγξτε το βίντεο. Το «Δοκιμή ξανά» ξαναδιαβάζει τη σελίδα.";
@@ -679,6 +694,105 @@ pub(crate) fn discard_finished_capture(repo: &Repository, engine: &BroadcastEngi
     }
 }
 
+/// The longest the page-title naming may hold a job back (P21.4b).
+const PAGE_TITLE_BUDGET: Duration = Duration::from_secs(20);
+/// yt-dlp's title lookup inside [`PAGE_TITLE_BUDGET`].
+const PAGE_TITLE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The job's history when no title names the video.
+pub(crate) const NO_PAGE_TITLE_EVENT: &str = "No page title found; the name stays";
+
+/// Whether the worker asks this job's page for a name (P21.4b): a mail job only
+/// its link (or nothing) named, no person acted on, never delivered, with a web
+/// link. The repository's guard decides again at the rename.
+fn wants_page_title_name(job: &omni_core::models::Job) -> bool {
+    job.named_by_link_only()
+        && !job.human_touched
+        && job.delivered_at.is_none()
+        && (job.url.starts_with("http://") || job.url.starts_with("https://"))
+}
+
+/// The job's page title, tidied for its site (P21.4): the page's own title
+/// (oEmbed / `og:title`, its lookup public addresses only), else yt-dlp's.
+/// Nothing is asked about a link whose host is not public (P2.12: the job path
+/// judges it right after); yt-dlp is never asked about a file-locker link or
+/// an attachment.
+async fn page_title_of(repair: &repair::RepairCtx, job: &omni_core::models::Job) -> Option<String> {
+    let (parsed, host) = omni_core::net::parse_public_url(&job.url).ok()?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if host.parse::<std::net::IpAddr>().is_err() && !repair.env.host_is_public(&host, port).await {
+        return None;
+    }
+    let url = job.url.as_str();
+    let tidy = |t: &str| Some(omni_email::link_titles::tidy_for(t, url)).filter(|t| !t.is_empty());
+    if let Some(t) = repair.env.titles().titles(std::slice::from_ref(&job.url)).await.get(url).and_then(|t| tidy(t)) {
+        return Some(t);
+    }
+    if matches!(job.extraction_method.as_deref(), Some("locker" | "attachment")) || omni_core::locker::is_locker(url) {
+        return None;
+    }
+    let info = repair.env.ytdl_probe(parsed.as_str(), PAGE_TITLE_PROBE_TIMEOUT).await.ok()?;
+    info.title.as_deref().and_then(tidy)
+}
+
+/// P21.4b: a mail video whose name came only from its link (or `ASSET`) is
+/// named once from its page's title, before extraction. Never fails the job:
+/// no title, a timeout or an error leaves the name. Only the lease holder
+/// renames, never after a person did, never past EXTRACT; `job` follows the row.
+async fn name_from_page_title(
+    repo: &Repository,
+    repair: &repair::RepairCtx,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    cancel: &CancellationToken,
+) {
+    if !wants_page_title_name(job) {
+        return;
+    }
+    let job_id = job.id;
+    let Some(title) = until_cancelled(cancel, tokio::time::timeout(PAGE_TITLE_BUDGET, page_title_of(repair, job))).await else {
+        return;
+    };
+    // Tried once (P21.4b): no title, or none that names the video anew, is
+    // stored too, so no retry asks again. Only while the lease is ours.
+    let tried = |job: &mut omni_core::models::Job| match repo.mark_leased_job_title_tried(job_id, owner) {
+        Ok(true) => {
+            job.keyword_source = Some(omni_core::models::KEYWORD_SOURCE_PAGE_TITLE_NONE.to_string());
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            warn!("Job #{job_id}: the page-title lookup could not be recorded: {e:#}");
+            false
+        }
+    };
+    let Some(title) = title.ok().flatten() else {
+        if tried(job) {
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), NO_PAGE_TITLE_EVENT);
+        }
+        return;
+    };
+    let keyword = omni_email::parser::keyword_from_title(&title).filter(|k| !omni_email::parser::is_generic_keyword(k));
+    let Some(keyword) = keyword.filter(|k| *k != job.keyword) else {
+        tried(job);
+        return;
+    };
+    let slug = omni_core::slug::compose(&job.index_str, &job.journalist, &keyword);
+    match repo.rename_leased_job_keyword(job_id, owner, &keyword, &slug) {
+        Ok(true) => {
+            let old = std::mem::replace(&mut job.slug, slug);
+            job.keyword = keyword;
+            job.keyword_source = Some(omni_core::models::KEYWORD_SOURCE_PAGE_TITLE.to_string());
+            // Slugs only: never the title or the link.
+            let line = format!("Named from the page title: {old} -> {}", job.slug);
+            info!("Job #{job_id}: {line}");
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), &line);
+        }
+        // A person renamed it meanwhile, or the lease moved: nothing more is written.
+        Ok(false) => info!("Job #{job_id}: not named from the page title (renamed by a person, or no longer ours)"),
+        Err(e) => warn!("Job #{job_id}: the name from the page title could not be stored: {e:#}"),
+    }
+}
+
 /// Run one leased job through the pipeline.
 ///
 /// Extracted from the worker loop so the lease, the heartbeat and the permit are
@@ -729,6 +843,11 @@ async fn run_job_steps(
     if job.delivery_wait {
         return run_waiting_delivery(repo, engine, owner, &job, &cancel, repair).await;
     }
+
+    // A mail video only its link (or nothing) named takes its page's title now
+    // (P21.4b), once, before the article is read: its siblings inherit the name.
+    let mut job = job;
+    name_from_page_title(repo, repair, owner, &mut job, &cancel).await;
 
     // File lockers are never handed to yt-dlp as they are: the link is a landing
     // page, not a media URL. A share of one file the vendor serves directly
@@ -813,7 +932,6 @@ async fn run_job_steps(
     // still carries "…-ΒΙΝΤΕΟ", and some sites (amna.gr) answer 200 for the
     // decorated address, so a 404 never says so. The same rule as the
     // parser: no guess, no request.
-    let mut job = job;
     // The first request of the job path is the first thing checked (P2.12): a link to a
     // loopback, private, link-local or reserved address ends the job here, before any
     // request of any kind (the dead-link check, the site API, yt-dlp, the browser).
@@ -1136,6 +1254,11 @@ async fn run_job_steps(
     // What the browser saw, kept for a job that ends without a video (P10.1).
     let mut snapshot: Option<omni_browser::PageSnapshot> = None;
     let mut sniffed_streams: Vec<String> = Vec::new();
+    // The unnamed player pages among them (P21.6a): not a sign of the page's own video.
+    let mut frame_streams: Vec<String> = Vec::new();
+    // The host of the unnamed player whose video this run holds for MCR (P21.6e): MCR's
+    // decision on the held video teaches it.
+    let mut held_frame_host: Option<String> = None;
     // Every video the sniffer found is already queued as this job's sibling: the
     // job ends as NO_STREAM_FOUND for that reason, without the page assessment or
     // the repair ladder (they would look for, and could repair into, a second copy).
@@ -1148,6 +1271,9 @@ async fn run_job_steps(
         };
     // The sniffer, taken first, found no usable video: yt-dlp's own pick is tried (P3.15).
     let mut sniff_end = SniffEnd::NotRun;
+    // The browser opened the page and found no video in it (P21.6b), not a timeout
+    // or a browser that never started.
+    let mut sniff_saw_nothing = false;
     // A sniff's own download is never the nightly build's to try again; a sniff
     // that found nothing leaves yt-dlp's failure, which it is (P18.8).
     if sniff && (orig_url.starts_with("http://") || orig_url.starts_with("https://")) {
@@ -1221,6 +1347,10 @@ async fn run_job_steps(
                     |u| omni_browser::sniffer::is_demoted(&bundle.meta, u),
                 );
                 furniture_urls.extend(furniture.iter().map(|f| f.url.clone()));
+                // An unnamed player page (P21.6a) goes through yt-dlp only as this job's
+                // video, held for MCR: never queued as a sibling or offered.
+                let is_frame = |u: &str| bundle.meta.get(u).is_some_and(|m| m.frame);
+                let offered_furniture = offerable_furniture(&furniture, &bundle.meta);
                 // No stream on a loopback, private or reserved address is probed, chosen or
                 // downloaded (P2.12). Screened before the first probe of any of them.
                 // Nothing public left after dropping internal ones: the job ends here, and yt-dlp is
@@ -1250,9 +1380,22 @@ async fn run_job_steps(
                 streams = left;
                 furniture_urls.extend(dropped_held.iter().cloned());
                 refused_held.extend(dropped_held);
+                // A video in a card of another article of the site is that article's (P21.5): never
+                // this job's, never queued or offered, and refused if yt-dlp's own pick comes to it.
+                // Only the job's events list it. Not furniture: the repair ladder, whose videos always
+                // wait for MCR, may still recover one marked so by mistake.
+                let (own, other_stories) = split_other_stories(streams, &bundle.meta);
+                for u in &other_stories {
+                    info!("Job #{job_id}: {} belongs to another article; not taken", omni_core::cookies::host_and_path(u));
+                    note_event(repo, job_id, "WARN", Some(JobStage::Extract), &format!("Video of another article on the page, not taken: {u}"));
+                }
+                let only_other_stories = own.is_empty() && !other_stories.is_empty();
+                refused_held.extend(other_stories);
+                streams = own;
                 // Only what is left after the photo-only posts are dropped
                 // says the page has a video.
                 sniffed_streams = streams.clone();
+                frame_streams = streams.iter().filter(|u| is_frame(u)).cloned().collect();
                 let primary = if streams.contains(&bundle.primary_stream) {
                     Some(bundle.primary_stream.clone())
                 } else {
@@ -1280,9 +1423,11 @@ async fn run_job_steps(
                     let choice = omni_broadcast::downloader::choose_primary(&cands, omni_broadcast::downloader::MAX_LIVE_PROBES, |u| {
                         let cancel = &cancel;
                         let probes = &probes;
+                        // The article site's cookies never go to an unnamed player's host (P21.6a).
+                        let cookies = frame_cookies(is_frame(&u), session.cookies.as_deref());
                         async move {
                             tokio::select! {
-                                p = engine.probe_candidate(probes, job_id, &u, Some(&session.referer), Some(&session.user_agent), session.cookies.as_deref()) => p,
+                                p = engine.probe_candidate(probes, job_id, &u, Some(&session.referer), Some(&session.user_agent), cookies) => p,
                                 _ = cancel.cancelled() => omni_broadcast::downloader::Probe::Unknown,
                             }
                         }
@@ -1320,11 +1465,17 @@ async fn run_job_steps(
                         return Ok(());
                     }
                 }
+                // The page's own file of its Dailymotion video is only that video's fallback
+                // (P21.7): never queued or offered beside it.
+                if let Some(p) = &primary {
+                    streams = without_fallbacks(streams, p, &bundle.meta);
+                    streams = without_other_frames(streams, p, &bundle.meta);
+                }
                 // The site's furniture is offered to MCR whatever the job takes; when the job
                 // queues the article's siblings they write the offered list first, so then
                 // it is done after them.
                 if primary.is_none() {
-                    omni_broadcast::article::offer_site_wide(repo, &job, &furniture);
+                    omni_broadcast::article::offer_site_wide(repo, &job, &offered_furniture);
                 }
                 match primary {
                     Some(primary) => {
@@ -1348,7 +1499,41 @@ async fn run_job_steps(
                             return Ok(());
                         }
                         omni_broadcast::article::queue_article_siblings(repo, owner, &mut retry_job, &primary, &streams, &facts);
-                        omni_broadcast::article::offer_site_wide(repo, &retry_job, &furniture);
+                        omni_broadcast::article::offer_site_wide(repo, &retry_job, &offered_furniture);
+                        // A video taken from an unnamed player page waits for MCR (P21.6a), unless
+                        // MCR's last decision on that player's host was an approval (P21.6e).
+                        let primary_is_frame = is_frame(&primary);
+                        let (trust, frame_host) = frame_trust(repo, job_id, primary_is_frame, &primary);
+                        match (&trust, frame_host.as_deref()) {
+                            (FrameTrust::Trusted, Some(host)) => {
+                                info!("Job #{job_id}: the player at {host} is known from an MCR approval; delivering without waiting");
+                                note_event(
+                                    repo,
+                                    job_id,
+                                    "INFO",
+                                    Some(JobStage::Extract),
+                                    &format!(
+                                        "The video came from the player at {host}, which MCR approved before; it goes to the watchfolder without waiting"
+                                    ),
+                                );
+                            }
+                            (FrameTrust::Unknown, _) => {
+                                info!(
+                                    "Job #{job_id}: {} is an unnamed player page; the video waits for MCR approval",
+                                    omni_core::cookies::host_and_path(&primary)
+                                );
+                                note_event(
+                                    repo,
+                                    job_id,
+                                    "INFO",
+                                    Some(JobStage::Extract),
+                                    "The video came from a player the browser could not read directly; it waits for MCR approval. If MCR approves it, the next videos from this player go to the watchfolder without waiting.",
+                                );
+                                held_frame_host = frame_host;
+                            }
+                            _ => {}
+                        }
+                        let delivery = sniffed_delivery(trust, repair.cfg.hold_hours, repair.cfg.held_max_bytes);
                         retry_job.url = primary;
                         sniff_referer = Some(bundle.referer.clone());
                         if !repo.set_stage(job_id, owner, JobStage::Download)? {
@@ -1361,9 +1546,9 @@ async fn run_job_steps(
                                 owner,
                                 Some(&bundle.referer),
                                 Some(&bundle.user_agent),
-                                bundle.cookies.as_deref(),
+                                frame_cookies(primary_is_frame, bundle.cookies.as_deref()),
                                 Some(cancel.clone()),
-                                omni_broadcast::pipeline::DeliveryMode::Deliver,
+                                delivery,
                             )
                             .await;
                     }
@@ -1399,6 +1584,24 @@ async fn run_job_steps(
                         );
                         process_result = Err(anyhow::anyhow!(
                             "{}: the page's remaining videos are already queued as siblings",
+                            ErrorCode::NoStreamFound.as_str()
+                        )
+                        .context(ErrorCode::NoStreamFound.as_str()));
+                    }
+                    None if only_other_stories => {
+                        // Every video the browser found is another article's (P21.5). yt-dlp's own pick
+                        // is not asked: on such a page it is the same card video under this article's
+                        // title. The job goes to review as any NO_STREAM_FOUND.
+                        sniff_end = SniffEnd::OtherStories;
+                        note_event(
+                            repo,
+                            job_id,
+                            "ERROR",
+                            Some(JobStage::Extract),
+                            "The only videos on this page belong to other articles",
+                        );
+                        process_result = Err(anyhow::anyhow!(
+                            "{}: the only videos on the page belong to other articles",
                             ErrorCode::NoStreamFound.as_str()
                         )
                         .context(ErrorCode::NoStreamFound.as_str()));
@@ -1459,6 +1662,7 @@ async fn run_job_steps(
                         &format!("Sniffer found no stream: {sniff_err}"),
                     );
                 }
+                sniff_saw_nothing = sniff_saw_nothing_in(&sniff_err);
                 let previous = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered));
                 let (end, result) = after_sniff_error(previous, sniff_err);
                 sniff_end = end;
@@ -1483,25 +1687,58 @@ async fn run_job_steps(
     };
     // A link the browser opened as a photo (P15.5) has no video for yt-dlp either.
     if falls_back_to_ytdlp(sniff_first, end) && !is_photo_failure(&process_result) {
-        note_event(repo, job_id, "INFO", Some(JobStage::Extract), "The browser found no video; trying yt-dlp's own pick");
-        if !repo.set_stage(job_id, owner, JobStage::Download)? {
-            warn!("Job #{job_id}: no longer ours; not trying yt-dlp's own pick");
-            return Ok(());
-        }
-        // The login guard is the attempt's to make again; two for one job would drop the new one.
-        _login_guard = None;
-        let scan = deferred_scan.take().unwrap_or_default();
-        match ytdlp_attempt(repo, engine, owner, &mut job, &cancel, &orig_url, &scan_siblings, scan, page_referer.clone(), snapshot.as_ref().and_then(|s| s.final_url.as_deref()), &refused_held, egress_allow).await? {
-            None => return Ok(()),
-            Some(a) => {
-                page_referer = a.page_referer;
-                siblings_hold_the_rest = a.siblings_hold_the_rest;
-                fallback_refused = Some(a.only_furniture);
-                furniture_urls.extend(a.furniture_urls);
-                login_site = a.login_site;
-                _login_guard = a.login_guard;
-                own_try = nightly_rung::OwnAttempt::of(a.downloaded, page_referer.clone(), &a.result);
-                process_result = a.result;
+        // The browser read the article and found no video, and yt-dlp's generic scan
+        // lists several raw videos: they are the page's other stories' (P21.6b), so
+        // entry 1 is not taken, nor offered to MCR. The events list them.
+        let refused = if end == SniffEnd::Error {
+            generic_playlist_refused(sniff_saw_nothing, deferred_scan.as_ref())
+        } else {
+            None
+        };
+        if let Some(n) = refused {
+            warn!("Job #{job_id}: yt-dlp's generic scan lists {n} videos the browser did not find; none is taken");
+            note_event(
+                repo,
+                job_id,
+                "ERROR",
+                Some(JobStage::Extract),
+                &format!("yt-dlp's generic scan lists {n} videos the browser did not find in the article; none is taken"),
+            );
+            for u in deferred_scan.as_ref().map(|s| s.videos.as_slice()).unwrap_or_default().iter().take(10) {
+                note_event(
+                    repo,
+                    job_id,
+                    "INFO",
+                    Some(JobStage::Extract),
+                    &format!("Video of yt-dlp's generic scan not taken: {}", log_addr(u)),
+                );
+            }
+            process_result = Err(anyhow::anyhow!(
+                "{}: the page's generic video list is not the article's",
+                ErrorCode::NoStreamFound.as_str()
+            )
+            .context(ErrorCode::NoStreamFound.as_str()));
+        } else {
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), "The browser found no video; trying yt-dlp's own pick");
+            if !repo.set_stage(job_id, owner, JobStage::Download)? {
+                warn!("Job #{job_id}: no longer ours; not trying yt-dlp's own pick");
+                return Ok(());
+            }
+            // The login guard is the attempt's to make again; two for one job would drop the new one.
+            _login_guard = None;
+            let scan = deferred_scan.take().unwrap_or_default();
+            match ytdlp_attempt(repo, engine, owner, &mut job, &cancel, &orig_url, &scan_siblings, scan, page_referer.clone(), snapshot.as_ref().and_then(|s| s.final_url.as_deref()), &refused_held, egress_allow).await? {
+                None => return Ok(()),
+                Some(a) => {
+                    page_referer = a.page_referer;
+                    siblings_hold_the_rest = a.siblings_hold_the_rest;
+                    fallback_refused = Some(a.only_furniture);
+                    furniture_urls.extend(a.furniture_urls);
+                    login_site = a.login_site;
+                    _login_guard = a.login_guard;
+                    own_try = nightly_rung::OwnAttempt::of(a.downloaded, page_referer.clone(), &a.result);
+                    process_result = a.result;
+                }
             }
         }
     }
@@ -1514,7 +1751,7 @@ async fn run_job_steps(
     match process_result {
         Ok(omni_broadcast::pipeline::RunOutcome::Held) => {
             // Made and checked, but held for MCR (P10.5): nothing was delivered.
-            finish_held(repo, job_id, owner)?;
+            park_held(repo, job_id, owner, held_frame_host.as_deref())?;
             Ok(())
         }
         Ok(omni_broadcast::pipeline::RunOutcome::Delivered) => {
@@ -1596,11 +1833,13 @@ async fn run_job_steps(
                     && !omni_broadcast::downloader::is_video_platform(&orig_url)
                     && !siblings_hold_the_rest
                 {
+                    // An unnamed player page that failed says nothing of the page's own video (P21.6a).
+                    let page_streams = frame_free(&sniffed_streams, &frame_streams);
                     let page = FailedPage {
                         url: &orig_url,
                         mode: repair_mode,
                         snapshot: snapshot.take(),
-                        sniffed_streams: &sniffed_streams,
+                        sniffed_streams: &page_streams,
                         original: code,
                         named_by_site: site_named_video(page_referer.is_some(), scanned_videos),
                     };
@@ -1884,6 +2123,38 @@ fn evidence_code(original: ErrorCode, ev: &Evidence) -> (ErrorCode, Option<Strin
     }
 }
 
+/// The card's line (Greek) for a page whose article has an unnamed player
+/// that gave no video (P21.6d): it names at most three of its hosts. Only for
+/// a job that ends with no video found and no more exact line, or with the
+/// diagnostic run's "no video" line. `None` otherwise.
+fn frame_player_line_el(code: ErrorCode, line: Option<&str>, hosts: &[String]) -> Option<String> {
+    let fits = match code {
+        ErrorCode::NoVideoOnPage => true,
+        ErrorCode::NoStreamFound | ErrorCode::UnsupportedUrl => line.is_none(),
+        _ => false,
+    };
+    if hosts.is_empty() || !fits {
+        return None;
+    }
+    Some(format!(
+        "Το άρθρο έχει player βίντεο από {} που δεν διαβάστηκε αυτόματα. Ανοίξτε τον σύνδεσμο και ελέγξτε το βίντεο· αν είναι το σωστό, κατεβάστε το με το χέρι και χρησιμοποιήστε «Μεταφόρτωση αρχείου» σε αυτή την εργασία.",
+        hosts[..hosts.len().min(3)].join(", ")
+    ))
+}
+
+/// The diagnostic snapshot that replaces the first look's (P21.6d): the
+/// diagnostic run does not read the players, so the first look's player
+/// hosts stay when it has none of its own.
+fn keep_frame_hosts(
+    passive: Option<&omni_browser::PageSnapshot>,
+    mut diag: omni_browser::PageSnapshot,
+) -> omni_browser::PageSnapshot {
+    if diag.frame_hosts.is_empty() {
+        diag.frame_hosts = passive.map(|s| s.frame_hosts.clone()).unwrap_or_default();
+    }
+    diag
+}
+
 /// What a failed web job's page left behind, for [`assess_failed_page`].
 struct FailedPage<'a> {
     url: &'a str,
@@ -1916,6 +2187,10 @@ enum SniffEnd {
     /// were left once those were out: none is the job's. yt-dlp's own pick is asked next, and refused
     /// if it is one of them (`guard_scan`).
     SiteWide,
+    /// Every video it found sits in a card of another article of the site (P21.5): none is the
+    /// job's. yt-dlp's own pick is not asked (it is the same card video); the job ends
+    /// NO_STREAM_FOUND and goes to review.
+    OtherStories,
     Cancelled,
     LeaseLost,
     /// The browser ended on a video platform's page (a meta refresh or script redirect): yt-dlp
@@ -2290,7 +2565,7 @@ async fn assess_failed_page(
         });
         // A run that was blocked or cut short leaves the first look as the evidence.
         if diag.complete || snapshot.is_none() {
-            snapshot = Some(diag_snap);
+            snapshot = Some(keep_frame_hosts(snapshot.as_ref(), diag_snap));
         }
     }
 
@@ -2304,7 +2579,15 @@ async fn assess_failed_page(
     if let Err(e) = repo.record_event(job_id, "INFO", Some(JobStage::Extract), &line) {
         warn!("Job #{job_id}: could not note the page evidence verdict: {e:#}");
     }
-    let (code, message) = evidence_code(original, &ev);
+    let (code, mut message) = evidence_code(original, &ev);
+    let hosts = snapshot.as_ref().map(|s| s.frame_hosts.as_slice()).unwrap_or_default();
+    if let Some(el) = frame_player_line_el(code, message.as_deref(), hosts) {
+        let note = format!("The article has a video player from {} that was not read", hosts.join(", "));
+        if let Err(e) = repo.record_event(job_id, "INFO", Some(JobStage::Extract), &note) {
+            warn!("Job #{job_id}: could not note the article's player: {e:#}");
+        }
+        message = Some(el);
+    }
     (code, message, snapshot)
 }
 
@@ -2399,9 +2682,107 @@ fn page_scan_cands(
     let meta = videos
         .iter()
         .filter(|u| contextual(u))
-        .map(|u| (u.clone(), omni_browser::sniffer::StreamMeta { in_article: None, contextual: true, link: false }))
+        .map(|u| (u.clone(), omni_browser::sniffer::StreamMeta { in_article: None, contextual: true, link: false, elsewhere: false, declared: false, fallback: false, frame: false }))
         .collect();
     (cands, meta)
+}
+
+/// `streams` split into the page's own and those the sniffer found in a card of another article
+/// of the site (P21.5), each in the order given.
+fn split_other_stories(
+    streams: Vec<String>,
+    meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
+) -> (Vec<String>, Vec<String>) {
+    streams.into_iter().partition(|u| !meta.get(u).is_some_and(|m| m.elsewhere))
+}
+
+/// `streams` without a fallback the sniffer kept behind the page's Dailymotion video (P21.7),
+/// while a Dailymotion video is still among them and the fallback is not the job's own
+/// `primary`: the same video, never queued or offered as a second one.
+fn without_fallbacks(
+    streams: Vec<String>,
+    primary: &str,
+    meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
+) -> Vec<String> {
+    // Dailymotion gone (dead or live, already out of `streams`): the page's own file is an
+    // ordinary stream again, queued or offered as any other.
+    if !streams.iter().any(|u| u.starts_with("https://www.dailymotion.com/video/")) {
+        return streams;
+    }
+    streams.into_iter().filter(|u| u == primary || !meta.get(u).is_some_and(|m| m.fallback)).collect()
+}
+
+/// `streams` without an unnamed player page (P21.6a) that is not the job's own `primary`: such
+/// a page goes through yt-dlp only as the job's video, held for MCR. As a sibling it would be
+/// delivered without approval, so it is never queued or offered.
+fn without_other_frames(
+    streams: Vec<String>,
+    primary: &str,
+    meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
+) -> Vec<String> {
+    streams.into_iter().filter(|u| u == primary || !meta.get(u).is_some_and(|m| m.frame)).collect()
+}
+
+/// The site's furniture to offer to MCR: never an unnamed player page (P21.6a).
+fn offerable_furniture(
+    furniture: &[omni_core::site_videos::Furniture],
+    meta: &std::collections::HashMap<String, omni_browser::sniffer::StreamMeta>,
+) -> Vec<omni_core::site_videos::Furniture> {
+    furniture.iter().filter(|f| !meta.get(&f.url).is_some_and(|m| m.frame)).cloned().collect()
+}
+
+/// What the service knows of the player the job's sniffed video came from (P21.6e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameTrust {
+    /// Not an unnamed player page: the site's own video.
+    NotAFrame,
+    /// An unnamed player page MCR has not approved (or rejected last).
+    Unknown,
+    /// An unnamed player page whose host MCR approved last.
+    Trusted,
+}
+
+/// How the job's sniffed video is delivered: one taken from an unnamed player page (P21.6a)
+/// waits for MCR approval, as a repaired one does (owner, 2026-12-19), unless MCR's last
+/// decision on that player's host was an approval (P21.6e); any other goes to the watchfolder.
+pub(crate) fn sniffed_delivery(trust: FrameTrust, hold_hours: i64, held_max_bytes: u64) -> omni_broadcast::pipeline::DeliveryMode {
+    match trust {
+        FrameTrust::Unknown => omni_broadcast::pipeline::DeliveryMode::Hold { hold_hours, held_max_bytes },
+        FrameTrust::NotAFrame | FrameTrust::Trusted => omni_broadcast::pipeline::DeliveryMode::Deliver,
+    }
+}
+
+/// The trust of the player `primary` came from, and its host (P21.6e). A failed lookup is
+/// `Unknown`: the video waits.
+fn frame_trust(repo: &Repository, job_id: i64, is_frame: bool, primary: &str) -> (FrameTrust, Option<String>) {
+    if !is_frame {
+        return (FrameTrust::NotAFrame, None);
+    }
+    let Some(host) = omni_core::urlnorm::player_host(primary) else { return (FrameTrust::Unknown, None) };
+    match repo.player_host_trusted(&host) {
+        Ok(true) => (FrameTrust::Trusted, Some(host)),
+        Ok(false) => (FrameTrust::Unknown, Some(host)),
+        Err(e) => {
+            warn!("Job #{job_id}: could not read whether the player at {host} is trusted; the video waits: {e:#}");
+            (FrameTrust::Unknown, Some(host))
+        }
+    }
+}
+
+/// The browser's cookies for a request: the article site's never go to an unnamed player's
+/// host (P21.6a).
+fn frame_cookies(is_frame: bool, cookies: Option<&str>) -> Option<&str> {
+    if is_frame {
+        None
+    } else {
+        cookies
+    }
+}
+
+/// The sniffed streams the page assessment counts as the page's video: not an unnamed player
+/// page (P21.6a), which says nothing of the page's own video.
+fn frame_free(streams: &[String], frames: &[String]) -> Vec<String> {
+    streams.iter().filter(|u| !frames.contains(u)).cloned().collect()
 }
 
 /// `streams` without the social posts yt-dlp says have no video, in page
@@ -2465,6 +2846,28 @@ fn after_failed_sniff(previous: anyhow::Error, sniff_err: anyhow::Error) -> anyh
         }
         _ => previous,
     }
+}
+
+/// Whether the browser opened the page and found no video in it (P21.6b): not a
+/// timeout, a browser that did not start, a page that did not open, or a photo.
+fn sniff_saw_nothing_in(sniff_err: &anyhow::Error) -> bool {
+    sniff_err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<omni_browser::BrowserError>(), Some(omni_browser::BrowserError::NoStreamFound(_))))
+}
+
+/// The number of videos in yt-dlp's generic page scan that are not taken (P21.6b):
+/// after the browser read the article and found no video, a generic scan that lists
+/// two or more raw videos (none on a video platform) holds the page's other stories,
+/// and its entry 1 is not the article's. `None` when yt-dlp's own pick may be tried.
+fn generic_playlist_refused(saw_nothing: bool, scan: Option<&omni_broadcast::downloader::PageScan>) -> Option<usize> {
+    let scan = scan?;
+    let refused = saw_nothing
+        && scan.generic_only
+        && !scan.hand_off_only
+        && scan.videos.len() >= 2
+        && scan.videos.iter().all(|u| !omni_broadcast::downloader::is_video_platform(u));
+    refused.then_some(scan.videos.len())
 }
 
 /// `run`, or `None` when the job's cancel (MCR's cancel, a lost lease) fires
@@ -3510,6 +3913,38 @@ mod tests {
         assert!(repo.lease_job("w3", 180).unwrap().is_none(), "a parked job is not leased");
     }
 
+    /// P21.6e2: a player mark that fails does not stop the park: the job still waits for
+    /// MCR, and nothing is learned about the player.
+    #[test]
+    fn a_failed_player_mark_still_parks_the_job_for_mcr() {
+        use chrono::{Duration, Utc};
+        let (db, repo) = ScratchDb::new();
+        let id = repo
+            .enqueue(
+                &omni_core::models::NewJob::new("https://example.gr/p", "1_ANNA_PLAYER", "ANNA"),
+                omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
+            )
+            .unwrap()
+            .job_id();
+        repo.lease_job("w1", 180).unwrap().expect("leased");
+        let sha = "ab".repeat(32);
+        assert!(repo.hold_output(id, "w1", "temp/held/x/clip.mxf", 10, &sha, Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        // Any write of the player fails.
+        rusqlite::Connection::open(db.0.join("omni.db"))
+            .unwrap()
+            .execute_batch("CREATE TRIGGER fail_frame BEFORE UPDATE OF frame_host ON held_outputs BEGIN SELECT RAISE(ABORT, 'mark refused'); END;")
+            .unwrap();
+        assert!(repo.mark_held_frame(id, "w1", "player.example-video.test").is_err(), "the mark fails");
+
+        assert!(park_held(&repo, id, "w1", Some("player.example-video.test")).unwrap());
+        let job = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::AwaitingApproval);
+        assert_eq!(job.lease_owner, None);
+        assert!(repo.approve_held(id, &sha, "desk").unwrap());
+        assert!(repo.list_player_hosts().unwrap().is_empty(), "nothing learned");
+        assert!(!repo.player_host_trusted("player.example-video.test").unwrap());
+    }
+
     /// P18.20c W1: the article's own player could not be read: review with
     /// VIDEO_UNRESOLVED and the card text, nothing delivered; a job that is not
     /// ours or was cancelled is left exactly as it is.
@@ -3945,6 +4380,25 @@ mod tests {
     }
 
     #[test]
+    fn the_card_names_the_articles_unnamed_player() {
+        let h = vec!["player.example-video.test".to_string()];
+        let line = frame_player_line_el(ErrorCode::NoStreamFound, None, &h).expect("a player line");
+        assert!(line.contains("player.example-video.test"), "{line}");
+        assert!(line.contains("«Μεταφόρτωση αρχείου»"), "{line}");
+        assert!(frame_player_line_el(ErrorCode::UnsupportedUrl, None, &h).is_some());
+        assert_eq!(frame_player_line_el(ErrorCode::VideoUnresolved, Some("Βρέθηκε βίντεο"), &h), None);
+        assert_eq!(frame_player_line_el(ErrorCode::NoStreamFound, Some("άλλη αιτία"), &h), None);
+        assert_eq!(frame_player_line_el(ErrorCode::NoStreamFound, None, &[]), None);
+        assert_eq!(frame_player_line_el(ErrorCode::Http403, None, &h), None);
+        assert!(frame_player_line_el(ErrorCode::NoVideoOnPage, Some("Δεν βρέθηκε βίντεο ούτε στον δεύτερο έλεγχο"), &h).is_some());
+        // At most three hosts are named.
+        let four: Vec<String> = (1..=4).map(|i| format!("p{i}.example-video.test")).collect();
+        let line = frame_player_line_el(ErrorCode::NoStreamFound, None, &four).unwrap();
+        assert!(line.contains("p1.example-video.test, p2.example-video.test, p3.example-video.test"), "{line}");
+        assert!(!line.contains("p4.example-video.test"), "{line}");
+    }
+
+    #[test]
     fn the_second_look_needs_repair_on_a_page_and_nothing_proven() {
         use EvidenceClass as C;
         for passive in [None, Some(C::Weak), Some(C::None)] {
@@ -4032,11 +4486,109 @@ mod tests {
         drop(repo);
         let _ = std::fs::remove_file(&db);
     }
+
+    /// A page whose only find is an unnamed player (P21.6d): the card names
+    /// its host, the job notes it, and the snapshot kept as evidence keeps the
+    /// host, also when the diagnostic run's snapshot takes its place.
+    #[tokio::test]
+    async fn a_failed_page_with_an_unnamed_player_names_its_host_on_the_card() {
+        let db = std::env::temp_dir().join(format!("omni_p216d_frame_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let repo = Repository::new(&db).unwrap();
+        let id = repo
+            .enqueue(&omni_core::models::NewJob::new("https://news.example/b", "slug-b", "Test Person"), 24)
+            .unwrap()
+            .job_id();
+        let job = repo.lease_job("w1", 60).unwrap().expect("leased");
+        assert_eq!(job.id, id);
+        let hosts = vec!["player.example".to_string()];
+        let mut snap = omni_browser::PageSnapshot::new("https://news.example/b");
+        snap.frame_hosts = hosts.clone();
+        let page = FailedPage {
+            url: "https://news.example/b",
+            mode: RepairMode::Off,
+            snapshot: Some(snap.clone()),
+            sniffed_streams: &[],
+            original: ErrorCode::NoStreamFound,
+            named_by_site: false,
+        };
+        let (code, line, kept) = assess_failed_page(&repo, "w1", id, &CancellationToken::new(), page).await;
+        assert_eq!(code, ErrorCode::NoStreamFound, "an unnamed player alone is weak: the code stands");
+        assert_eq!(line, frame_player_line_el(ErrorCode::NoStreamFound, None, &hosts));
+        assert!(line.as_deref().is_some_and(|l| l.contains("player.example")), "{line:?}");
+        assert_eq!(kept.map(|s| s.frame_hosts), Some(hosts.clone()));
+        let events = repo.get_job_events(id, 50).unwrap();
+        assert!(events.iter().any(|e| e.message == "The article has a video player from player.example that was not read"), "{events:?}");
+        assert!(events.iter().any(|e| e.message.contains("frame:player.example")), "{events:?}");
+
+        // The diagnostic snapshot that replaces the first look keeps its hosts.
+        let diag = omni_browser::PageSnapshot::new("https://news.example/b");
+        assert_eq!(keep_frame_hosts(Some(&snap), diag).frame_hosts, hosts);
+        let mut own = omni_browser::PageSnapshot::new("https://news.example/b");
+        own.frame_hosts = vec!["other.example".into()];
+        assert_eq!(keep_frame_hosts(Some(&snap), own).frame_hosts, vec!["other.example".to_string()]);
+        drop(repo);
+        let _ = std::fs::remove_file(&db);
+    }
 }
 
 #[cfg(test)]
 mod sniff_fallback_tests {
     use super::{falls_back_to_ytdlp, sniff_result_end, SniffEnd};
+
+    /// P21.6b: after the browser found nothing in the article, yt-dlp's generic scan
+    /// that lists several raw videos is not taken; anything else still falls back.
+    #[test]
+    fn a_generic_playlist_of_raw_videos_is_refused_only_after_the_browser_saw_nothing() {
+        use super::generic_playlist_refused;
+        use omni_broadcast::downloader::PageScan;
+        let mp4 = |n: u32| format!("https://cdn.example-news.gr/media/clip{n}.mp4");
+        let generic = |videos: Vec<String>| PageScan { videos, generic_only: true, ..PageScan::default() };
+        let three = generic(vec![mp4(1), mp4(2), mp4(3)]);
+        assert_eq!(generic_playlist_refused(true, Some(&three)), Some(3));
+        assert_eq!(generic_playlist_refused(false, Some(&three)), None, "a timeout or launch failure keeps the fallback");
+        assert_eq!(generic_playlist_refused(true, Some(&generic(vec![mp4(1)]))), None, "one html5 entry still falls back");
+        assert_eq!(generic_playlist_refused(true, Some(&PageScan { hand_off_only: true, ..three.clone() })), None);
+        assert_eq!(generic_playlist_refused(true, Some(&PageScan { generic_only: false, ..three.clone() })), None);
+        let with_youtube = generic(vec![mp4(1), "https://www.youtube.com/watch?v=abcdefghijk".to_string(), mp4(3)]);
+        assert_eq!(generic_playlist_refused(true, Some(&with_youtube)), None);
+        assert_eq!(generic_playlist_refused(true, None), None);
+    }
+
+    /// P21.6b: only "the browser opened the page and found nothing" counts.
+    #[test]
+    fn only_a_browser_that_found_nothing_saw_nothing() {
+        use super::sniff_saw_nothing_in;
+        use omni_browser::BrowserError;
+        let err = |e: BrowserError| anyhow::Error::new(e);
+        assert!(sniff_saw_nothing_in(&err(BrowserError::NoStreamFound("x".into()))));
+        assert!(sniff_saw_nothing_in(&err(BrowserError::NoStreamFound("x".into())).context("while reading the page")));
+        assert!(!sniff_saw_nothing_in(&err(BrowserError::Timeout("x".into()))));
+        assert!(!sniff_saw_nothing_in(&err(BrowserError::LaunchFailed("x".into()))));
+        assert!(!sniff_saw_nothing_in(&err(BrowserError::IsPhoto("x".into()))));
+        assert!(!sniff_saw_nothing_in(&anyhow::anyhow!("the page did not load")));
+    }
+
+    /// P21.6b: the refusal is decided before the fallback's yt-dlp attempt, and only
+    /// for a sniff that ended in an error.
+    #[test]
+    fn the_generic_playlist_is_judged_before_yt_dlps_own_pick() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        let body = &src[src.find("async fn run_job_steps(").expect("run_job_steps")..];
+        let fallback = body.find("if falls_back_to_ytdlp(sniff_first, end) && !is_photo_failure(&process_result) {").expect("the fallback");
+        let judged = body.find(concat!("generic_playlist_", "refused(sniff_saw_nothing, deferred_scan.as_ref())")).expect("the refusal");
+        let attempt = body
+            .match_indices(concat!("ytdlp_", "attempt("))
+            .map(|(i, _)| i)
+            .find(|&i| body[i..].split_once('\n').is_some_and(|(l, _)| l.contains("&refused_held")))
+            .expect("the fallback's yt-dlp attempt");
+        let guard = body[fallback..judged].rfind("if end == SniffEnd::Error {").map(|i| fallback + i).expect("inside end == SniffEnd::Error");
+        assert!(fallback < guard && guard < judged && judged < attempt, "fallback {fallback}, guard {guard}, judged {judged}, attempt {attempt}");
+        let refusal = judged + body[judged..attempt].rfind("process_result = Err(").expect("the refusal's ending");
+        assert!(body[refusal..attempt].contains("} else {"), "yt-dlp's own pick is tried only when nothing was refused");
+        assert!(body.contains("sniff_saw_nothing = sniff_saw_nothing_in(&sniff_err);"), "set in the Err arm");
+    }
 
 
     #[test]
@@ -4068,6 +4620,222 @@ mod sniff_fallback_tests {
         ] {
             assert!(!falls_back_to_ytdlp(true, end), "{end:?}");
         }
+    }
+
+    /// P21.5 KEY: a page whose only videos are other articles' cards does not hand the job to
+    /// yt-dlp's own pick, which is the same card video under this article's title.
+    #[test]
+    fn other_articles_card_videos_do_not_fall_back_to_yt_dlp() {
+        assert!(!falls_back_to_ytdlp(true, SniffEnd::OtherStories));
+        assert!(!falls_back_to_ytdlp(false, SniffEnd::OtherStories));
+    }
+
+    /// P21.5: the cards' videos leave the candidates; the page's own stay, in order.
+    #[test]
+    fn other_articles_card_videos_are_split_from_the_pages_own() {
+        use omni_browser::sniffer::StreamMeta;
+        let cards: Vec<String> =
+            ["a", "b", "c"].iter().map(|c| format!("http://127.0.0.1:1/media/cards/{c}-hor.mp4")).collect();
+        let card = StreamMeta { elsewhere: true, ..Default::default() };
+        let mut meta: std::collections::HashMap<String, StreamMeta> = cards.iter().map(|u| (u.clone(), card)).collect();
+        let (own, other) = super::split_other_stories(cards.clone(), &meta);
+        assert!(own.is_empty());
+        assert_eq!(other, cards);
+        let dm = "https://www.dailymail.co.uk/embed/video/1234567.html".to_string();
+        let net = "https://cdn.news.example/clip.mp4".to_string();
+        meta.insert(dm.clone(), StreamMeta { in_article: Some(true), ..Default::default() });
+        let mut all = vec![cards[0].clone(), dm.clone()];
+        all.extend(cards[1..].iter().cloned());
+        all.push(net.clone());
+        let (own, other) = super::split_other_stories(all, &meta);
+        assert_eq!(own, vec![dm, net], "a stream with no meta is the page's own");
+        assert_eq!(other, cards);
+    }
+
+    /// P21.7: the page's own file beside its Dailymotion video is the job's video only when
+    /// Dailymotion is gone, and is never queued or offered beside it.
+    #[tokio::test]
+    async fn a_dailymotion_fallback_is_taken_only_when_dailymotion_is_gone() {
+        use omni_broadcast::downloader::{choose_primary, sniffed_cands, Choice, Probe, MAX_LIVE_PROBES};
+        use omni_browser::sniffer::StreamMeta;
+        let dm = "https://www.dailymotion.com/video/x7wwww3".to_string();
+        let fhd = "https://video.news.example/mp4/FHD/34/FHD_NEWS_3456789.mp4".to_string();
+        let meta: std::collections::HashMap<String, StreamMeta> = [
+            (dm.clone(), StreamMeta { in_article: Some(true), ..Default::default() }),
+            (fhd.clone(), StreamMeta { in_article: Some(true), declared: true, fallback: true, ..Default::default() }),
+        ]
+        .into();
+        let streams = vec![dm.clone(), fhd.clone()];
+        let cands = sniffed_cands(&streams, |u| omni_browser::sniffer::is_demoted(&meta, u));
+        let pick = |dm_probe: Probe| {
+            let (cands, dm) = (cands.clone(), dm.clone());
+            async move {
+                match choose_primary(&cands, MAX_LIVE_PROBES, |u| {
+                    let p = if u == dm { dm_probe } else { Probe::Unknown };
+                    async move { p }
+                })
+                .await
+                {
+                    Choice::Primary { url, .. } => url,
+                    other => panic!("no primary: {other:?}"),
+                }
+            }
+        };
+        // Dailymotion plays: it is the job's video, and its fallback is neither queued nor offered.
+        let primary = pick(Probe::Ok).await;
+        assert_eq!(primary, dm);
+        assert_eq!(super::without_fallbacks(streams.clone(), &primary, &meta), vec![dm.clone()]);
+        // Dailymotion is gone: the page's own file is the job's video.
+        let primary = pick(Probe::Dead(omni_broadcast::errors::ErrorCode::PrivateOrRemoved)).await;
+        assert_eq!(primary, fhd);
+        assert_eq!(super::without_fallbacks(vec![fhd.clone()], &primary, &meta), vec![fhd.clone()]);
+        // Dailymotion is gone and an in-article YouTube of another clip is the job's video: the
+        // page's own file is an ordinary stream again, queued or offered as before.
+        let yt = "https://www.youtube.com/watch?v=aBcDeFgHiJk".to_string();
+        assert_eq!(super::without_fallbacks(vec![yt.clone(), fhd.clone()], &yt, &meta), vec![yt.clone(), fhd.clone()]);
+        // Dailymotion still there beside that YouTube: the file stays out.
+        assert_eq!(super::without_fallbacks(vec![yt.clone(), dm.clone(), fhd.clone()], &yt, &meta), vec![yt, dm.clone()]);
+    }
+
+    /// P21.6a (owner 2026-12-19): a video taken from an unnamed player page waits for MCR; any
+    /// other sniffed video is delivered as before.
+    #[test]
+    fn a_video_from_an_unnamed_player_waits_for_mcr() {
+        use omni_broadcast::pipeline::DeliveryMode;
+        assert_eq!(super::sniffed_delivery(super::FrameTrust::Unknown, 24, 5_000), DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 5_000 });
+        assert_eq!(super::sniffed_delivery(super::FrameTrust::NotAFrame, 24, 5_000), DeliveryMode::Deliver);
+        // The article site's cookies never go to the player's host.
+        assert_eq!(super::frame_cookies(true, Some("sid=1")), None);
+        assert_eq!(super::frame_cookies(false, Some("sid=1")), Some("sid=1"));
+    }
+
+    /// P21.6e: a player MCR approved last delivers at once; an unknown one waits; the site's
+    /// own video is delivered as before.
+    #[test]
+    fn a_trusted_player_delivers_and_an_unknown_one_waits() {
+        use super::FrameTrust;
+        use omni_broadcast::pipeline::DeliveryMode;
+        assert_eq!(super::sniffed_delivery(FrameTrust::NotAFrame, 24, 20 << 30), DeliveryMode::Deliver);
+        assert_eq!(super::sniffed_delivery(FrameTrust::Unknown, 24, 20 << 30), DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 20 << 30 });
+        assert_eq!(super::sniffed_delivery(FrameTrust::Trusted, 24, 20 << 30), DeliveryMode::Deliver);
+    }
+
+    /// P21.6e: the trust is read from MCR's decisions, by the exact host; an IP literal is never trusted.
+    #[test]
+    fn frame_trust_reads_the_learned_host() {
+        use super::FrameTrust;
+        use chrono::{Duration, Utc};
+        use omni_core::models::{JobStatus, NewJob};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = omni_core::repository::Repository::new(dir.path().join("omni.db")).unwrap();
+        let sha = "ab".repeat(32);
+        // MCR approves one video from player.example-video.test.
+        let id = repo
+            .enqueue(&NewJob::new("https://www.example-news.gr/a/1", "1_ANNA_GIORTI", "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+            .unwrap()
+            .job_id();
+        assert!(repo.lease_job_by_id(id, "w", 180).unwrap());
+        assert!(repo.hold_output(id, "w", "temp/held/x/clip.mxf", 10, &sha, Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        assert!(repo.mark_held_frame(id, "w", "player.example-video.test").unwrap());
+        assert!(repo.finish(id, "w", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        assert!(repo.approve_held(id, &sha, "desk").unwrap());
+
+        let approved = "https://Player.Example-Video.test/e/9";
+        assert_eq!(super::frame_trust(&repo, 2, true, approved), (FrameTrust::Trusted, Some("player.example-video.test".into())));
+        assert_eq!(
+            super::frame_trust(&repo, 2, true, "https://other-player.test/e/1"),
+            (FrameTrust::Unknown, Some("other-player.test".into()))
+        );
+        assert_eq!(super::frame_trust(&repo, 2, true, "https://x.player.example-video.test/e/1").0, FrameTrust::Unknown);
+        assert_eq!(super::frame_trust(&repo, 2, true, "http://127.0.0.1:5555/e/1"), (FrameTrust::Unknown, Some("127.0.0.1".into())));
+        assert_eq!(super::frame_trust(&repo, 2, false, approved), (FrameTrust::NotAFrame, None));
+    }
+
+    /// P21.6e: the Found arm decides its delivery through `sniffed_delivery`, the Held arm marks
+    /// the player before the job is parked, and the repair ladder never reads player trust.
+    #[test]
+    fn the_player_is_read_before_the_download_and_marked_before_the_hold_is_parked() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        let start = src.find("async fn run_job_steps(").expect("run_job_steps");
+        let body = &src[start..];
+        let found = body.find("sniff_end = SniffEnd::Found;").expect("the Found arm");
+        let arm = &body[found..found + body[found..].find("None if all_dead.is_some()").expect("the arm's end")];
+        let decided = arm.find(concat!("sniffed_", "delivery(")).expect("the delivery decided");
+        let download = arm.find(".process_job_mode(").expect("the download");
+        assert!(decided < download, "decided {decided}, download {download}");
+        assert!(arm.find(concat!("frame_", "trust(repo, job_id,")).unwrap() < decided);
+        let held = body.find("match process_result {").expect("the outcome");
+        let held_arm = &body[held..];
+        held_arm.find(concat!("park_", "held(repo, job_id, owner, held_frame_host.as_deref())")).expect("the Held arm parks through park_held");
+        let helper = &src[src.find("fn park_held(").expect("park_held")..];
+        let mark = helper.find(concat!("repo.mark_", "held_frame(job_id, owner, h)")).expect("the mark");
+        let park = helper.find(concat!("finish_", "held(repo, job_id, owner)")).expect("the park");
+        assert!(mark < park, "mark {mark}, park {park}");
+        let repair = include_str!("repair.rs");
+        assert!(!repair.contains(concat!("player_host_", "trusted")), "repaired videos always wait");
+        assert!(!include_str!("repair_dry.rs").contains(concat!("player_host_", "trusted")));
+    }
+
+    /// P21.6a: the Found arm downloads and probes with these choices, not around them.
+    #[test]
+    fn the_found_arm_holds_a_frames_video_and_sends_it_no_cookies() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        let start = src.find("async fn run_job_steps(").expect("run_job_steps");
+        let body = &src[start..];
+        let found = body.find("sniff_end = SniffEnd::Found;").expect("the Found arm");
+        let arm = &body[found..found + body[found..].find("None if all_dead.is_some()").expect("the arm's end")];
+        assert!(arm.contains("let delivery = sniffed_delivery(trust, repair.cfg.hold_hours, repair.cfg.held_max_bytes);"));
+        assert!(arm.contains("frame_cookies(primary_is_frame, bundle.cookies.as_deref())"));
+        assert!(!arm.contains("DeliveryMode::Deliver"), "the Found arm chooses its delivery only through sniffed_delivery");
+        assert!(arm.find("without_other_frames(").is_none(), "filtered before the arm");
+        let probe = body.find("p = engine.probe_candidate(probes, job_id, &u,").expect("the probe");
+        let guard = body.find("let cookies = frame_cookies(is_frame(&u), session.cookies.as_deref());").expect("the probe's cookies");
+        assert!(guard < probe && body[probe..].starts_with("p = engine.probe_candidate(probes, job_id, &u, Some(&session.referer), Some(&session.user_agent), cookies)"));
+        let filtered = body.find("streams = without_other_frames(streams, p, &bundle.meta);").expect("the frames filtered");
+        assert!(filtered < body.find("queue_article_siblings(").unwrap());
+        assert_eq!(body.matches("offer_site_wide(repo, &job, &offered_furniture)").count(), 1);
+        assert_eq!(body.matches("offer_site_wide(repo, &retry_job, &offered_furniture)").count(), 1);
+    }
+
+    /// P21.6a (lead): a page with two unnamed players in its body. The job takes the first,
+    /// held for MCR; the second is neither queued as a sibling (it would be delivered without
+    /// approval) nor offered.
+    #[test]
+    fn a_second_unnamed_player_is_never_queued_or_offered() {
+        use omni_browser::sniffer::StreamMeta;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = omni_core::repository::Repository::new(dir.path().join("omni.db")).unwrap();
+        let mut j = omni_core::models::NewJob::new("https://www.example-news.gr/a/1", "1_ANNA_GIORTI", "ANNA");
+        j.keyword = "GIORTI".into();
+        repo.enqueue(&j, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+        let mut job = repo.lease_job("w1", 180).unwrap().expect("leased");
+        let (f1, f2) = ("https://player.example-video.test/e/1".to_string(), "https://player.example-video.test/e/2".to_string());
+        let frame = StreamMeta { in_article: Some(true), frame: true, ..Default::default() };
+        let meta: std::collections::HashMap<String, StreamMeta> = [(f1.clone(), frame), (f2.clone(), frame)].into();
+
+        let streams = super::without_other_frames(vec![f1.clone(), f2.clone()], &f1, &meta);
+        assert_eq!(streams, vec![f1.clone()]);
+        omni_broadcast::article::queue_article_siblings(&repo, "w1", &mut job, &f1, &streams, &Default::default());
+        assert_eq!(repo.get_all_jobs().unwrap().len(), 1, "no sibling job");
+        assert!(repo.get_job(job.id).unwrap().unwrap().candidates_json.is_none(), "nothing offered");
+
+        // Nor as the site's furniture.
+        let furniture = vec![omni_core::site_videos::Furniture { url: f2.clone(), other_articles: 3 }];
+        assert!(super::offerable_furniture(&furniture, &meta).is_empty());
+        let other = omni_core::site_videos::Furniture { url: "https://www.youtube.com/watch?v=sItEpRoMo01".into(), other_articles: 3 };
+        assert_eq!(super::offerable_furniture(std::slice::from_ref(&other), &meta), vec![other]);
+        assert_eq!(super::sniffed_delivery(if meta[&f1].frame { super::FrameTrust::Unknown } else { super::FrameTrust::NotAFrame }, 24, 1), omni_broadcast::pipeline::DeliveryMode::Hold { hold_hours: 24, held_max_bytes: 1 });
+    }
+
+    /// P21.6a: the page assessment does not count a failed unnamed player page as the page's video.
+    #[test]
+    fn the_page_assessment_does_not_count_frames() {
+        let (own, frame) = ("https://cdn.example-news.gr/v.m3u8".to_string(), "https://player.example-video.test/e/1".to_string());
+        assert_eq!(super::frame_free(&[frame.clone(), own.clone()], std::slice::from_ref(&frame)), vec![own.clone()]);
+        assert_eq!(super::frame_free(std::slice::from_ref(&frame), std::slice::from_ref(&frame)), Vec::<String>::new());
+        assert_eq!(super::frame_free(std::slice::from_ref(&own), &[]), vec![own]);
     }
 
     #[test]
@@ -4162,6 +4930,7 @@ fn furniture_only_end(pick_refused: bool, sniff: SniffEnd, fallback_refused: Opt
         | SniffEnd::AllLive
         | SniffEnd::AllDead
         | SniffEnd::SiblingsHoldTheRest
+        | SniffEnd::OtherStories
         | SniffEnd::Busy
         | SniffEnd::Cancelled
         | SniffEnd::LeaseLost => false,
@@ -4204,3 +4973,7 @@ mod parked_delivery_tests;
 #[cfg(test)]
 #[path = "retry_policy_tests.rs"]
 mod retry_policy_tests;
+
+#[cfg(test)]
+#[path = "page_title_name_tests.rs"]
+mod page_title_name_tests;
