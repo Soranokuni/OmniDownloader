@@ -3311,3 +3311,141 @@ async fn the_journalist_sees_no_ingest_fields() -> Result<()> {
     assert_eq!(job["delivered_name"], "1_ANNA_INGEST.mxf");
     Ok(())
 }
+
+// ---- P22.1: recommended dismissals and suggested ignore rules ----
+
+/// A mail the watcher read, from outside, with nothing to download.
+fn advised_mail(app: &App, key: &str, from: &str, bulk: bool) -> Result<()> {
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        outcome: "NO_LINKS".into(),
+        from_address: Some(from.into()),
+        from_name: Some("Casino News".into()),
+        subject: Some("Προσφορές".into()),
+        jobs_json: "[]".into(),
+        received_at: Some(chrono::Utc::now()),
+        body_text: Some("Νέα της εβδομάδας".into()),
+        parse_json: Some(
+            json!({ "journalist": "MCR", "how": "unresolved", "outcome": "NO_LINKS", "unread_offers": 0, "bulk": bulk, "asks": false })
+                .to_string(),
+        ),
+        ..Default::default()
+    })
+}
+
+/// The page shows two mails as sure; one gets a job before the button is
+/// pressed: only the other goes. An unsure one is never in a batch.
+#[tokio::test]
+async fn dismissing_the_recommended_leaves_a_mail_whose_advice_changed() -> Result<()> {
+    let app = App::new()?;
+    app.repo.save_journalist("GEORGIOU", "Eleni Georgiou", &["e.georgiou@station.example".into()], 0)?;
+    let (sure, changed, unsure) = ("<sure@example.gr>", "<changed@example.gr>", "<unsure@example.gr>");
+    advised_mail(&app, sure, "a@casino.example", true)?;
+    advised_mail(&app, changed, "b@casino.example", true)?;
+    advised_mail(&app, unsure, "c@press.example", false)?;
+    let (_, list) = app.send("GET", "/api/mails", &app.mcr_token, None).await?;
+    let advice = |list: &Value, key: &str| list["entries"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap()["advice"].clone();
+    for key in [sure, changed] {
+        assert_eq!(advice(&list, key), json!({ "code": "bulk", "sure": true }), "{list}");
+    }
+    assert_eq!(advice(&list, unsure), json!({ "code": "outside_no_link", "sure": false }));
+    assert_eq!(list["sections"], json!({ "needs": 0, "ask": 0, "active": 0, "ready": 0, "finished": 0, "novideo": 3 }));
+    assert_eq!((list["pages"].as_u64(), list["entries"][0]["today"].as_bool()), (Some(1), Some(true)));
+
+    let mut j = omni_core::models::NewJob::new("https://example.gr/late", "1_MCR_LATE", "MCR");
+    j.email_message_id = Some(changed.into());
+    let id = app.repo.enqueue(&j, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+
+    let body = json!({ "keys": [sure, changed, unsure] });
+    let (status, json) = app.send("POST", "/api/mails/dismiss-advised", &app.mcr_token, Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!((&json["done"], &json["skipped"], &json["suggestion"]), (&json!([sure]), &json!([changed, unsure]), &Value::Null), "{json}");
+    assert!(app.repo.mail_archived_at(changed)?.is_none());
+    assert_eq!(app.repo.get_job(id)?.unwrap().status, JobStatus::Pending);
+
+    // Its row says who and how; the batch restore takes it back.
+    let (_, archived) = app.send("GET", "/api/mails?filter=archived", &app.mcr_token, None).await?;
+    let d = &archived["entries"][0]["dismissed"];
+    assert_eq!((d["advised"].as_bool(), d["code"].as_str(), d["at"].is_string()), (Some(true), Some("bulk"), true), "{archived}");
+    assert!(d["by"].as_str().unwrap().contains("desk@example.gr"));
+    let (status, _) = app.send("POST", "/api/mails/unarchive-batch", &app.mcr_token, Some(json!({ "keys": [sure] }))).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(app.repo.mail_dismissals_since(chrono::Utc::now() - chrono::Duration::days(1))?.is_empty());
+
+    let many: Vec<String> = (0..201).map(|n| format!("<{n}@x>")).collect();
+    let (status, _) = app.send("POST", "/api/mails/dismiss-advised", &app.mcr_token, Some(json!({ "keys": many }))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// Three dismissals of one sender suggest a rule; «Όχι» hides it; making the
+/// rule by the existing route removes it. Nothing makes a rule by itself.
+#[tokio::test]
+async fn the_third_dismissal_suggests_a_rule_that_is_declined_or_made() -> Result<()> {
+    let app = App::new()?;
+    app.repo.save_journalist("GEORGIOU", "Eleni Georgiou", &["e.georgiou@station.example".into()], 0)?;
+    let rules = app.repo.list_mail_ignore_rules()?.len();
+    let mut last = Value::Null;
+    for (sender, n) in [("a@casino.example", 3), ("b@casino.example", 3)] {
+        for i in 0..n {
+            let key = format!("<{i}-{sender}>");
+            advised_mail(&app, &key, sender, false)?;
+            let (status, json) =
+                app.send("POST", "/api/mails/archive", &app.mcr_token, Some(json!({ "key": key, "advised": i == 1 }))).await?;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["suggestion"].is_null(), i < 2, "dismissal {i} of {sender}: {json}");
+            last = json["suggestion"].clone();
+        }
+    }
+    assert_eq!(
+        last,
+        json!({ "sender": "b@casino.example", "sender_name": "Casino News", "phrase": null, "dismissed": 3, "seen": 3, "last_key": "<2-b@casino.example>" })
+    );
+    let hows: Vec<String> =
+        app.repo.mail_dismissals_since(chrono::Utc::now() - chrono::Duration::days(1))?.into_iter().map(|d| d.how).collect();
+    assert_eq!(hows, ["manual", "advised", "manual", "manual", "advised", "manual"]);
+    assert_eq!(app.repo.list_mail_ignore_rules()?.len(), rules, "a suggestion made a rule");
+
+    let list = || async {
+        let (status, json) = app.send("GET", "/api/mails/suggestions", &app.mcr_token, None).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        anyhow::Ok(json["suggestions"].as_array().unwrap().iter().map(|s| s["sender"].as_str().unwrap().to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(list().await?, ["b@casino.example", "a@casino.example"]);
+    let (status, _) =
+        app.send("POST", "/api/mails/suggestions/decline", &app.mcr_token, Some(json!({ "sender": "a@casino.example", "phrase": null }))).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list().await?, ["b@casino.example"]);
+    let (status, json) = app
+        .send("POST", "/api/mails/ignore-rule", &app.mcr_token, Some(json!({ "key": last["last_key"], "whole_domain": false, "quick": true })))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(list().await?.is_empty());
+    let (status, _) = app.send("POST", "/api/mails/suggestions/decline", &app.mcr_token, Some(json!({ "sender": "x" }))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// The new posts need the panel's marker as every other.
+#[tokio::test]
+async fn the_dismissal_routes_are_behind_the_csrf_guard() -> Result<()> {
+    let app = App::new()?;
+    for (uri, body) in [
+        ("/api/mails/dismiss-advised", json!({ "keys": [] })),
+        ("/api/mails/suggestions/decline", json!({ "sender": "a@casino.example" })),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("cookie", format!("omni_session={}", app.mcr_token))
+            .header("host", "mcr.local")
+            .header("origin", "https://evil.example")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))?;
+        let res = app.router.clone().layer(MockConnectInfo(PEER.parse::<SocketAddr>().unwrap())).oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+        let (status, json) = app.send("POST", uri, &app.mcr_token, Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+    }
+    Ok(())
+}

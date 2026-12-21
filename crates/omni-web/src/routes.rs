@@ -24,6 +24,7 @@ use crate::auth::{
     internal_error, LimiterIp, resolve_principal, ApiError, MaybePrincipal, Principal,
     RequireAdmin, RequireAdminAllowDefault, RequireMcr, RequireUser, RequireUserAllowDefault,
 };
+use crate::mail_advice;
 use crate::ratelimit::Decision;
 use crate::state::AppState;
 
@@ -1556,7 +1557,7 @@ pub async fn api_remove_job(
 /// of a mail, P18.14, runs it for each job it removed): the running tool is
 /// stopped now, the workspace of a job no worker holds is removed, and the
 /// job's timeline says who did it.
-async fn after_removal(
+pub(crate) async fn after_removal(
     state: &AppState,
     principal: &Principal,
     job_id: i64,
@@ -1988,7 +1989,7 @@ pub async fn api_mail_ingested(
 /// An allowlisted client logs as `open-mcr <ip>` — less than a name, but it is
 /// the truth about what we know, and "unknown" in an audit row is worse than a
 /// narrow fact.
-fn audit_action(state: &AppState, principal: &Principal, message: &str) {
+pub(crate) fn audit_action(state: &AppState, principal: &Principal, message: &str) {
     let _ = state.repo.log_audit(
         "INFO",
         "MCR",
@@ -3241,6 +3242,8 @@ pub async fn api_get_mails(
         "total": page.total,
         "page": page.page,
         "per_page": page.per_page,
+        "pages": page.pages,
+        "sections": page.sections,
         "counts": page.counts,
         "job_counts": job_counts,
         "window_days": days,
@@ -3619,22 +3622,31 @@ fn refuse_while_archived(state: &AppState, key: &str) -> Result<(), ApiError> {
     }
 }
 
+#[derive(Deserialize)]
+pub struct MailArchivePayload {
+    key: String,
+    /// By the row's recommended button (P22.1): recorded with the dismissal.
+    #[serde(default)]
+    advised: bool,
+}
+
 /// «Απόρριψη»: stop and hide every video of the mail and list it under
 /// «Αρχειοθετημένα»; nothing is deleted. Each removed job then goes through
 /// what a single «Αφαίρεση» does after the repository (its tool stops now,
 /// the workspace of a job no worker holds goes). A job already delivering
 /// and a delivered one are left alone. `jobs`: each removed job with its
 /// status before, so the desk's «Αναίρεση» runs again only what was live.
+/// The dismissal is recorded with it (P22.1); `suggestion`: the ignore rule
+/// worth offering for this sender now, or null.
 pub async fn api_mail_archive(
     RequireMcr(principal): RequireMcr,
     State(state): State<AppState>,
-    Json(payload): Json<MailKeyPayload>,
+    Json(payload): Json<MailArchivePayload>,
 ) -> JsonResult {
     use omni_core::repository::ArchiveOutcome;
     let key = payload.key.trim();
-    let outcome = state
-        .repo
-        .archive_mail(key, &principal.audit_label())
+    let outcome = mail_advice::dismiss(&state, key, &principal, payload.advised)
+        .await
         .map_err(internal_error("Could not archive the mail."))?;
     let report = match outcome {
         ArchiveOutcome::Archived(report) => report,
@@ -3642,13 +3654,12 @@ pub async fn api_mail_archive(
             // A second click, or another desk was first: nothing changed.
             return Ok(Json(serde_json::json!({
                 "status": "ok", "already": true, "removed": 0, "delivering": 0, "finished": 0, "jobs": [],
+                "suggestion": mail_advice::suggestion_after(&state, &[key.to_string()]),
             })));
         }
         ArchiveOutcome::NoSuchMail => return Err(ApiError::not_found()),
     };
-    for j in &report.removed {
-        after_removal(&state, &principal, j.id, j.was, "Removed with its email").await;
-    }
+    mail_advice::after_archive(&state, &principal, &report).await;
     state.inbox.invalidate();
     let subject = state.repo.get_processed_mail(key).ok().flatten().and_then(|m| m.subject).unwrap_or_default();
     audit_action(
@@ -3668,6 +3679,7 @@ pub async fn api_mail_archive(
         "delivering": report.delivering,
         "finished": report.finished,
         "jobs": jobs,
+        "suggestion": mail_advice::suggestion_after(&state, &[key.to_string()]),
     })))
 }
 

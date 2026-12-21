@@ -460,7 +460,10 @@ impl GraphMailSource {
             .iter()
             .flatten()
             .any(|h| h.name.trim().eq_ignore_ascii_case("List-Unsubscribe") && !h.value.trim().is_empty());
+        let auto_generated =
+            crate::mail::auto_generated(m.headers.iter().flatten().map(|h| (h.name.as_str(), h.value.as_str())));
         InboundMail {
+            auto_generated,
             list_unsubscribe,
             id: m.id,
             internet_message_id: m.internet_message_id.unwrap_or_default(),
@@ -806,5 +809,11 @@ mod tests {
         let other = message(Some(serde_json::json!([{ "name": "Received", "value": "from mx.letter.example" }])));
         assert!(!src.to_inbound(other, Vec::new()).list_unsubscribe);
         assert!(!src.to_inbound(message(None), Vec::new()).list_unsubscribe);
+        // P22.1: the headers of automatic mail, by the same rule as a saved file's.
+        let header = |name: &str, value: &str| message(Some(serde_json::json!([{ "name": name, "value": value }])));
+        assert!(src.to_inbound(header("list-id", "<weekly.letter.example>"), Vec::new()).auto_generated);
+        assert!(src.to_inbound(header("Auto-Submitted", "auto-generated"), Vec::new()).auto_generated);
+        assert!(!src.to_inbound(header("Auto-Submitted", "no"), Vec::new()).auto_generated);
+        assert!(!src.to_inbound(message(None), Vec::new()).auto_generated);
     }
 }

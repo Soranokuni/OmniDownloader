@@ -10,6 +10,7 @@ pub mod llm;
 pub mod locker_notice;
 pub mod mail;
 pub mod mail_view;
+pub mod novideo;
 pub mod parser;
 pub mod preview;
 pub mod source;

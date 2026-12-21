@@ -4120,8 +4120,8 @@ async fn run_one_task(
                 Ok(c) => {
                     if c.total() > 0 {
                         info!(
-                            "Retention: removed {} job(s), {} timeline row(s), {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s)",
-                            c.jobs, c.job_events, c.evidence, c.held, c.audit, c.mail, c.sessions, c.outcomes
+                            "Retention: removed {} job(s), {} timeline row(s), {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} expired session(s), {} outcome row(s), {} mail dismissal(s)",
+                            c.jobs, c.job_events, c.evidence, c.held, c.audit, c.mail, c.sessions, c.outcomes, c.dismissals
                         );
                     }
                     for e in &c.errors {

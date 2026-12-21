@@ -43,6 +43,10 @@ pub struct InboundMail {
     /// (P18.13). False when the source does not say.
     #[serde(default)]
     pub list_unsubscribe: bool,
+    /// A machine sent it (P22.1, [`auto_generated`]): a list, an automatic
+    /// answer, a campaign. False when the source does not say.
+    #[serde(default)]
+    pub auto_generated: bool,
     /// The HTML part converted to text, made on the first read (P17.39).
     /// Only a `body_html` written after a read could make it stale; no code
     /// does that (the sources fill the body before anyone reads it).
@@ -145,7 +149,29 @@ fn link_cut_at(s: &str, cut: usize) -> Option<usize> {
     continues.then_some(token_start)
 }
 
+/// Whether a mail's headers say a machine sent it (P22.1): `Auto-Submitted`
+/// other than `no`, `Precedence` bulk, list or junk, a `List-Id`, or a
+/// `Feedback-ID`. Names in any letter case; a blank value says nothing. One
+/// rule for every mail source.
+pub fn auto_generated<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    headers.into_iter().any(|(name, value)| {
+        // The value without its parameters and comments (`no (a person)`, `auto-replied; x=1`).
+        let word = value.split([';', '(']).next().unwrap_or("").trim().to_ascii_lowercase();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto-submitted" => !word.is_empty() && word != "no",
+            "precedence" => matches!(word.as_str(), "bulk" | "list" | "junk"),
+            "list-id" | "feedback-id" => !value.trim().is_empty(),
+            _ => false,
+        }
+    })
+}
+
 impl InboundMail {
+    /// Bulk mail by its headers (P22.1): no person wrote it to us.
+    pub fn is_bulk(&self) -> bool {
+        self.list_unsubscribe || self.auto_generated
+    }
+
     /// The body the parser should read: the text part, or the HTML part
     /// reduced to text when there is no usable text part (defect E-06).
     /// At most [`MAX_READABLE_BODY`] bytes (P17.39).
@@ -176,6 +202,7 @@ impl InboundMail {
     pub fn from_rfc822(id: &str, raw: &[u8]) -> Result<Self> {
         let parsed = parse_mail(raw).context("Failed parsing RFC822 MIME message")?;
         let headers = parsed.get_headers();
+        let all_headers: Vec<(String, String)> = parsed.headers.iter().map(|h| (h.get_key(), h.get_value())).collect();
 
         let (from_address, from_name) = headers
             .get_first_value("From")
@@ -208,6 +235,7 @@ impl InboundMail {
             subject: headers.get_first_value("Subject").unwrap_or_default().trim().to_string(),
             received_at,
             list_unsubscribe: headers.get_first_value("List-Unsubscribe").is_some_and(|v| !v.trim().is_empty()),
+            auto_generated: auto_generated(all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str()))),
             ..Default::default()
         };
         walk(&parsed, "", &mut mail);
@@ -468,6 +496,35 @@ mod tests {
         assert!(!without.list_unsubscribe);
         let empty = InboundMail::from_rfc822("3", raw("List-Unsubscribe:  \r\n").as_bytes()).unwrap();
         assert!(!empty.list_unsubscribe);
+    }
+
+    /// P22.1: each header that says a machine sent the mail, and the values that say nothing.
+    /// Negative control: dropping `word != "no"` fails the `Auto-Submitted: no` line.
+    #[test]
+    fn automatic_mail_is_told_by_its_headers() {
+        let read = |extra: &str| {
+            let raw = format!("From: News <news@letter.example>\r\nSubject: Weekly\r\n{extra}\r\nContent-Type: text/plain\r\n\r\nHello\r\n");
+            InboundMail::from_rfc822("1", raw.as_bytes()).unwrap()
+        };
+        for yes in [
+            "Auto-Submitted: auto-generated",
+            "auto-submitted: auto-replied; owner=x",
+            "Precedence: Bulk",
+            "Precedence: list",
+            "Precedence: junk",
+            "List-Id: <weekly.letter.example>",
+            "Feedback-ID: 1:2:campaign",
+        ] {
+            let m = read(yes);
+            assert!(m.auto_generated && m.is_bulk(), "{yes}");
+        }
+        for no in ["Auto-Submitted: no", "Auto-Submitted: No (a person)", "Auto-Submitted: ", "Precedence: first-class", "List-Id: ", "X-Other: bulk"] {
+            let m = read(no);
+            assert!(!m.auto_generated && !m.is_bulk(), "{no}");
+        }
+        // `List-Unsubscribe` alone is bulk too, by its own field.
+        let m = read("List-Unsubscribe: <https://letter.example/u>");
+        assert!(!m.auto_generated && m.is_bulk());
     }
 
     /// Outlook on the web, 2026-10-05: a story list in two `<ol>`s around an

@@ -112,7 +112,9 @@ fn build(repo: &Repository, window_days: i64, parser: &ParserConfig) -> anyhow::
     let extra = omni_email::inbox::referenced_job_ids(&mails);
     // A day of slack for jobs: a mail's received time is the server's clock.
     let jobs = repo.inbox_job_rows(since - chrono::Duration::days(1), &extra)?;
-    Ok(omni_email::inbox::entries(mails, jobs, since, parser))
+    // What the desk advises for each mail (P22.1).
+    let ctx = crate::mail_advice::advice_context(repo, window_days)?;
+    Ok(omni_email::inbox::entries_advised(mails, jobs, since, parser, &ctx))
 }
 
 #[cfg(test)]

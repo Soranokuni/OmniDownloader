@@ -240,6 +240,8 @@ async fn the_list_is_the_same_as_before() -> Result<()> {
             "total": want.total,
             "page": want.page,
             "per_page": want.per_page,
+            "pages": want.pages,
+            "sections": serde_json::to_value(&want.sections)?,
             "counts": serde_json::to_value(&want.counts)?,
             "job_counts": got["job_counts"],
             "window_days": 30,

@@ -16,6 +16,7 @@ use crate::admin_sites;
 use crate::admin_wizard;
 use crate::admin_tools;
 use crate::assets::serve_static;
+use crate::mail_advice;
 use crate::middleware::{csrf_guard, host_guard, security_headers};
 use crate::routes::*;
 use crate::state::AppState;
@@ -109,6 +110,10 @@ impl WebServer {
             .route("/api/mails/reprocess", post(api_mail_reprocess))
             .route("/api/mails/archive", post(api_mail_archive))
             .route("/api/mails/unarchive", post(api_mail_unarchive))
+            // The recommended dismissals and the suggested ignore rules (P22.1).
+            .route("/api/mails/dismiss-advised", post(mail_advice::api_mail_dismiss_advised))
+            .route("/api/mails/suggestions", get(mail_advice::api_mail_suggestions))
+            .route("/api/mails/suggestions/decline", post(mail_advice::api_mail_suggestion_decline))
             .route("/api/mails/archive-finished", post(api_mail_archive_finished))
             .route("/api/mails/unarchive-batch", post(api_mail_unarchive_batch))
             .route("/api/mails/ingested", post(api_mail_ingested))

@@ -7,11 +7,12 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use omni_core::models::{InboxJobRow, InboxMailRow, JobStatus};
+use omni_core::models::{DismissHow, InboxJobRow, InboxMailRow, JobStatus, Journalist, MailDismissal, SenderHistory};
 use omni_core::translit::translit;
 
 use crate::mail::AttachmentMeta;
 use crate::mail_view::{how_el, index_order, preview, MailParseSummary};
+use crate::novideo::{self, Advice, JobFact, MailFacts, Section};
 use crate::parser::ParserConfig;
 use crate::watcher::QueuedFromMail;
 
@@ -97,6 +98,28 @@ pub struct EntryJob {
     pub ingested_at: Option<DateTime<Utc>>,
 }
 
+/// The dismissal of an archived mail, as its row says it (P22.1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Dismissed {
+    pub at: Option<DateTime<Utc>>,
+    pub by: String,
+    /// By a recommended button, not by the operator's own judgement.
+    pub advised: bool,
+    /// The advice the desk had for it then.
+    pub code: Option<String>,
+}
+
+/// What the advice needs beside the mails and their jobs (P22.1). With the
+/// default no mail is advised (no roster: nobody is known to be outside).
+#[derive(Debug, Clone, Default)]
+pub struct AdviceContext {
+    pub roster: Vec<Journalist>,
+    /// The senders MCR dismissed before, by lowercase address.
+    pub senders: HashMap<String, SenderHistory>,
+    /// The dismissals that still stand, by the mail's Message-ID.
+    pub dismissals: HashMap<String, MailDismissal>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
     pub kind: EntryKind,
@@ -146,6 +169,15 @@ pub struct Entry {
     /// no job): the row says nothing of them. A mail with no video, no
     /// journalist and neither kind of link needs no action.
     pub other_links: usize,
+    /// Where today's list shows it (P22.1), grouped by need.
+    pub section: Section,
+    /// The desk recommends to dismiss it (P22.1); `None` for a manual entry.
+    pub advice: Option<Advice>,
+    /// MCR's dismissal that archived it (P22.1); `None` when it is not
+    /// archived, or was by «Καθαρισμός λίστας» or the nightly archive.
+    pub dismissed: Option<Dismissed>,
+    /// It is the desk's today's ([`Self::is_todays`]); set by [`page_with_focus`].
+    pub today: bool,
     /// Lowercase text the search looks in, in both scripts.
     #[serde(skip)]
     haystack: String,
@@ -175,14 +207,29 @@ pub struct InboxCounts {
     pub attention_older: usize,
 }
 
+/// How many of today's entries under filter=all each section holds (P22.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SectionCounts {
+    pub needs: usize,
+    pub ask: usize,
+    pub active: usize,
+    pub ready: usize,
+    pub finished: usize,
+    pub novideo: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InboxPage {
     pub entries: Vec<Entry>,
     pub total: usize,
     pub page: usize,
     pub per_page: usize,
+    /// How many pages there are: with today's all on page 1 (P22.1), not `total / per_page`.
+    pub pages: usize,
     /// Per filter chip, for what the search matches.
     pub counts: InboxCounts,
+    /// Today's entries per section, for what the search matches (P22.1).
+    pub sections: SectionCounts,
 }
 
 /// The jobs the mails' duplicate links point at: they may be older than the
@@ -203,6 +250,20 @@ pub fn referenced_job_ids(mails: &[InboxMailRow]) -> Vec<i64> {
 /// duplicate link points at them).
 /// `cfg`: the parser's settings now, for [`Entry::open_links`].
 pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime<Utc>, cfg: &ParserConfig) -> Vec<Entry> {
+    entries_advised(mails, jobs, since, cfg, &AdviceContext::default())
+}
+
+/// [`entries`] with what the desk's advice needs (P22.1). The advice, the
+/// section and the request test are worked out here, once per build.
+pub fn entries_advised(
+    mails: Vec<InboxMailRow>,
+    jobs: Vec<InboxJobRow>,
+    since: DateTime<Utc>,
+    cfg: &ParserConfig,
+    ctx: &AdviceContext,
+) -> Vec<Entry> {
+    // Whether each sender may be advised at all: the roster is read once per address.
+    let mut sender_ok: HashMap<String, bool> = HashMap::new();
     let by_id: HashMap<i64, &InboxJobRow> = jobs.iter().map(|j| (j.id, j)).collect();
     let mut by_mail: HashMap<&str, Vec<&InboxJobRow>> = HashMap::new();
     let mut children: HashMap<i64, Vec<&InboxJobRow>> = HashMap::new();
@@ -279,6 +340,30 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
                 .flatten()
                 .chain(js.iter().flat_map(|j| [j.slug.as_str(), j.url.as_str()])),
         );
+        let to_ingest = ingest_counts(&js).0;
+        let other_jobs = removed > 0
+            || archived_jobs > 0
+            || !queued.is_empty()
+            || summary.as_ref().is_some_and(|s| !s.same_as_earlier.is_empty());
+        let facts = MailFacts {
+            listed: !matches!(state, EntryState::Archived | EntryState::Ignored | EntryState::Failed),
+            jobs: js.iter().map(|j| JobFact { status: &j.status, error_code: j.error_code.as_deref() }).collect(),
+            other_jobs,
+            open_links: links.open,
+            ..Default::default()
+        };
+        // A mail with a video in play has neither advice nor a request to look for.
+        let (advice, asks) = if facts.listed && facts.jobs.iter().all(JobFact::ended_without_video) {
+            advice_for(m, summary.as_ref(), &subject, facts, ctx, &mut sender_ok)
+        } else {
+            (None, false)
+        };
+        let dismissed = ctx.dismissals.get(&m.internet_message_id).filter(|_| m.archived_at.is_some()).map(|d| Dismissed {
+            at: d.dismissed_at,
+            by: d.actor.clone(),
+            advised: d.how != DismissHow::Manual.as_str(),
+            code: d.advice.clone(),
+        });
         let (waits, waiting_from) = waiting_of(&js);
         out.push(Entry {
             kind: EntryKind::Mail,
@@ -298,7 +383,7 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             preview,
             attachments,
             added_by: None,
-            to_ingest: ingest_counts(&js).0,
+            to_ingest,
             ingested: ingest_counts(&js).1,
             jobs: js.iter().map(|j| entry_job(j)).collect(),
             removed,
@@ -307,6 +392,10 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             ignored_rule: m.ignored_rule_name.clone().filter(|_| m.outcome == crate::watcher::IGNORED_OUTCOME),
             open_links: links.open,
             other_links: links.other,
+            section: novideo::section_of(state, advice, asks, links.open, to_ingest),
+            advice,
+            dismissed,
+            today: false,
             journalist,
             haystack,
             waits,
@@ -323,6 +412,8 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
         gather(j.id, &by_id, &children, &mut seen, &mut js);
         let (removed, archived_jobs) = take_removed(&mut js);
         let (waits, waiting_from) = waiting_of(&js);
+        let state = state_after_removal(&js, removed, archived_jobs);
+        let to_ingest = ingest_counts(&js).0;
         out.push(Entry {
             kind: EntryKind::Manual,
             key: j.id.to_string(),
@@ -335,11 +426,11 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             group_code: j.group_code.clone(),
             urgent: false,
             outcome: None,
-            state: state_after_removal(&js, removed, archived_jobs),
+            state,
             preview: j.url.clone(),
             attachments: 0,
             added_by: j.submitted_by_user_id,
-            to_ingest: ingest_counts(&js).0,
+            to_ingest,
             ingested: ingest_counts(&js).1,
             haystack: haystack(
                 [j.journalist.as_str()].into_iter().chain(js.iter().flat_map(|x| [x.slug.as_str(), x.url.as_str()])),
@@ -351,6 +442,10 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
             ignored_rule: None,
             open_links: 0,
             other_links: 0,
+            section: novideo::section_of(state, None, false, 0, to_ingest),
+            advice: None,
+            dismissed: None,
+            today: false,
             waits,
             waiting_from,
         });
@@ -358,6 +453,52 @@ pub fn entries(mails: Vec<InboxMailRow>, jobs: Vec<InboxJobRow>, since: DateTime
 
     out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.key.cmp(&a.key)));
     out
+}
+
+/// The advice for the mail `m` and whether it asks for something (P22.1).
+/// `facts` holds its jobs and links; the rest is read here.
+fn advice_for(
+    m: &InboxMailRow,
+    summary: Option<&MailParseSummary>,
+    subject: &str,
+    facts: MailFacts,
+    ctx: &AdviceContext,
+    sender_ok: &mut HashMap<String, bool>,
+) -> (Option<Advice>, bool) {
+    // Worked out over the whole text when the mail was read; for mail recorded before,
+    // over the start the list reads. A text not seen whole may ask: it stays in sight.
+    let asks = match (summary.and_then(|s| s.asks), m.body_head.as_deref()) {
+        (Some(asks), _) => asks,
+        (None, Some(head)) if head.chars().count() < omni_core::repository::INBOX_BODY_HEAD_CHARS => {
+            novideo::asks_for_something(subject, head)
+        }
+        _ => true,
+    };
+    let from = m.from_address.as_deref().unwrap_or("").trim().to_lowercase();
+    let attachments: Option<Vec<AttachmentMeta>> = match m.attachments_json.as_deref() {
+        None => Some(Vec::new()),
+        Some(json) => serde_json::from_str(json).ok(),
+    };
+    let facts = MailFacts {
+        sender_ok: *sender_ok.entry(from.clone()).or_insert_with(|| novideo::sender_can_be_advised(&from, &ctx.roster)),
+        bulk: summary.is_some_and(|s| s.bulk),
+        // An unreadable list may hold one.
+        media_attached: attachments.is_none_or(|a| novideo::has_media_attachment(&a)),
+        // `None`: never counted.
+        unread_offers: summary.and_then(|s| s.unread_offers) != Some(0),
+        over_limit: summary.is_some_and(|s| !s.over_limit.is_empty()),
+        asks,
+        sender: ctx.senders.get(&from).copied().unwrap_or_default(),
+        ..facts
+    };
+    (novideo::advise(&facts), asks)
+}
+
+/// The advice for one mail on the rows given, as [`entries_advised`] works it
+/// out for the list (P22.1): what a dismissal checks inside its transaction.
+pub fn advice_of(mail: InboxMailRow, jobs: Vec<InboxJobRow>, cfg: &ParserConfig, ctx: &AdviceContext) -> Option<Advice> {
+    let entries = entries_advised(vec![mail], jobs, Utc::now(), cfg, ctx);
+    entries.into_iter().find(|e| e.kind == EntryKind::Mail).and_then(|e| e.advice)
 }
 
 /// Where a recent entry's videos stand, for the desk's chime (plan P5.4).
@@ -447,7 +588,8 @@ pub fn page(entries: Vec<Entry>, filter: InboxFilter, search: &str, page: usize,
 
 /// [`page`], but the page that holds the entry `focus` (an [`Entry::id`])
 /// when it is in the list: the desk opening a mail from a video.
-/// `today_since`: the start of the desk's today, for the Attention chip's split (P19.7a).
+/// `today_since`: the start of the desk's today, for the Attention chip's split (P19.7a), the
+/// sections and, under filter=all without a search, today's entries first (P22.1).
 pub fn page_with_focus(
     entries: Vec<Entry>,
     filter: InboxFilter,
@@ -459,22 +601,34 @@ pub fn page_with_focus(
 ) -> InboxPage {
     let q = search.trim().to_lowercase();
     let q_latin = translit(search.trim()).to_lowercase();
-    let matching: Vec<Entry> = if q.is_empty() {
+    let mut matching: Vec<Entry> = if q.is_empty() {
         entries
     } else {
         entries.into_iter().filter(|e| e.haystack.contains(&q) || e.haystack.contains(&q_latin)).collect()
     };
 
     let mut counts = InboxCounts::default();
-    for e in &matching {
+    let mut sections = SectionCounts::default();
+    for e in &mut matching {
+        e.today = e.is_todays(today_since);
         if InboxFilter::All.admits(e.state) {
             counts.all += 1;
+            if e.today {
+                *match e.section {
+                    Section::Needs => &mut sections.needs,
+                    Section::Ask => &mut sections.ask,
+                    Section::Active => &mut sections.active,
+                    Section::Ready => &mut sections.ready,
+                    Section::Finished => &mut sections.finished,
+                    Section::NoVideo => &mut sections.novideo,
+                } += 1;
+            }
         }
         match e.state {
             EntryState::Active => counts.active += 1,
             EntryState::Attention | EntryState::Approval | EntryState::Failed => {
                 counts.attention += 1;
-                if e.is_todays(today_since) {
+                if e.today {
                     counts.attention_today += 1;
                 } else {
                     counts.attention_older += 1;
@@ -487,20 +641,33 @@ pub fn page_with_focus(
         }
     }
 
-    let filtered: Vec<Entry> = matching.into_iter().filter(|e| filter.admits(e.state)).collect();
+    let mut filtered: Vec<Entry> = matching.into_iter().filter(|e| filter.admits(e.state)).collect();
     let per_page = per_page.clamp(5, 100);
     let total = filtered.len();
-    let pages = total.div_ceil(per_page).max(1);
+    // Page 1 of the whole list holds all of today, by section and newest first in
+    // each (P22.1), then older mail up to a page; the rest follows by the page.
+    // Both sorts are stable over a list that is newest first.
+    let first = if filter == InboxFilter::All && q.is_empty() {
+        filtered.sort_by_key(|e| if e.today { (0, e.section) } else { (1, Section::Needs) });
+        filtered.iter().take_while(|e| e.today).count().max(per_page)
+    } else {
+        per_page
+    };
+    let pages = 1 + total.saturating_sub(first).div_ceil(per_page);
     let page = match focus.and_then(|id| filtered.iter().position(|e| e.id() == id)) {
-        Some(at) => at / per_page + 1,
+        Some(at) if at < first => 1,
+        Some(at) => (at - first) / per_page + 2,
         None => page.clamp(1, pages),
     };
+    let (skip, take) = if page == 1 { (0, first) } else { (first + (page - 2) * per_page, per_page) };
     InboxPage {
-        entries: filtered.into_iter().skip((page - 1) * per_page).take(per_page).collect(),
+        entries: filtered.into_iter().skip(skip).take(take).collect(),
         total,
         page,
         per_page,
+        pages,
         counts,
+        sections,
     }
 }
 

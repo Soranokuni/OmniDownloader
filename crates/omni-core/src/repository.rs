@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use crate::auth::{hash_password, verify_password};
 use crate::migrations;
 use crate::models::{
-    AuditLog, Enqueued, Job, JobEvent, JobStage, JobStatus, Journalist, LoginAttempt, NewJob,
+    AuditLog, DismissHow, Enqueued, Job, JobEvent, JobStage, JobStatus, Journalist, LoginAttempt, NewJob,
     ProcessedMail, QueueSummary, QueueWatch, User,
     UserRole,
 };
@@ -164,23 +164,52 @@ pub const PURGE_MAIL_FOLDERS_SQL: &str = "DELETE FROM mail_folders WHERE rowid I
 /// One batch of old handled-mail records (?1 = cutoff, ?2 = batch).
 pub const PURGE_MAIL_SQL: &str = "DELETE FROM processed_mail WHERE rowid IN
      (SELECT rowid FROM processed_mail WHERE COALESCE(received_at, processed_at) < ?1 LIMIT ?2)";
+/// One batch of old mail dismissals (?1 = cutoff, ?2 = batch, P22.1): kept as long as the audit rows.
+pub const PURGE_DISMISSALS_SQL: &str = "DELETE FROM mail_dismissals WHERE id IN
+     (SELECT id FROM mail_dismissals WHERE dismissed_at < ?1 LIMIT ?2)";
+/// One batch of old declined rule suggestions (?1 = cutoff, ?2 = batch, P22.1).
+pub const PURGE_DECLINES_SQL: &str = "DELETE FROM mail_suggestion_declines WHERE id IN
+     (SELECT id FROM mail_suggestion_declines WHERE declined_at < ?1 LIMIT ?2)";
 
 /// The polled queries that migration 31 indexes; pub so a test can ask SQLite for their plans.
 pub const USER_JOBS_SQL: &str = "SELECT * FROM queue WHERE submitted_by_user_id = ? ORDER BY created_at DESC";
-pub const INBOX_MAIL_SQL: &str =
-    "SELECT internet_message_id, received_at, processed_at, outcome, from_address, from_name, subject,
+/// How much of a mail's text the Email tab's list reads (the 4000 in [`INBOX_MAIL_SQL`]).
+pub const INBOX_BODY_HEAD_CHARS: usize = 4000;
+/// The columns of `processed_mail` the Email tab's list reads, for one mail or for many.
+macro_rules! inbox_mail_select {
+    () => {
+        "SELECT internet_message_id, received_at, processed_at, outcome, from_address, from_name, subject,
             substr(body_text, 1, 4000) AS body_head, attachments_json, parse_json, jobs_json,
             ignored_rule_id, ignored_rule_name, archived_at
-     FROM processed_mail
-     WHERE COALESCE(received_at, processed_at) >= ?";
-pub const INBOX_JOB_SQL: &str =
-    "SELECT id, url, slug, journalist, index_str, status, stage, progress, email_message_id,
+     FROM processed_mail"
+    };
+}
+/// The columns of `queue` the Email tab's list reads.
+macro_rules! inbox_job_select {
+    () => {
+        "SELECT id, url, slug, journalist, index_str, status, stage, progress, email_message_id,
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
             removed_at IS NOT NULL AS removed, done_at,
             (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived,
             ingested_at, (file_path IS NOT NULL AND file_path <> '') AS has_file, retry_from
-     FROM queue
-     WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))";
+     FROM queue"
+    };
+}
+pub const INBOX_MAIL_SQL: &str =
+    concat!(inbox_mail_select!(), "\n     WHERE COALESCE(received_at, processed_at) >= ?");
+pub const INBOX_JOB_SQL: &str =
+    concat!(inbox_job_select!(), "\n     WHERE created_at >= ? OR id IN (SELECT value FROM json_each(?))");
+/// One mail as the list reads it, and its jobs (P22.1): its own, those in ?2 (its duplicate
+/// links'), and the videos found in their articles.
+const INBOX_ONE_MAIL_SQL: &str = concat!(inbox_mail_select!(), "\n     WHERE internet_message_id = ?");
+const INBOX_JOBS_OF_MAIL_SQL: &str = concat!(
+    inbox_job_select!(),
+    "
+     WHERE email_message_id = ?1
+        OR id IN (SELECT value FROM json_each(?2))
+        OR parent_job_id IN (SELECT value FROM json_each(?2))
+        OR parent_job_id IN (SELECT q.id FROM queue q WHERE q.email_message_id = ?1)"
+);
 /// The desk's tab badges (P17.31): one pass over `idx_queue_counts`, folded in
 /// `job_counts_since`. ?1 is the start of today, stored format.
 pub const JOB_COUNTS_SQL: &str =
@@ -267,11 +296,13 @@ pub struct RetentionCounts {
     pub outcomes: usize,
     /// Mail folder numbers whose mail day is older than [`MAIL_FOLDER_KEEP_DAYS`] (P21.1).
     pub mail_folders: usize,
+    /// Mail dismissals and declined rule suggestions older than [`AUDIT_KEEP_DAYS`] (P22.1).
+    pub dismissals: usize,
 }
 
 impl RetentionCounts {
     pub fn total(&self) -> usize {
-        self.jobs + self.job_events + self.evidence + self.held + self.audit + self.mail + self.sessions + self.outcomes + self.mail_folders
+        self.jobs + self.job_events + self.evidence + self.held + self.audit + self.mail + self.sessions + self.outcomes + self.mail_folders + self.dismissals
     }
 }
 
@@ -817,6 +848,36 @@ pub enum ArchiveOutcome {
     /// Archived before; nothing was changed.
     AlreadyArchived,
     NoSuchMail,
+}
+
+/// What the desk advises for a mail (P22.1): the code stored with its dismissal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailAdvice {
+    pub code: String,
+    pub sure: bool,
+}
+
+/// The mail rules a dismissal needs, which live with the parser (`omni_email::novideo`,
+/// P22.1); called inside the dismissal's transaction, so none may use the repository.
+pub struct DismissTools<'a> {
+    /// The subject phrase an ignore rule would use; empty for none.
+    pub phrase: fn(&str) -> String,
+    /// The jobs the mails' records point at.
+    pub referenced: fn(&[crate::models::InboxMailRow]) -> Vec<i64>,
+    /// The advice for a mail with these jobs.
+    pub advice: &'a MailAdvisor<'a>,
+}
+
+pub type MailAdvisor<'a> =
+    dyn Fn(crate::models::InboxMailRow, Vec<crate::models::InboxJobRow>) -> Option<MailAdvice> + 'a;
+
+/// What [`Repository::dismiss_advised_mails`] did (P22.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DismissedBatch {
+    /// Each dismissed mail with what its archive did to its jobs.
+    pub done: Vec<(String, MailArchive)>,
+    /// Left as they are: no sure advice any more, archived before, or no such mail.
+    pub skipped: Vec<String>,
 }
 
 /// [`Repository::request_mail_reprocess`] refused: MCR archived the mail
@@ -5413,9 +5474,7 @@ impl Repository {
         let outcome = Self::archive_mail_in(&tx, key, actor, &now)?;
         if let ArchiveOutcome::Archived(report) = &outcome {
             tx.commit()?;
-            for _ in report.removed.iter().filter(|j| Self::removal_cancels(j.was)) {
-                count_finished(JobStatus::Cancelled);
-            }
+            Self::count_archived(report);
         }
         Ok(outcome)
     }
@@ -5527,6 +5586,11 @@ impl Repository {
             "UPDATE processed_mail SET archived_at = NULL WHERE internet_message_id = ?",
             params![key],
         )?;
+        // Its dismissal does not count any more (P22.1); a mail archived otherwise has none.
+        tx.execute(
+            "UPDATE mail_dismissals SET undone_at = ? WHERE internet_message_id = ? AND undone_at IS NULL",
+            params![now, key],
+        )?;
         let ids: Vec<String> = restored.iter().map(|id| format!("#{id}")).collect();
         tx.execute(
             "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('INFO', 'EMAIL', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
@@ -5559,6 +5623,214 @@ impl Repository {
             )
             .optional()?;
         Ok(timestamps::parse_opt(at.flatten()))
+    }
+
+    // ==========================================
+    // The record of MCR's dismissals (P22.1)
+    // ==========================================
+
+    /// MCR's «Απόρριψη» of the mail `key`: [`Self::archive_mail`] and its row in
+    /// `mail_dismissals`, in one IMMEDIATE transaction, so neither is there
+    /// without the other and two desks at once leave one row. A mail archived
+    /// before gets no second row.
+    pub fn dismiss_mail(&self, key: &str, actor: &str, advised: bool, tools: &DismissTools) -> Result<ArchiveOutcome> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let how = if advised { DismissHow::Advised } else { DismissHow::Manual };
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = match Self::dismiss_in(&tx, key, actor, how, tools, &now)? {
+            Some(outcome) => outcome,
+            None => ArchiveOutcome::NoSuchMail,
+        };
+        if let ArchiveOutcome::Archived(report) = &outcome {
+            tx.commit()?;
+            Self::count_archived(report);
+        }
+        Ok(outcome)
+    }
+
+    /// Dismiss those of `keys` whose advice is still sure, each worked out on
+    /// the rows of this one IMMEDIATE transaction: a mail that got a job, was
+    /// archived or went away a moment ago is left as it is (`skipped`).
+    pub fn dismiss_advised_mails(&self, keys: &[String], actor: &str, tools: &DismissTools) -> Result<DismissedBatch> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut out = DismissedBatch::default();
+        let mut seen = std::collections::HashSet::new();
+        for key in keys.iter().filter(|k| seen.insert(k.as_str())) {
+            match Self::dismiss_in(&tx, key, actor, DismissHow::AdvisedAll, tools, &now)? {
+                Some(ArchiveOutcome::Archived(report)) => out.done.push((key.clone(), report)),
+                _ => out.skipped.push(key.clone()),
+            }
+        }
+        if !out.done.is_empty() {
+            tx.commit()?;
+            for (_, report) in &out.done {
+                Self::count_archived(report);
+            }
+        }
+        Ok(out)
+    }
+
+    fn count_archived(report: &MailArchive) {
+        for _ in report.removed.iter().filter(|j| Self::removal_cancels(j.was)) {
+            count_finished(JobStatus::Cancelled);
+        }
+    }
+
+    /// One dismissal inside the caller's transaction. `None`: `how` is
+    /// `AdvisedAll` and the mail's advice, read here, is not sure (any more),
+    /// or the mail waits to be read again.
+    /// Writes nothing unless the outcome is `Archived`.
+    fn dismiss_in(
+        tx: &rusqlite::Connection,
+        key: &str,
+        actor: &str,
+        how: DismissHow,
+        tools: &DismissTools,
+        now: &str,
+    ) -> Result<Option<ArchiveOutcome>> {
+        let Some(mail) = tx.query_row(INBOX_ONE_MAIL_SQL, params![key], Self::map_inbox_mail_row).optional()? else {
+            return Ok(Some(ArchiveOutcome::NoSuchMail));
+        };
+        if mail.archived_at.is_some() {
+            return Ok(Some(ArchiveOutcome::AlreadyArchived));
+        }
+        let sender = mail.from_address.as_deref().map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty());
+        let subject = mail.subject.clone();
+        let phrase = Some((tools.phrase)(subject.as_deref().unwrap_or(""))).filter(|p| !p.is_empty());
+        // Before the archive: it takes the mail's videos away.
+        let jobs: Vec<crate::models::InboxJobRow> = {
+            let also = serde_json::to_string(&(tools.referenced)(std::slice::from_ref(&mail)))?;
+            let mut stmt = tx.prepare_cached(INBOX_JOBS_OF_MAIL_SQL)?;
+            let rows = stmt.query_map(params![key, also], Self::map_inbox_job_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let advice = (tools.advice)(mail, jobs);
+        if how == DismissHow::AdvisedAll {
+            // Someone asked to have this mail read again: the archive would drop the
+            // request, and with it the video they saw. Only a click on the mail itself may.
+            let reread: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mail_reprocess WHERE internet_message_id = ?)",
+                params![key],
+                |r| r.get(0),
+            )?;
+            if reread || !advice.as_ref().is_some_and(|a| a.sure) {
+                return Ok(None);
+            }
+        }
+        let outcome = Self::archive_mail_in(tx, key, actor, now)?;
+        if matches!(outcome, ArchiveOutcome::Archived(_)) {
+            tx.execute(
+                "INSERT INTO mail_dismissals (internet_message_id, sender, subject, phrase, how, advice, actor, dismissed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![key, sender, subject, phrase, how.as_str(), advice.map(|a| a.code), actor, now],
+            )?;
+        }
+        Ok(Some(outcome))
+    }
+
+    /// The dismissals that still stand (the mail was not restored) made at or
+    /// after `since`, newest first.
+    pub fn mail_dismissals_since(&self, since: DateTime<Utc>) -> Result<Vec<crate::models::MailDismissal>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT internet_message_id, sender, subject, phrase, how, advice, actor, dismissed_at
+             FROM mail_dismissals WHERE undone_at IS NULL AND dismissed_at >= ? ORDER BY dismissed_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![timestamps::format(since)], |r| {
+            Ok(crate::models::MailDismissal {
+                key: r.get(0)?,
+                sender: r.get(1)?,
+                subject: r.get(2)?,
+                phrase: r.get(3)?,
+                how: r.get(4)?,
+                advice: r.get(5)?,
+                actor: r.get(6)?,
+                dismissed_at: timestamps::parse_opt(r.get(7)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Every sender MCR dismissed a mail of (and did not restore it), and
+    /// whether a stored mail of that address ever made a job: one in its
+    /// record, one still in the queue, or one an earlier copy of it made
+    /// (P18.18).
+    pub fn dismissed_senders(&self) -> Result<HashMap<String, crate::models::SenderHistory>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            r#"SELECT d.sender, d.n,
+                      EXISTS (SELECT 1 FROM processed_mail p
+                              WHERE lower(trim(p.from_address)) = d.sender
+                                AND (COALESCE(p.jobs_json, '[]') NOT IN ('[]', '')
+                                     OR instr(COALESCE(p.parse_json, ''), '"same_as_earlier"') > 0
+                                     OR EXISTS (SELECT 1 FROM queue q WHERE q.email_message_id = p.internet_message_id)))
+               FROM (SELECT sender, COUNT(DISTINCT internet_message_id) AS n FROM mail_dismissals
+                     WHERE undone_at IS NULL AND sender IS NOT NULL GROUP BY sender) d"#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                crate::models::SenderHistory { dismissed: r.get::<_, i64>(1)?.max(0) as usize, made_jobs: r.get(2)? },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every stored mail of the addresses `senders` (lowercase), newest first.
+    /// `has_jobs` as in [`Self::dismissed_senders`].
+    pub fn mails_of_senders(&self, senders: &[String]) -> Result<Vec<crate::models::SenderMail>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            r#"SELECT p.internet_message_id, lower(trim(p.from_address)), p.from_name, p.subject,
+                      COALESCE(p.received_at, p.processed_at),
+                      (COALESCE(p.jobs_json, '[]') NOT IN ('[]', '')
+                       OR instr(COALESCE(p.parse_json, ''), '"same_as_earlier"') > 0
+                       OR EXISTS (SELECT 1 FROM queue q WHERE q.email_message_id = p.internet_message_id))
+               FROM processed_mail p
+               WHERE lower(trim(p.from_address)) IN (SELECT value FROM json_each(?))
+               ORDER BY COALESCE(p.received_at, p.processed_at) DESC"#,
+        )?;
+        let rows = stmt.query_map(params![serde_json::to_string(senders)?], |r| {
+            Ok(crate::models::SenderMail {
+                key: r.get(0)?,
+                sender: r.get(1)?,
+                from_name: r.get(2)?,
+                subject: r.get(3)?,
+                at: timestamps::parse_opt(r.get(4)?),
+                has_jobs: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// MCR said no to a rule suggestion (an empty `phrase`: the rule for the
+    /// sender alone). Saying it again moves its time on.
+    pub fn decline_mail_suggestion(&self, sender: &str, phrase: &str, by: &str) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "INSERT INTO mail_suggestion_declines (sender, phrase, declined_at, declined_by) VALUES (?, ?, ?, ?)
+             ON CONFLICT(sender, phrase) DO UPDATE SET declined_at = excluded.declined_at, declined_by = excluded.declined_by",
+            params![sender.trim().to_lowercase(), phrase.trim(), timestamps::now_string(), by],
+        )?;
+        Ok(())
+    }
+
+    /// The suggestions MCR declined at or after `since`.
+    pub fn mail_suggestion_declines(&self, since: DateTime<Utc>) -> Result<Vec<crate::models::SuggestionDecline>> {
+        let conn = self.pool.get()?;
+        let mut stmt =
+            conn.prepare("SELECT sender, phrase, declined_at FROM mail_suggestion_declines WHERE declined_at >= ?")?;
+        let rows = stmt.query_map(params![timestamps::format(since)], |r| {
+            Ok(crate::models::SuggestionDecline {
+                sender: r.get(0)?,
+                phrase: r.get(1)?,
+                declined_at: timestamps::parse_opt(r.get(2)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     // ==========================================
@@ -8029,29 +8301,56 @@ impl Repository {
     // MCR mail view (plan P7.7)
     // ==========================================
 
+    fn map_inbox_mail_row(r: &rusqlite::Row) -> rusqlite::Result<crate::models::InboxMailRow> {
+        Ok(crate::models::InboxMailRow {
+            internet_message_id: r.get("internet_message_id")?,
+            received_at: timestamps::parse_opt(r.get("received_at").ok().flatten()),
+            processed_at: timestamps::parse_opt(r.get("processed_at").ok().flatten()),
+            outcome: r.get("outcome")?,
+            from_address: r.get("from_address")?,
+            from_name: r.get("from_name").ok().flatten(),
+            subject: r.get("subject")?,
+            body_head: r.get("body_head").ok().flatten(),
+            attachments_json: r.get("attachments_json").ok().flatten(),
+            parse_json: r.get("parse_json").ok().flatten(),
+            jobs_json: r.get("jobs_json")?,
+            ignored_rule_id: r.get("ignored_rule_id").ok().flatten(),
+            ignored_rule_name: r.get("ignored_rule_name").ok().flatten(),
+            archived_at: timestamps::parse_opt(r.get("archived_at").ok().flatten()),
+        })
+    }
+
+    fn map_inbox_job_row(r: &rusqlite::Row) -> rusqlite::Result<crate::models::InboxJobRow> {
+        Ok(crate::models::InboxJobRow {
+            id: r.get("id")?,
+            url: r.get("url")?,
+            slug: r.get("slug")?,
+            journalist: r.get("journalist")?,
+            index_str: r.get("index_str")?,
+            status: r.get("status")?,
+            stage: r.get::<_, Option<String>>("stage")?.unwrap_or_else(|| "QUEUED".into()),
+            progress: r.get::<_, Option<f64>>("progress")?.unwrap_or(0.0),
+            email_message_id: r.get("email_message_id")?,
+            parent_job_id: r.get("parent_job_id")?,
+            submitted_by_user_id: r.get("submitted_by_user_id")?,
+            group_code: r.get("group_code")?,
+            created_at: timestamps::parse_opt(r.get("created_at").ok().flatten()),
+            error_code: r.get("error_code")?,
+            removed: r.get::<_, Option<bool>>("removed")?.unwrap_or(false),
+            done_at: timestamps::parse_opt(r.get("done_at").ok().flatten()),
+            archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
+            ingested_at: timestamps::parse_opt(r.get("ingested_at").ok().flatten()),
+            has_file: r.get::<_, Option<bool>>("has_file")?.unwrap_or(false),
+            retry_from: timestamps::parse_opt(r.get("retry_from").ok().flatten()),
+        })
+    }
+
     /// Every mail received (or, for mail from before plan P7.6, handled)
     /// since `since`, with the start of its text.
     pub fn inbox_mail_rows(&self, since: chrono::DateTime<Utc>) -> Result<Vec<crate::models::InboxMailRow>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(INBOX_MAIL_SQL)?;
-        let rows = stmt.query_map(params![timestamps::format(since)], |r| {
-            Ok(crate::models::InboxMailRow {
-                internet_message_id: r.get("internet_message_id")?,
-                received_at: timestamps::parse_opt(r.get("received_at").ok().flatten()),
-                processed_at: timestamps::parse_opt(r.get("processed_at").ok().flatten()),
-                outcome: r.get("outcome")?,
-                from_address: r.get("from_address")?,
-                from_name: r.get("from_name").ok().flatten(),
-                subject: r.get("subject")?,
-                body_head: r.get("body_head").ok().flatten(),
-                attachments_json: r.get("attachments_json").ok().flatten(),
-                parse_json: r.get("parse_json").ok().flatten(),
-                jobs_json: r.get("jobs_json")?,
-                ignored_rule_id: r.get("ignored_rule_id").ok().flatten(),
-                ignored_rule_name: r.get("ignored_rule_name").ok().flatten(),
-                archived_at: timestamps::parse_opt(r.get("archived_at").ok().flatten()),
-            })
-        })?;
+        let rows = stmt.query_map(params![timestamps::format(since)], Self::map_inbox_mail_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -8061,30 +8360,7 @@ impl Repository {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(INBOX_JOB_SQL)?;
         let extra = serde_json::to_string(extra_ids)?;
-        let rows = stmt.query_map(params![timestamps::format(since), extra], |r| {
-            Ok(crate::models::InboxJobRow {
-                id: r.get("id")?,
-                url: r.get("url")?,
-                slug: r.get("slug")?,
-                journalist: r.get("journalist")?,
-                index_str: r.get("index_str")?,
-                status: r.get("status")?,
-                stage: r.get::<_, Option<String>>("stage")?.unwrap_or_else(|| "QUEUED".into()),
-                progress: r.get::<_, Option<f64>>("progress")?.unwrap_or(0.0),
-                email_message_id: r.get("email_message_id")?,
-                parent_job_id: r.get("parent_job_id")?,
-                submitted_by_user_id: r.get("submitted_by_user_id")?,
-                group_code: r.get("group_code")?,
-                created_at: timestamps::parse_opt(r.get("created_at").ok().flatten()),
-                error_code: r.get("error_code")?,
-                removed: r.get::<_, Option<bool>>("removed")?.unwrap_or(false),
-                done_at: timestamps::parse_opt(r.get("done_at").ok().flatten()),
-                archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
-                ingested_at: timestamps::parse_opt(r.get("ingested_at").ok().flatten()),
-                has_file: r.get::<_, Option<bool>>("has_file")?.unwrap_or(false),
-                retry_from: timestamps::parse_opt(r.get("retry_from").ok().flatten()),
-            })
-        })?;
+        let rows = stmt.query_map(params![timestamps::format(since), extra], Self::map_inbox_job_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -8920,6 +9196,9 @@ impl Repository {
                 &mut counts.mail_folders,
             ),
         );
+        let dismissal_cutoff = timestamps::format(now - Duration::days(AUDIT_KEEP_DAYS));
+        note("mail dismissals", self.delete_in_batches(PURGE_DISMISSALS_SQL, &dismissal_cutoff, &mut counts.dismissals));
+        note("declined suggestions", self.delete_in_batches(PURGE_DECLINES_SQL, &dismissal_cutoff, &mut counts.dismissals));
         note("sessions", self.purge_expired_sessions().map(|n| counts.sessions = n));
         note(
             "outcomes",
@@ -8937,8 +9216,8 @@ impl Repository {
                 "INFO",
                 "retention",
                 &format!(
-                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} mail folder number(s), {} expired session(s), {} outcome row(s){}",
-                    counts.jobs, counts.job_events, counts.evidence, counts.held, counts.audit, counts.mail, counts.mail_folders, counts.sessions, counts.outcomes,
+                    "Retention removed {} job(s) with {} timeline row(s) and {} evidence record(s), {} held record(s), {} audit entr(ies), {} mail record(s), {} mail folder number(s), {} expired session(s), {} outcome row(s), {} mail dismissal(s){}",
+                    counts.jobs, counts.job_events, counts.evidence, counts.held, counts.audit, counts.mail, counts.mail_folders, counts.sessions, counts.outcomes, counts.dismissals,
                     if counts.errors.is_empty() { String::new() } else { format!("; {} part(s) failed", counts.errors.len()) }
                 ),
             ) {

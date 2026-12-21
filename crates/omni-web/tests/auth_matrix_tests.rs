@@ -657,6 +657,23 @@ const MATRIX: &[Row] = &[
         "/api/mails/unarchive",
         &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
     ),
+    // The recommended dismissals and the suggested ignore rules (P22.1): the policy of the mail
+    // routes. The matrix's `{}` is a 422 for the two posts.
+    (
+        "POST",
+        "/api/mails/dismiss-advised",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "GET",
+        "/api/mails/suggestions",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "POST",
+        "/api/mails/suggestions/decline",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
     // «Καθαρισμός λίστας» and its «Αναίρεση» (P18.15): the policy of the mail routes.
     (
         "POST",

@@ -1132,6 +1132,40 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         );
         "#,
     ),
+    (
+        53,
+        // P22.1: MCR's dismissals. `mail_dismissals`: one row per «Απόρριψη» of a mail, written in
+        // the transaction that archives it (never for «Καθαρισμός λίστας» or the nightly archive);
+        // `undone_at` set = the mail was restored since. `sender` is lowercase, `advice` the code
+        // the desk had for the mail then (NULL: none). `mail_suggestion_declines`: ignore-rule
+        // suggestions MCR said no to ('' = the rule for the sender alone). The index on
+        // `processed_mail` serves "did this sender's mail ever make a job".
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_dismissals (
+            id                  INTEGER PRIMARY KEY,
+            internet_message_id TEXT NOT NULL,
+            sender              TEXT,
+            subject             TEXT,
+            phrase              TEXT,
+            how                 TEXT NOT NULL CHECK(how IN ('manual','advised','advised_all')),
+            advice              TEXT,
+            actor               TEXT NOT NULL,
+            dismissed_at        TEXT NOT NULL,
+            undone_at           TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_dismissals_sender ON mail_dismissals(sender, dismissed_at);
+        CREATE INDEX IF NOT EXISTS idx_mail_dismissals_mail   ON mail_dismissals(internet_message_id);
+        CREATE TABLE IF NOT EXISTS mail_suggestion_declines (
+            id          INTEGER PRIMARY KEY,
+            sender      TEXT NOT NULL,
+            phrase      TEXT NOT NULL DEFAULT '',
+            declined_at TEXT,
+            declined_by TEXT,
+            UNIQUE(sender, phrase)
+        );
+        CREATE INDEX IF NOT EXISTS idx_processed_mail_sender ON processed_mail(lower(trim(from_address)));
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2478,5 +2512,48 @@ mod tests {
         }
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM player_hosts", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// P22.1: a 1.3.0 database (every migration before the dismissals one) with an
+    /// archived mail upgrades with its rows as they were and no dismissal made up.
+    #[test]
+    fn migration_mail_dismissals_keeps_the_mail_and_starts_empty() {
+        let this = MIGRATIONS
+            .iter()
+            .find(|(_, sql)| sql.contains("CREATE TABLE IF NOT EXISTS mail_dismissals"))
+            .map(|(v, _)| *v)
+            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        current_version(&conn).unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < this) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v]).unwrap();
+        }
+        assert!(columns_of(&conn, "mail_dismissals").is_empty(), "the table exists before its migration");
+        conn.execute_batch(
+            "INSERT INTO processed_mail (internet_message_id, processed_at, outcome, from_address, jobs_json, archived_at)
+                VALUES ('<old@letter.example>', '2026-12-01T08:00:00.000Z', 'NO_LINKS', 'News@Letter.example', '[]', '2026-12-01T09:00:00.000Z');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        let archived: Option<String> = conn
+            .query_row("SELECT archived_at FROM processed_mail WHERE internet_message_id = '<old@letter.example>'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(archived.as_deref(), Some("2026-12-01T09:00:00.000Z"));
+        for table in ["mail_dismissals", "mail_suggestion_declines"] {
+            let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        // Only the three ways a person dismisses a mail.
+        let insert = |how: &str| {
+            conn.execute(
+                "INSERT INTO mail_dismissals (internet_message_id, how, actor, dismissed_at) VALUES ('<a@b>', ?, 'mcr', 'x')",
+                rusqlite::params![how],
+            )
+        };
+        for how in ["manual", "advised", "advised_all"] {
+            insert(how).unwrap();
+        }
+        assert!(insert("nightly").is_err());
     }
 }

@@ -974,6 +974,74 @@ pub struct InboxMailRow {
     pub archived_at: Option<DateTime<Utc>>,
 }
 
+/// How MCR dismissed a mail (P22.1): `mail_dismissals.how`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissHow {
+    /// «Απόρριψη» by the operator's own judgement.
+    Manual,
+    /// The recommended button of the mail's row.
+    Advised,
+    /// All the recommended ones at once.
+    AdvisedAll,
+}
+
+impl DismissHow {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Advised => "advised",
+            Self::AdvisedAll => "advised_all",
+        }
+    }
+}
+
+/// One dismissal of a mail that still stands (P22.1): `mail_dismissals`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MailDismissal {
+    pub key: String,
+    /// Lowercase; `None` when the mail named no sender.
+    pub sender: Option<String>,
+    pub subject: Option<String>,
+    /// The subject phrase an ignore rule would use; `None` when it has none.
+    pub phrase: Option<String>,
+    /// [`DismissHow::as_str`].
+    pub how: String,
+    /// The desk's advice for the mail when it was dismissed.
+    pub advice: Option<String>,
+    pub actor: String,
+    pub dismissed_at: Option<DateTime<Utc>>,
+}
+
+/// What is known of a sender MCR dismissed before (P22.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SenderHistory {
+    /// Different mails of exactly this address MCR dismissed and did not restore.
+    pub dismissed: usize,
+    /// A stored mail of this address made a job at some time.
+    pub made_jobs: bool,
+}
+
+/// A stored mail of a sender, as the rule suggestions read it (P22.1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SenderMail {
+    pub key: String,
+    /// Lowercase.
+    pub sender: String,
+    pub from_name: Option<String>,
+    pub subject: Option<String>,
+    pub at: Option<DateTime<Utc>>,
+    pub has_jobs: bool,
+}
+
+/// A rule suggestion MCR said no to (P22.1); an empty `phrase` is the rule for the sender alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuggestionDecline {
+    pub sender: String,
+    pub phrase: String,
+    pub declined_at: Option<DateTime<Utc>>,
+}
+
 /// A handled mail near another in time (P18.18): what the watcher needs to
 /// tell whether a new mail is the same mail again.
 #[derive(Debug, Clone, Default, PartialEq)]
