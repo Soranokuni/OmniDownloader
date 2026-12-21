@@ -324,7 +324,8 @@ pub fn found_again(streams: &[String], lost: &str, others: &[String]) -> FoundAg
     }
     let hits: Vec<&String> = streams.iter().filter(|u| likeness(u, lost) == best).collect();
     let first = hits[0];
-    let one = hits.iter().all(|u| unsigned_certain(u) == unsigned_certain(first));
+    // Alike but for a signature is not one: a site may name its videos only by a `token`.
+    let one = hits.iter().all(|u| *u == first);
     if !one || others.iter().any(|o| likeness(first, o) >= best) {
         return FoundAgain::No;
     }
@@ -410,6 +411,16 @@ mod tests {
         // The query names the video: another id is another video.
         let u = |id: u32| format!("https://cdn.portal.example/play.mp4?id={id}");
         assert_eq!(matches_of(&[u(7)], &u(8)), Vec::<usize>::new());
+    }
+
+    /// Negative control: comparing the hits without their signatures takes the first one.
+    #[test]
+    fn two_addresses_that_differ_only_in_a_signature_are_not_certain() {
+        let lost = "https://cdn.portal.example/get.m3u8?token=old1234567890abcdef";
+        let one = "https://cdn.portal.example/get.m3u8?token=new1234567890abcdef";
+        let two = "https://cdn.portal.example/get.m3u8?token=two1234567890abcdef";
+        assert!(matches!(found_again(&s(&[one, two]), lost, &[]), FoundAgain::No));
+        assert!(!matches!(found_again(&s(&[one]), lost, &[]), FoundAgain::No));
     }
 
     #[test]
