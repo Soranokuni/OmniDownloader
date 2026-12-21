@@ -1,12 +1,150 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.2.0 (2026-12-18)  
+**Latest version:** 1.3.0 (2026-12-21)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.3.0
+
+**Date:** 2026-12-21
+
+The on-air output format did not change. To upgrade, run the new Setup on the
+server ([Administrator Guide](ADMIN_GUIDE.md) §2.2).
+
+This version changes the names of the delivered files and, when the day
+folders are on, the folders in the watchfolder (§1 and §2). The system still
+never overwrites a file in the watchfolder.
+
+This version also finds more article videos, and it names them better.
+
+### 1. File numbers have two digits
+
+- The story number in a file name now has a minimum of two digits: `1`
+  becomes `01`, `3A` becomes `03A`. The number `12` stays `12`.
+  Example: `01A_PAPADAKI_FOTIA.mxf`.
+- Files that an earlier version delivered keep their names (`1A_…`).
+- The system still knows the old names. Jobs that were in the queue before
+  the upgrade continue correctly.
+- The test file of the setup wizard is now `01_MCR_OMNIINGEST_TEST.mxf`.
+
+### 2. Each mail has its own folder
+
+This applies only when the switch **A subfolder per journalist and day** is
+on (Administrator Guide §2.1a).
+
+- The videos of each mail go into their own mail folder in the day folder of
+  the journalist: `<NN>_<SUBJECT>\`. Example:
+  `PAPADAKI_2026-12-18\01_EPITHESI_STI_RIAZAN\01_PAPADAKI_RIAZAN.mxf`.
+- NN is the number of the mail among the mails of that journalist on that
+  day: `01`, `02`, … Each day starts again at `01`.
+- SUBJECT is the subject of the mail in Latin letters, without `RE:` or
+  `FW:`.
+- A mail with one video also gets a mail folder.
+- The date of the folder is the date that the mail arrived. A video of that
+  mail that the system delivers after midnight also goes into that folder.
+- A video with no mail (MCR, `/user`, the browser extension) goes directly
+  into the day folder, as before.
+- When the switch is off, all files stay at the top level of the watchfolder,
+  as before.
+
+Refer to the User Guide §1.
+
+### 3. The LLM assist helps to find the journalist
+
+- A mail can name a different journalist than the sender. Examples:
+  «ΣΤΟ ΟΝΟΜΑ ΤΗΣ …» (in the name of), «ΓΙΑ ΤΟΝ/ΤΗΝ …» (for), «εκ μέρους …»
+  (on behalf of), «για λογαριασμό …» (for).
+- «εκ μέρους …» and «για λογαριασμό …» in the text have the same function as
+  «ΓΙΑ …».
+- If the rules cannot find that person on the roster, and the LLM assist is
+  on, the system asks the model.
+- The system uses the answer only if all these conditions are true:
+  - the answer is a journalist of the roster;
+  - the words of the mail name that journalist.
+- The videos then go to that journalist immediately. They do not wait for
+  MCR. The open mail shows the note of the LLM assist.
+- Usual words such as «για την Περιφέρεια» (for the Region) do not move a
+  mail.
+- If the model is off or does not answer, the mail stays with the sender.
+
+Refer to the User Guide §4.3.
+
+### 4. Videos take the headline of the article
+
+- If the mail gives no keyword for a link, the system reads the headline of
+  the linked page. The keyword is the first word of the headline and the
+  first name in it. Example: Ρωσία … Ζαπορίζια gives `ROSIAZAPORIZIA`.
+- The system removes the name of the site and words such as «Δείτε βίντεο»
+  (Watch the video) first.
+- The system reads the headline also when the LLM assist is off.
+- If the page does not answer, the keyword comes from the link, as before.
+- When the job starts, the system tries one more time: first the headline,
+  then the title from yt-dlp. The card then shows the new name. The job
+  history shows "Named from the page title".
+- The system never changes a name that you typed or changed. It never
+  changes the name of a video that is ready or in the watchfolder.
+
+Refer to the User Guide §1.
+
+### 5. More article videos are found
+
+- The system now downloads a Telegram video in an article.
+- The system now downloads the video of the Daily Mail player.
+- Some news sites show cards of other stories lower on the page. The system
+  never takes the video of such a card as the video of the story. If the page
+  has only such videos, the job goes to «Χρειάζονται έλεγχο» (Need checking).
+- Some sites (for example euronews) play a smaller copy of the video. When
+  the page also names the full-quality file (for example 1080p), the system
+  downloads the full-quality file.
+- The system finds the text of more articles. Thus it finds the video of the
+  story on more sites.
+
+### 6. Unknown players wait for MCR
+
+- An article can show its video in a player of a different site that the
+  system does not know. The system tries such a player last.
+- A video from such a player waits under «Για έγκριση» (For approval).
+- When you approve it, the next videos from the same player host go directly
+  to the watchfolder.
+- When you reject such a video, or when you use «Επόμενη επιλογή» (Next
+  option), the videos from that host wait again.
+- The administrator can make the system forget a host: Admin → Sites →
+  "Video players learned from MCR" → **Forget**.
+
+Refer to the User Guide §4.5 and the Administrator Guide §5.5.
+
+### 7. Clear answers when no video is found
+
+- Sometimes the browser sees no video on the page. Sometimes the system
+  refuses a general list of videos that yt-dlp gives for the page. In these
+  cases the job shows a clear line on the desk. The line gives only the host
+  and the path of the page.
+- The system does not offer the refused videos to MCR.
+- Some pages play their video in a player from a different site that the
+  downloader does not know. When such a job fails, the message names the host
+  of that player.
+- The message then tells MCR what to do: download the file by hand and give
+  it to the desk manually.
+- The system records that player host. Thus MCR can teach the system this
+  player with a later approval (§6). The administrator sees the host on the
+  Admin → Sites → "Video players learned from MCR" card.
+
+### 8. Upgrade notes
+
+- At the first start, the database upgrades by itself: migrations 50, 51 and
+  52 run one time. Before that, the
+  service writes a backup of the database, as always (Administrator Guide
+  §2.2). You do not have to do an action.
+- The upgrade keeps your settings, users and history.
+- Only for a test (development) database: if it ran an early test version of
+  the mail-folder change, delete it and start with a new one. This does not
+  apply to a server that runs an official release.
 
 ---
 
