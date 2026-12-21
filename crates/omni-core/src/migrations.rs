@@ -1132,6 +1132,16 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         );
         "#,
     ),
+    (
+        53,
+        // PLACEHOLDER NUMBER: 53 belongs to another branch; the lead makes this 54 at the merge.
+        // P22.4: where the archive keeps the file this job's last delivery was made from, so a
+        // second journalist's job for the same video copies it instead of downloading it again.
+        // Emptied when the job is leased for a new run. NULL: not archived, or made before.
+        r#"
+        ALTER TABLE queue ADD COLUMN archived_source TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

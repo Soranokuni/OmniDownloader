@@ -158,6 +158,107 @@ async fn a_pre_roll_in_the_storys_own_element_is_not_a_player_of_the_article() {
     assert_eq!(own(&m, &base), ["/media/second.mp4"]);
 }
 
+/// Review of P22.3: the pre-roll is a file and the story comes from a script (`blob:`).
+/// Seen before and after the change, and cut while the file still shows because the story's
+/// manifest was already asked for: the file is never told as the article's player.
+#[tokio::test]
+async fn a_file_pre_roll_before_a_script_fed_story_is_not_a_player_of_the_article() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let el = "<video id=\"v\" width=\"640\" height=\"360\" src=\"{{BASE}}/media/spot.mp4\"></video>";
+    let feed = "document.getElementById('v').src = URL.createObjectURL(new MediaSource());";
+    let seen = article(&format!("{el}<script>setTimeout(() => {{ {feed} }}, 4000);</script>"));
+    let cut = article(&format!(
+        "{el}<script>setTimeout(() => fetch('{{{{BASE}}}}/media/' + 'story/master.m3u8'), 300); setTimeout(() => {{ {feed} }}, 20000);</script>"
+    ));
+    let Some((base, _)) = site("127.0.0.1:0", vec![("/seen", seen), ("/cut", cut)]).await else { return };
+    let m = sniff(&format!("{base}/seen"), 9).await;
+    assert!(!m.meta[&format!("{base}/media/spot.mp4")].embedded, "{:?}", m.meta);
+    let m = sniff(&format!("{base}/cut"), 9).await;
+    // One manifest and no element it could belong to: the worker counts no file as a player.
+    assert_eq!((m.players.bare, m.players.streams.clone()), (0, vec![format!("{base}/media/story/master.m3u8")]));
+}
+
+/// Review of P22.3: a video inside a link to another page, a small one and a silent loop
+/// decorate the page; the files of one element are one video.
+#[tokio::test]
+async fn decorations_are_not_players_and_one_elements_files_are_one_video() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let html = article(
+        "<a href=\"{{BASE}}/other\"><video width=\"640\" height=\"360\" src=\"{{BASE}}/media/linked.mp4\"></video></a>
+         <a href=\"#top\"><video width=\"640\" height=\"360\" controls src=\"{{BASE}}/media/anchor.mp4\"></video></a>
+         <video width=\"160\" height=\"90\" src=\"{{BASE}}/media/small.mp4\"></video>
+         <video width=\"640\" height=\"360\" autoplay loop muted src=\"{{BASE}}/media/loop.mp4\"></video>
+         <video width=\"640\" height=\"360\" autoplay loop muted controls src=\"{{BASE}}/media/gif.mp4\"></video>
+         <video width=\"640\" height=\"360\" controls><source src=\"{{BASE}}/media/story.mp4\"><source src=\"{{BASE}}/media/story_low.mp4\"></video>",
+    );
+    let Some((base, _)) = site("127.0.0.1:0", vec![("/page", html)]).await else { return };
+    let m = sniff(&format!("{base}/page"), 5).await;
+    assert_eq!(own(&m, &base), ["/media/anchor.mp4", "/media/gif.mp4", "/media/story.mp4"]);
+    let (first, other) = (format!("{base}/media/story.mp4"), format!("{base}/media/story_low.mp4"));
+    assert_eq!(m.players.alternatives, [(other, first)].into());
+}
+
+/// Review of P22.3: a video-ad library or tag is noticed on the page and in an unnamed
+/// player's frame, also when it is blocked; a display ad's script is not one.
+#[tokio::test]
+async fn a_video_ad_library_is_noticed_and_a_display_ad_is_not() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let film = "<video width=\"640\" height=\"360\" src=\"{{BASE}}/media/film.mp4\"></video>";
+    let Some((player, _)) = site(
+        "[::1]:0",
+        vec![("/player/1", "<!doctype html><html><head><script src=\"{{BASE}}/lib/ima3.js\"></script></head><body><video width=\"600\" height=\"340\" src=\"{{BASE}}/media/spot.mp4\"></video></body></html>".into())],
+    )
+    .await
+    else {
+        return;
+    };
+    let pages = vec![
+        ("/plain", article(film)),
+        ("/display", article(&format!("{film}<script src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js\"></script>"))),
+        ("/library", article(&format!("{film}<script src=\"https://imasdk.googleapis.com/js/sdkloader/ima3.js\"></script>"))),
+        ("/tag", article(&format!("{film}<script>fetch('{{{{BASE}}}}/ads/vast.xml').catch(() => {{}});</script>"))),
+        ("/framed", article(&format!("<iframe width=\"640\" height=\"360\" src=\"{player}/player/1\"></iframe>"))),
+    ];
+    let Some((base, _)) = site("127.0.0.1:0", pages).await else { return };
+    for (page, ads) in [("plain", false), ("display", false), ("library", true), ("tag", true), ("framed", true)] {
+        assert_eq!(sniff(&format!("{base}/{page}"), 4).await.players.video_ads, ads, "{page}");
+    }
+    let alone = StreamSniffer::extract_frame(&format!("{player}/player/1"), &format!("{base}/framed"), 4).await.media.unwrap();
+    assert!(alone.players.video_ads);
+}
+
+/// P22.4: a page whose only video is the article's own file is left once it has settled, not
+/// watched for the whole 25 s; with an ad library on it, the file may be the ad: watched on.
+#[tokio::test]
+async fn a_settled_page_is_not_watched_to_the_end() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let film = "<video width=\"640\" height=\"360\" src=\"{{BASE}}/media/film.mp4\"></video>";
+    let pages = vec![("/plain", article(film)), ("/ads", article(&format!("{film}<script src=\"{{{{BASE}}}}/lib/ima3.js\"></script>")))];
+    let Some((base, _)) = site("127.0.0.1:0", pages).await else { return };
+    let mut took = Vec::new();
+    for page in ["plain", "ads"] {
+        let started = Instant::now();
+        let m = sniff(&format!("{base}/{page}"), 25).await;
+        assert_eq!(own(&m, &base), ["/media/film.mp4"]);
+        took.push(started.elapsed());
+    }
+    eprintln!("settled after {took:?}");
+    assert!(took[0] >= Duration::from_secs(12) && took[0] < Duration::from_secs(22), "{took:?}");
+    assert!(took[1] >= Duration::from_secs(25), "{took:?}");
+}
+
 /// A player a script feeds names no file: its manifest is handed over with the
 /// number of such players, and with none when any visible video is elsewhere.
 #[tokio::test]
@@ -166,7 +267,8 @@ async fn a_script_fed_players_manifest_is_counted_only_when_every_video_is_the_a
         return;
     }
     let _t = turn().await;
-    let player = "<video width=\"640\" height=\"360\"></video><script>fetch('{{BASE}}/media/' + 'clip/master.m3u8');</script>";
+    let player = "<video id=\"v\" width=\"640\" height=\"360\"></video><script>document.getElementById('v').src = URL.createObjectURL(new MediaSource());
+        fetch('{{BASE}}/media/' + 'clip/master.m3u8');</script>";
     let alone = article(player);
     let beside = alone.replace("</main>", "<aside><video width=\"300\" height=\"200\"></video></aside></main>");
     let Some((base, _)) = site("127.0.0.1:0", vec![("/alone", alone), ("/beside", beside)]).await else { return };

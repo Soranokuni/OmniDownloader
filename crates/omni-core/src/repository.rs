@@ -2569,6 +2569,8 @@ impl Repository {
                 eta = '--:--',
                 delivering_to = CASE WHEN delivery_wait = 1 THEN delivering_to ELSE NULL END,
                 delivering_bytes = CASE WHEN delivery_wait = 1 THEN delivering_bytes ELSE NULL END,
+                -- A new run may be of another link: what the last one was made from is not its (P22.4).
+                archived_source = NULL,
                 updated_at = ?
             WHERE id = ?
             "#,
@@ -2853,6 +2855,62 @@ impl Repository {
             params![url, crate::urlnorm::normalize(url), timestamps::now_string(), job_id, owner],
         )?;
         Ok(changed == 1)
+    }
+
+    /// The length a video was seen to have when its job was queued (P22.3), so a
+    /// later look at its article knows it again. Only while nothing was made
+    /// from it: the delivered file's own length replaces it.
+    pub fn set_expected_duration(&self, job_id: i64, secs: f64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET duration_secs = ?
+             WHERE id = ? AND status IN ('PENDING','RUNNING') AND file_path IS NULL AND COALESCE(duration_secs, 0) = 0",
+            params![secs, job_id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Where the archive keeps the file this run was made from (P22.4), written
+    /// by the worker holding the lease. Not for a video that was ever held for
+    /// MCR (an unnamed player's, a repaired one): it is not the link's plain video.
+    pub fn set_archived_source(&self, job_id: i64, owner: &str, path: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET archived_source = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'
+               AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id)",
+            params![path, job_id, owner],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The archived source job `job_id` may be made from instead of a new
+    /// download (P22.4): that of the job it is marked `same_video_as`, as
+    /// `(that job, the file)`. `None` whenever that is not plainly the same
+    /// one video: the first job is not delivered, was removed, now has another
+    /// link, was given a file by hand, took its video from an unnamed player
+    /// or a repair, or stands for an article of several videos, which this
+    /// job must find itself. And only in the job's first run: a retry, by MCR
+    /// or by itself, downloads. Whether the file is still there is the caller's.
+    pub fn reusable_source(&self, job_id: i64) -> Result<Option<(i64, String)>> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row(
+                "SELECT f.id, f.archived_source FROM queue j JOIN queue f ON f.id = j.same_video_as
+                 WHERE j.id = ? AND j.attempts <= 1 AND j.retry_from IS NULL AND j.max_videos IS NULL AND j.source_path IS NULL
+                   AND f.status = 'COMPLETED' AND f.removed_at IS NULL AND f.archived_source IS NOT NULL
+                   AND f.url_normalized = j.url_normalized AND f.max_videos IS NULL AND f.source_path IS NULL
+                   AND COALESCE(f.extraction_method, '') <> 'player'
+                   AND f.candidates_json IS NULL
+                   -- `1A`: the first of an article's videos, also when the others were other jobs already.
+                   AND (f.parent_job_id IS NOT NULL OR f.index_str NOT GLOB '*[A-Za-z]')
+                   AND NOT EXISTS (SELECT 1 FROM queue c WHERE c.parent_job_id = f.id)
+                   AND NOT EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = f.id)
+                   AND NOT EXISTS (SELECT 1 FROM repair_attempts r WHERE r.job_id = f.id)",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// How this job's video was found (`extraction_method`), written by the

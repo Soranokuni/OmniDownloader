@@ -205,8 +205,10 @@ async fn a_video_renamed_while_it_downloads_is_delivered_under_the_new_name() {
     r.repo.rename_job_keyword(id, "LIMANICHANION").unwrap().expect("renamable while running");
     r.engine.process_job(job, "test:1:1").await.expect("delivers");
 
-    assert!(r.root.join("watchfolder").join("1_DIMITRIOU_LIMANICHANION.mxf").exists(), "delivered under the new name");
+    // A renamed job gets the house name, its index with two digits (P21.2).
+    assert!(r.root.join("watchfolder").join("01_DIMITRIOU_LIMANICHANION.mxf").exists(), "delivered under the new name");
     assert!(!r.root.join("watchfolder").join("1_DIMITRIOU_LIMANI.mxf").exists());
+    assert!(!r.root.join("watchfolder").join("01_DIMITRIOU_LIMANI.mxf").exists());
 }
 
 /// What a worker that lost its lease must leave behind: nothing on air, no

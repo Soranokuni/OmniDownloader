@@ -65,6 +65,8 @@ pub struct VideoFacts {
     pub embedded: bool,
     /// Found in a card of another article: never this one's (P21.5).
     pub elsewhere: bool,
+    /// The page asked for a video ad (P22.3): a short file on it may be one.
+    pub near_ads: bool,
     /// Length in seconds when a probe could tell.
     pub duration_secs: Option<f64>,
     /// A live stream: no length, and never ends.
@@ -107,6 +109,10 @@ pub const AUTO: u8 = 75;
 /// or a player's intro, never queued.
 pub const MIN_SIBLING_SECS: f64 = 3.0;
 
+/// On a page that asks for video ads, a file up to this long (seconds) may be
+/// one: the usual spots are 6 to 30 s.
+pub const MAX_AD_SECS: f64 = 31.0;
+
 /// How sure we are that one more video of the page is the article's, and why
 /// (a stable code, stored on the offer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,12 +152,13 @@ pub fn confidence(url: &str, f: &VideoFacts, peers: &[Peer<'_>]) -> Confidence {
     if f.duration_secs.is_some_and(|d| d > MAX_SIBLING_SECS) {
         return c(40, "too_long");
     }
-    // Two posts of one length are two posts, as always.
-    if peers.iter().any(|p| !(platform && is_video_platform(p.url)) && same_length(f.duration_secs, p.duration_secs)) {
-        return c(0, "same_video");
-    }
+    // A post is another video than any but its own address, as always; only the
+    // site's own streams are held back by their length.
     if platform {
         return if f.in_article == Some(true) { c(95, "in_article_post") } else { c(AUTO, "post_unplaced") };
+    }
+    if peers.iter().any(|p| same_length(f.duration_secs, p.duration_secs)) {
+        return c(0, "same_video");
     }
     if f.in_article != Some(true) || !f.embedded {
         return c(40, "placement_unknown");
@@ -161,6 +168,7 @@ pub fn confidence(url: &str, f: &VideoFacts, peers: &[Peer<'_>]) -> Confidence {
         Some(d) if d.is_nan() || d < MIN_SIBLING_SECS => c(10, "too_short"),
         // Not provably another video than one already taken.
         Some(_) if peers.iter().any(|p| p.duration_secs.is_none()) => c(55, "length_unknown"),
+        Some(d) if f.near_ads && d <= MAX_AD_SECS => c(60, "maybe_ad"),
         Some(_) => c(90, "in_article_player"),
     }
 }
@@ -175,6 +183,7 @@ fn why_text(why: &str) -> &'static str {
         "same_video" => "probably the same video as another one of this article",
         "length_unknown" => "its length, or the length of a video already taken, is not known, so it may be the same video",
         "placement_unknown" => "the page does not show it as a player inside the article",
+        "maybe_ad" => "short, on a page that shows video advertising, so it may be an advertisement",
         _ => "more videos than are queued by themselves",
     }
 }
@@ -198,6 +207,14 @@ pub fn players_to_ask(page: &str, primary: &str, all: &[String], max_videos: Opt
         }
     }
     out
+}
+
+/// `streams` without the other files of a video that has one of them already
+/// (P22.3): `alternatives` names, for each further `<source>` of an element,
+/// the element's first. The job's `primary` stays whichever it is.
+pub fn without_alternatives(streams: &[String], primary: &str, alternatives: &HashMap<String, String>) -> Vec<String> {
+    let first = |u: &str| alternatives.get(u).cloned().unwrap_or_else(|| u.to_string());
+    streams.iter().filter(|u| *u == primary || (!alternatives.contains_key(*u) && first(u) != first(primary))).cloned().collect()
 }
 
 /// Ask `probe` about every address, three at a time, and put the answers in
@@ -655,6 +672,12 @@ pub fn queue_article_siblings(
         sibling.notes = Some(format!("Also in the article of job #{job_id}: {}", job.url));
         match repo.enqueue(&sibling, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS) {
             Ok(r) => {
+                // What a later look at the article is compared with, should the address expire.
+                if let (omni_core::models::Enqueued::Created { id }, Some(secs)) = (&r, facts.get(&facts_key(url)).and_then(|f| f.duration_secs)) {
+                    if let Err(e) = repo.set_expected_duration(*id, secs) {
+                        tracing::warn!("Job #{id}: its expected length could not be recorded: {e:#}");
+                    }
+                }
                 let line = sibling_event(url, index, &r);
                 // The log gets host and path only; the job's timeline keeps the address.
                 tracing::info!("Job #{job_id}: {}", sibling_event(&omni_core::cookies::host_and_path(url), index, &r));
@@ -1257,7 +1280,7 @@ mod tests {
         (1..=n).map(|i| format!("https://x.com/i/status/{i}")).collect()
     }
 
-    const INSIDE: VideoFacts = VideoFacts { in_article: Some(true), contextual: false, link: false, embedded: true, elsewhere: false, duration_secs: None, live: false };
+    const INSIDE: VideoFacts = VideoFacts { in_article: Some(true), contextual: false, link: false, embedded: true, elsewhere: false, near_ads: false, duration_secs: None, live: false };
 
     fn all_inside(urls: &[String]) -> Facts {
         urls.iter().map(|u| (facts_key(u), INSIDE)).collect()
@@ -1399,12 +1422,38 @@ mod tests {
         assert_eq!(p.siblings, vec![(a.to_string(), "1B".to_string())], "{p:?}");
         let p = plan_with(&facts(&[(X1, own(20.0)), (a, own(45.0)), (X2, own(45.4))]), &[X1, a, X2]);
         assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())], "{p:?}");
-        // A post as long as the job's own stream may be that stream.
+        // A post is queued whatever its length is (lead, as 1.3.0): only its own address holds it.
         let p = plan_with(&facts(&[(a, own(45.0)), (X2, own(45.0))]), &[a, X2]);
-        assert!(p.siblings.is_empty(), "{p:?}");
+        assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())], "{p:?}");
         // Two posts of one length are two posts.
         let p = plan_with(&facts(&[(X1, own(45.0)), (X2, own(45.0))]), &[X1, X2]);
         assert_eq!(p.siblings.len(), 1, "{p:?}");
+    }
+
+    /// Review of P22.3: on a page that asks for video ads a short file may be the ad.
+    #[test]
+    fn a_short_file_on_a_page_with_video_ads_is_offered_a_post_is_not_affected() {
+        let raw = "https://cdn.portal.gr/video/b.mp4";
+        let with = |secs: f64, near_ads: bool| {
+            let f = |s| VideoFacts { near_ads, ..own(s) };
+            plan_with(&facts(&[(X1, f(50.0)), (raw, f(secs)), (X2, f(15.0))]), &[X1, raw, X2])
+        };
+        for secs in [15.0, 31.0] {
+            let p = with(secs, true);
+            assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())], "{secs}: {p:?}");
+        }
+        assert_eq!(with(30.0, true).offered, vec![offer(raw, "1C", 60, "maybe_ad")]);
+        assert_eq!(with(31.5, true).siblings.len(), 2);
+        assert_eq!(with(30.0, false).siblings.len(), 2);
+    }
+
+    #[test]
+    fn the_files_of_one_element_are_one_video() {
+        let v = s(&["https://cdn.portal.gr/a.mp4", "https://cdn.portal.gr/a.webm", "https://cdn.portal.gr/b.mp4", "https://cdn.portal.gr/b.webm"]);
+        let alt: HashMap<String, String> = [(v[1].clone(), v[0].clone()), (v[3].clone(), v[2].clone())].into();
+        assert_eq!(without_alternatives(&v, &v[0], &alt), vec![v[0].clone(), v[2].clone()]);
+        // The job took the second form (the first is gone): the first is not another video.
+        assert_eq!(without_alternatives(&v, &v[1], &alt), vec![v[1].clone(), v[2].clone()]);
     }
 
     /// The JW iframe and the manifest its player asks for: one video.
