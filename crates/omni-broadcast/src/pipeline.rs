@@ -7,6 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use omni_core::config::LivePerformance;
 use omni_core::models::{Job, JobStage};
 use omni_core::repository::{HeldOutput, Repository};
 
@@ -17,7 +18,7 @@ use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute, Pr
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
 use crate::rewrapper::Rewrapper;
-use crate::transcoder::{LoudnessTarget, Transcoder};
+use crate::transcoder::{EncodeNote, LoudnessTarget, Transcoder};
 
 /// `Err(why)` when the temp or watchfolder volume lacks room for a clip of
 /// `duration_secs` (see [`omni_core::selftest::space_needed`]). A volume
@@ -783,6 +784,58 @@ pub async fn switch_watchfolder(
     Ok(WatchfolderSwitch::Switched { reviewed })
 }
 
+/// The encoder slots, and how many there are (P22.6): the admin panel changes
+/// the number without a restart, and the speed test takes them all.
+#[derive(Clone)]
+pub struct EncoderSlots {
+    permits: Arc<Semaphore>,
+    total: Arc<Mutex<usize>>,
+}
+
+impl EncoderSlots {
+    pub fn new(n: usize) -> Self {
+        let n = n.max(1);
+        Self { permits: Arc::new(Semaphore::new(n)), total: Arc::new(Mutex::new(n)) }
+    }
+
+    pub fn total(&self) -> usize {
+        *self.total.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `n` slots from now on (at least one). A running encode is never
+    /// stopped: a slot too many is given up when it is next free. Needs the
+    /// Tokio runtime.
+    pub fn resize(&self, n: usize) {
+        let n = n.max(1);
+        let mut total = self.total.lock().unwrap_or_else(|p| p.into_inner());
+        if n > *total {
+            self.permits.add_permits(n - *total);
+        }
+        for _ in n..*total {
+            match self.permits.clone().try_acquire_owned() {
+                Ok(p) => p.forget(),
+                Err(_) => {
+                    // In the queue like a job, so a later growth and this
+                    // slot's end cancel out whatever their order.
+                    let wait = self.permits.clone().acquire_owned();
+                    tokio::spawn(async move {
+                        if let Ok(p) = wait.await {
+                            p.forget();
+                        }
+                    });
+                }
+            }
+        }
+        *total = n;
+    }
+
+    /// Every slot, or `None` while any is in use.
+    pub fn try_take_all(&self) -> Option<OwnedSemaphorePermit> {
+        let total = self.total.lock().unwrap_or_else(|p| p.into_inner());
+        self.permits.clone().try_acquire_many_owned(*total as u32).ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct BroadcastEngine {
     repo: Repository,
@@ -803,7 +856,9 @@ pub struct BroadcastEngine {
     /// encoding CPU-bound, so they are counted apart: a job finished
     /// downloading hands back its download slot and waits here, and the
     /// next download starts instead of sitting behind someone's encode.
-    encoder_slots: Arc<Semaphore>,
+    encoder_slots: EncoderSlots,
+    /// CPU share, priority and GPU decoding, shared with the admin panel (P22.6).
+    performance: LivePerformance,
     /// The daemon's download limit, shared with the worker loop, which takes
     /// a permit before it leases a job; the second route's download takes
     /// one here (P17.38). Clones, the repair ladder's included, share it.
@@ -998,8 +1053,20 @@ impl BroadcastEngine {
 
     /// At most `n` encodes at once (at least one).
     pub fn with_encoder_slots(mut self, n: usize) -> Self {
-        self.encoder_slots = Arc::new(Semaphore::new(n.max(1)));
+        self.encoder_slots = EncoderSlots::new(n);
         self
+    }
+
+    /// The live performance settings the admin panel changes (P22.6). Call
+    /// before the engine is cloned.
+    pub fn with_performance(mut self, live: LivePerformance) -> Self {
+        self.performance = live;
+        self
+    }
+
+    /// The slots themselves, to change their number or take them all (P22.6).
+    pub fn encoder_slots_handle(&self) -> EncoderSlots {
+        self.encoder_slots.clone()
     }
 
     /// At most `n` downloads at once (at least one). Call before the engine
@@ -1141,7 +1208,8 @@ impl BroadcastEngine {
             bmxtranswrap_path,
             temp_dir,
             delivery: DeliveryPaths::new(watchfolder_dir, None),
-            encoder_slots: Arc::new(Semaphore::new(DEFAULT_ENCODER_SLOTS)),
+            encoder_slots: EncoderSlots::new(DEFAULT_ENCODER_SLOTS),
+            performance: LivePerformance::default(),
             download_permits: Arc::new(Semaphore::new(DEFAULT_DOWNLOAD_SLOTS)),
             download_slots: Arc::new(Mutex::new(HashMap::new())),
             login_sites: Arc::new(Mutex::new(HashMap::new())),
@@ -1761,7 +1829,15 @@ impl BroadcastEngine {
         // The source is on disk: let the next download start (plan P1.13).
         self.release_download_slot(job_id, owner);
 
-        let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path);
+        let notes_repo = self.repo.clone();
+        let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path)
+            .with_performance(self.performance.clone())
+            .with_notes(Arc::new(move |note| {
+                if let EncodeNote::GpuRetry { .. } = note {
+                    let text = "The encode failed with GPU decoding; it runs once again without it";
+                    let _ = notes_repo.record_event(job_id, "INFO", Some(JobStage::Transcode), text);
+                }
+            }));
         if let Some(t) = &cancel {
             transcoder = transcoder.with_cancel(t.clone());
         }
@@ -1793,7 +1869,7 @@ impl BroadcastEngine {
             Ok::<_, anyhow::Error>((probe, measured))
         };
         let take_encoder = || async {
-            match self.encoder_slots.clone().try_acquire_owned() {
+            match self.encoder_slots.permits.clone().try_acquire_owned() {
                 Ok(p) => Ok(p),
                 Err(_) => {
                     let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for encoder", "--:--");
@@ -1803,7 +1879,7 @@ impl BroadcastEngine {
                         Some(JobStage::Transcode),
                         "Downloaded; waiting for a free encoder",
                     );
-                    let wait = self.encoder_slots.clone().acquire_owned();
+                    let wait = self.encoder_slots.permits.clone().acquire_owned();
                     match &cancel {
                         Some(t) => tokio::select! {
                             _ = t.cancelled() => Err(self.lost(job_id, JobStage::Transcode, &job_temp).await),
@@ -1883,7 +1959,7 @@ impl BroadcastEngine {
         let slug = self.repo.get_job(job_id).ok().flatten().map(|j| j.slug).unwrap_or(slug);
         let _ = self.repo.update_job_progress(job_id, owner, 99.0, "Rewrapping", "--:--");
 
-        let rewrapper = Rewrapper::new(&self.bmxtranswrap_path);
+        let rewrapper = Rewrapper::new(&self.bmxtranswrap_path).with_low_priority(self.performance.get().low_priority);
         let final_temp_mxf = match rewrapper
             .rewrap_with_clip(job_id, &intermediate_mxf, &job_temp, Some(&slug), cancel.clone())
             .await {
@@ -2404,7 +2480,7 @@ impl BroadcastEngine {
     /// The encoder slots (for tests and diagnostics): a deliver-only job
     /// must never wait on them.
     pub fn encoder_slots(&self) -> Arc<Semaphore> {
-        self.encoder_slots.clone()
+        self.encoder_slots.permits.clone()
     }
 
     /// Remove job `job_id`'s held directory (best effort; the sweep retries).

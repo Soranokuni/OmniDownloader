@@ -387,6 +387,14 @@ pub fn problems(c: &AppConfig) -> Vec<Problem> {
     range("retry.max_age_mins", c.retry.max_age_mins, 30, 360, "the age up to which a job is retried");
     range("pacing.per_host_concurrency", c.pacing.per_host_concurrency, 1, 4, "the yt-dlp runs per platform");
     range("pacing.min_gap_secs", c.pacing.min_gap_secs, 0, 120, "the seconds between two yt-dlp starts on one platform");
+    let (written, used) = (c.performance.cpu_percent, c.performance.cpu_percent_used());
+    if written != used {
+        out.push(Problem {
+            key: "performance.cpu_percent",
+            value: written.to_string(),
+            fix: format!("the encoder's share of the CPU is 25, 50, 75 or 100, so {used} is used. Fix: set performance.cpu_percent to one of them."),
+        });
+    }
     out
 }
 
@@ -869,5 +877,16 @@ mod tests {
         c.web_port = 0;
         c.watchfolder_path = "  ".into();
         assert_eq!(fatal(&c).iter().map(|p| p.key).collect::<Vec<_>>(), ["web_port", "watchfolder_path"]);
+    }
+
+    /// P22.6: a share that is not offered is named with the one used.
+    #[test]
+    fn a_cpu_share_that_is_not_offered_is_named() {
+        let mut c = AppConfig::default();
+        c.performance.cpu_percent = 60;
+        let p = problems(&c);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].key, p[0].value.as_str()), ("performance.cpu_percent", "60"));
+        assert!(p[0].fix.contains("so 50 is used"), "{}", p[0]);
     }
 }

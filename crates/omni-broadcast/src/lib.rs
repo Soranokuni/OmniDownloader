@@ -16,6 +16,8 @@ pub mod second_route;
 pub mod verify;
 pub mod rewrapper;
 pub mod selftest;
+pub mod speed_bench;
+pub mod speed_test;
 pub mod transcoder;
 
 pub use delivery::WatchfolderDelivery;

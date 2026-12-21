@@ -27,6 +27,7 @@ use omni_broadcast::pacing::HostPacer;
 use omni_broadcast::rewrapper::Rewrapper;
 use omni_broadcast::transcoder::Transcoder;
 use omni_core::benchmark::{self, Mode, ResultRow, Summary, TargetRow, CORPUS};
+use omni_core::config::LivePerformance;
 use omni_core::paths::AppPaths;
 use omni_core::repository::{BenchStart, Repository};
 use omni_core::update_gate::{GatePass, UpdateGate};
@@ -549,17 +550,29 @@ pub struct RealStages {
     /// Every yt-dlp run waits for its turn on its platform here (P11.4): the
     /// daemon's engine's in the daemon, one of its own on the command line.
     pacer: HostPacer,
+    /// How much of the PC its encodes may use (P22.6): the daemon's live settings.
+    performance: LivePerformance,
 }
 
 impl RealStages {
     pub fn new(repo: Repository, tools: Tools, scratch: PathBuf) -> Self {
-        Self { repo, tools, scratch, pacer: HostPacer::default() }
+        Self { repo, tools, scratch, pacer: HostPacer::default(), performance: LivePerformance::default() }
     }
 
     /// Share the daemon's pacer, so a benchmark run and the jobs take turns at a platform.
     pub fn with_pacer(mut self, pacer: HostPacer) -> Self {
         self.pacer = pacer;
         self
+    }
+
+    /// Encode under the daemon's performance settings, as a job does.
+    pub fn with_performance(mut self, live: LivePerformance) -> Self {
+        self.performance = live;
+        self
+    }
+
+    fn transcoder(&self) -> Transcoder {
+        Transcoder::new(&self.tools.ffmpeg, &self.tools.ffprobe).with_performance(self.performance.clone())
     }
 
     fn slug(target: &TargetRow) -> String {
@@ -841,7 +854,7 @@ impl BenchStages for RealStages {
     }
 
     async fn transcode(&self, target: &TargetRow, source: &Path, duration_secs: f64, dir: &Path) -> StageResult<(PathBuf, f64)> {
-        let transcoder = Transcoder::new(&self.tools.ffmpeg, &self.tools.ffprobe);
+        let transcoder = self.transcoder();
         omni_broadcast::pipeline::room_for(duration_secs, dir, dir).map_err(|_| ErrorCode::LowDisk.as_str().to_string())?;
         let (intermediate, duration) = transcoder
             .transcode(Self::tool_id(target), source, dir, |_| {})
@@ -851,6 +864,7 @@ impl BenchStages for RealStages {
         let _ = tokio::fs::remove_file(source).await;
         let slug = Self::slug(target);
         let mxf = Rewrapper::new(&self.tools.bmxtranswrap)
+            .with_low_priority(self.performance.get().low_priority)
             .rewrap_with_clip(Self::tool_id(target), &intermediate, dir, Some(&slug), None)
             .await
             .map_err(|_| ErrorCode::RewrapFailed.as_str().to_string())?;
@@ -942,7 +956,9 @@ pub async fn cli(paths: &AppPaths, action: BenchAction) -> Result<bool> {
                 ffprobe: tool(&config.ffprobe_path, "ffprobe", &deps, "ffprobe.exe"),
                 bmxtranswrap: tool(&config.bmxtranswrap_path, "bmxtranswrap", &deps, "bmxtranswrap.exe"),
             };
-            let stages = Arc::new(RealStages::new(repo.clone(), tools, paths.benchmark_temp()));
+            let stages = Arc::new(
+                RealStages::new(repo.clone(), tools, paths.benchmark_temp()).with_performance(LivePerformance::new(config.performance)),
+            );
             let bench = Benchmark::new(repo, paths.clone(), stages, "cli");
             let opts = RunOptions { mode, targets, parallel, force };
             let run_id = match bench.begin(&opts) {

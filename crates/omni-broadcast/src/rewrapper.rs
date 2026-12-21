@@ -73,13 +73,21 @@ pub fn build_args_with_clip(source_mxf: &Path, output_mxf: &Path, clip: &str) ->
 
 pub struct Rewrapper {
     bmxtranswrap_path: PathBuf,
+    low_priority: bool,
 }
 
 impl Rewrapper {
     pub fn new<P: AsRef<Path>>(bmxtranswrap_path: P) -> Self {
         Self {
             bmxtranswrap_path: bmxtranswrap_path.as_ref().to_path_buf(),
+            low_priority: false,
         }
+    }
+
+    /// Run below normal priority (P22.6, `performance.low_priority`).
+    pub fn with_low_priority(mut self, on: bool) -> Self {
+        self.low_priority = on;
+        self
     }
 
     pub async fn rewrap(
@@ -124,6 +132,9 @@ impl Rewrapper {
             .unwrap_or(0);
         let limit = rewrap_timeout(bytes);
         let mut opts = RunOpts::new(limit);
+        if self.low_priority {
+            opts = opts.below_normal_priority();
+        }
         if let Some(token) = cancel {
             opts = opts.with_cancel(token);
         }

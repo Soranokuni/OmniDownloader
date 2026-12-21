@@ -236,6 +236,11 @@ pub const STAGING_SWEEP_TASK: &str = "watchfolder_staging";
 /// activity was before today leaves the Email tab's list for «Αρχειοθετημένα».
 pub const MAIL_ARCHIVE_TASK: &str = "mail_archive";
 
+/// The nightly look at whether this PC still needs its speed test
+/// (`scheduled_tasks`, P22.6): it runs once per set of hardware, only while no
+/// job waits or runs.
+pub const PERFORMANCE_TASK: &str = "performance_test";
+
 /// The maintenance tasks this build knows about.
 ///
 /// Times are spread rather than stacked: the two that download run twenty
@@ -285,6 +290,13 @@ pub fn default_tasks() -> Vec<TaskSpec> {
             name: STAGING_SWEEP_TASK,
             description: "Remove this program's own unfinished copies (.name.mxf.tmp, 10 minutes old or more) from the top level of the watchfolder",
             cadence: Cadence::DailyAt { hour: 4, minute: 15 },
+            jitter: Duration::ZERO,
+        },
+        TaskSpec {
+            name: PERFORMANCE_TASK,
+            description: "Measure once how fast this PC encodes and set how many videos it encodes at once (only when no job waits or runs; nothing is delivered)",
+            // After the retention and the staging sweep, before the self-check.
+            cadence: Cadence::DailyAt { hour: 4, minute: 45 },
             jitter: Duration::ZERO,
         },
         TaskSpec {
