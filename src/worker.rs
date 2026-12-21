@@ -1153,6 +1153,9 @@ async fn run_job_steps(
         };
     // The sniffer, taken first, found no usable video: yt-dlp's own pick is tried (P3.15).
     let mut sniff_end = SniffEnd::NotRun;
+    // The browser opened the page and found no video in it (P21.6b), not a timeout
+    // or a browser that never started.
+    let mut sniff_saw_nothing = false;
     // A sniff's own download is never the nightly build's to try again; a sniff
     // that found nothing leaves yt-dlp's failure, which it is (P18.8).
     if sniff && (orig_url.starts_with("http://") || orig_url.starts_with("https://")) {
@@ -1541,6 +1544,7 @@ async fn run_job_steps(
                         &format!("Sniffer found no stream: {sniff_err}"),
                     );
                 }
+                sniff_saw_nothing = sniff_saw_nothing_in(&sniff_err);
                 let previous = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered));
                 let (end, result) = after_sniff_error(previous, sniff_err);
                 sniff_end = end;
@@ -1565,25 +1569,58 @@ async fn run_job_steps(
     };
     // A link the browser opened as a photo (P15.5) has no video for yt-dlp either.
     if falls_back_to_ytdlp(sniff_first, end) && !is_photo_failure(&process_result) {
-        note_event(repo, job_id, "INFO", Some(JobStage::Extract), "The browser found no video; trying yt-dlp's own pick");
-        if !repo.set_stage(job_id, owner, JobStage::Download)? {
-            warn!("Job #{job_id}: no longer ours; not trying yt-dlp's own pick");
-            return Ok(());
-        }
-        // The login guard is the attempt's to make again; two for one job would drop the new one.
-        _login_guard = None;
-        let scan = deferred_scan.take().unwrap_or_default();
-        match ytdlp_attempt(repo, engine, owner, &mut job, &cancel, &orig_url, &scan_siblings, scan, page_referer.clone(), snapshot.as_ref().and_then(|s| s.final_url.as_deref()), &refused_held, egress_allow).await? {
-            None => return Ok(()),
-            Some(a) => {
-                page_referer = a.page_referer;
-                siblings_hold_the_rest = a.siblings_hold_the_rest;
-                fallback_refused = Some(a.only_furniture);
-                furniture_urls.extend(a.furniture_urls);
-                login_site = a.login_site;
-                _login_guard = a.login_guard;
-                own_try = nightly_rung::OwnAttempt::of(a.downloaded, page_referer.clone(), &a.result);
-                process_result = a.result;
+        // The browser read the article and found no video, and yt-dlp's generic scan
+        // lists several raw videos: they are the page's other stories' (P21.6b), so
+        // entry 1 is not taken, nor offered to MCR. The events list them.
+        let refused = if end == SniffEnd::Error {
+            generic_playlist_refused(sniff_saw_nothing, deferred_scan.as_ref())
+        } else {
+            None
+        };
+        if let Some(n) = refused {
+            warn!("Job #{job_id}: yt-dlp's generic scan lists {n} videos the browser did not find; none is taken");
+            note_event(
+                repo,
+                job_id,
+                "ERROR",
+                Some(JobStage::Extract),
+                &format!("yt-dlp's generic scan lists {n} videos the browser did not find in the article; none is taken"),
+            );
+            for u in deferred_scan.as_ref().map(|s| s.videos.as_slice()).unwrap_or_default().iter().take(10) {
+                note_event(
+                    repo,
+                    job_id,
+                    "INFO",
+                    Some(JobStage::Extract),
+                    &format!("Video of yt-dlp's generic scan not taken: {}", log_addr(u)),
+                );
+            }
+            process_result = Err(anyhow::anyhow!(
+                "{}: the page's generic video list is not the article's",
+                ErrorCode::NoStreamFound.as_str()
+            )
+            .context(ErrorCode::NoStreamFound.as_str()));
+        } else {
+            note_event(repo, job_id, "INFO", Some(JobStage::Extract), "The browser found no video; trying yt-dlp's own pick");
+            if !repo.set_stage(job_id, owner, JobStage::Download)? {
+                warn!("Job #{job_id}: no longer ours; not trying yt-dlp's own pick");
+                return Ok(());
+            }
+            // The login guard is the attempt's to make again; two for one job would drop the new one.
+            _login_guard = None;
+            let scan = deferred_scan.take().unwrap_or_default();
+            match ytdlp_attempt(repo, engine, owner, &mut job, &cancel, &orig_url, &scan_siblings, scan, page_referer.clone(), snapshot.as_ref().and_then(|s| s.final_url.as_deref()), &refused_held, egress_allow).await? {
+                None => return Ok(()),
+                Some(a) => {
+                    page_referer = a.page_referer;
+                    siblings_hold_the_rest = a.siblings_hold_the_rest;
+                    fallback_refused = Some(a.only_furniture);
+                    furniture_urls.extend(a.furniture_urls);
+                    login_site = a.login_site;
+                    _login_guard = a.login_guard;
+                    own_try = nightly_rung::OwnAttempt::of(a.downloaded, page_referer.clone(), &a.result);
+                    process_result = a.result;
+                }
             }
         }
     }
@@ -2658,6 +2695,28 @@ fn after_failed_sniff(previous: anyhow::Error, sniff_err: anyhow::Error) -> anyh
         }
         _ => previous,
     }
+}
+
+/// Whether the browser opened the page and found no video in it (P21.6b): not a
+/// timeout, a browser that did not start, a page that did not open, or a photo.
+fn sniff_saw_nothing_in(sniff_err: &anyhow::Error) -> bool {
+    sniff_err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<omni_browser::BrowserError>(), Some(omni_browser::BrowserError::NoStreamFound(_))))
+}
+
+/// The number of videos in yt-dlp's generic page scan that are not taken (P21.6b):
+/// after the browser read the article and found no video, a generic scan that lists
+/// two or more raw videos (none on a video platform) holds the page's other stories,
+/// and its entry 1 is not the article's. `None` when yt-dlp's own pick may be tried.
+fn generic_playlist_refused(saw_nothing: bool, scan: Option<&omni_broadcast::downloader::PageScan>) -> Option<usize> {
+    let scan = scan?;
+    let refused = saw_nothing
+        && scan.generic_only
+        && !scan.hand_off_only
+        && scan.videos.len() >= 2
+        && scan.videos.iter().all(|u| !omni_broadcast::downloader::is_video_platform(u));
+    refused.then_some(scan.videos.len())
 }
 
 /// `run`, or `None` when the job's cancel (MCR's cancel, a lost lease) fires
@@ -4230,6 +4289,60 @@ mod tests {
 #[cfg(test)]
 mod sniff_fallback_tests {
     use super::{falls_back_to_ytdlp, sniff_result_end, SniffEnd};
+
+    /// P21.6b: after the browser found nothing in the article, yt-dlp's generic scan
+    /// that lists several raw videos is not taken; anything else still falls back.
+    #[test]
+    fn a_generic_playlist_of_raw_videos_is_refused_only_after_the_browser_saw_nothing() {
+        use super::generic_playlist_refused;
+        use omni_broadcast::downloader::PageScan;
+        let mp4 = |n: u32| format!("https://cdn.example-news.gr/media/clip{n}.mp4");
+        let generic = |videos: Vec<String>| PageScan { videos, generic_only: true, ..PageScan::default() };
+        let three = generic(vec![mp4(1), mp4(2), mp4(3)]);
+        assert_eq!(generic_playlist_refused(true, Some(&three)), Some(3));
+        assert_eq!(generic_playlist_refused(false, Some(&three)), None, "a timeout or launch failure keeps the fallback");
+        assert_eq!(generic_playlist_refused(true, Some(&generic(vec![mp4(1)]))), None, "one html5 entry still falls back");
+        assert_eq!(generic_playlist_refused(true, Some(&PageScan { hand_off_only: true, ..three.clone() })), None);
+        assert_eq!(generic_playlist_refused(true, Some(&PageScan { generic_only: false, ..three.clone() })), None);
+        let with_youtube = generic(vec![mp4(1), "https://www.youtube.com/watch?v=abcdefghijk".to_string(), mp4(3)]);
+        assert_eq!(generic_playlist_refused(true, Some(&with_youtube)), None);
+        assert_eq!(generic_playlist_refused(true, None), None);
+    }
+
+    /// P21.6b: only "the browser opened the page and found nothing" counts.
+    #[test]
+    fn only_a_browser_that_found_nothing_saw_nothing() {
+        use super::sniff_saw_nothing_in;
+        use omni_browser::BrowserError;
+        let err = |e: BrowserError| anyhow::Error::new(e);
+        assert!(sniff_saw_nothing_in(&err(BrowserError::NoStreamFound("x".into()))));
+        assert!(sniff_saw_nothing_in(&err(BrowserError::NoStreamFound("x".into())).context("while reading the page")));
+        assert!(!sniff_saw_nothing_in(&err(BrowserError::Timeout("x".into()))));
+        assert!(!sniff_saw_nothing_in(&err(BrowserError::LaunchFailed("x".into()))));
+        assert!(!sniff_saw_nothing_in(&err(BrowserError::IsPhoto("x".into()))));
+        assert!(!sniff_saw_nothing_in(&anyhow::anyhow!("the page did not load")));
+    }
+
+    /// P21.6b: the refusal is decided before the fallback's yt-dlp attempt, and only
+    /// for a sniff that ended in an error.
+    #[test]
+    fn the_generic_playlist_is_judged_before_yt_dlps_own_pick() {
+        let src = include_str!("worker.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).expect("test module")];
+        let body = &src[src.find("async fn run_job_steps(").expect("run_job_steps")..];
+        let fallback = body.find("if falls_back_to_ytdlp(sniff_first, end) && !is_photo_failure(&process_result) {").expect("the fallback");
+        let judged = body.find(concat!("generic_playlist_", "refused(sniff_saw_nothing, deferred_scan.as_ref())")).expect("the refusal");
+        let attempt = body
+            .match_indices(concat!("ytdlp_", "attempt("))
+            .map(|(i, _)| i)
+            .find(|&i| body[i..].split_once('\n').is_some_and(|(l, _)| l.contains("&refused_held")))
+            .expect("the fallback's yt-dlp attempt");
+        let guard = body[fallback..judged].rfind("if end == SniffEnd::Error {").map(|i| fallback + i).expect("inside end == SniffEnd::Error");
+        assert!(fallback < guard && guard < judged && judged < attempt, "fallback {fallback}, guard {guard}, judged {judged}, attempt {attempt}");
+        let refusal = judged + body[judged..attempt].rfind("process_result = Err(").expect("the refusal's ending");
+        assert!(body[refusal..attempt].contains("} else {"), "yt-dlp's own pick is tried only when nothing was refused");
+        assert!(body.contains("sniff_saw_nothing = sniff_saw_nothing_in(&sniff_err);"), "set in the Err arm");
+    }
 
 
     #[test]
