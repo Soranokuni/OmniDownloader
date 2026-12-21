@@ -25,7 +25,7 @@ import {
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
 } from '/static/desk.js?v=42';
 import { deferAction, visible, withReceipts } from '/static/undo.js?v=26';
-import { infoDialog } from '/static/dialog.js?v=24';
+import { infoDialog } from '/static/dialog.js?v=25';
 import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=25';
 import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=24';
 import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=51';

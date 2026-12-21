@@ -8,7 +8,7 @@ import { toast } from '/static/toast.js?v=25';
 // one table the desk uses too (P12.1), in the same colours.
 import { statusBadge } from '/static/status.js?v=25';
 import { deferAction, hiddenNow } from '/static/undo.js?v=26';
-import { confirmDialog } from '/static/dialog.js?v=24';
+import { confirmDialog } from '/static/dialog.js?v=25';
 import { t, tn, applyText } from '/static/text.js?v=23';
 
 // The page's fixed words, from the dictionary (P12.10).

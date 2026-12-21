@@ -1740,6 +1740,7 @@ async fn run_daemon(
             bmxtranswrap: bmxtranswrap_path.clone(),
         };
         benchmark::startup_sweep(&repo, paths);
+        omni_broadcast::speed_test::startup_sweep(&temp_path);
         if let Err(e) = repo.seed_benchmark_targets() {
             warn!("Benchmark corpus not stored: {e:#}");
         }
@@ -1783,6 +1784,8 @@ async fn run_daemon(
         let delivery_paths = omni_broadcast::pipeline::DeliveryPaths::new(watchfolder_path.clone(), Some(archive_settings.clone()));
         // Per-journalist day folders (P18.3); the settings panel changes it live.
         delivery_paths.set_per_journalist_day(config.watchfolder_per_journalist_day);
+        // How much of the PC the encoder may use, which the panel and the speed test change live (P22.6).
+        let live_performance = omni_core::config::LivePerformance::new(config.performance);
         let broadcast_engine = Arc::new(BroadcastEngine::new(
             repo.clone(),
             ytdl_path.clone(),
@@ -1793,6 +1796,7 @@ async fn run_daemon(
             watchfolder_path.clone(),
         )
         .with_encoder_slots(config.max_concurrent_transcodes.clamp(1, 8))
+        .with_performance(live_performance.clone())
         .with_download_slots(config.max_concurrent_downloads.clamp(1, 10))
         .with_delivery_paths(delivery_paths.clone())
         // A file-locker share's download is bounded (P11.15a2).
@@ -1896,7 +1900,15 @@ async fn run_daemon(
         // The free space of temp, the watchfolder and the archive as the disk sampler
         // (6c) last read it (P17.12): the worker loop, the status route and `/metrics` read it.
         let disk_watch = omni_core::disk_watch::DiskWatch::new();
+        // The speed test (P22.6): the admin's button, and once by itself on a quiet night.
+        let speed_test = Arc::new(omni_broadcast::speed_test::SpeedTest::new(
+            Arc::new(omni_broadcast::speed_bench::ToolBench::new(&st_ffmpeg, &st_ffprobe)),
+            &temp_path,
+            paths.data.join("performance.json"),
+            broadcast_engine.encoder_slots_handle(),
+        ));
         let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
+            .with_performance(live_performance.clone(), speed_test)
             .with_repair_mode(repair_live_mode.clone())
             .with_disk_watch(disk_watch.clone())
             .with_desks(desks.clone())
@@ -1912,7 +1924,9 @@ async fn run_daemon(
             .with_benchmark_starter(Arc::new(benchmark::Starter::new(Arc::new(benchmark::Benchmark::new(
                 repo.clone(),
                 paths.clone(),
-                Arc::new(benchmark::RealStages::new(repo.clone(), bench_tools, paths.benchmark_temp()).with_pacer(broadcast_engine.pacer())),
+                Arc::new(benchmark::RealStages::new(repo.clone(), bench_tools, paths.benchmark_temp())
+                    .with_pacer(broadcast_engine.pacer())
+                    .with_performance(live_performance.clone())),
                 "daemon",
             ).with_gate(update_gate.clone())))))
             .with_secret_store(secret_store.clone())
@@ -1947,6 +1961,9 @@ async fn run_daemon(
             );
         }
         web_state.end_default_admin_sessions();
+        // The nightly speed test saves through the panel's own checks; the GPU's switch-off is logged (P22.6).
+        let performance_state = web_state.clone();
+        tokio::spawn(omni_web::admin_performance::watch_gpu(web_state.clone()));
         // The lines the self-tests below write are amber "checking…" until they
         // do (P18.25): never green before they ran, never red for a restart.
         health.mark_checking(&[
@@ -2326,6 +2343,7 @@ async fn run_daemon(
                 log_max_total_mb: config.log.max_total_mb,
                 early_ytdl: early_ytdl.clone(),
                 mail: live_mail.clone(),
+                performance: Some(performance_state),
             };
             let mut early_ytdl_rx = early_ytdl_rx;
             let sched_faults = faults.clone();
@@ -3812,6 +3830,8 @@ struct MaintenanceContext {
     early_ytdl: Arc<early_update::EarlyYtdlUpdate>,
     /// The mail watcher's settings: a kept tool update asks it to read the failed mail again (P11.11b).
     mail: omni_email::watcher::LiveMail,
+    /// What the nightly speed test runs and saves with (P22.6); `None` in tests that have none.
+    performance: Option<AppState>,
 }
 
 /// How the blocklists are updated, for the `adblock` line (P18.6): off when
@@ -4202,6 +4222,11 @@ async fn run_one_task(
         }
 
         omni_core::scheduler::STAGING_SWEEP_TASK => Ok(sweep_watchfolder_staging(ctx.archive.watchfolder()).await),
+
+        omni_core::scheduler::PERFORMANCE_TASK => Ok(match &ctx.performance {
+            Some(state) => omni_web::admin_performance::nightly(state, chrono::Local::now()).await,
+            None => TaskOutcome::Skipped,
+        }),
 
         omni_core::scheduler::VACUUM_TASK => {
             // It holds a write lock, which is why it is monthly and at 04:30

@@ -147,6 +147,12 @@ impl WebServer {
             .route("/api/admin/journalists/import", post(admin_wizard::api_admin_import_journalists))
             // The Settings section's operation form (P13.5).
             .route("/api/admin/settings/operation", post(crate::admin_operation::api_admin_save_operation))
+            // The performance card's speed test (P22.6).
+            .route(
+                "/api/admin/performance/test",
+                get(crate::admin_performance::api_admin_performance_test).post(crate::admin_performance::api_admin_start_performance_test),
+            )
+            .route("/api/admin/performance/test/cancel", post(crate::admin_performance::api_admin_cancel_performance_test))
             // The diagnostics package (P13.8).
             .route("/api/admin/diagnostics.zip", get(crate::admin_diagnostics::api_admin_diagnostics))
             .route("/api/admin/restart-service", post(crate::admin_delivery::api_admin_restart_service))

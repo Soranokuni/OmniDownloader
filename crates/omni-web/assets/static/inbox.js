@@ -33,7 +33,7 @@ import {
 import { whyText } from '/static/worklist.js?v=24';
 import { t, tn } from '/static/text.js?v=23';
 import { navCard } from '/static/keys.js?v=23';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=24';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=25';
 
 /* ------------------------------------------------------------------ *
  * State

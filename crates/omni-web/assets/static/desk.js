@@ -12,7 +12,7 @@ import { api, el, render, safeHref, icon } from '/static/app.js?v=9';
 import { toast } from '/static/toast.js?v=25';
 import { STATUS, isPhoto } from '/static/status.js?v=25';
 import { undoToast } from '/static/undo.js?v=26';
-import { confirmDialog } from '/static/dialog.js?v=24';
+import { confirmDialog } from '/static/dialog.js?v=25';
 import { t, tn } from '/static/text.js?v=23';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */

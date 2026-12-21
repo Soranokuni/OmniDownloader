@@ -387,7 +387,7 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
         ("status.css", 15),
         ("worklist.js", 24),
         ("undo.js", 26),
-        ("dialog.js", 24),
+        ("dialog.js", 25),
         ("keys.js", 23),
         ("sound.js", 22),
         ("board.js", 20),
@@ -3127,8 +3127,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=66"), "admin.html does not import admin.js?v=66");
-    assert!(!admin.contains("/static/admin.js?v=65"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=67"), "admin.html does not import admin.js?v=67");
+    assert!(!admin.contains("/static/admin.js?v=66"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=10"), "login.html does not import login.js?v=10");
     assert!(!login.contains("/static/login.js?v=9\""), "login.html still imports the old login.js");
@@ -3253,7 +3253,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["35".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["36".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");

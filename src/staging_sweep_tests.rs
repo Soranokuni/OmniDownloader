@@ -59,6 +59,7 @@ fn rig(watchfolder: PathBuf, root: tempfile::TempDir) -> Rig {
         mail: omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(
             &omni_core::config::AppConfig::default().graph,
         )),
+        performance: None,
     };
     Rig { _db: db, _root: root, repo, ctx }
 }

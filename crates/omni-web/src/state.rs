@@ -93,6 +93,9 @@ pub struct AppState {
     pub repo: Repository,
     pub config: Arc<RwLock<AppConfig>>,
     pub config_path: PathBuf,
+    /// config.json as this daemon read it at start or an unattended save left
+    /// it (P22.6): such a save changes no file an operator edited meanwhile.
+    pub config_file_seen: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Live-update bus shared with the worker side (P1.10); `/api/events` streams it.
     pub events: omni_core::events::EventBus,
     /// Shared across every request, so the counters are global to the process
@@ -193,6 +196,11 @@ pub struct AppState {
     /// The repair mode the workers read at each job (P11.9): the switch to
     /// `hold` sets it together with config.json, so no restart is needed.
     pub repair_mode: omni_core::config::LiveRepairMode,
+    /// The performance settings the engine reads at each encode (P22.6).
+    pub performance: omni_core::config::LivePerformance,
+    /// The speed test and the encoder slots; `None` in tests that have none: a
+    /// new number of encodes at once then waits for a restart.
+    pub speed: Option<crate::admin_performance::Performance>,
     /// The MCR desks connected to `/api/events?desk=1` (P11.10): a held video's approval
     /// clock runs only while one has been connected. Shared with the reaper.
     pub desks: omni_core::held::DeskPresence,
@@ -216,6 +224,7 @@ impl AppState {
         );
         let tls_enabled = config.tls.is_enabled();
         let repair_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
+        let performance = omni_core::config::LivePerformance::new(config.performance);
         // One Argon2 check, and only when an `admin` account exists.
         let default_admin_live = Arc::new(AtomicBool::new(repo.default_admin_still_works()));
         let llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
@@ -231,6 +240,7 @@ impl AppState {
         Self {
             repo,
             config: Arc::new(RwLock::new(config)),
+            config_file_seen: Arc::new(std::sync::Mutex::new(std::fs::read(&config_path).unwrap_or_default())),
             config_path,
             events: omni_core::events::EventBus::new(),
             login_limiter: Arc::new(limiter),
@@ -264,6 +274,8 @@ impl AppState {
             argon_permits: Arc::new(Semaphore::new(ARGON_CONCURRENCY)),
             password_checks: Arc::new(AtomicUsize::new(0)),
             repair_mode,
+            performance,
+            speed: None,
             desks: omni_core::held::DeskPresence::new(),
             disks: omni_core::disk_watch::DiskWatch::new(),
             inbox: crate::inbox_cache::InboxCache::new(),
@@ -285,6 +297,18 @@ impl AppState {
     /// Share the workers' repair mode (P11.9).
     pub fn with_repair_mode(mut self, mode: omni_core::config::LiveRepairMode) -> Self {
         self.repair_mode = mode;
+        self
+    }
+
+    /// Share the engine's performance settings, its encoder slots and the
+    /// speed test (P22.6).
+    pub fn with_performance(
+        mut self,
+        live: omni_core::config::LivePerformance,
+        test: Arc<omni_broadcast::speed_test::SpeedTest>,
+    ) -> Self {
+        self.performance = live;
+        self.speed = Some(crate::admin_performance::Performance::new(test));
         self
     }
 

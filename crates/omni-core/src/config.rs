@@ -1032,6 +1032,128 @@ impl Default for PacingConfig {
     }
 }
 
+/// Whether the encoder's source is decoded on the GPU
+/// (`performance.gpu_decode`, P22.6). The encode itself is always software.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuDecode {
+    #[default]
+    Off,
+    /// For the codecs a GPU decodes; a failed encode is run again without it.
+    Auto,
+}
+
+/// The shares `performance.cpu_percent` takes.
+pub const CPU_PERCENTS: [i64; 4] = [25, 50, 75, 100];
+
+/// How much of the PC the encoder may use (`performance` in config.json,
+/// P22.6). Old files without the section run as before: every processor, no
+/// GPU. Never changes the output file's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerformanceConfig {
+    /// Share of the logical processors that all encodes and loudness passes
+    /// together may use: one of [`CPU_PERCENTS`]; another value is read as the
+    /// nearest ([`Self::cpu_percent_used`]).
+    #[serde(default = "default_cpu_percent")]
+    pub cpu_percent: i64,
+    /// Encode, loudness pass, packet scan and rewrap run below normal
+    /// priority, so the desk and Dalet on the same PC stay quick.
+    #[serde(default = "default_true")]
+    pub low_priority: bool,
+    #[serde(default)]
+    pub gpu_decode: GpuDecode,
+    /// The speed test's result sets
+    /// `max_concurrent_transcodes` by itself; never the other keys here.
+    #[serde(default = "default_true")]
+    pub auto_tune: bool,
+}
+
+fn default_cpu_percent() -> i64 {
+    100
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self { cpu_percent: default_cpu_percent(), low_priority: true, gpu_decode: GpuDecode::Off, auto_tune: true }
+    }
+}
+
+impl PerformanceConfig {
+    /// The share in use: the allowed one nearest to what is written (the
+    /// larger of two equally near).
+    pub fn cpu_percent_used(&self) -> i64 {
+        let written = self.cpu_percent.clamp(CPU_PERCENTS[0], CPU_PERCENTS[3]);
+        CPU_PERCENTS.into_iter().rev().min_by_key(|p| (p - written).abs()).unwrap_or(100)
+    }
+}
+
+/// So many encodes in a row that failed with GPU decoding and worked without
+/// it switch it off (P22.6).
+pub const GPU_FALLBACKS_BEFORE_OFF: u32 = 3;
+
+/// The performance settings the running daemon uses, shared by the engine and
+/// the admin panel (the [`LiveRepairMode`] pattern): each tool reads them as it
+/// starts, so a change reaches the next encode, never a running one.
+#[derive(Debug, Clone, Default)]
+pub struct LivePerformance(std::sync::Arc<LivePerformanceInner>);
+
+#[derive(Debug, Default)]
+struct LivePerformanceInner {
+    now: std::sync::RwLock<PerformanceConfig>,
+    gpu_fallbacks: std::sync::atomic::AtomicU32,
+    /// GPU decoding is off since it failed in a row; `now` says so too.
+    gpu_off_by_itself: std::sync::atomic::AtomicBool,
+    gpu_gave_up: tokio::sync::Notify,
+}
+
+impl LivePerformance {
+    pub fn new(cfg: PerformanceConfig) -> Self {
+        let live = Self::default();
+        live.set(cfg);
+        live
+    }
+
+    pub fn get(&self) -> PerformanceConfig {
+        *self.0.now.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn set(&self, cfg: PerformanceConfig) {
+        self.0.gpu_fallbacks.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.0.gpu_off_by_itself.store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.0.now.write().unwrap_or_else(|p| p.into_inner()) = cfg;
+    }
+
+    /// How an encode with GPU decoding ended: it worked, or it failed and the
+    /// software rerun worked. After [`GPU_FALLBACKS_BEFORE_OFF`] of the second
+    /// in a row GPU decoding goes off here at once, until the next [`Self::set`]
+    /// or start; config.json is not touched. [`Self::gpu_gave_up`] then wakes.
+    pub fn note_gpu(&self, worked: bool) {
+        use std::sync::atomic::Ordering;
+        if worked {
+            self.0.gpu_fallbacks.store(0, Ordering::SeqCst);
+            return;
+        }
+        let in_a_row = self.0.gpu_fallbacks.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut now = self.0.now.write().unwrap_or_else(|p| p.into_inner());
+        if in_a_row >= GPU_FALLBACKS_BEFORE_OFF && now.gpu_decode == GpuDecode::Auto {
+            now.gpu_decode = GpuDecode::Off;
+            self.0.gpu_off_by_itself.store(true, Ordering::SeqCst);
+            self.0.gpu_gave_up.notify_one();
+        }
+    }
+
+    /// Whether [`Self::note_gpu`] switched GPU decoding off.
+    pub fn gpu_off_by_itself(&self) -> bool {
+        self.0.gpu_off_by_itself.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves once each time [`Self::note_gpu`] switched GPU decoding off;
+    /// one that came before the wait is not lost.
+    pub async fn gpu_gave_up(&self) {
+        self.0.gpu_gave_up.notified().await
+    }
+}
+
 /// The delivered source archive (plan P1.7): after a video is in the
 /// watchfolder its downloaded source is kept under
 /// `{path}/YYYY/MM/DD/` for `retention_days`, with a JSON sidecar, instead
@@ -1270,6 +1392,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub pacing: PacingConfig,
 
+    /// How much of the PC the encoder may use (P22.6).
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+
     /// Delivered sources kept for a while after air (plan P1.7).
     #[serde(default)]
     pub archive: ArchiveConfig,
@@ -1399,6 +1525,7 @@ impl Default for AppConfig {
             locker: LockerConfig::default(),
             alerts: AlertsConfig::default(),
             pacing: PacingConfig::default(),
+            performance: PerformanceConfig::default(),
             archive: ArchiveConfig::default(),
             metrics: MetricsConfig::default(),
             setup_completed: false,
@@ -2273,6 +2400,46 @@ mod tests {
             serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
         assert_eq!(example["pacing"]["per_host_concurrency"], 1);
         assert_eq!(example["pacing"]["min_gap_secs"], 8);
+    }
+
+    /// P22.6: a 1.3.0 config runs as it did (every processor, no GPU); the
+    /// example has the defaults; another share is read as the nearest.
+    #[test]
+    fn performance_section_defaults_and_parses() {
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        let p = old.performance;
+        assert_eq!((p.cpu_percent, p.low_priority, p.gpu_decode, p.auto_tune), (100, true, GpuDecode::Off, true));
+        let one: AppConfig = serde_json::from_str(r#"{"performance":{"_comment":"x","gpu_decode":"auto"}}"#).unwrap();
+        assert_eq!(one.performance, PerformanceConfig { gpu_decode: GpuDecode::Auto, ..PerformanceConfig::default() });
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&one).unwrap()).unwrap();
+        assert_eq!(back.performance, one.performance);
+        let example: AppConfig = serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        assert_eq!(example.performance, PerformanceConfig::default());
+        for (written, used) in [(100, 100), (75, 75), (60, 50), (70, 75), (0, 25), (-5, 25), (900, 100), (i64::MAX, 100), (i64::MIN, 25)] {
+            assert_eq!(PerformanceConfig { cpu_percent: written, ..PerformanceConfig::default() }.cpu_percent_used(), used, "{written}");
+        }
+    }
+
+    /// P22.6: three software reruns in a row switch GPU decoding off for the
+    /// sharers at once; a good one in between starts the count again, and so does
+    /// the next save.
+    #[tokio::test]
+    async fn three_gpu_fallbacks_in_a_row_switch_gpu_decoding_off() {
+        let on = PerformanceConfig { gpu_decode: GpuDecode::Auto, ..PerformanceConfig::default() };
+        let live = LivePerformance::new(on);
+        let engine = live.clone();
+        for worked in [false, false, true, false, false] {
+            engine.note_gpu(worked);
+        }
+        assert_eq!(live.get().gpu_decode, GpuDecode::Auto, "never three in a row");
+        engine.note_gpu(false);
+        assert_eq!(live.get(), PerformanceConfig { gpu_decode: GpuDecode::Off, ..on });
+        tokio::time::timeout(std::time::Duration::from_secs(5), live.gpu_gave_up()).await.expect("the panel is told");
+
+        assert!(live.gpu_off_by_itself());
+        live.set(on);
+        assert!(!live.gpu_off_by_itself(), "the next save starts again");
+        assert_eq!(live.get().gpu_decode, GpuDecode::Auto);
     }
 
     #[test]

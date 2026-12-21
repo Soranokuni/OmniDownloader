@@ -89,6 +89,14 @@
     "min_gap_secs": 8
   },
 
+  "performance": {
+    "_comment": "How much of this PC the encoder may use. cpu_percent (25, 50, 75 or 100): the share of the logical processors that all encodes together may use. low_priority: encodes run below normal priority. gpu_decode: off, or auto (progressive 8-bit H.264 sources are decoded on the GPU; a GPU can decode a damaged video wrongly without reporting it, so leave it off unless the speed test shows a clear gain). auto_tune: the speed test (one night when no job runs, or the button in Admin) sets max_concurrent_transcodes by itself.",
+    "cpu_percent": 100,
+    "low_priority": true,
+    "gpu_decode": "off",
+    "auto_tune": true
+  },
+
   "log": {
     "_comment": "Daily log files in logs\\ (secrets removed). filter: tracing filter directives. json: JSON lines instead of text. retention_days: how many daily files are kept. max_total_mb: the old files together stay under this size, the oldest removed first by the nightly retention, never the file being written (0 = no size cap). The environment variable RUST_LOG, when set, replaces the filter; the service logs a warning at start when it does.",
     "filter": "info,chromiumoxide=off",

@@ -309,6 +309,8 @@ pub async fn api_admin_get_settings(RequireAdmin(_): RequireAdmin, State(state):
         doc["watchfolder_per_journalist_day"] = serde_json::json!(cfg.watchfolder_per_journalist_day);
         // The Settings section's operation form (P13.5).
         doc["operation"] = crate::admin_operation::operation_json(&cfg);
+        // What this PC has, for the performance card (P22.6).
+        doc["cpu"] = crate::admin_performance::cpu_json();
     }
     Ok(Json(doc))
 }

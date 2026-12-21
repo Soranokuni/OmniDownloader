@@ -13,6 +13,7 @@ pub mod cookies;
 pub mod models;
 pub mod net;
 pub mod held;
+pub mod hardware;
 pub mod health;
 pub mod lockdown;
 pub mod locker;

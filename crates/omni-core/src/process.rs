@@ -74,6 +74,9 @@ pub struct RunOpts {
     /// Environment variables the child does not inherit (P18.9: `NO_PROXY`,
     /// which would let a tool bypass its egress proxy).
     pub env_remove: Vec<String>,
+    /// The logical processors the child and everything it starts may use, one
+    /// bit each (P22.6, [`cpu_affinity_for`]). `None`: no limit. Windows only.
+    pub cpu_affinity: Option<u64>,
 }
 
 impl RunOpts {
@@ -89,6 +92,7 @@ impl RunOpts {
             idle_timeout: None,
             activity_dir: None,
             env_remove: Vec::new(),
+            cpu_affinity: None,
         }
     }
 
@@ -123,6 +127,12 @@ impl RunOpts {
     /// Windows only; a no-op elsewhere.
     pub fn below_normal_priority(mut self) -> Self {
         self.below_normal = true;
+        self
+    }
+
+    /// See [`RunOpts::cpu_affinity`].
+    pub fn with_cpu_affinity(mut self, mask: Option<u64>) -> Self {
+        self.cpu_affinity = mask;
         self
     }
 
@@ -227,6 +237,7 @@ where
         idle_timeout,
         activity_dir,
         env_remove,
+        cpu_affinity,
     } = opts;
 
     let started = Instant::now();
@@ -255,30 +266,44 @@ where
     }
 
     #[cfg(windows)]
-    {
-        // Deliberately *not* CREATE_BREAKAWAY_FROM_JOB: when our own process is
-        // already inside a job without JOB_OBJECT_LIMIT_BREAKAWAY_OK (a CI
-        // agent, a terminal that groups its children, the SCM in some
-        // configurations) the flag makes CreateProcess fail outright with
-        // ERROR_ACCESS_DENIED. Windows 8 and later nest job objects, so a plain
-        // spawn can still be assigned to our kill-on-close job below. Under the
-        // daemon that job nests inside the daemon's own job ([`contain_children`],
-        // P17.18): the daemon's job allows breakaway for the restart helper only
-        // by flag; everything else stays in.
-        let _ = kill_tree;
-        cmd.creation_flags(creation_flags(below_normal));
-    }
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to spawn {:?}", program))?;
-
-    // Assign to a kill-on-close job object before the child does any real work.
-    #[cfg(windows)]
-    let _job = if kill_tree {
-        child.id().and_then(|pid| win_job::JobHandle::assign(pid).ok())
-    } else {
-        None
+    let (mut child, _job) = {
+        // With a CPU limit the child starts suspended and is resumed inside
+        // its limited job; without one, or when that fails, it starts as always.
+        let limited = match cpu_affinity {
+            Some(mask) => spawn_limited(&mut cmd, program, kill_tree, below_normal, mask)?,
+            None => None,
+        };
+        match limited {
+            Some((child, job)) => (child, Some(job)),
+            None => {
+                // Deliberately *not* CREATE_BREAKAWAY_FROM_JOB: when our own process is
+                // already inside a job without JOB_OBJECT_LIMIT_BREAKAWAY_OK (a CI
+                // agent, a terminal that groups its children, the SCM in some
+                // configurations) the flag makes CreateProcess fail outright with
+                // ERROR_ACCESS_DENIED. Windows 8 and later nest job objects, so a plain
+                // spawn can still be assigned to our kill-on-close job below. Under the
+                // daemon that job nests inside the daemon's own job ([`contain_children`],
+                // P17.18): the daemon's job allows breakaway for the restart helper only
+                // by flag; everything else stays in.
+                cmd.creation_flags(creation_flags(below_normal));
+                let child = cmd
+                    .spawn()
+                    .with_context(|| format!("Failed to spawn {:?}", program))?;
+                // Assign to a kill-on-close job object before the child does any real work.
+                let job = if kill_tree {
+                    child.id().and_then(|pid| win_job::JobHandle::assign(pid).ok())
+                } else {
+                    None
+                };
+                (child, job)
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let mut child = {
+        let _ = (kill_tree, below_normal, cpu_affinity);
+        cmd.spawn()
+            .with_context(|| format!("Failed to spawn {:?}", program))?
     };
 
     let child_stdout = child.stdout.take();
@@ -498,6 +523,93 @@ where
     })
 }
 
+/// Start `cmd` with its CPU limit in place before its first instruction
+/// (P22.6): ffmpeg sizes its thread pools from its affinity as it starts. The
+/// child is created suspended, put in a job that holds the limit, then resumed.
+///
+/// `Ok(None)`: the limit could not be set. The suspended child is killed, not
+/// left behind, a warning is logged once, and the caller starts the tool
+/// without a limit. There is no await here, so no cancel or timeout can come
+/// between the start and the resume.
+#[cfg(windows)]
+fn spawn_limited(
+    cmd: &mut Command,
+    program: &Path,
+    kill_tree: bool,
+    below_normal: bool,
+    mask: u64,
+) -> Result<Option<(tokio::process::Child, win_job::JobHandle)>> {
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    cmd.creation_flags(creation_flags(below_normal) | CREATE_SUSPENDED);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn {:?}", program))?;
+    let limited = child
+        .id()
+        .ok_or_else(|| anyhow!("the process has no id"))
+        .and_then(|pid| {
+            let job = win_job::JobHandle::assign_limited(pid, kill_tree, mask)?;
+            win_job::resume(pid)?;
+            Ok(job)
+        });
+    match limited {
+        Ok(job) => Ok(Some((child, job))),
+        Err(e) => {
+            let _ = child.start_kill();
+            warn_no_cpu_limit(&format!("{e:#}"));
+            Ok(None)
+        }
+    }
+}
+
+/// Logged once per process: the same cause would repeat at every encode.
+fn warn_no_cpu_limit(why: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| tracing::warn!("The CPU limit (performance.cpu_percent) is not applied; tools use every processor: {why}"));
+}
+
+/// Of `logical` processors, how many a share of `percent` leaves to the
+/// encoder, and the affinity mask for them (P22.6): the highest numbered, so
+/// processor 0 stays free. No mask when the share is everything, or when the
+/// PC has more than 64 logical processors, which one mask cannot name.
+pub fn cpu_share(logical: usize, percent: i64) -> (usize, Option<u64>) {
+    let logical = logical.max(1);
+    if percent >= 100 || logical > 64 {
+        return (logical, None);
+    }
+    let n = (logical * percent.max(0) as usize).div_ceil(100).max(1);
+    if n >= logical {
+        return (logical, None);
+    }
+    (n, Some(((1u64 << n) - 1) << (logical - n)))
+}
+
+/// The logical processors of this PC, in every processor group.
+pub fn logical_processors() -> usize {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+        // SAFETY: no pointers; 0 means failure.
+        let n = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+        if n > 0 {
+            return n as usize;
+        }
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// The mask for `percent` of this PC's processors, for [`RunOpts::cpu_affinity`].
+pub fn cpu_affinity_for(percent: i64) -> Option<u64> {
+    if percent >= 100 {
+        return None;
+    }
+    let logical = logical_processors();
+    if logical > 64 {
+        warn_no_cpu_limit(&format!("this PC has {logical} logical processors, more than 64"));
+    }
+    cpu_share(logical, percent).1
+}
+
 /// `CREATE_NO_WINDOW`, plus `BELOW_NORMAL_PRIORITY_CLASS` when asked.
 #[cfg(any(windows, test))]
 fn creation_flags(below_normal: bool) -> u32 {
@@ -711,36 +823,95 @@ mod win_job {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JobObjectExtendedLimitInformation,
     };
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenThread, ResumeThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    };
 
     pub struct JobHandle(HANDLE);
 
     impl JobHandle {
+        /// A job that kills its processes when the handle closes.
         pub fn assign(pid: u32) -> Result<Self> {
+            Self::assign_with(pid, true, None)
+        }
+
+        /// The same with a CPU limit (P22.6): the job's processes run only on
+        /// the processors in `mask`. `kill_tree` off: no kill on close.
+        pub fn assign_limited(pid: u32, kill_tree: bool, mask: u64) -> Result<Self> {
+            Self::assign_with(pid, kill_tree, Some(mask))
+        }
+
+        fn assign_with(pid: u32, kill_tree: bool, mask: Option<u64>) -> Result<Self> {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            if kill_tree {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            if let Some(mask) = mask {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+                info.BasicLimitInformation.Affinity = usize::try_from(mask)?;
+            }
+            // SAFETY: `info` lives for the call; the job handle is owned by
+            // `job` from its creation, so every early return closes it.
             unsafe {
-                let job = CreateJobObjectW(None, None)?;
-                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let job = JobHandle(CreateJobObjectW(None, None)?);
                 SetInformationJobObject(
-                    job,
+                    job.0,
                     JobObjectExtendedLimitInformation,
                     &info as *const _ as *const core::ffi::c_void,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )?;
+                )
+                .map_err(|e| anyhow!("SetInformationJobObject failed: {e}"))?;
 
                 let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
                     .map_err(|e| anyhow!("OpenProcess({pid}) failed: {e}"))?;
-                let assigned = AssignProcessToJobObject(job, process);
+                let assigned = AssignProcessToJobObject(job.0, process);
                 let _ = CloseHandle(process);
-                if let Err(e) = assigned {
-                    let _ = CloseHandle(job);
-                    return Err(anyhow!("AssignProcessToJobObject failed: {e}"));
-                }
-                Ok(JobHandle(job))
+                assigned.map_err(|e| anyhow!("AssignProcessToJobObject failed: {e}"))?;
+                Ok(job)
             }
+        }
+    }
+
+    /// Let a process created suspended run (P22.6). The standard library does
+    /// not hand out the main thread, so it is found by the process id; a
+    /// process that has not run yet has that one thread.
+    pub fn resume(pid: u32) -> Result<()> {
+        #[cfg(test)]
+        if super::tests::REFUSE_RESUME.with(|r| r.get()) {
+            return Err(anyhow!("resume refused (test)"));
+        }
+        // SAFETY: `entry` lives for every call and says its size; each handle
+        // opened here is closed here.
+        unsafe {
+            let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+                .map_err(|e| anyhow!("CreateToolhelp32Snapshot failed: {e}"))?;
+            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut result = Err(anyhow!("process {pid} has no thread to resume"));
+            let mut more = Thread32First(threads, &mut entry).is_ok();
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    result = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)
+                        .map_err(|e| anyhow!("OpenThread failed: {e}"))
+                        .and_then(|thread| {
+                            let before = ResumeThread(thread);
+                            let failed = windows::core::Error::from_win32();
+                            let _ = CloseHandle(thread);
+                            if before == u32::MAX { Err(anyhow!("ResumeThread failed: {failed}")) } else { Ok(()) }
+                        });
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                more = Thread32Next(threads, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(threads);
+            result
         }
     }
 
@@ -1266,5 +1437,169 @@ mod tests {
         )
         .await;
         assert!(err.is_err());
+    }
+
+    /// P22.6: the share of the processors: rounded up, at least one, the
+    /// highest numbered; everything (and a PC no mask can name) is no limit.
+    #[test]
+    fn a_cpu_share_takes_the_highest_processors_and_everything_is_no_limit() {
+        assert_eq!(cpu_share(16, 75), (12, Some(0xFFF0)));
+        assert_eq!(cpu_share(16, 50), (8, Some(0xFF00)));
+        assert_eq!(cpu_share(24, 25), (6, Some(0xFC_0000)));
+        assert_eq!(cpu_share(6, 25), (2, Some(0b11_0000)), "1.5 is rounded up");
+        assert_eq!(cpu_share(2, 25), (1, Some(0b10)));
+        assert_eq!(cpu_share(64, 50), (32, Some(0xFFFF_FFFF_0000_0000)));
+        assert_eq!(cpu_share(16, 100), (16, None));
+        assert_eq!(cpu_share(1, 25), (1, None), "one processor cannot be shared");
+        assert_eq!(cpu_share(2, 75), (2, None), "1.5 rounds up to all of them");
+        assert_eq!(cpu_share(96, 50), (96, None), "more than one mask can name");
+        assert_eq!(cpu_affinity_for(100), None);
+        assert!(logical_processors() >= 1);
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        /// Makes `win_job::resume` fail on this thread.
+        pub(super) static REFUSE_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Not a check of its own: the tests below start this test binary with
+    /// only this test, as a child that says which processors it sees.
+    #[cfg(windows)]
+    #[test]
+    fn affinity_probe() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut own, mut system) = (0usize, 0usize);
+        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut system).unwrap() };
+        println!("own-mask={own:x};");
+    }
+
+    /// The affinity mask a child started with `mask` sees.
+    #[cfg(windows)]
+    async fn mask_seen(mask: Option<u64>) -> u64 {
+        let me = std::env::current_exe().unwrap();
+        let out = run(
+            &me,
+            ["--exact", "process::tests::affinity_probe", "--nocapture"],
+            RunOpts::new(Duration::from_secs(60)).capture_stdout().with_cpu_affinity(mask),
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "{out:?}");
+        let hex = out.stdout.split("own-mask=").nth(1).and_then(|s| s.split(';').next()).unwrap_or_else(|| panic!("{:?}", out.stdout));
+        u64::from_str_radix(hex, 16).unwrap()
+    }
+
+    /// P22.6: the child sees the limit from its first instruction, and two
+    /// children keep their own: a new share does not reach a running tool.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_child_with_a_cpu_limit_sees_only_those_processors() {
+        let logical = logical_processors();
+        if !(2..=64).contains(&logical) {
+            eprintln!("WARNING: skipping the CPU limit test -- {logical} logical processors");
+            return;
+        }
+        let (n, half) = cpu_share(logical, 50);
+        let half = half.expect("half of two or more processors is a limit");
+        let (_, quarter) = cpu_share(logical, 25);
+        let (a, b, free) = tokio::join!(mask_seen(Some(half)), mask_seen(quarter), mask_seen(None));
+        assert_eq!(a, half);
+        assert_eq!(a.count_ones() as usize, n);
+        assert_eq!(Some(b), quarter);
+        assert_eq!(free.count_ones() as usize, logical, "no limit asked, none set");
+    }
+
+    /// A limit Windows refuses (processors this PC does not have), and a
+    /// child that cannot be resumed: the suspended child is killed and the
+    /// tool runs without the limit.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_limit_that_cannot_be_set_runs_the_tool_without_it() {
+        let logical = logical_processors();
+        if logical >= 64 {
+            eprintln!("WARNING: skipping the refused limit -- {logical} logical processors");
+            return;
+        }
+        assert_eq!(mask_seen(Some(1 << 63)).await.count_ones() as usize, logical);
+
+        REFUSE_RESUME.with(|r| r.set(true));
+        let started = Instant::now();
+        let out = run(shell(), echo_args("ran"), RunOpts::new(Duration::from_secs(20)).capture_stdout().with_cpu_affinity(Some(1))).await;
+        REFUSE_RESUME.with(|r| r.set(false));
+        let out = out.unwrap();
+        assert!(out.success && out.stdout.contains("ran"), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(15), "a suspended child was waited for");
+    }
+
+    /// The `where.exe` processes this test binary started that still exist.
+    #[cfg(windows)]
+    fn own_children() -> std::collections::BTreeSet<u32> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        let mut found = std::collections::BTreeSet::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snap, &mut e).is_ok();
+            while more {
+                let name = String::from_utf16_lossy(&e.szExeFile);
+                if e.th32ParentProcessID == std::process::id() && name.starts_with("where.exe") {
+                    found.insert(e.th32ProcessID);
+                }
+                more = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        found
+    }
+
+    /// No child stays suspended: after a refused limit, a refused resume and
+    /// a run given up half way, no process is left. `where.exe` is used by no
+    /// other test, so the count is this test's own.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_suspended_child_is_left_behind() {
+        let tool = crate::paths::system_tool("where.exe").unwrap();
+        let opts = |mask| RunOpts::new(Duration::from_secs(20)).with_cpu_affinity(Some(mask));
+        if logical_processors() < 64 {
+            assert!(run(&tool, ["cmd.exe"], opts(1 << 63)).await.unwrap().success);
+        }
+        REFUSE_RESUME.with(|r| r.set(true));
+        let refused = run(&tool, ["cmd.exe"], opts(1)).await;
+        REFUSE_RESUME.with(|r| r.set(false));
+        assert!(refused.unwrap().success);
+        // Dropped before it ends (a caller that went away).
+        let _ = tokio::time::timeout(Duration::from_millis(1), run(&tool, ["cmd.exe"], opts(1))).await;
+        for _ in 0..50 {
+            if own_children().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("left behind: {:?}", own_children());
+    }
+
+    /// The timeout and the cancel still end the whole tree when the child
+    /// started suspended with a limit.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_child_with_a_cpu_limit_is_killed_at_the_timeout_and_on_cancel() {
+        let started = Instant::now();
+        let out = run(shell(), sleep_args(30), RunOpts::new(Duration::from_millis(1500)).with_cpu_affinity(Some(1))).await.unwrap();
+        assert!(out.timed_out && !out.success, "{out:?}");
+
+        let token = CancellationToken::new();
+        let t = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            t.cancel();
+        });
+        let out = run(shell(), sleep_args(30), RunOpts::new(Duration::from_secs(60)).with_cancel(token).with_cpu_affinity(Some(1))).await.unwrap();
+        assert!(out.cancelled && !out.success, "{out:?}");
+        // The drains end when the grandchild (ping) is gone too.
+        assert!(started.elapsed() < Duration::from_secs(12), "took {:?}", started.elapsed());
     }
 }

@@ -12,7 +12,7 @@
 import { api, el, fmtDuration, safeHref } from '/static/app.js?v=9';
 import { toast } from '/static/toast.js?v=25';
 import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=42';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=24';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=25';
 import { navCard } from '/static/keys.js?v=23';
 import { statusBadge } from '/static/status.js?v=25';
 import { t, tn } from '/static/text.js?v=23';

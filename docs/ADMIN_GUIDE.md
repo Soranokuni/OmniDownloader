@@ -1129,6 +1129,7 @@ range at start, with the value that it uses. The ranges are:
 | `retry.max_age_mins` | 30–360 |
 | `pacing.per_host_concurrency` | 1–4 |
 | `pacing.min_gap_secs` | 0–120 |
+| `performance.cpu_percent` | 25, 50, 75 or 100 |
 
 The service ignores a key that no setting reads (for example the wrong
 spelling `watchfoldr_path`). It logs the key at start with the nearest known
@@ -1321,7 +1322,11 @@ forward mail to the ingest mailbox. Do these steps:
 | Key | Default | Meaning |
 |---|---|---|
 | `max_concurrent_downloads` | 3 | Jobs that download at the same time. This number also sets how many headless browsers can run at the same time: minimum 3, maximum 4. The service reads it at start. A job that gets no free browser in time is tried again later with `NETWORK`. |
-| `max_concurrent_transcodes` | 2 | Encodes at the same time (approximately CPU cores / 6). |
+| `max_concurrent_transcodes` | 2 | Videos encoded at the same time. The speed test can set it (see *How much of the PC the encoder uses* below). |
+| `performance.cpu_percent` | 100 | The part of the logical processors that all encodes and loudness passes together can use: 25, 50, 75 or 100. Processor 0 stays free below 100. |
+| `performance.low_priority` | true | The encode, the loudness pass, the packet scan and the rewrap run below normal priority. |
+| `performance.gpu_decode` | off | `auto`: the graphics card decodes the source, only if it is progressive 8-bit 4:2:0 H.264. The CPU decodes all other sources. |
+| `performance.auto_tune` | true | The speed test sets `max_concurrent_transcodes` by itself. |
 | `retention_days` | 7 | How long the service keeps the working files of finished jobs. |
 | `mail_text_retention_days` | 30 | How long the service keeps mail text for the desk. The real maximum is 90, because the service removes the handled-mail records after 90 days. |
 | `archive.enabled`, `archive.retention_days` | true, 14 | The archive of downloaded sources. |
@@ -1338,6 +1343,46 @@ forward mail to the ingest mailbox. Do these steps:
 | `parser.max_attachment_mb` | 2048 | The largest attachment that the service takes. Graph must start to send it in 60 s. The full download can take 60 s plus 1 s for each MB. The download fails if no data arrives for 60 s. The service leaves no partial file. |
 | `adblock_*` | on | Blocklists for the page reader. The service updates them each night. |
 | `alerts.waiting_for_person_mins` | 15 | The service writes a video that waits for a person (in review, for a manual download, or held for approval) to the Windows Event Log one time after this time. Range 1 to 1440. |
+
+**How much of the PC the encoder uses** (**Admin → Settings → Performance**).
+These settings never change the format of the delivered file. They apply from
+the next encode, without a restart.
+
+- **Share of the CPU.** The card shows how many threads this PC has, and how
+  many the limit leaves. On a PC with more than 64 logical processors the limit
+  does not apply, and the log tells you this.
+- **Decoding on the graphics card.** It may be faster on some PCs. But a
+  graphics card can decode a damaged video wrongly without reporting it. Leave
+  it off unless the speed test shows a clear gain. It applies only to
+  progressive 8-bit 4:2:0 H.264 sources. If the encode fails, reports a decode
+  error, or makes no picture for 60 seconds, the service runs it again without
+  the graphics card and writes this in the job history. If this occurs in 3
+  encodes in a row, the graphics card stays off until you save the card again
+  or the service starts again. The card and an audit record tell you this. The
+  service does not change `config.json`.
+- **Videos encoded at once.** The service never stops an encode when you
+  decrease the number. An increase above the number at start applies in full
+  only after a restart.
+
+The **Speed test** encodes a 12-second test video in `temp\speed_test`. It
+measures the present settings, the graphics card, two videos at once, and 50 %
+of the CPU. It delivers nothing and takes 2 minutes at most. It does not start
+while a job waits or runs. If a job arrives, the test stops and the job runs.
+
+The test also runs by itself (task `performance_test`, §7), one time for each
+combination of CPU, ffmpeg version and CPU share. It then sets the number of
+videos encoded at once: two, only if the two together do 15 % more work or
+more. If not, one. It never selects more than two.
+
+A test that fails, stops or does not complete changes nothing. The test never
+changes the graphics card, the CPU share or the priority. For the graphics card
+it only shows how much faster it was. If you set the number of videos yourself,
+the automatic setting goes off. The test then only shows its result, with an
+**Apply** button. A number of videos other than 2 that no test set (for example
+from an earlier version) also stays. The test also changes nothing if you edited
+`config.json` after the service read it. The results are in
+`data\performance.json`. You can delete this file: the service then makes the
+test again.
 
 **The second chance** (`retry.second_chance_window_mins`). A job in review goes
 back to the queue by itself when the cause of its failure is corrected:
@@ -1616,7 +1661,7 @@ The sections and their cards:
 - **Overview** (Επισκόπηση): Needs the administrator, Health, Autonomy, Repair
   in shadow.
 - **Settings** (Ρυθμίσεις): Setup, Watchfolder, Mailbox, Credentials, LLM
-  assist, Network, TLS and archive, Operation.
+  assist, Network, TLS and archive, Operation, Performance.
 - **People** (Άνθρωποι): User accounts, Newsroom taxonomy (groups, people and
   backups).
 - **Sites** (Ιστότοποι): Sites, Cookies, Recipes, Repair report (30 days), Test
@@ -1635,7 +1680,8 @@ The action button tells you what it does.
 | **Repair in shadow** | What the repair route can have done while `repair.mode` is `shadow`: the runs and the jobs that it can have fixed, for each site, and the latest such jobs. It shows **Switch repair to hold** when the condition is met (§5.5). |
 | **Watchfolder** | Test and save the watchfolder (the same rules as the wizard). The service applies it between jobs. The switch **A subfolder per journalist and day** puts each file into a day folder (§2.1a). |
 | **Network, TLS and archive** | Web port, MCR open networks, TLS certificate and passphrase, trusted proxies, allowed host names, archive on/off and days. |
-| **Operation** | Repair mode, downloads and encodes at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows. The card refuses a value outside its range, and gives the name and the range. The late strip and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
+| **Operation** | Repair mode, downloads at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows. The card refuses a value outside its range, and gives the name and the range. The late strip and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
+| **Performance** | How much of the PC the encoder uses, the videos encoded at once, and the speed test (§5.3). |
 | **Setup** | If the setup wizard is complete. **Run setup wizard again** (§2.1b). A pending watchfolder. **Restart the service**. |
 | **Download engine** | yt-dlp version, update now, rollback. |
 | **Toolchain** | Install or repair ffmpeg, ffprobe, bmxtranswrap, yt-dlp, Deno. |
@@ -1971,6 +2017,7 @@ senders, MCR must use the rule window.
 | `adblock_update` | each day 03:30 | Updates the blocklists. It checks each list before it replaces the list in use (see *The adblock lists* below). |
 | `retention` | each day 04:00 | Deletes expired archive copies, orphaned temp files, old login records, old mail text, old log files above `log.max_total_mb`, and the old database records below. |
 | `watchfolder_staging` | each day 04:15 | Removes the unfinished copies of this service from the top level of the watchfolder, from the day folders of the last 14 days and from the mail folders in them (§2.1a): hidden `.<name>.mxf.tmp` and `.omni-probe-<number>.tmp` files that are 10 minutes old or more, that no program has open, and that no job of this service writes now. It never touches finished `.mxf` files or other files. If the watchfolder does not answer in 15 seconds, the task removes nothing. This is not a failure. |
+| `performance_test` | each day 04:45 | Makes the speed test one time on each PC (§5.3), only between 02:00 and 06:00 and only while no job waits or runs. If a job stops the test, the task tries again the next night, for 3 nights at most. After that, use the button in **Admin → Settings → Performance**. |
 | `selfcheck` | each day 05:15 | Browser check and the check links of each site. |
 | `cookie_test` | each day 05:30 | Tests each cookie jar. |
 | `vacuum` | every 30 days, 04:30 | Compacts the database. See *The vacuum* below. |
