@@ -948,6 +948,14 @@ impl BroadcastEngine {
         })
     }
 
+    /// Writes a second try as a browser into job `job_id`'s history (P22.4).
+    fn browser_note(&self, job_id: i64, stage: JobStage) -> crate::downloader::BrowserTryNote {
+        let repo = self.repo.clone();
+        Arc::new(move || {
+            let _ = repo.record_event(job_id, "INFO", Some(stage), "The site refused a plain request; trying as a browser");
+        })
+    }
+
     /// A downloader on this engine's pacer, its waits written to job `job_id`'s history.
     fn downloader_for(&self, job_id: i64, stage: JobStage) -> Downloader {
         self.downloader_with(job_id, stage, None)
@@ -963,6 +971,7 @@ impl BroadcastEngine {
         downloader
             .for_a_job()
             .on_pace_wait(self.pace_note(job_id, stage))
+            .on_browser_try(self.browser_note(job_id, stage))
     }
 
     /// Every yt-dlp run of the jobs (and of the repair ladder, which asks
@@ -1288,6 +1297,27 @@ impl BroadcastEngine {
         crate::downloader::length(&answer)
     }
 
+    /// Length and live flag of a video that is not a platform's, asked with the
+    /// sniffer's `session` (P22.3): a player's page or a manifest of yt-dlp, a
+    /// file (and a manifest yt-dlp gives no length for) of ffprobe. A platform's
+    /// link is [`Self::video_length`]'s. `None`: not known.
+    pub async fn stream_length(&self, cache: &ProbeCache, job_id: i64, url: &str, session: ProbeSession<'_>) -> Option<crate::downloader::PlatformInfo> {
+        use crate::downloader::{is_direct_media, is_manifest, is_video_platform, length, remote_length, PlatformInfo};
+        if is_video_platform(url) {
+            return self.video_length(cache, job_id, url).await;
+        }
+        let limit = std::time::Duration::from_secs(15);
+        if !is_direct_media(url) || is_manifest(url) {
+            let key = ProbeCache::key(url, true);
+            let info = length(&cache.answer(key, || self.probe_facts(job_id, url, Some(session), 15, limit)).await)?;
+            if info.live || info.duration_secs.is_some() || !is_manifest(url) {
+                return Some(info);
+            }
+        }
+        let secs = remote_length(&self.ffprobe_path, url, session, omni_core::egress_proxy::allow(), limit).await?;
+        Some(PlatformInfo { duration_secs: Some(secs), height: None, live: false })
+    }
+
     /// How many videos the X post at `url` holds, as yt-dlp's twitter extractor
     /// lists them without downloading (P18.29); 1 for one video or any other
     /// site's link. `Err` when the probe could not tell. Answered from the
@@ -1495,6 +1525,65 @@ impl BroadcastEngine {
         delivery: DeliveryMode,
     ) -> Result<RunOutcome> {
         self.run_with(job, owner, SourceContext { referer, user_agent, cookies, ytdl: None }, cancel, delivery).await
+    }
+
+    /// Make `job` from the archived source of job `first`, the same video
+    /// delivered for another journalist (P22.4), instead of downloading it: a
+    /// copy in the job's own workspace, then probe, loudness, encode, gate and
+    /// delivery as any download. `Ok(None)`: the file cannot be used, or no
+    /// compliant video came out of it; nothing was delivered and the job is
+    /// to download its link as ever.
+    pub async fn process_reused(
+        &self,
+        job: &Job,
+        owner: &str,
+        first: i64,
+        archived: &Path,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Option<RunOutcome>> {
+        let job_id = job.id;
+        let Some(settings) = self.delivery.archive_writing() else { return Ok(None) };
+        let job_temp = self.temp_dir.join("jobs").join(job_id.to_string());
+        let (dir, file) = (job_temp.clone(), archived.to_path_buf());
+        let copied = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            omni_core::archive::copy_for_reuse(&settings.root, &file, &dir)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if is_cancelled(&cancel) {
+            return Err(self.lost(job_id, JobStage::Download, &job_temp).await);
+        }
+        let source = match copied {
+            Ok(source) => source,
+            Err(e) => {
+                info!("Job #{job_id}: job #{first}'s file cannot be used again, downloading: {e:#}");
+                return Ok(None);
+            }
+        };
+        match self.repo.set_leased_extraction_method(job_id, owner, Some("reused")) {
+            Ok(true) => {}
+            Ok(false) => return Err(self.lost(job_id, JobStage::Download, &job_temp).await),
+            Err(e) => warn!("Job #{job_id}: could not record that its source is reused: {e:#}"),
+        }
+        info!("Job #{job_id}: same video as job #{first}; using its downloaded file");
+        let _ = self.repo.record_event(
+            job_id,
+            "INFO",
+            Some(JobStage::Download),
+            &format!("Same video as job #{first}: using its downloaded file"),
+        );
+        let result = self.finish_from_source(job.clone(), owner, source, job_temp, cancel.clone(), DeliveryMode::Deliver).await;
+        match result {
+            // The file was at fault, before any delivery: the link itself may still give a good one.
+            Err(e) if !is_cancelled(&cancel) && e.downcast_ref::<LeaseLost>().is_none() && crate::second_route::applies(&e).is_some() => {
+                warn!("Job #{job_id}: no compliant video from job #{first}'s file, downloading: {e:#}");
+                let _ = self.repo.set_leased_extraction_method(job_id, owner, job.extraction_method.as_deref());
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
     }
 
     /// One run of a job, its downloads sent with `run_context` (and with its
@@ -2854,6 +2943,10 @@ impl BroadcastEngine {
                     match outcome {
                         Ok(dest) => {
                             info!("Job #{job_id}: source archived at {dest:?}");
+                            // Another journalist's job for the same video may copy it (P22.4).
+                            if let Err(e) = self.repo.set_archived_source(job_id, owner, &dest.to_string_lossy()) {
+                                warn!("Job #{job_id}: could not record the archived source: {e:#}");
+                            }
                             let _ = self.repo.record_event(job_id, "INFO", Some(JobStage::Archive), "Source archived");
                         }
                         Err(e) => {

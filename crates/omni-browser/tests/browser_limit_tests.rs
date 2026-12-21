@@ -90,6 +90,17 @@ async fn a_second_browser_waits_for_the_first_and_a_full_house_is_busy() {
             .await
             .expect("a budgeted sniff waits for a browser only within its budget");
         let sniff_took = sniff_asked.elapsed();
+        let blocker_dir = tempfile::tempdir().unwrap();
+        omni_browser::adblock::UnifiedAdBlocker::init(blocker_dir.path().to_path_buf());
+        // The look at an article's player page (P22.3) goes on without a browser after 30 s.
+        let frame_asked = Instant::now();
+        let framed = tokio::time::timeout(
+            Duration::from_secs(45),
+            StreamSniffer::extract_frame("https://player.example-video.test/e/1", "https://www.example-news.gr/a/1", 5),
+        )
+        .await
+        .expect("the look at a player's page waits 30 s for a browser, no more");
+        let frame_took = frame_asked.elapsed();
         c.shutdown().await;
         drop(c);
         wait_gone(&a_profile).await;
@@ -103,6 +114,9 @@ async fn a_second_browser_waits_for_the_first_and_a_full_house_is_busy() {
         assert!(err.downcast_ref::<BrowsersBusy>().is_some(), "not BrowsersBusy: {err:#}");
         assert!(sniff_took < Duration::from_secs(3), "the budgeted sniff took {sniff_took:?}");
         eprintln!("the budgeted sniff gave up after {} ms", sniff_took.as_millis());
+        let err = framed.media.expect_err("no browser was free");
+        assert!(err.downcast_ref::<BrowsersBusy>().is_some(), "not BrowsersBusy: {err:#}");
+        assert!(frame_took >= Duration::from_secs(29), "it did not wait: {frame_took:?}");
     };
     tokio::time::timeout(Duration::from_secs(120), run).await.expect("the test's 120 s guard");
 }

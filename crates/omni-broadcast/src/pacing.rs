@@ -62,6 +62,41 @@ pub fn platform_key(url: &str) -> Option<&'static str> {
         .map(|(key, _)| *key)
 }
 
+/// `ask` about every one of `urls`, the answers in their order: up to three at
+/// a time, never two on one platform (P22.4), whose turns the pacer gives one
+/// by one anyway.
+pub async fn ask_together<T, F, Fut>(urls: &[String], ask: F) -> Vec<T>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    // One lane's work: the links of one platform, or one other link.
+    let mut groups: Vec<(Option<&'static str>, Vec<usize>)> = Vec::new();
+    for (i, u) in urls.iter().enumerate() {
+        let key = platform_key(u);
+        match groups.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+            Some((_, g)) => g.push(i),
+            None => groups.push((key, vec![i])),
+        }
+    }
+    let queue = Mutex::new(VecDeque::from(groups));
+    let answers: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::with_capacity(urls.len()));
+    let lane = || async {
+        loop {
+            let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+            let Some((_, group)) = next else { break };
+            for i in group {
+                let answer = ask(urls[i].clone()).await;
+                answers.lock().unwrap_or_else(|p| p.into_inner()).push((i, answer));
+            }
+        }
+    };
+    tokio::join!(lane(), lane(), lane());
+    let mut answers = answers.into_inner().unwrap_or_else(|p| p.into_inner());
+    answers.sort_by_key(|(i, _)| *i);
+    answers.into_iter().map(|(_, a)| a).collect()
+}
+
 /// The history line for a job that waited `waited` for its turn on `key`.
 pub fn wait_line(key: &str, waited: Duration) -> String {
     format!("Σε σειρά για {key}: {}″ αναμονή", waited.as_secs_f64().round() as u64)
@@ -646,5 +681,33 @@ mod tests {
     fn the_history_line_names_the_key_and_the_seconds() {
         assert_eq!(wait_line("youtube", Duration::from_millis(12_400)), "Σε σειρά για youtube: 12″ αναμονή");
         assert_eq!(wait_line("x", Duration::from_millis(2_600)), "Σε σειρά για x: 3″ αναμονή");
+    }
+}
+
+#[cfg(test)]
+mod together_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// P22.4: three at once in all, one at a time on a platform, the answers in the links' order.
+    #[tokio::test]
+    async fn links_are_asked_together_but_a_platform_one_by_one() {
+        let urls: Vec<String> = ["https://x.com/a/status/1", "https://x.com/a/status/2", "https://www.facebook.com/v/1", "https://a.example/1", "https://b.example/2", "https://x.com/a/status/3"]
+            .map(String::from)
+            .into();
+        let (all, most, on_x, most_x) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let (all, most, on_x, most_x) = (&all, &most, &on_x, &most_x);
+        let answers = ask_together(&urls, |u| async move {
+            let x = usize::from(platform_key(&u) == Some("x"));
+            most.fetch_max(all.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            most_x.fetch_max(on_x.fetch_add(x, Ordering::SeqCst) + x, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(if u.ends_with('1') { 60 } else { 20 })).await;
+            all.fetch_sub(1, Ordering::SeqCst);
+            on_x.fetch_sub(x, Ordering::SeqCst);
+            u
+        })
+        .await;
+        assert_eq!(answers, urls);
+        assert_eq!((most.load(Ordering::SeqCst), most_x.load(Ordering::SeqCst)), (3, 1));
     }
 }

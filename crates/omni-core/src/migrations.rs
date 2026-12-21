@@ -1166,6 +1166,15 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         CREATE INDEX IF NOT EXISTS idx_processed_mail_sender ON processed_mail(lower(trim(from_address)));
         "#,
     ),
+    (
+        54,
+        // P22.4: where the archive keeps the file this job's last delivery was made from, so a
+        // second journalist's job for the same video copies it instead of downloading it again.
+        // Emptied when the job is leased for a new run. NULL: not archived, or made before.
+        r#"
+        ALTER TABLE queue ADD COLUMN archived_source TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from

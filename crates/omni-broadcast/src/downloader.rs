@@ -63,7 +63,8 @@ pub struct DownloadOpts<'a> {
     /// ingests whatever a MITM hands it is not a station with working ingest.
     pub insecure_tls: bool,
     pub max_height: u32,
-    pub concurrent_fragments: u32,
+    /// `None`: by the host ([`fragments_for`]).
+    pub concurrent_fragments: Option<u32>,
     /// The wall clock of the whole download ([`DOWNLOAD_WALL_CLOCK`] by default).
     pub timeout: Duration,
     /// A download that prints nothing for this long has stalled (P17.14).
@@ -77,6 +78,9 @@ pub struct DownloadOpts<'a> {
     pub ffmpeg: Option<&'a Path>,
     /// Which formats to ask for: the usual ones, or the second route's (P11.6).
     pub formats: FormatRoute,
+    /// The second run at a site that refused a plain request (P22.4): yt-dlp
+    /// asks as Chrome does. Never set by a caller: [`Downloader::download`] does.
+    pub as_browser: bool,
     /// The largest file to download, in bytes (`--max-filesize`): a file-locker
     /// share (P11.15a2). yt-dlp skips a bigger one quietly, which ends as
     /// [`ErrorCode::ManualDownload`] with the limit named.
@@ -129,13 +133,14 @@ impl Default for DownloadOpts<'_> {
             cookie_values: &[],
             insecure_tls: false,
             max_height: 1080,
-            concurrent_fragments: 4,
+            concurrent_fragments: None,
             timeout: DOWNLOAD_WALL_CLOCK,
             idle_timeout: DOWNLOAD_IDLE,
             cancel: None,
             js_runtime: None,
             ffmpeg: None,
             formats: FormatRoute::Usual,
+            as_browser: false,
             max_filesize: None,
             log_label: None,
         }
@@ -378,6 +383,8 @@ pub struct Downloader {
     pacer: HostPacer,
     /// Told of a wait for a turn longer than [`crate::pacing::NOTE_WAIT_OVER`].
     on_wait: Option<WaitNote>,
+    /// Told that a refused run is tried once more as a browser (P22.4).
+    on_browser_try: Option<BrowserTryNote>,
     /// Not a job's: a cool-down is reported at once, not waited out (see [`paced`]).
     fail_fast: bool,
     /// The internal networks this value's egress proxy admits; `None`: the
@@ -387,6 +394,9 @@ pub struct Downloader {
 
 /// Told the platform key and the wait when a run waited for its turn.
 pub type WaitNote = std::sync::Arc<dyn Fn(&'static str, Duration) + Send + Sync>;
+
+/// Told that a site refused a plain request and is asked as a browser next.
+pub type BrowserTryNote = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// A run that never started because its wait for a turn was cancelled: read
 /// like a cancelled run by every caller.
@@ -601,6 +611,75 @@ pub fn hardening_args(ffmpeg: Option<&Path>) -> Vec<String> {
     args
 }
 
+/// The flags of a run that asks as Chrome does, handshake and headers (P22.4).
+/// yt-dlp's own help warns that forcing it can slow a download, so only after a
+/// plain request was refused.
+const AS_BROWSER_ARGS: [&str; 4] = ["--impersonate", "chrome", "--extractor-args", "generic:impersonate"];
+
+/// How many fragments of `url` are fetched at once: 4 from a platform, which
+/// counts requests, 8 from any other host.
+pub fn fragments_for(url: &str) -> u32 {
+    if is_video_platform(url) {
+        4
+    } else {
+        8
+    }
+}
+
+/// Whether `yt-dlp --list-impersonate-targets` names a Chrome it can use. The
+/// table may follow warnings; a target whose library is missing is listed as
+/// `(unavailable)`.
+pub fn lists_chrome(stdout: &str) -> bool {
+    stdout.lines().map(|l| l.trim().to_ascii_lowercase()).any(|l| {
+        let client = l.split_whitespace().next().unwrap_or("");
+        (client == "chrome" || client.starts_with("chrome-")) && !l.contains("unavailable")
+    })
+}
+
+/// Whether a run ended because a site that is no platform refused a plain
+/// request (HTTP 403), which a browser may not be. A login wall, a country
+/// block and a protected video have their own codes and are not.
+fn refused_plainly(url: &str, o: &RunOutcome) -> bool {
+    !o.success
+        && !o.timed_out
+        && !o.cancelled
+        && !is_video_platform(url)
+        && !o.stderr_tail.to_ascii_lowercase().contains("drm")
+        && classify_download_error(&o.stderr_tail) == ErrorCode::Http403
+}
+
+/// `run(false)`, and when the site refused it plainly, `run(true)` once at
+/// once (P22.4), if `available` says yt-dlp can. The second run counts when it
+/// succeeds or was cancelled; else the first refusal is the answer, as before.
+async fn plain_then_as_browser<A, R, Fut>(
+    url: &str,
+    cancel: Option<&CancellationToken>,
+    available: A,
+    note: impl Fn(),
+    mut run: R,
+) -> Result<RunOutcome>
+where
+    A: std::future::Future<Output = bool>,
+    R: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<RunOutcome>>,
+{
+    let cancelled = || cancel.is_some_and(|c| c.is_cancelled());
+    let first = run(false).await?;
+    if !refused_plainly(url, &first) || cancelled() || !available.await || cancelled() {
+        return Ok(first);
+    }
+    note();
+    match run(true).await {
+        Ok(second) if second.success || second.cancelled => Ok(second),
+        _ => Ok(first),
+    }
+}
+
+/// The answers of [`Downloader::can_ask_as_browser`], by program, size and
+/// time: an updated yt-dlp is asked again.
+type BrowserAnswers = std::collections::HashMap<(PathBuf, u64, Option<std::time::SystemTime>), bool>;
+static CAN_ASK_AS_BROWSER: std::sync::LazyLock<std::sync::Mutex<BrowserAnswers>> = std::sync::LazyLock::new(Default::default);
+
 /// What a yt-dlp run is given for `url` (P18.29): video K of a post with several
 /// ([`omni_core::urlnorm::post_item`]) is the post's address without our
 /// fragment and `--playlist-items K`; any other link is itself and `1`.
@@ -637,6 +716,7 @@ impl Downloader {
             cookie_values: Vec::new(),
             pacer: pacer.clone(),
             on_wait: None,
+            on_browser_try: None,
             fail_fast: true,
             egress_allow: None,
         }
@@ -671,6 +751,44 @@ impl Downloader {
     pub fn on_pace_wait(mut self, note: WaitNote) -> Self {
         self.on_wait = Some(note);
         self
+    }
+
+    /// Tell `note` when a refused run is tried again as a browser (P22.4).
+    pub fn on_browser_try(mut self, note: BrowserTryNote) -> Self {
+        self.on_browser_try = Some(note);
+        self
+    }
+
+    fn note_browser_try(&self) {
+        info!("yt-dlp: the site refused a plain request; trying as a browser");
+        if let Some(note) = &self.on_browser_try {
+            note();
+        }
+    }
+
+    /// Whether this yt-dlp can ask as Chrome (P22.4): asked of it once, and
+    /// again when it was updated. It opens no connection for that. No answer in
+    /// 20 s is no, and not kept.
+    async fn can_ask_as_browser(&self, cancel: Option<&CancellationToken>) -> bool {
+        let ytdl = self.ytdl();
+        let Ok(meta) = std::fs::metadata(&ytdl) else { return false };
+        let key = (ytdl.clone(), meta.len(), meta.modified().ok());
+        if let Some(known) = CAN_ASK_AS_BROWSER.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return *known;
+        }
+        let mut opts = RunOpts::new(Duration::from_secs(20)).capture_stdout();
+        if let Some(c) = cancel {
+            opts = opts.with_cancel(c.clone());
+        }
+        let args = hardening_args(None).into_iter().chain(["--no-update".to_string(), "--list-impersonate-targets".to_string()]);
+        match run(&ytdl, args, opts).await {
+            Ok(o) if o.success => {
+                let can = lists_chrome(&o.stdout);
+                CAN_ASK_AS_BROWSER.lock().unwrap_or_else(|p| p.into_inner()).insert(key, can);
+                can
+            }
+            _ => false,
+        }
     }
 
     /// One yt-dlp run at `url`, through [`paced`]; `early` as there (the
@@ -743,6 +861,9 @@ impl Downloader {
         let (url, item) = target(url);
         let h = opts.max_height;
         let mut args = hardening_args(opts.ffmpeg);
+        if opts.as_browser {
+            args.extend(AS_BROWSER_ARGS.map(String::from));
+        }
         args.extend::<Vec<String>>(vec![
             // Never pull 4K to downscale it to 1080 (defect D-18): on a news
             // deadline that is minutes of wasted download for no visible gain,
@@ -780,7 +901,7 @@ impl Downloader {
             "--socket-timeout".into(),
             "30".into(),
             "--concurrent-fragments".into(),
-            opts.concurrent_fragments.to_string(),
+            opts.concurrent_fragments.unwrap_or_else(|| fragments_for(url)).to_string(),
             // Never resume a `.part` left by an earlier or cancelled run: the
             // same job may be retried with a different link (P1.15).
             "--no-continue".into(),
@@ -833,7 +954,8 @@ impl Downloader {
                 args.push("--referer".into());
                 args.push(r.to_string());
             }
-            if let Some(ua) = opts.user_agent {
+            // Asking as Chrome, its own user agent goes with its handshake.
+            if let Some(ua) = opts.user_agent.filter(|_| !opts.as_browser) {
                 args.push("--user-agent".into());
                 args.push(ua.to_string());
             }
@@ -872,58 +994,73 @@ impl Downloader {
         url: &str,
         output_dir: &Path,
         opts: DownloadOpts<'_>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<PathBuf>
     where
         F: FnMut(DownloadProgress) + Send + 'static,
     {
         tokio::fs::create_dir_all(output_dir).await?;
         let opts = self.own_tools(opts);
-        let args = Self::build_args(url, output_dir, &opts);
+        // A second run as a browser (P22.4) reports its progress the same way.
+        let on_progress = std::sync::Arc::new(std::sync::Mutex::new(on_progress));
 
         info!("Job #{job_id}: downloading {}", download_label(url, opts.log_label));
 
         // yt-dlp prints the final path on stdout as well as progress lines, so
         // both are collected from the same stream.
         let printed_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink = printed_paths.clone();
-        // The turn on the platform (P11.4), given back at the first progress
-        // line: extraction is over and the transfer has begun.
-        let turn: TurnSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let first_progress = turn.clone();
+        let (opts_of, printed, progress) = (&opts, &printed_paths, &on_progress);
+        let one_run = |as_browser: bool| {
+            let args = Self::build_args(url, output_dir, &DownloadOpts { as_browser, cancel: None, ..*opts_of });
+            let (sink, on_progress) = (printed.clone(), progress.clone());
+            async move {
+                sink.lock().unwrap().clear();
+                // The turn on the platform (P11.4), given back at the first progress
+                // line: extraction is over and the transfer has begun.
+                let turn: TurnSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let first_progress = turn.clone();
 
-        // A stream yt-dlp hands to ffmpeg (an HLS it cannot fetch natively)
-        // prints nothing until the end, so the growth of the files in the
-        // job's download folder counts as activity too (P17.14).
-        let mut run_opts = RunOpts::new(opts.timeout)
-            .with_idle_timeout(opts.idle_timeout)
-            .with_activity_dir(output_dir)
-            .on_stdout_line(move |line| {
-                if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
-                    if let Some(p) = progress_line(rest, &first_progress) {
-                        on_progress(p);
-                    }
-                } else if !line.trim().is_empty() {
-                    sink.lock().unwrap().push(line.trim().to_string());
+                // A stream yt-dlp hands to ffmpeg (an HLS it cannot fetch natively)
+                // prints nothing until the end, so the growth of the files in the
+                // job's download folder counts as activity too (P17.14).
+                let mut run_opts = RunOpts::new(opts_of.timeout)
+                    .with_idle_timeout(opts_of.idle_timeout)
+                    .with_activity_dir(output_dir)
+                    .on_stdout_line(move |line| {
+                        if let Some(rest) = line.strip_prefix("OMNIPROGRESS ") {
+                            if let Some(p) = progress_line(rest, &first_progress) {
+                                (on_progress.lock().unwrap_or_else(|p| p.into_inner()))(p);
+                            }
+                        } else if !line.trim().is_empty() {
+                            sink.lock().unwrap().push(line.trim().to_string());
+                        }
+                    });
+                if let Some(token) = opts_of.cancel.clone() {
+                    run_opts = run_opts.with_cancel(token);
                 }
-            });
-        if let Some(token) = opts.cancel.clone() {
-            run_opts = run_opts.with_cancel(token);
-        }
 
-        // The workspace is this job's own; a `source.*` left by an earlier
-        // owner must not be mistaken for this run's file by the fallback scan.
-        if let Err(e) = clear_stale_sources(output_dir).await {
-            return Err(DownloadError {
-                code: ErrorCode::PipelineFailed,
-                message: format!("could not clear a leftover source file in {output_dir:?}: {e}"),
+                // The workspace is this job's own; a `source.*` left by an earlier
+                // owner must not be mistaken for this run's file by the fallback scan.
+                if let Err(e) = clear_stale_sources(output_dir).await {
+                    return Err(DownloadError {
+                        code: ErrorCode::PipelineFailed,
+                        message: format!("could not clear a leftover source file in {output_dir:?}: {e}"),
+                    }
+                    .into());
+                }
+                self.run_ytdlp(url, args, run_opts, opts_of.cancel.as_ref(), Some(&turn))
+                    .await
+                    .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))
             }
-            .into());
-        }
-        let outcome = self
-            .run_ytdlp(url, args, run_opts, opts.cancel.as_ref(), Some(&turn))
-            .await
-            .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))?;
+        };
+        let outcome = plain_then_as_browser(
+            url,
+            opts.cancel.as_ref(),
+            self.can_ask_as_browser(opts.cancel.as_ref()),
+            || self.note_browser_try(),
+            one_run,
+        )
+        .await?;
 
         if !outcome.success {
             let code = if outcome.timed_out {
@@ -971,6 +1108,7 @@ impl Downloader {
             cookie_values: opts.cookie_values.to_vec(),
             pacer: self.pacer.clone(),
             on_wait: self.on_wait.clone(),
+            on_browser_try: None,
             fail_fast: self.fail_fast,
             egress_allow: self.egress_allow.clone(),
         };
@@ -1088,8 +1226,8 @@ impl Downloader {
     /// for the page at all. Any other failure is no videos: the download
     /// that follows reports it properly.
     pub async fn page_videos(&self, url: &str, timeout: Duration) -> PageScan {
-        let args = self.page_videos_args(url);
-        match self.capture(url, args, timeout, None).await {
+        let scan = |as_browser: bool| self.capture(url, self.page_videos_args(url, as_browser), timeout, None);
+        match plain_then_as_browser(url, None, self.can_ask_as_browser(None), || self.note_browser_try(), scan).await {
             Ok(o) if o.success => {
                 let json = serde_json::from_str::<serde_json::Value>(&o.stdout).ok();
                 let why = json.as_ref().and_then(|v| generic_why(v, url));
@@ -1113,9 +1251,12 @@ impl Downloader {
     }
 
     /// [`Self::page_videos`]'s arguments.
-    fn page_videos_args(&self, url: &str) -> Vec<String> {
+    fn page_videos_args(&self, url: &str, as_browser: bool) -> Vec<String> {
         let (url, _) = target(url);
         let mut args = hardening_args(self.ffmpeg.as_deref());
+        if as_browser {
+            args.extend(AS_BROWSER_ARGS.map(String::from));
+        }
         args.extend(["--flat-playlist", "-J", "--no-warnings", "--socket-timeout", "30"].iter().map(|s| s.to_string()));
         args.extend(js_runtime_args(self.deno.as_deref()));
         args.extend(cookie_args(self.cookie_jar.as_deref()));
@@ -1302,6 +1443,66 @@ pub struct ProbeSession<'a> {
     pub referer: Option<&'a str>,
     pub user_agent: Option<&'a str>,
     pub cookie_header: Option<&'a str>,
+}
+
+/// Whether `url`'s path is a media file or a manifest itself, not a player's page.
+pub fn is_direct_media(url: &str) -> bool {
+    is_manifest(url) || path_ends(url, &[".mp4", ".m4v", ".mov", ".webm", ".mkv"])
+}
+
+pub(crate) fn is_manifest(url: &str) -> bool {
+    path_ends(url, &[".m3u8", ".mpd"])
+}
+
+fn path_ends(url: &str, endings: &[&str]) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    endings.iter().any(|e| path.ends_with(e))
+}
+
+/// ffprobe's arguments for the length of the media file at `url` (P22.3):
+/// network protocols only, every connection through the egress proxy at
+/// `proxy`, the sniffer's referer and user agent. Never its cookies: ffprobe
+/// would send them to every host the address leads to; a file that needs them
+/// has no known length. A line break in a value would start a header of its
+/// own: such a value is left out.
+fn remote_length_args(url: &str, proxy: &str, session: ProbeSession<'_>) -> Vec<String> {
+    let demuxers = format!("{},hls,dash,aac,mp3,ac3,eac3,webvtt", crate::probe::SOURCE_DEMUXERS);
+    let mut args: Vec<String> = [
+        "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
+        "-format_whitelist", demuxers.as_str(), "-protocol_whitelist", "http,https,httpproxy,tcp,tls,crypto,data",
+        "-http_proxy", proxy,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let safe = |v: Option<&str>| v.filter(|v| !v.contains(['\r', '\n'])).map(str::to_string);
+    if let Some(r) = safe(session.referer) {
+        args.extend(["-referer".to_string(), r]);
+    }
+    if let Some(ua) = safe(session.user_agent) {
+        args.extend(["-user_agent".to_string(), ua]);
+    }
+    args.push(url.to_string());
+    args
+}
+
+/// The length of the media file at `url`, read by `ffprobe` from its header
+/// (P22.3): yt-dlp's generic extractor knows no length for a plain file.
+/// Through an egress proxy of its own, as every yt-dlp run; without one it is
+/// not asked. `None`: not known (a refusal, a live stream, no answer in time).
+pub async fn remote_length(ffprobe: &Path, url: &str, session: ProbeSession<'_>, allow: omni_core::net::CidrSet, timeout: Duration) -> Option<f64> {
+    if !is_http_url(url) {
+        return None;
+    }
+    let proxy = omni_core::egress_proxy::start_open(allow).await.ok()?;
+    let args = remote_length_args(url, &proxy.url(), session);
+    let opts = RunOpts::new(timeout).capture_stdout().without_env(omni_core::egress_proxy::BYPASS_ENV);
+    let out = run(ffprobe, args, opts).await.ok()?;
+    drop(proxy);
+    if !out.success || out.timed_out {
+        return None;
+    }
+    out.stdout.lines().find_map(|l| l.trim().parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0)
 }
 
 /// What one merged probe said (P18.23): only what [`has_video`], [`candidate`]
@@ -2471,7 +2672,7 @@ mod tests {
             let table: Vec<(&str, Vec<String>, &str)> = vec![
                 ("download", Downloader::build_args(url, dir, &dl.own_tools(DownloadOpts::default())), "-f"),
                 ("probe", dl.probe_args(url), "--simulate"),
-                ("page_videos", dl.page_videos_args(url), "--flat-playlist"),
+                ("page_videos", dl.page_videos_args(url, false), "--flat-playlist"),
                 ("probe_media", dl.probe_media_args(url), "--simulate"),
                 ("probe_candidate", dl.probe_candidate_args(url, Some("https://r.example"), Some("UA"), Some("a=1")), "--simulate"),
                 (
@@ -2575,7 +2776,7 @@ mod tests {
         assert_eq!(dl.probe_args(url), simulate("30", "%(extractor)s %(id)s"));
         assert_eq!(dl.probe_info_args(url), simulate("15", "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s"));
         assert_eq!(
-            dl.page_videos_args(url),
+            dl.page_videos_args(url, false),
             s(&["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--flat-playlist", "-J", "--no-warnings", "--socket-timeout", "30", url])
         );
     }
@@ -2615,7 +2816,7 @@ mod tests {
         let jar = Path::new("C:/temp/jobs/7/cookies.txt");
         for (name, a) in [
             ("probe", dl.probe_args(url)),
-            ("page_videos", dl.page_videos_args(url)),
+            ("page_videos", dl.page_videos_args(url, false)),
             ("probe_media", dl.probe_media_args(url)),
             ("probe_candidate", dl.probe_candidate_args(url, Some("https://r.example"), Some("UA"), Some("a=1"))),
             ("probe_info", dl.probe_info_args(url)),
@@ -2710,6 +2911,149 @@ mod tests {
         assert_eq!(d.code, ErrorCode::Network);
         assert!(d.code.is_retryable());
         assert!(d.message.contains("address in use"), "{}", d.message);
+    }
+
+    fn ended(success: bool, stderr: &str) -> RunOutcome {
+        RunOutcome { success, stderr_tail: stderr.into(), cancelled: false, ..cancelled_before_start() }
+    }
+
+    /// P22.4: which runs are tried again as a browser, once, and whose answer counts.
+    #[tokio::test]
+    async fn only_a_plain_refusal_by_a_site_is_tried_once_more_as_a_browser() {
+        const REFUSED: &str = "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden";
+        let site = "https://www.portal.example/a.mp4";
+        let go = |url: &'static str, first: RunOutcome, second: RunOutcome, can: bool| async move {
+            let (runs, notes) = (std::cell::RefCell::new(Vec::new()), std::cell::Cell::new(0));
+            let mut answers = vec![second, first];
+            let out = plain_then_as_browser(url, None, async { can }, || notes.set(notes.get() + 1), |as_browser| {
+                runs.borrow_mut().push(as_browser);
+                let o = answers.pop().unwrap();
+                async move { Ok(o) }
+            })
+            .await
+            .unwrap();
+            (out.success, out.stderr_tail, runs.into_inner(), notes.get())
+        };
+        // Refused, then let in.
+        let (ok, _, runs, notes) = go(site, ended(false, REFUSED), ended(true, ""), true).await;
+        assert_eq!((ok, runs, notes), (true, vec![false, true], 1));
+        // Refused twice: the first refusal is the answer.
+        let (ok, tail, runs, _) = go(site, ended(false, REFUSED), ended(false, "ERROR: something else"), true).await;
+        assert_eq!((ok, tail.as_str(), runs), (false, REFUSED, vec![false, true]));
+        for (why, url, first, can) in [
+            ("let in at once", site, ended(true, ""), true),
+            ("this yt-dlp cannot", site, ended(false, REFUSED), false),
+            ("a platform", "https://www.youtube.com/watch?v=abcdefghijk", ended(false, REFUSED), true),
+            ("a login wall", site, ended(false, "ERROR: login required. HTTP Error 403: Forbidden"), true),
+            ("a country block", site, ended(false, "ERROR: not available in your country. HTTP Error 403: Forbidden"), true),
+            ("protected", site, ended(false, "ERROR: This video is DRM protected. HTTP Error 403: Forbidden"), true),
+            ("gone", site, ended(false, "ERROR: Unable to download webpage: HTTP Error 404: Not Found"), true),
+            ("cancelled", site, cancelled_before_start(), true),
+        ] {
+            let (_, _, runs, notes) = go(url, first, ended(true, ""), can).await;
+            assert_eq!((runs, notes), (vec![false], 0), "{why}");
+        }
+    }
+
+    #[test]
+    fn asking_as_a_browser_changes_only_its_own_flags() {
+        let dir = Path::new("C:/temp/jobs/7");
+        let opts = |as_browser| DownloadOpts { as_browser, referer: Some("https://r.example"), user_agent: Some("UA"), cookie_header: Some("a=1"), ..Default::default() };
+        let site = "https://www.portal.example/a.mp4";
+        let (plain, browser) = (Downloader::build_args(site, dir, &opts(false)), Downloader::build_args(site, dir, &opts(true)));
+        assert!(!plain.iter().any(|a| a.contains("impersonate")), "never by default: {plain:?}");
+        assert_eq!(browser[4..8], AS_BROWSER_ARGS.map(String::from));
+        // Chrome's own user agent goes with its handshake; the referer and the cookies stay.
+        let rest: Vec<String> = browser[..4].iter().chain(&browser[8..]).cloned().collect();
+        let without_ua: Vec<String> = {
+            let i = plain.iter().position(|a| a == "--user-agent").unwrap();
+            plain[..i].iter().chain(&plain[i + 2..]).cloned().collect()
+        };
+        assert_eq!(rest, without_ua);
+        let dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        assert!(!dl.page_videos_args(site, false).iter().any(|a| a.contains("impersonate")));
+        assert_eq!(dl.page_videos_args(site, true)[4..8], AS_BROWSER_ARGS.map(String::from));
+        // The egress proxy is told first on that run too.
+        assert_eq!(behind_proxy(Ok("http://127.0.0.1:5000".into()), browser).unwrap()[..2], ["--proxy", "http://127.0.0.1:5000"]);
+    }
+
+    #[test]
+    fn a_site_is_asked_for_eight_fragments_and_a_platform_for_four() {
+        let of = |url: &str| {
+            let args = Downloader::build_args(url, Path::new("C:/jobs/1"), &DownloadOpts::default());
+            args[args.iter().position(|a| a == "--concurrent-fragments").unwrap() + 1].clone()
+        };
+        assert_eq!((of("https://cdn.portal.example/a.m3u8").as_str(), of("https://www.youtube.com/watch?v=abcdefghijk").as_str()), ("8", "4"));
+    }
+
+    #[test]
+    fn chrome_is_read_out_of_yt_dlps_table_of_targets() {
+        let table = "WARNING: Your yt-dlp version (2026.08.19) is older than 90 days!\n         It is recommended to update.\n[info] Available impersonate targets\nClient          OS           Source\n--------------------------------------\n";
+        assert!(lists_chrome(&format!("{table}Chrome-133      Macos-15     curl_cffi\nSafari-18.0     Ios-18.0     curl_cffi\n")));
+        assert!(!lists_chrome(&format!("{table}Chrome          Macos-15     curl_cffi (unavailable)\nSafari-18.0     Ios-18.0     curl_cffi\n")));
+        assert!(!lists_chrome(table) && !lists_chrome(""));
+    }
+
+    /// P22.4 with the pinned yt-dlp: a site that lets in only what looks like Chrome gives its
+    /// file on the second run, and that run too reaches it only through the egress proxy.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_gets_a_file_as_a_browser_only_through_the_egress_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let (ytdl, ffmpeg) = (omni_core::dependencies::ytdl_exe_in(&bin), bin.join("ffmpeg.exe"));
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/clip.mp4", listener.local_addr().unwrap().port());
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (sent, seen) = (body.clone(), std::sync::Arc::new(std::sync::Mutex::new((0u32, 0u32))));
+        let count = seen.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (body, count) = (sent.clone(), count.clone());
+                tokio::spawn(async move {
+                    let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let chrome = String::from_utf8_lossy(&head).to_ascii_lowercase().contains("sec-ch-ua");
+                    {
+                        let mut c = count.lock().unwrap();
+                        if chrome { c.1 += 1 } else { c.0 += 1 }
+                    }
+                    let (status, body) = if chrome { ("200 OK", body) } else { ("403 Forbidden", Vec::new()) };
+                    let reply = format!("HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    if !head.starts_with(b"HEAD ") {
+                        let _ = sock.write_all(&body).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = notes.clone();
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default())
+            .with_egress(loopback_only())
+            .on_browser_try(std::sync::Arc::new(move || { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+        let file = dl.download(1, &url, &tmp.path().join("a"), DownloadOpts::default(), |_| {}).await.expect("the second run is let in");
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        assert_eq!(notes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let before = *seen.lock().unwrap();
+        assert!(before.0 >= 1 && before.1 >= 1, "{before:?}");
+
+        // The same flags, the address refused by the rule: nothing reaches the site.
+        let refused = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(omni_core::net::CidrSet::default());
+        let out = refused.capture(&url, refused.page_videos_args(&url, true), Duration::from_secs(60), None).await.unwrap();
+        assert!(!out.success);
+        assert_eq!(*seen.lock().unwrap(), before, "a refused address was reached");
+        server.abort();
     }
 
     /// P18.9: a real yt-dlp run goes through the run's proxy: with loopback
@@ -2951,6 +3295,58 @@ mod tests {
         assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
         assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
         assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
+    }
+
+    #[test]
+    fn a_remote_length_is_asked_through_the_proxy_with_the_session_and_no_injected_header() {
+        let session = ProbeSession { referer: Some("https://www.portal.example/a"), user_agent: Some("UA"), cookie_header: Some("a=b") };
+        let args = remote_length_args("https://cdn.portal.example/a.mp4", "http://127.0.0.1:9", session);
+        let after = |f: &str| args.iter().position(|a| a == f).map(|i| args[i + 1].clone());
+        assert_eq!(after("-http_proxy").as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(after("-referer").as_deref(), Some("https://www.portal.example/a"));
+        assert!(!args.iter().any(|a| a == "-headers" || a.contains("a=b")), "no cookie: {args:?}");
+        assert!(!after("-protocol_whitelist").unwrap().contains("file"));
+        assert_eq!(args.last().map(String::as_str), Some("https://cdn.portal.example/a.mp4"));
+        let bad = ProbeSession { referer: Some("x\r\nHost: evil"), user_agent: None, cookie_header: Some("a=b\nX: y") };
+        let args = remote_length_args("https://cdn.portal.example/a.mp4", "p", bad);
+        assert!(!args.iter().any(|a| a.contains("evil") || a.contains("X: y")), "{args:?}");
+    }
+
+    /// P22.3: the lengths the article's own players are compared by, with the real tools: a file
+    /// (yt-dlp gives it none) and an HLS list; and no answer from an address the egress rule refuses.
+    #[tokio::test]
+    async fn the_length_of_a_file_and_of_a_manifest_is_read_only_through_the_egress_proxy() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let (ffmpeg, ffprobe, ytdl) = (bin.join("ffmpeg.exe"), bin.join("ffprobe.exe"), omni_core::dependencies::ytdl_exe_in(&bin));
+        if !ffmpeg.is_file() || !ffprobe.is_file() || !ytdl.is_file() {
+            eprintln!("WARNING: skipping -- the bin tools are not here");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let at = |n: &str| site.join(n).to_string_lossy().into_owned();
+        let src = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=7:size=160x120:rate=25", "-c:v", "mpeg4"];
+        for out in [vec![at("clip.mp4")], vec!["-f".into(), "hls".into(), "-hls_list_size".into(), "0".into(), "-hls_playlist_type".into(), "vod".into(), at("index.m3u8")]] {
+            let made = run(&ffmpeg, src.iter().map(|s| s.to_string()).chain(out), RunOpts::new(Duration::from_secs(60))).await.unwrap();
+            assert!(made.success, "{}", made.stderr_tail);
+        }
+        let (port, server, hits) = serve_dir_at("127.0.0.1", site, Duration::ZERO).await;
+        let url = |n: &str| format!("http://127.0.0.1:{port}/{n}");
+        let limit = Duration::from_secs(20);
+        let none = ProbeSession::default();
+        assert_eq!(remote_length(&ffprobe, &url("clip.mp4"), none, omni_core::net::CidrSet::default(), limit).await, None);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused address was reached");
+        let near = |d: Option<f64>| d.is_some_and(|d| (d - 7.0).abs() <= 0.5);
+        for n in ["clip.mp4", "index.m3u8"] {
+            let d = remote_length(&ffprobe, &url(n), none, loopback_only(), limit).await;
+            assert!(near(d), "{n}: {d:?}");
+        }
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let a = dl.probe_facts(&url("index.m3u8"), Some(none), 15, Duration::from_secs(60)).await;
+        eprintln!("yt-dlp on a VOD manifest: {:?}", a.platform);
+        assert!(a.success);
+        server.abort();
     }
 
     /// P18.9 review: on the ffmpeg route the segments go through the run's
@@ -3892,7 +4288,7 @@ mod platform_probe_tests {
             assert_eq!(args.last().unwrap(), base, "{name}");
             assert!(!args.iter().any(|a| a.contains('#')), "{name}: {args:?}");
         }
-        assert_eq!(dl.page_videos_args(item).last().unwrap(), base);
+        assert_eq!(dl.page_videos_args(item, false).last().unwrap(), base);
         // The same post without our fragment is its first video, as before.
         let plain = Downloader::build_args(base, Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
         let i = plain.iter().position(|a| a == "--playlist-items").unwrap();
