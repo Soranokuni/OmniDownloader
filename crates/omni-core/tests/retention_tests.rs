@@ -12,7 +12,7 @@ use omni_core::models::{Enqueued, JobStatus, NewJob};
 use omni_core::repository::{
     late_count_sql, Repository, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_COUNTS_SQL,
     JOB_KEEP_DAYS, MAIL_KEEP_DAYS, PURGE_AUDIT_SQL, PURGE_JOB_IDS_SQL, PURGE_MAIL_SQL, PURGE_ORPHAN_HELD_SQL,
-    PURGE_OUTCOMES_SQL, RETENTION_BATCH, USER_JOBS_SQL,
+    PURGE_OUTCOMES_SQL, RETENTION_BATCH, USER_JOBS_SQL, WAITING_SPLIT_SQL,
 };
 use omni_core::timestamps;
 
@@ -450,6 +450,8 @@ fn polled() -> Vec<(&'static str, &'static str, usize, &'static [&'static str], 
         // held_outputs is small and scanned on purpose; the queue lookup is by key.
         ("purge orphan held", PURGE_ORPHAN_HELD_SQL, 1, &["queue"], ""),
         ("job counts", JOB_COUNTS_SQL, 1, &["queue"], "idx_queue_counts"),
+        // P19.7a: any status index will do; never the whole table.
+        ("waiting split", WAITING_SPLIT_SQL, 1, &["queue"], "idx_queue_"),
     ]
 }
 

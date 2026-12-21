@@ -189,6 +189,22 @@ each station. Ask MCR.
   - the queue («N σε αναμονή · N σε εξέλιξη», N waiting · N in progress).
 
   To close the panel, push Escape or click a different area.
+
+  The number on the pill counts the problems that «Προσοχή» shows (see
+  below). It is red when a check is down. **«· Διαχ. N»** (Admin N) beside it
+  counts the other problems of the administrator while their check is
+  degraded. These problems are only in the panel of the pill.
+- **«Προσοχή»** (Attention) — a card above the tabs, when there is a
+  problem. It shows one line for each problem:
+  - each check that is down, for all persons;
+  - each problem that MCR solves;
+  - each problem of the mail and of the browser, because videos do not
+    arrive then.
+
+  **«Τι κάνετε ▸»** (What to do) on a line shows the effect and the action.
+  **«Προσοχή · N»** folds the card into one line. The card opens again by
+  itself when a new problem comes, or when a problem becomes worse. A problem
+  that stops the videos cannot be folded.
 - **«🔔 Ήχος»** (Sound) — the sound settings: on or off, volume, the sounds
   that play, the reminder (§4.7).
 - **«+ Προσθήκη συνδέσμου»** (Add link) — at the end of the tab row. It opens
@@ -211,7 +227,12 @@ each station. Ask MCR.
 | **«Χρειάζονται έλεγχο»** | Need checking | jobs that stopped and need a person, and videos that wait for approval |
 | **«Ολοκληρωμένα»** | Completed | delivered jobs |
 
-The number on each tab is the number of items in it. The administration page
+The number on each tab is the number of items in it. On «Χρειάζονται
+έλεγχο», the number counts only the videos of today (§4.7). The older videos
+that wait show beside it in grey as «+N παλαιότερα» (+N older). The tabs stay
+at the top when you scroll. The «?» button on a tab tells what the tab shows.
+
+The administration page
 («Διαχείριση») keeps the roster of journalists (names, addresses, aliases,
 groups). The desk does not show the roster.
 
@@ -224,11 +245,16 @@ groups). The desk does not show the roster.
 | **Enter** | open the card («Περισσότερα», or the history of a held video) |
 | **R** | «Δοκιμή ξανά» (Try again) |
 | **A** | «Έγκριση → Dalet» (Approve → Dalet); the desk asks first |
+| **E** | «Απόρριψη» (Discard) of the mail that has the focus, on the «Εισερχόμενα» tab |
+| **Z** | «Αναίρεση» (Undo) of the last action, on all tabs; push again for the action before it, while its «Αναίρεση» shows |
 | **/** | go to the search field of the tab |
 | **?** | show these shortcuts |
 | **Esc** | close a window or a field |
 
-The keys do nothing while you type in a field.
+The keys do nothing while you type in a field, or while a window is open.
+**E** and **Z** also do nothing while a menu is open. The letter keys also
+work when the keyboard is set to Greek. There is no key for «Έγινε ingest»:
+it moves files, thus it is always a click.
 
 ### 4.3 The «Εισερχόμενα» tab (the mails)
 
@@ -244,6 +270,32 @@ The filters are at the top:
 | «Αρχειοθετημένα» | mails that a person or the nightly task archived (see *Discard and archive* below); they are not in «Όλα» |
 | «Αγνοημένα» | mails that an ignore rule stopped (see *Ignored mail* below); they are not in «Όλα» |
 
+**Days.** The list shows the mails of today first. Each earlier day is one
+line: the date, the number of mails («N email») and the number that still
+need MCR («N θέλουν προσοχή»).
+
+- Click the line of a day to open it in place. Click it again to close it.
+- The desk keeps the days that you opened while the browser tab stays open.
+- A filter other than «Όλα», or a search, shows the matching days open.
+- The day of the mail that you open is always open.
+- The day changes at 00:00.
+
+**«Χωρίς βίντεο» (No video) at the end of a day.** A mail goes into one
+line «Χωρίς βίντεο» at the end of its day when all these conditions are true:
+
+- the system made no video from it;
+- no journalist of the roster sent it (the mail shows «Χωρίς δημοσιογράφο»);
+- the open mail offers no link to download.
+
+The line shows the number of mails, the senders and «δεν χρειάζονται
+ενέργεια» (no action necessary). Click the line to see the mails. These mails
+need no action. The nightly archive takes them.
+
+**The list holds still.** While the pointer or the keyboard focus is in the
+list, no row moves. New mail waits in the line «↑ N νέα email · Εμφάνιση»
+above the list. Click it to show the new mail. After 30 seconds, the new mail
+comes in by itself. Urgent mail does not wait.
+
 A finished mail or video shows as one short line: the time, the sender, the
 subject and the count of videos (for example 3/3). The line is green when all
 videos are delivered or marked «Ολοκληρώθηκε», and grey when the videos were
@@ -251,10 +303,15 @@ stopped. Click the line to see all of it. Only mails and videos that wait, run
 or need a check show at full height. The colour of a line tells the state:
 red — failed; amber — waits for you; no colour — the system works on it;
 green — complete; blue — «Έγινε ingest»; grey — stopped. Each line also keeps
-its status word and mark. A finished mail has the button «Αρχειοθέτηση»
-beside it. A mail with delivered videos that are not yet marked has the button
-«Έγινε ingest (n)» beside it: it marks all of them (see the table of card
-buttons).
+its status word and mark. Each mail has one place for its button, at the
+right of the row:
+
+- a mail that is not finished: **«Απόρριψη ▾»** (see *Discard and archive*
+  below);
+- a finished mail: «Αρχειοθέτηση»;
+- a mail with delivered videos that are not yet marked: «Έγινε ingest (n)».
+  It marks all of them (see the table of card buttons). «⋯» beside it holds
+  the other button of the mail.
 
 These labels can show on a mail:
 
@@ -305,8 +362,8 @@ you check a mail:
 
 The state of a video has the same word, colour and mark in all locations:
 the badges of the desk, the small tags next to the links in the text of a
-mail, the summary line of a mail and the `/user` page of the journalist. The
-key shows above the text of the mail.
+mail, the summary line of a mail and the `/user` page of the journalist.
+**«Υπόμνημα»** (Key) on an open mail shows the key.
 
 | Mark | Colour | State |
 |---|---|---|
@@ -340,8 +397,9 @@ is one card for each video. Below the cards:
   mail that a person removed (§4.4), in grey, with the tag «Αφαιρέθηκε».
   Each one has «Επαναφορά» (Restore). «Απόκρυψη αφαιρεμένων» hides them
   again.
-- **«Αγνόηση και των επόμενων»** (Ignore the next ones too) — makes an ignore
-  rule from this mail. See below.
+- **«κανόνας…»** (rule…) — next to the sender of the mail. It opens the
+  window «Αγνόηση των επόμενων email σαν αυτό» (Ignore the next mails like
+  this one), which makes an ignore rule from this mail. See below.
 - **«Τεχνικές λεπτομέρειες»** (Technical details) — the technical data, for
   support.
 
@@ -366,7 +424,8 @@ such mail. The administrator controls the rules (Administrator Guide §6.4).
 **Make a rule: «Αγνόηση και των επόμενων».** Use this when the same type of
 mail with no news video comes again and again.
 
-1. Open the mail. Click **«Αγνόηση και των επόμενων»**.
+1. Open the mail. Click **«κανόνας…»** next to the sender. You can also use
+   **«Κανόνας για τα επόμενα…»** in the menu of **«Απόρριψη ▾»** on the row.
 2. The window shows the sender of the mail. You cannot change it.
 3. Tick **«Όλα τα email από το <domain>»** only if all mail from that domain
    has no news video.
@@ -389,15 +448,40 @@ domain, or a phrase that is too general («βίντεο», a link).
 **Discard and archive («Αρχειοθετημένα»).** An archived mail leaves the main
 list. Nothing is deleted: the database keeps all mail and all jobs.
 
-- **«Απόρριψη»** (Discard) — the button is on each mail, in the list and on
-  the open mail. One click is sufficient. No window opens.
+- **«Απόρριψη»** (Discard) — the neutral button on the row of each mail that
+  is not finished. One click is sufficient. No window opens. The key **E**
+  does the same on the mail that has the focus.
   - It stops and hides each video of the mail that is not finished. It moves
     the mail to «Αρχειοθετημένα».
   - The videos that the system delivered stay in the watchfolder.
   - A video that the system delivers to Dalet at that time does not stop.
-    The message tells you this.
-  - **«Αναίρεση»** (Undo) on the message at the bottom puts the mail back.
-    The videos that waited or ran go back into the queue.
+    The answer tells you this.
+  - **«Αναίρεση»** (Undo) on the answer puts the mail back. The videos that
+    waited or ran go back into the queue.
+- **«▾»** beside «Απόρριψη» opens a menu. Each line tells what it does:
+  - **«Απόρριψη αυτού του email»** (Discard this mail) — the same as the
+    button.
+  - **«Απόρριψη και αγνόηση του <address>»** (Discard and ignore this
+    address) — makes an ignore rule for the address of the sender, and
+    discards the mail, in one click. The next mails from that address go to
+    «Αγνοημένα».
+  - **«Απόρριψη και αγνόηση όλου του <domain>»** (Discard and ignore the full
+    domain) — the same, for each address that ends in @<domain>.
+  - **«Κανόνας για τα επόμενα…»** (A rule for the next ones) — opens the rule
+    window (see *Make a rule* above).
+- The two lines «Απόρριψη και αγνόηση» show only on a mail with «Χωρίς
+  δημοσιογράφο». The system does not make this rule for a journalist of the
+  roster or for an address of the station. For these senders, use the rule
+  window.
+- If the system refuses the rule (for example for a public mail provider), it
+  discards nothing. It tells you the reason and opens the rule window.
+- **«Αναίρεση»** on the answer puts the mail back and then removes the rule.
+  If the rule ignored a mail in the meantime, that mail stays in
+  «Αγνοημένα», and the answer tells you this. If the system cannot remove the
+  rule, the answer tells you, and the administrator can delete it.
+- When you discard mail from the same sender a second time in one day, the
+  answer offers **«Αγνόηση και των επόμενων»**. No rule exists until you click
+  it.
 - **«Επαναφορά»** (Restore) — on an archived mail. It puts the mail back in
   the list, with exactly the videos that «Απόρριψη» stopped. These videos
   stay «Ακυρώθηκε» until you push «Δοκιμή ξανά» on their card.
@@ -423,8 +507,8 @@ list. Nothing is deleted: the database keeps all mail and all jobs.
 2. The window shows the number of finished mails, and the number of mails
    that stay in the list because they are not finished.
 3. Push **«Καθαρισμός λίστας»** in the window to confirm.
-4. To put back the full batch, push **«Αναίρεση»** on the message at the
-   bottom.
+4. To put back the full batch, push **«Αναίρεση»** on the answer at the
+   bottom centre.
 5. To find a mail later, open the filter «Αρχειοθετημένα». Push
    **«Επαναφορά»** on that mail.
 
@@ -502,13 +586,31 @@ for a different journalist (job #N). This is only information. The video gets
 its own delivery, with its own name.
 
 **Buttons.** The card shows only the buttons that apply to the state of the
-job.
+job. The buttons of a video are in the same places on each tab:
+
+1. **The next step**, in the colour of the state of the video: «Δοκιμή
+   ξανά», «Ολοκληρώθηκε» (for example on a video for manual download) or
+   «Έγινε ingest».
+2. **Helpers**: «Άλλος σύνδεσμος…» and «Άνοιγμα συνδέσμου» (Open link).
+3. **At the right**: «Ολοκληρώθηκε» (when it is not the next step),
+   «Επαναφορά» (on a removed video) and **«Περισσότερα ▾»** (More).
+
+«Περισσότερα ▾» holds the other actions, always in this order: «Δοκιμή
+ξανά», «Μετονομασία…», «Νέα λήψη…», «Αναίρεση ολοκλήρωσης» (Undo done),
+«Αναίρεση ingest» (Undo ingest), «Ιστορικό», «Αρχειοθέτηση», «Ακύρωση»,
+«Αφαίρεση». Each line has one line of explanation below it. «Ακύρωση» and
+«Αφαίρεση» are red, after a line. The focus never starts on them. When the
+column of the open mail is narrow, the helpers also move into this menu.
+
+Colours: only «+ Προσθήκη συνδέσμου» is a filled cyan button. The next step
+has the colour of the state. Red is only for an action that throws work
+away («Αφαίρεση», «Ακύρωση»).
 
 | Button | Result |
 |---|---|
 | «Δοκιμή ξανά» | try again: the job goes back into the queue |
 | «Έγινε ingest» | on a delivered video: you put the file into Dalet. The system moves the file into the subfolder `Ingested` in its own folder (for example `PAPADAKI_2026-12-11\Ingested\`). It never replaces a file there: a name that is taken gets `_2`. The card stays as a blue line. «Αναίρεση» moves the file back if its old name is free. If the name is taken, or the watchfolder setting changed, the file and the mark stay, and a message tells you where the file is. If the file is open in another program, nothing changes: close it and push again. If the file is not in its folder, the system only sets the mark. Not for a video that you put into Dalet manually |
-| «Νέα λήψη» | download again; if the file is already in Dalet, the new file is `…_2.mxf` (the system overwrites nothing) |
+| «Νέα λήψη…» | download again; if the file is already in Dalet, the new file is `…_2.mxf` (the system overwrites nothing) |
 | «Μετονομασία…» | opens a field on the card: type the keyword (Greek or Latin) and the card shows the new file name; Enter saves, Escape closes |
 | «Ακύρωση» | cancel immediately: the system does not send the video to Dalet. «Αναίρεση» for 8 seconds puts it back in the queue |
 | «Ολοκληρώθηκε» | one button with two meanings; its tooltip tells you which. On a job that needs you («Χρειάζονται έλεγχο», «Για έγκριση»): you put the video into Dalet yourself, and the job closes as complete (the desk asks first; there is no «Αναίρεση»). On a job that waits, runs or was stopped: you finished this video yourself, or the system does not need to finish it. The job stops (also when it waits or runs). The system does not send a file to Dalet. The card stays in the list as a green line. «Αναίρεση» removes the mark: the job then shows «Ακυρώθηκε», and «Δοκιμή ξανά» runs it again. Not possible while the system delivers the file to Dalet, or after the delivery |
@@ -531,12 +633,21 @@ does not change. This prevents a second copy on air. Look at job #N first.
 
 **Undo and confirmation.**
 
-- These actions occur immediately. **«Αναίρεση»** (Undo) shows at the bottom
-  left for 8 seconds: «Αφαίρεση», «Ακύρωση», «Απόκρυψη παλαιότερων από 3
-  ημέρες» and «Αφαίρεση παραδοθέντων από τη λίστα».
+- These actions occur immediately, with **«Αναίρεση»** (Undo) for 8
+  seconds: «Αφαίρεση», «Ακύρωση», «Απόκρυψη παλαιότερων από 3 ημέρες»,
+  «Αφαίρεση παραδοθέντων από τη λίστα», and «Απόρριψη» of a mail.
+- The answer shows where you clicked. The row or the card becomes one line:
+  ✓, what occurred, «Αναίρεση» and a bar that shows the time. Nothing below
+  it moves until the line closes.
+- The time stops while the pointer or the focus is on the line, and while the
+  browser tab is hidden.
+- If the row is not on the screen (a different tab, filter or page, a closed
+  day), or the action is for many items, the answer shows at the bottom
+  centre. A maximum of three lines show there.
+- The key **Z** does the «Αναίρεση» of the last action.
 - These actions send a video to Dalet or close a job permanently. The desk
   asks first, in a window on the page: «Έγκριση → Dalet», «Ολοκληρώθηκε» (on
-  a job that needs you), «Λάθος βίντεο», «Επόμενη επιλογή» and «Νέα λήψη».
+  a job that needs you), «Λάθος βίντεο», «Επόμενη επιλογή» and «Νέα λήψη…».
 - The window opens with the focus on «Άκυρο» (Cancel). Escape also closes it.
 
 **The «Χρειάζονται έλεγχο» tab is a work list.** It shows only the items that
@@ -627,7 +738,8 @@ To close the panel without a new job, push Esc or «✕».
 
 When all the videos of a mail are complete, the desk plays a short chime. A
 rising chime means that all videos are delivered. A falling chime means that
-the mail is complete but an item needs you. The desk also shows a pop-up
+the mail is complete but an item needs you. The falling chime plays only for
+a mail of today (see *Today's videos* below). The desk also shows a pop-up
 message «✔ Email «…»» or «⚠ …».
 
 **NOTE:** After you open the desk, click one time in the page. If you do not,
@@ -649,8 +761,28 @@ answers again («Η υπηρεσία λήψης απαντά ξανά»).
   4. a video waits for «Έγκριση → Dalet» (two notes, up).
 - **«Υπενθύμιση»** (Reminder): it plays again every N minutes while a video
   waited for you for more than N minutes. N is 10 by default; you can set 1
-  to 120. It also shows a message. A video that you hid from the review list
-  does not count.
+  to 120. It also shows a message that tells how many videos wait for you,
+  and for how long. A video that you hid from the review list does not count.
+
+**Today's videos.** The sound for an item that needs you and the reminder
+count only today's videos:
+
+- a video that the system made today, or that MCR tried again today;
+- between 00:00 and 02:00, also a video made in the last two hours.
+
+Older videos that wait do not make a sound. They stay in the lists and in the
+line of their day. The numbers of the tab «Χρειάζονται έλεγχο» (videos) and
+of the filter «Θέλουν προσοχή» (mails) count only today's items. The older
+items show beside the number as a grey «+N παλαιότερα». A video that you hid,
+removed or archived never makes a sound.
+
+**NOTE:** A video from the day before does not ring or remind if its
+automatic retries end more than two hours after the system made it. It counts
+in «+N παλαιότερα» and shows in the line of its day.
+
+**NOTE:** Between 00:00 and 02:00, a video from the evening before can leave
+the two-hour margin in the same 5 seconds in which a new video fails. The
+sound for the new video then does not play. The reminder tells you about it.
 
 The settings apply only to this computer and this browser. Thus a wall screen
 can stay silent while the screen of the operator plays sounds. The pop-up
@@ -663,11 +795,22 @@ same settings: if «Υπενθύμιση» is off, there is no reminder; if that
 off, there is no sound. The approval time of a held video counts only while a
 desk has its live connection open. The wall board does not count.
 
-A red message (an error) stays until you close it with «✕». The desk shows a
-maximum of three; the oldest goes first. Other messages close automatically
-after some seconds.
+**Messages.** The messages of the desk show at the top right, below the
+tabs. They do not cover the buttons of the rows. There are three types:
 
-The desk gives a health problem in three parts, in the banner above the tabs
+- **News** — an amber line about something that the desk saw by itself: a
+  video that needs you, a health problem, a mail with failures, the reminder.
+  It has **«Προβολή»** (View) to go to the item, and «✕». It goes away by
+  itself after 15 seconds. The time stops while the pointer or the focus is on
+  it. A maximum of two show. A newer line about the same item replaces the
+  older line. A list that did not load shows one amber line until the list
+  loads again.
+- **A red message** (an error) — only for an action of yours that failed. It
+  stays until you close it with «✕». The desk shows a maximum of three; the
+  oldest goes first.
+- **Other messages** — they close automatically after 6 seconds.
+
+The desk gives a health problem in three parts, in «Προσοχή» above the tabs
 and in the panel of the health pill:
 
 1. what occurred;

@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>OmniDownloader — MCR</title>
-<link rel="stylesheet" href="/static/app.css?v=17">
-<link rel="stylesheet" href="/static/status.css?v=13">
+<link rel="stylesheet" href="/static/app.css?v=18">
+<link rel="stylesheet" href="/static/status.css?v=14">
 <link rel="icon" href="data:,">
 </head>
 <body class="desk-page">
@@ -24,7 +24,7 @@
     </div>
     <div class="topbar-status">
       <button class="health-pill" type="button" id="health-pill" aria-expanded="false" aria-controls="health-panel">
-        <span id="health-dot" class="dot" aria-hidden="true"></span><span id="health-text" data-t="health.pill.checking"></span>
+        <span id="health-dot" class="dot" aria-hidden="true"></span><span id="health-text" data-t="health.pill.checking"></span><span id="health-admin" class="pill-admin" hidden></span>
       </button>
       <span id="sound-slot" class="sound-slot"></span>
       <a class="btn" href="/admin" data-t="page.admin"></a>
@@ -36,9 +36,10 @@
 </header>
 
 <main>
-  <!-- Filled by the status poll when a subsystem check is not OK. -->
   <!-- Shown by the status poll when the service stops answering. -->
   <div id="offline-banner" role="alert" hidden></div>
+  <!-- «Προσοχή» (P19.11): one line per problem for MCR, filled by the status poll; folded and
+       remembered by MCR; an administrator's problem is only in the header's pill. -->
   <div id="health-banner" hidden></div>
   <div id="selfheal-lines" hidden></div>
 
@@ -47,7 +48,8 @@
 
   <!-- Only the desk's work in the tabs (P12.10): adding a link is a side panel,
        the broadcast specification and the shortcuts are under «Βοήθεια», and
-       the journalists are edited on the administration page. -->
+       the journalists are edited on the administration page. The strip sticks
+       under the header (P19.11). -->
   <div class="tabs">
   <div role="tablist" class="tablist">
     <button class="tab" type="button" role="tab" id="tabbtn-email" data-tab="email" aria-controls="tab-email" aria-selected="true" tabindex="0">
@@ -57,7 +59,7 @@
       <span data-t="tab.queue"></span> <span id="queue-count" class="badge info" hidden>0</span>
     </button>
     <button class="tab" type="button" role="tab" id="tabbtn-review" data-tab="review" aria-controls="tab-review" aria-selected="false" tabindex="-1">
-      <span data-t="tab.review"></span> <span id="review-count" class="badge warn" hidden>0</span>
+      <span data-t="tab.review"></span> <span id="review-count" class="badge warn" hidden>0</span> <span id="review-older" class="tab-older" hidden></span>
     </button>
     <button class="tab" type="button" role="tab" id="tabbtn-completed" data-tab="completed" aria-controls="tab-completed" aria-selected="false" tabindex="-1">
       <span data-t="tab.completed"></span> <span id="completed-count" class="badge" hidden>0</span>
@@ -79,11 +81,25 @@
 
   <!-- Every mail and every link added by hand, each with its videos (plan P7.10) -->
   <section id="tab-email" class="stack" role="tabpanel" aria-labelledby="tabbtn-email">
+    <!-- One line (P19.11): the chips, «?» and «Καθαρισμός λίστας» (inbox.js puts it in the tail),
+         then the search; it wraps only in a narrow window, the search first. «?» shows the tab's
+         sentence and the keyboard's shortcuts (P19.8: the same window as «Βοήθεια» →
+         «Συντομεύσεις πληκτρολογίου»); it is never on a line alone. -->
     <div class="ib-toolbar">
-      <div class="ib-filters" id="inbox-filters" role="group" data-t-aria-label="inbox.filter.label"></div>
+      <div class="ib-chips">
+        <div class="ib-filters" id="inbox-filters" role="group" data-t-aria-label="inbox.filter.label"></div>
+        <div class="ib-tail" id="inbox-tail">
+          <div class="help-wrap">
+            <button class="btn btn-icon btn-more help-q" type="button" id="help-q-email" data-act="help-email" aria-expanded="false" aria-controls="help-pop-email" data-t-aria-label="help.tab" data-t-title="help.tab">?</button>
+            <div class="help-pop" id="help-pop-email" hidden>
+              <p data-t="inbox.intro"></p>
+              <button class="btn btn-quiet help-keys" type="button" id="inbox-keys" data-act="keys" data-t="keys.title"></button>
+            </div>
+          </div>
+        </div>
+      </div>
       <input type="search" id="inbox-search" data-t-placeholder="inbox.search" data-t-aria-label="search.label">
     </div>
-    <p class="note flat" data-t="inbox.intro"></p>
     <div id="inbox-list" class="ib-list">
       <div class="card center" data-t="loading"></div>
     </div>
@@ -93,8 +109,13 @@
   <!-- Live queue -->
   <section id="tab-queue" class="stack" role="tabpanel" aria-labelledby="tabbtn-queue" hidden>
     <div class="section-head">
-      <p class="note flat" data-t="queue.intro"></p>
-      <button class="btn" type="button" id="clear-finished" disabled data-t="queue.clear"></button>
+      <div class="row">
+        <button class="btn" type="button" id="clear-finished" disabled data-t="queue.clear"></button>
+        <div class="help-wrap">
+          <button class="btn btn-icon btn-more help-q" type="button" id="help-q-queue" data-act="help-queue" aria-expanded="false" aria-controls="help-pop-queue" data-t-aria-label="help.tab" data-t-title="help.tab">?</button>
+          <div class="help-pop" id="help-pop-queue" hidden><p data-t="queue.intro"></p></div>
+        </div>
+      </div>
     </div>
     <!-- Other videos found in submitted articles, for MCR to queue (empty when none) -->
     <div id="article-offers" class="stack"></div>
@@ -113,12 +134,15 @@
       <p class="note flat" data-t="approval.intro"></p>
       <div class="ap-list stack"></div>
     </div>
-    <p class="note flat" data-t="review.intro"></p>
     <div class="card">
       <div class="section-head">
         <div class="row">
           <label for="review-journalist" class="inline-label" data-t="filter.journalist"></label>
           <select id="review-journalist" class="auto"><option value="" data-t="filter.all_journalists"></option></select>
+          <div class="help-wrap">
+            <button class="btn btn-icon btn-more help-q" type="button" id="help-q-review" data-act="help-review" aria-expanded="false" aria-controls="help-pop-review" data-t-aria-label="help.tab" data-t-title="help.tab">?</button>
+            <div class="help-pop" id="help-pop-review" hidden><p data-t="review.intro"></p></div>
+          </div>
         </div>
         <input type="search" id="review-search" class="search-wide" data-t-placeholder="search.files" data-t-aria-label="search.label">
       </div>
@@ -145,10 +169,13 @@
           <select id="journalist-filter" class="auto"><option value="" data-t="filter.all_journalists"></option></select>
           <label for="group-filter" class="inline-label spaced" data-t="filter.group"></label>
           <select id="group-filter" class="auto"><option value="" data-t="filter.all_groups"></option></select>
+          <div class="help-wrap">
+            <button class="btn btn-icon btn-more help-q" type="button" id="help-q-completed" data-act="help-completed" aria-expanded="false" aria-controls="help-pop-completed" data-t-aria-label="help.tab" data-t-title="help.tab">?</button>
+            <div class="help-pop" id="help-pop-completed" hidden><p data-t="completed.intro"></p></div>
+          </div>
         </div>
         <input type="search" id="completed-search" class="search-wide" data-t-placeholder="search.files" data-t-aria-label="search.label">
       </div>
-      <p class="note flat spaced-top" data-t="completed.intro"></p>
     </div>
     <div id="completed-offers" class="stack"></div>
     <div class="card flush">
@@ -209,6 +236,6 @@
   </form>
 </aside>
 
-<script type="module" src="/static/mcr.js?v=79"></script>
+<script type="module" src="/static/mcr.js?v=80"></script>
 </body>
 </html>

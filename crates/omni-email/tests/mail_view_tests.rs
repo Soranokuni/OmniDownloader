@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use omni_core::models::{Enqueued, Job, JobStatus, Journalist, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
 use omni_email::mail::InboundMail;
-use omni_email::mail_view::{self, build, MailParseSummary, NoteLevel, Segment};
+use omni_email::mail_view::{self, build, skip_kind, LinkCounts, MailFlags, MailParseSummary, NoteLevel, Segment, SkipKind};
 use omni_email::parser::{parse, view_lines, LineRole, ParserConfig};
 use omni_email::watcher::QueuedFromMail;
 
@@ -61,14 +61,18 @@ fn ingest(repo: &Repository, mail: &InboundMail) -> (ProcessedMail, Vec<Job>) {
             attachment_id: job.attachment_id.clone(),
         });
     }
+    let outcome: String = serde_json::to_value(parsed.outcome).unwrap().as_str().unwrap().into();
+    let body = mail_view::stored_text(&mail.readable_body());
+    // As the watcher stores it (P19.2): with the offers the summary does not list.
+    let summary = MailParseSummary::of(&parsed).with_offers(&body, &mail.subject, &outcome, &records, &ParserConfig::default());
     let row = ProcessedMail {
         internet_message_id: key.clone(),
-        outcome: serde_json::to_value(parsed.outcome).unwrap().as_str().unwrap().into(),
+        outcome,
         subject: Some(mail.subject.clone()),
         jobs_json: serde_json::to_string(&records).unwrap(),
-        body_text: Some(mail_view::stored_text(&mail.readable_body())),
+        body_text: Some(body),
         attachments_json: Some(serde_json::to_string(&mail.attachments).unwrap()),
-        parse_json: Some(serde_json::to_string(&MailParseSummary::of(&parsed)).unwrap()),
+        parse_json: Some(serde_json::to_string(&summary).unwrap()),
         ..Default::default()
     };
     let jobs = repo.jobs_for_mail(&key, &[]).unwrap();
@@ -920,4 +924,216 @@ fn a_summary_stored_before_origins_reads_as_before() {
     assert_eq!(view.links, old_view.links);
     assert!(view.links.iter().filter(|l| l.role == LineRole::Read).all(|l| !l.jobs.is_empty() && l.skip.is_none()));
     assert!(!old_view.notes.iter().any(|n| n.text.contains("Ίδιο με")), "{:?}", old_view.notes);
+}
+
+// ---------------------------------------------------------------------------
+// P19.2: a skipped link's kind, shared by the mail view and the Email tab's list
+// ---------------------------------------------------------------------------
+
+/// The kind of `url` in the stored `row`, as the list reads it.
+fn list_kind(row: &ProcessedMail, url: &str, cfg: &ParserConfig) -> SkipKind {
+    let s = MailParseSummary::stored(row);
+    let over = s.as_ref().is_some_and(|s| s.over_limit.iter().any(|u| u == url));
+    skip_kind(url, false, over, MailFlags::of(s.as_ref(), &row.outcome), cfg)
+}
+
+/// The list's counts for the stored `row`.
+fn list_counts(row: &ProcessedMail, cfg: &ParserConfig) -> LinkCounts {
+    let s = MailParseSummary::stored(row).expect("a stored summary");
+    let queued: Vec<QueuedFromMail> = serde_json::from_str(&row.jobs_json).unwrap();
+    mail_view::link_counts(&s, &row.outcome, &queued, cfg)
+}
+
+/// The links the view of `row` offers («Λήψη και αυτού»: no job, `can_queue`).
+fn offered(row: &ProcessedMail, jobs: &[Job], cfg: &ParserConfig) -> Vec<(String, LineRole)> {
+    build(row, jobs, cfg)
+        .links
+        .into_iter()
+        .filter(|l| l.skip.as_ref().is_some_and(|s| s.can_queue))
+        .map(|l| (l.url, l.role))
+        .collect()
+}
+
+/// Every kind keeps the words and the «can queue» the view had before the
+/// split (P19.2). THE rule: a kind the view offers (`can_queue`) is counted by
+/// the list (`open` if worth a look, else `other`); one it does not is not.
+#[test]
+fn every_skip_kind_keeps_its_words_and_whatever_the_view_offers_is_counted() {
+    let max = omni_email::parser::MAX_AUTO_JOBS_PER_MAIL;
+    let over = format!("Το email είχε πάνω από {max} συνδέσμους: αυτός ήταν μετά τον {max}ό και δεν μπήκε αυτόματα στην ουρά.");
+    let (open, other) = (Some(true), Some(false));
+    let table: Vec<(SkipKind, &str, bool, Option<bool>)> = vec![
+        (SkipKind::Removed, "Αφαιρέθηκε από το MCR.", true, open),
+        (SkipKind::OverLimit, over.as_str(), true, open),
+        (SkipKind::MailClient, "Σύνδεσμος του προγράμματος email, όχι του αποστολέα.", false, None),
+        (SkipKind::Action, "Σύνδεσμος ενέργειας (διαγραφή, απεγγραφή, λογαριασμός): δεν ανοίγει ποτέ.", false, None),
+        (SkipKind::TransferPage, "Σελίδα της υπηρεσίας μεταφοράς, όχι αρχείο.", true, open),
+        (SkipKind::Photo, "Φωτογραφία: κατεβαίνουν μόνο βίντεο.", false, None),
+        (SkipKind::PhotoByServer, "Φωτογραφία: κατεβαίνουν μόνο βίντεο.", true, open),
+        (SkipKind::Document, "Έγγραφο, όχι σελίδα με βίντεο.", false, None),
+        (SkipKind::IgnoredByRule, "Το email αγνοήθηκε από κανόνα: δεν μπήκε αυτόματα στην ουρά.", true, open),
+        (
+            SkipKind::TransferNotice,
+            "Ειδοποίηση της υπηρεσίας μεταφοράς για αρχεία που στείλαμε εμείς ή μήνυμα της υπηρεσίας.",
+            true,
+            open,
+        ),
+        (SkipKind::NotAStory, "Δεν μοιάζει με σελίδα είδησης: αρχική σελίδα, προφίλ, χάρτης ή φόρμα.", true, other),
+        (SkipKind::UnknownSiteHeld, "Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης: δεν ανοίγει αυτόματα.", true, open),
+        (SkipKind::NotChosen, "Δεν επιλέχθηκε, π.χ. επειδή το «ΓΙΑ ΠΛΑΝΑ» έδειξε άλλους συνδέσμους.", true, open),
+    ];
+    assert_eq!(table.iter().map(|t| t.0).collect::<Vec<_>>(), SkipKind::ALL.to_vec(), "every kind, once");
+    for (kind, reason, can_queue, counted) in table {
+        let skip = kind.skip();
+        assert_eq!((skip.reason.as_str(), skip.can_queue), (reason, can_queue), "{kind:?}");
+        assert_eq!(kind.counted(), counted, "{kind:?}");
+        assert_eq!(kind.counted().is_some(), skip.can_queue, "{kind:?}: the view offers it and the list does not count it");
+    }
+}
+
+/// THE rule over real mail, every role: the list counts (open + other) exactly
+/// the links the view offers, link by link of the read text by one function,
+/// under two parser settings. A read story link (queued), a front page, a
+/// photo, an unsubscribe link, a signature's link, a quoted reply's link and a
+/// forwarded header's link.
+#[test]
+fn the_list_counts_exactly_what_the_view_offers_in_every_role() {
+    let reply = "1. ΕΓΚΑΙΝΙΑ\nhttps://www.youtube.com/watch?v=agree000001\n\
+                 Δείτε και https://www.lasithi-agree.example/\n\
+                 Φωτογραφία: https://www.example.org/press/agree-1.jpg\n\
+                 Απεγγραφή: https://newsletter.us1.list-manage.com/unsubscribe?u=ab&id=cd\n\
+                 Όροι: https://www.transfernow.net/en/legal/terms\n\n\
+                 Στις Τρί 6 Οκτ 2026 στις 19:02, ο/η Master Desk έγραψε:\n\
+                 > στείλε και αυτό\n\
+                 > https://www.youtube.com/watch?v=quoted00002";
+    let signed = "1. ΣΕΙΣΜΟΣ\nhttps://www.youtube.com/watch?v=sign0000002\n--\nΕλένη Γεωργίου\nhttps://www.facebook.com/example.newsroom";
+    let forward = "Για το δελτίο.\n\nΑπό: Άννα Παπαδάκη <a.papadaki@example.gr>\nΣτάλθηκε: Τετάρτη, 7 Οκτωβρίου 2026 11:55\n\
+                   Προς: Master Desk <master@example.gr>\nΘέμα: VIRAL https://www.youtube.com/watch?v=fwdhead0001\n\n\
+                   https://www.instagram.com/reel/DdX9kq2sAbC/";
+    let (_d, repo) = repo();
+    let mut roles: Vec<LineRole> = Vec::new();
+    for (n, (subject, body)) in [("RE: θέματα", reply), ("ΘΕΜΑΤΑ", signed), ("FW: VIRAL", forward)].into_iter().enumerate() {
+        let mut m = mail(subject, body);
+        m.internet_message_id = format!("<every-role-{n}@example.gr>");
+        let (row, jobs) = ingest(&repo, &m);
+        let mut known = ParserConfig::default();
+        known.tier2_domains.push("lasithi-agree.example".into());
+        for cfg in [ParserConfig::default(), known] {
+            let view = build(&row, &jobs, &cfg);
+            roles.extend(view.links.iter().map(|l| l.role).filter(|r| !roles.contains(r)).collect::<Vec<_>>());
+            for l in view.links.iter().filter(|l| l.role == LineRole::Read) {
+                let Some(skip) = &l.skip else { continue };
+                assert_eq!(list_kind(&row, &l.url, &cfg).skip(), *skip, "{}: the view and the list disagree", l.url);
+            }
+            let offers = offered(&row, &jobs, &cfg);
+            let counts = list_counts(&row, &cfg);
+            assert_eq!(counts.open + counts.other, offers.len(), "{subject}: {offers:?} {counts:?}");
+        }
+    }
+    for role in [LineRole::Read, LineRole::Quoted, LineRole::Forwarded, LineRole::Signature] {
+        assert!(roles.contains(&role), "no {role:?} link in the test mail: {roles:?}");
+    }
+}
+
+/// A journalist-less «δείτε παρακάτω» reply whose only video link is in the
+/// quoted part, or a forward whose only one is in a header line: the parser
+/// read none, the view offers it, and the list counts it as one to check.
+#[test]
+fn a_link_only_in_a_quoted_reply_or_a_forwarded_header_is_counted() {
+    let (_d, repo) = repo();
+    let cfg = ParserConfig::default();
+    for (n, (subject, body, role)) in [
+        ("RE: θέματα", "Δείτε παρακάτω.\n\nΣτις Τρί 6 Οκτ 2026 στις 19:02, ο/η Master Desk έγραψε:\n> https://www.youtube.com/watch?v=quoted00003", LineRole::Quoted),
+        (
+            "FW: VIRAL",
+            "Για το δελτίο.\n\nΑπό: Άννα Παπαδάκη <a.papadaki@example.gr>\nΣτάλθηκε: Τετάρτη, 7 Οκτωβρίου 2026 11:55\nΘέμα: VIRAL https://www.youtube.com/watch?v=fwdhead0002\n\nΚαλησπέρα.",
+            LineRole::Forwarded,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = mail(subject, body);
+        m.from_address = "someone@elsewhere.example".into();
+        m.internet_message_id = format!("<only-{n}@example.gr>");
+        let (row, jobs) = ingest(&repo, &m);
+        assert!(jobs.is_empty(), "{subject}");
+        assert_eq!(offered(&row, &jobs, &cfg).iter().map(|o| o.1).collect::<Vec<_>>(), [role], "{subject}");
+        assert_eq!(MailParseSummary::stored(&row).unwrap().unread_offers, Some(1), "{subject}");
+        assert!(list_counts(&row, &cfg).open >= 1, "{subject}: the list calls it nothing to see");
+    }
+}
+
+/// A summary stored before the count existed: unknown, so never folded; the 1
+/// goes to the quiet count, so the row claims no missed link.
+#[test]
+fn a_summary_stored_before_the_offer_count_is_never_nothing_to_see() {
+    let old: MailParseSummary = serde_json::from_str(r#"{"journalist":"MCR","how":"unresolved","outcome":"NO_LINKS"}"#).unwrap();
+    assert_eq!(old.unread_offers, None);
+    assert_eq!(mail_view::link_counts(&old, "NO_LINKS", &[], &ParserConfig::default()), LinkCounts { open: 0, other: 1 });
+    // And the field does not trouble a reader that does not know it (no `deny_unknown_fields`).
+    #[derive(serde::Deserialize)]
+    struct Older {
+        journalist: String,
+    }
+    let new = serde_json::to_string(&MailParseSummary { unread_offers: Some(2), ..old }).unwrap();
+    assert!(new.contains("\"unread_offers\":2"), "{new}");
+    assert_eq!(serde_json::from_str::<Older>(&new).unwrap().journalist, "MCR");
+}
+
+/// A kind that depends on the parser's settings: an unknown site's front page
+/// is offered but unlikely (`other`), the same address on a known news site
+/// is one MCR may well want (`open`). Neither is nothing to see.
+#[test]
+fn a_front_page_is_counted_as_unlikely_and_a_known_site_as_open() {
+    let (_d, repo) = repo();
+    let (row, jobs) = ingest(&repo, &mail("Καλησπέρα", "Δείτε https://www.portal-twocfg.example/"));
+    assert!(jobs.is_empty());
+    let mut known = ParserConfig::default();
+    known.tier2_domains.push("portal-twocfg.example".into());
+    let url = "https://www.portal-twocfg.example/";
+    assert_eq!(list_kind(&row, url, &ParserConfig::default()), SkipKind::NotAStory);
+    assert_eq!(list_counts(&row, &ParserConfig::default()), LinkCounts { open: 0, other: 1 });
+    assert_eq!(list_kind(&row, url, &known), SkipKind::NotChosen);
+    assert_eq!(list_counts(&row, &known), LinkCounts { open: 1, other: 0 });
+}
+
+/// One mail per side: an outsider's held link, links past the limit, a photo
+/// by its server only are open; photos with an extension, documents and
+/// action links are not offered and not counted; a link with a job is not.
+#[test]
+fn the_list_counts_only_the_links_the_view_offers() {
+    let (_d, repo) = repo();
+    let cfg = ParserConfig::default();
+    // An outsider's link to an unknown site, held (P15.2).
+    let mut held = mail("Εγκαίνια", "Τα πλάνα: https://www.municipality.example/news/egkainia");
+    held.from_address = "press@municipality.example".into();
+    held.internet_message_id = "<held@example.gr>".into();
+    let (row, jobs) = ingest(&repo, &held);
+    assert!(jobs.is_empty());
+    assert_eq!(list_kind(&row, "https://www.municipality.example/news/egkainia", &cfg), SkipKind::UnknownSiteHeld);
+    assert_eq!(list_counts(&row, &cfg), LinkCounts { open: 1, other: 0 }, "a held link is worth a look");
+
+    // Past the limit: the 5 links are open; the front page is other; the 100 with a job are not counted.
+    let mut over = over_limit_mail();
+    over.internet_message_id = "<over@example.gr>".into();
+    let (row, _) = ingest(&repo, &over);
+    assert_eq!(list_counts(&row, &cfg), LinkCounts { open: 5, other: 1 });
+
+    // Photos by their server only (P15.5): a misread video stays worth a look.
+    let raw = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/47_photo_links_without_extension.eml")).unwrap();
+    let (row, _) = ingest(&repo, &InboundMail::from_rfc822("fixture", &raw).unwrap());
+    assert!(list_counts(&row, &cfg).open >= 1);
+
+    // Nothing offered: a .jpg, a .pdf, an unsubscribe link.
+    let mut none = mail(
+        "Δελτίο",
+        "https://www.example.org/press/none-1.jpg\nhttps://www.example.org/press/none-1.pdf\n\
+         https://newsletter.us1.list-manage.com/unsubscribe?u=ab&id=none",
+    );
+    none.internet_message_id = "<none@example.gr>".into();
+    let (row, jobs) = ingest(&repo, &none);
+    assert!(jobs.is_empty());
+    assert!(offered(&row, &jobs, &cfg).is_empty());
+    assert_eq!(list_counts(&row, &cfg), LinkCounts::default(), "{:?}", MailParseSummary::stored(&row).map(|s| s.ignored_urls));
 }

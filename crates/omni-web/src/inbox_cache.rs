@@ -12,6 +12,7 @@
 
 use omni_core::repository::Repository;
 use omni_email::inbox::Entry;
+use omni_email::parser::ParserConfig;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,8 +72,9 @@ impl InboxCache {
 
     /// The entries received in the last `window_days` days, newest first:
     /// the shared build while it is fresh, otherwise a new one, read off the
-    /// async threads.
-    pub async fn get(&self, repo: &Repository, window_days: i64) -> anyhow::Result<Arc<Vec<Entry>>> {
+    /// async threads. `parser`: the parser's settings at this request; a new
+    /// build uses them, so a settings change shows within [`FRESH`] (P19.2).
+    pub async fn get(&self, repo: &Repository, window_days: i64, parser: &ParserConfig) -> anyhow::Result<Arc<Vec<Entry>>> {
         let mut slot = self.inner.lock().await;
         // Read and cleared under the lock: an invalidate after this point marks
         // the build below as possibly stale, and the next caller builds again.
@@ -85,7 +87,8 @@ impl InboxCache {
         // A failed build leaves nothing behind to be served.
         *slot = None;
         let repo = repo.clone();
-        let entries = tokio::task::spawn_blocking(move || build(&repo, window_days))
+        let parser = parser.clone();
+        let entries = tokio::task::spawn_blocking(move || build(&repo, window_days, &parser))
             .await
             .map_err(|e| anyhow::anyhow!("the mail list build stopped: {e}"))??;
         let entries = Arc::new(entries);
@@ -103,13 +106,13 @@ pub fn received_since(all: &[Entry], since: chrono::DateTime<chrono::Utc>) -> Ve
 }
 
 /// Read the window and build its entries (blocking).
-fn build(repo: &Repository, window_days: i64) -> anyhow::Result<Vec<Entry>> {
+fn build(repo: &Repository, window_days: i64, parser: &ParserConfig) -> anyhow::Result<Vec<Entry>> {
     let since = chrono::Utc::now() - chrono::Duration::days(window_days);
     let mails = repo.inbox_mail_rows(since)?;
     let extra = omni_email::inbox::referenced_job_ids(&mails);
     // A day of slack for jobs: a mail's received time is the server's clock.
     let jobs = repo.inbox_job_rows(since - chrono::Duration::days(1), &extra)?;
-    Ok(omni_email::inbox::entries(mails, jobs, since))
+    Ok(omni_email::inbox::entries(mails, jobs, since, parser))
 }
 
 #[cfg(test)]
@@ -131,16 +134,17 @@ mod tests {
     async fn an_invalidate_during_a_build_makes_the_next_read_build_again() {
         let (_dir, repo) = repo();
         let cache = InboxCache::new().with_fresh(Duration::from_secs(60));
-        assert_eq!(cache.get(&repo, 30).await.unwrap().len(), 0);
+        let cfg = ParserConfig::default();
+        assert_eq!(cache.get(&repo, 30, &cfg).await.unwrap().len(), 0);
         // The desk's write lands and invalidates while the lock is held (a build in progress).
         let guard = cache.inner.lock().await;
         manual_job(&repo, 1);
         cache.invalidate();
         drop(guard);
-        assert_eq!(cache.get(&repo, 30).await.unwrap().len(), 1, "the invalidate was lost");
+        assert_eq!(cache.get(&repo, 30, &cfg).await.unwrap().len(), 1, "the invalidate was lost");
         assert_eq!(cache.builds(), 2);
         // And then it is served again.
-        cache.get(&repo, 30).await.unwrap();
+        cache.get(&repo, 30, &cfg).await.unwrap();
         assert_eq!(cache.builds(), 2);
     }
 
@@ -165,6 +169,7 @@ mod tests {
             ],
             vec![],
             since - chrono::Duration::days(1),
+            &ParserConfig::default(),
         );
         let keys: Vec<String> = received_since(&all, since).into_iter().map(|e| e.key).collect();
         assert_eq!(keys, ["<inside@example.gr>", "<edge@example.gr>"]);
@@ -174,8 +179,41 @@ mod tests {
     async fn another_window_builds_again() {
         let (_dir, repo) = repo();
         let cache = InboxCache::new().with_fresh(Duration::from_secs(60));
-        cache.get(&repo, 30).await.unwrap();
-        cache.get(&repo, 2).await.unwrap();
+        cache.get(&repo, 30, &ParserConfig::default()).await.unwrap();
+        cache.get(&repo, 2, &ParserConfig::default()).await.unwrap();
         assert_eq!(cache.builds(), 2);
+    }
+
+    /// P19.2: the parser's settings are the request's, used by the next build;
+    /// a fresh build is served as it is (for at most [`FRESH`]), then rebuilt
+    /// with the settings of that time. Nothing keeps the first settings for ever.
+    #[tokio::test]
+    async fn a_parser_settings_change_shows_at_the_next_build() {
+        let (_dir, repo) = repo();
+        repo.record_processed_mail(&omni_core::models::ProcessedMail {
+            internet_message_id: "<front@example.gr>".into(),
+            outcome: "NO_LINKS".into(),
+            jobs_json: "[]".into(),
+            received_at: Some(chrono::Utc::now()),
+            parse_json: Some(
+                serde_json::json!({ "journalist": "MCR", "how": "unresolved", "outcome": "NO_LINKS",
+                                    "ignored_urls": ["https://www.portal-cache.example/"], "unread_offers": 0 })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        let fresh = Duration::from_millis(300);
+        let cache = InboxCache::new().with_fresh(fresh);
+        let plain = ParserConfig::default();
+        let mut known = ParserConfig::default();
+        known.tier2_domains.push("portal-cache.example".into());
+        let counts = |e: &Entry| (e.open_links, e.other_links);
+        // An unknown site's front page: offered, but unlikely.
+        assert_eq!(counts(&cache.get(&repo, 30, &plain).await.unwrap()[0]), (0, 1));
+        // Within the limit the shared build is served whatever the settings.
+        assert_eq!(counts(&cache.get(&repo, 30, &known).await.unwrap()[0]), (0, 1));
+        tokio::time::sleep(fresh + Duration::from_millis(100)).await;
+        assert_eq!(counts(&cache.get(&repo, 30, &known).await.unwrap()[0]), (1, 0), "the old settings outlived the limit");
     }
 }

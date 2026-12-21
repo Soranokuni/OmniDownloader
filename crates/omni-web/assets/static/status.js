@@ -12,8 +12,8 @@
  * in text.el.js (`status.<STATUS>.label|short|phrase|user`, `tone.<tone>`).
  */
 
-import { el } from '/static/app.js?v=8';
-import { t } from '/static/text.js?v=21';
+import { el } from '/static/app.js?v=9';
+import { t } from '/static/text.js?v=22';
 
 /** The colour families and their marks (a text glyph: no sprite needed, so a
  *  tag keeps it at any size). The badge classes are the tone names. */
@@ -173,11 +173,11 @@ export function statusTag(job, text, title) {
   return el('span', { class: `tag ${info.tone}`, title: name, 'aria-label': name }, markNode(info.tone), text);
 }
 
-/** The key under the Email tab's text: one entry per tone, plus the dashed
- *  «δεν κατέβηκε» of a link that became no file. */
+/** The key of the Email tab's colours (behind «Υπόμνημα», P19.9): one entry per tone, plus the
+ *  dashed «δεν κατέβηκε» of a link that became no file. Asked for, so read out: only the glyphs are hidden. */
 export function legendNode() {
-  const item = (name) => el('span', {}, el('i', { class: name }, name === 'skip' ? '' : TONES[name].mark), t(`tone.${name}`));
-  return el('span', { class: 'legend', 'aria-hidden': 'true' },
+  const item = (name) => el('span', {}, el('i', { class: name, 'aria-hidden': 'true' }, name === 'skip' ? '' : TONES[name].mark), t(`tone.${name}`));
+  return el('span', { class: 'legend' },
     ...Object.keys(TONES).map(item),
     item('skip'));
 }

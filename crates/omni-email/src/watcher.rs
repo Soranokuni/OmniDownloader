@@ -1203,11 +1203,16 @@ impl EmailWatcher {
             }
         }
 
+        let outcome = serde_json::to_value(parsed.outcome)?.as_str().unwrap_or("JOBS").to_string();
+        let body = crate::mail_view::stored_text(&mail.readable_body());
+        // The links the mail view will offer that the summary does not list (P19.2).
+        let summary = crate::mail_view::MailParseSummary { origin, same_as_earlier, ..crate::mail_view::MailParseSummary::of(&parsed) }
+            .with_offers(&body, &mail.subject, &outcome, &records, &self.config.parser);
         self.repo.record_processed_mail(&ProcessedMail {
             internet_message_id: key,
             source_id: Some(mail.id.clone()),
             processed_at: None,
-            outcome: serde_json::to_value(parsed.outcome)?.as_str().unwrap_or("JOBS").to_string(),
+            outcome,
             from_address: Some(mail.from_address.clone()),
             subject: Some(mail.subject.clone()),
             jobs_json: serde_json::to_string(&records)?,
@@ -1216,15 +1221,11 @@ impl EmailWatcher {
             from_name: Some(mail.from_name.clone()),
             to: mail.to.clone(),
             cc: mail.cc.clone(),
-            body_text: Some(crate::mail_view::stored_text(&mail.readable_body())),
+            body_text: Some(body),
             attachments_json: (!mail.attachments.is_empty())
                 .then(|| serde_json::to_string(&mail.attachments))
                 .transpose()?,
-            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary {
-                origin,
-                same_as_earlier,
-                ..crate::mail_view::MailParseSummary::of(&parsed)
-            })?),
+            parse_json: Some(serde_json::to_string(&summary)?),
             ignored_rule_id: None,
             ignored_rule_name: None,
         })?;
@@ -1317,6 +1318,10 @@ impl EmailWatcher {
         origin: Option<crate::parser::MailOrigin>,
     ) -> Result<Handled> {
         info!("EmailWatcher: '{}' from {} ignored by mail rule #{}", mail.subject, mail.from_address, rule.id);
+        let body = crate::mail_view::stored_text(&mail.readable_body());
+        // The links the mail view will offer that the summary does not list (P19.2).
+        let summary = crate::mail_view::MailParseSummary { origin, ..crate::mail_view::MailParseSummary::of(det) }
+            .with_offers(&body, &mail.subject, IGNORED_OUTCOME, &[], &self.config.parser);
         self.repo.record_processed_mail(&ProcessedMail {
             internet_message_id: mail_key(mail),
             source_id: Some(mail.id.clone()),
@@ -1329,14 +1334,11 @@ impl EmailWatcher {
             from_name: Some(mail.from_name.clone()),
             to: mail.to.clone(),
             cc: mail.cc.clone(),
-            body_text: Some(crate::mail_view::stored_text(&mail.readable_body())),
+            body_text: Some(body),
             attachments_json: (!mail.attachments.is_empty())
                 .then(|| serde_json::to_string(&mail.attachments))
                 .transpose()?,
-            parse_json: Some(serde_json::to_string(&crate::mail_view::MailParseSummary {
-                origin,
-                ..crate::mail_view::MailParseSummary::of(det)
-            })?),
+            parse_json: Some(serde_json::to_string(&summary)?),
             ignored_rule_id: Some(rule.id),
             ignored_rule_name: Some(rule.name.clone()),
         })?;
