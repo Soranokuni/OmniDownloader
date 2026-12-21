@@ -1462,6 +1462,8 @@ recipe that already downloads when MCR rejects a different job still goes to
 Dalet. After a rejection, check the deliveries from that site for the next few
 minutes.
 
+To go back to "nothing repaired gets to Dalet without MCR", set `0`.
+
 **Players learned from MCR.** An article can show its video in a player from a
 different site that the service does not know. The video from such a player
 waits for MCR approval.
@@ -1469,16 +1471,19 @@ waits for MCR approval.
 - When MCR approves it, the next videos from that exact player host go
   directly to the watchfolder. The job log shows a line that names the host.
 - Each rejection, for any reason, makes the videos from that host wait again.
-  A later approval trusts the host again.
+  «Επόμενη επιλογή» is also a rejection. A later approval trusts the host
+  again.
 - **Admin → Sites → Video players learned from MCR** lists the hosts. Use
   **Forget** to remove one. Its next video then waits for MCR again.
 - Repaired videos and «Επόμενη επιλογή» always wait for approval.
 
+The `0` setting above does not stop the learned players. Only an MCR rejection
+or **Forget** (Admin → Sites → Video players learned from MCR) makes the videos
+of a player wait for MCR again.
+
 CAUTION: The service checks the trust when the browser chooses the video. A job
 from the same player that already downloads when MCR rejects a different job
 still goes to Dalet.
-
-To go back to "nothing repaired gets to Dalet without MCR", set `0`.
 
 ### 5.6 Secrets
 

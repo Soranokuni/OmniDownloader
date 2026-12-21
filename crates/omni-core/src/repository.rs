@@ -8561,7 +8561,11 @@ impl Repository {
         if held != 1 || queued != 1 {
             return Ok(None);
         }
-        note_mcr_decision(&tx, job_id, "rejected", Some("wrong_video"), Learn::WrongVideo, now)?;
+        // A player hold (P21.6e2): «next» is a rejection of the player; the
+        // repair ladder's notes are left alone, as in `reject_held`.
+        if !learn_player(&tx, job_id, false, &at)? {
+            note_mcr_decision(&tx, job_id, "rejected", Some("wrong_video"), Learn::WrongVideo, now)?;
+        }
         tx.execute(
             "INSERT INTO repair_attempts (job_id, started_at, mode, rung, candidates_json, next_index, domain)
              VALUES (?, ?, 'hold', 'next', ?, ?, ?)",

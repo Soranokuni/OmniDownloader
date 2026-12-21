@@ -559,6 +559,21 @@ pub(crate) fn finish_held(repo: &Repository, job_id: i64, owner: &str) -> Result
     repo.finish(job_id, owner, JobStatus::AwaitingApproval, None, None, None)
 }
 
+/// The held video's player (`frame_host`, P21.6e) is marked, then the job is
+/// parked: after the park, MCR could decide before the mark lands. A mark
+/// that fails is logged and the job is still parked (P21.6e2): the video
+/// waits and nothing is learned.
+fn park_held(repo: &Repository, job_id: i64, owner: &str, frame_host: Option<&str>) -> Result<bool> {
+    if let Some(h) = frame_host {
+        match repo.mark_held_frame(job_id, owner, h) {
+            Ok(true) => {}
+            Ok(false) => warn!("Job #{job_id}: no longer ours; the held video's player is not recorded"),
+            Err(_) => warn!("Job #{job_id}: the held video's player at {h} could not be recorded; it waits for MCR"),
+        }
+    }
+    finish_held(repo, job_id, owner)
+}
+
 /// The review card's text when the article's own video player could not be
 /// read (P18.20c).
 pub const VENDOR_UNREAD_EL: &str = "Το βίντεο του άρθρου είναι σε player που δεν διαβάστηκε αυτόματα· δεν παραδόθηκε τίποτα, για να μην πάει λάθος βίντεο. Ανοίξτε τον σύνδεσμο και ελέγξτε το βίντεο. Το «Δοκιμή ξανά» ξαναδιαβάζει τη σελίδα.";
@@ -1596,14 +1611,7 @@ async fn run_job_steps(
     match process_result {
         Ok(omni_broadcast::pipeline::RunOutcome::Held) => {
             // Made and checked, but held for MCR (P10.5): nothing was delivered.
-            // The player is marked before the job is parked: after that, MCR could
-            // decide before the mark lands (P21.6e).
-            if let Some(h) = held_frame_host.as_deref() {
-                if !repo.mark_held_frame(job_id, owner, h)? {
-                    warn!("Job #{job_id}: no longer ours; the held video's player is not recorded");
-                }
-            }
-            finish_held(repo, job_id, owner)?;
+            park_held(repo, job_id, owner, held_frame_host.as_deref())?;
             Ok(())
         }
         Ok(omni_broadcast::pipeline::RunOutcome::Delivered) => {
@@ -3703,6 +3711,38 @@ mod tests {
         assert!(repo.lease_job("w3", 180).unwrap().is_none(), "a parked job is not leased");
     }
 
+    /// P21.6e2: a player mark that fails does not stop the park: the job still waits for
+    /// MCR, and nothing is learned about the player.
+    #[test]
+    fn a_failed_player_mark_still_parks_the_job_for_mcr() {
+        use chrono::{Duration, Utc};
+        let (db, repo) = ScratchDb::new();
+        let id = repo
+            .enqueue(
+                &omni_core::models::NewJob::new("https://example.gr/p", "1_ANNA_PLAYER", "ANNA"),
+                omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS,
+            )
+            .unwrap()
+            .job_id();
+        repo.lease_job("w1", 180).unwrap().expect("leased");
+        let sha = "ab".repeat(32);
+        assert!(repo.hold_output(id, "w1", "temp/held/x/clip.mxf", 10, &sha, Some(9.0), Utc::now() + Duration::hours(24)).unwrap());
+        // Any write of the player fails.
+        rusqlite::Connection::open(db.0.join("omni.db"))
+            .unwrap()
+            .execute_batch("CREATE TRIGGER fail_frame BEFORE UPDATE OF frame_host ON held_outputs BEGIN SELECT RAISE(ABORT, 'mark refused'); END;")
+            .unwrap();
+        assert!(repo.mark_held_frame(id, "w1", "player.example-video.test").is_err(), "the mark fails");
+
+        assert!(park_held(&repo, id, "w1", Some("player.example-video.test")).unwrap());
+        let job = repo.get_job(id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::AwaitingApproval);
+        assert_eq!(job.lease_owner, None);
+        assert!(repo.approve_held(id, &sha, "desk").unwrap());
+        assert!(repo.list_player_hosts().unwrap().is_empty(), "nothing learned");
+        assert!(!repo.player_host_trusted("player.example-video.test").unwrap());
+    }
+
     /// P18.20c W1: the article's own player could not be read: review with
     /// VIDEO_UNRESOLVED and the card text, nothing delivered; a job that is not
     /// ours or was cancelled is left exactly as it is.
@@ -4408,8 +4448,10 @@ mod sniff_fallback_tests {
         assert!(arm.find(concat!("frame_", "trust(repo, job_id,")).unwrap() < decided);
         let held = body.find("match process_result {").expect("the outcome");
         let held_arm = &body[held..];
-        let mark = held_arm.find(concat!("repo.mark_", "held_frame(job_id, owner, h)")).expect("the mark");
-        let park = held_arm.find(concat!("finish_", "held(repo, job_id, owner)")).expect("the park");
+        held_arm.find(concat!("park_", "held(repo, job_id, owner, held_frame_host.as_deref())")).expect("the Held arm parks through park_held");
+        let helper = &src[src.find("fn park_held(").expect("park_held")..];
+        let mark = helper.find(concat!("repo.mark_", "held_frame(job_id, owner, h)")).expect("the mark");
+        let park = helper.find(concat!("finish_", "held(repo, job_id, owner)")).expect("the park");
         assert!(mark < park, "mark {mark}, park {park}");
         let repair = include_str!("repair.rs");
         assert!(!repair.contains(concat!("player_host_", "trusted")), "repaired videos always wait");
