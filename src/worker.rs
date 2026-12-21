@@ -1975,6 +1975,38 @@ fn evidence_code(original: ErrorCode, ev: &Evidence) -> (ErrorCode, Option<Strin
     }
 }
 
+/// The card's line (Greek) for a page whose article has an unnamed player
+/// that gave no video (P21.6d): it names at most three of its hosts. Only for
+/// a job that ends with no video found and no more exact line, or with the
+/// diagnostic run's "no video" line. `None` otherwise.
+fn frame_player_line_el(code: ErrorCode, line: Option<&str>, hosts: &[String]) -> Option<String> {
+    let fits = match code {
+        ErrorCode::NoVideoOnPage => true,
+        ErrorCode::NoStreamFound | ErrorCode::UnsupportedUrl => line.is_none(),
+        _ => false,
+    };
+    if hosts.is_empty() || !fits {
+        return None;
+    }
+    Some(format!(
+        "Το άρθρο έχει player βίντεο από {} που δεν διαβάστηκε αυτόματα. Ανοίξτε τον σύνδεσμο και ελέγξτε το βίντεο· αν είναι το σωστό, κατεβάστε το με το χέρι και χρησιμοποιήστε «Μεταφόρτωση αρχείου» σε αυτή την εργασία.",
+        hosts[..hosts.len().min(3)].join(", ")
+    ))
+}
+
+/// The diagnostic snapshot that replaces the first look's (P21.6d): the
+/// diagnostic run does not read the players, so the first look's player
+/// hosts stay when it has none of its own.
+fn keep_frame_hosts(
+    passive: Option<&omni_browser::PageSnapshot>,
+    mut diag: omni_browser::PageSnapshot,
+) -> omni_browser::PageSnapshot {
+    if diag.frame_hosts.is_empty() {
+        diag.frame_hosts = passive.map(|s| s.frame_hosts.clone()).unwrap_or_default();
+    }
+    diag
+}
+
 /// What a failed web job's page left behind, for [`assess_failed_page`].
 struct FailedPage<'a> {
     url: &'a str,
@@ -2385,7 +2417,7 @@ async fn assess_failed_page(
         });
         // A run that was blocked or cut short leaves the first look as the evidence.
         if diag.complete || snapshot.is_none() {
-            snapshot = Some(diag_snap);
+            snapshot = Some(keep_frame_hosts(snapshot.as_ref(), diag_snap));
         }
     }
 
@@ -2399,7 +2431,15 @@ async fn assess_failed_page(
     if let Err(e) = repo.record_event(job_id, "INFO", Some(JobStage::Extract), &line) {
         warn!("Job #{job_id}: could not note the page evidence verdict: {e:#}");
     }
-    let (code, message) = evidence_code(original, &ev);
+    let (code, mut message) = evidence_code(original, &ev);
+    let hosts = snapshot.as_ref().map(|s| s.frame_hosts.as_slice()).unwrap_or_default();
+    if let Some(el) = frame_player_line_el(code, message.as_deref(), hosts) {
+        let note = format!("The article has a video player from {} that was not read", hosts.join(", "));
+        if let Err(e) = repo.record_event(job_id, "INFO", Some(JobStage::Extract), &note) {
+            warn!("Job #{job_id}: could not note the article's player: {e:#}");
+        }
+        message = Some(el);
+    }
     (code, message, snapshot)
 }
 
@@ -4138,6 +4178,25 @@ mod tests {
     }
 
     #[test]
+    fn the_card_names_the_articles_unnamed_player() {
+        let h = vec!["player.example-video.test".to_string()];
+        let line = frame_player_line_el(ErrorCode::NoStreamFound, None, &h).expect("a player line");
+        assert!(line.contains("player.example-video.test"), "{line}");
+        assert!(line.contains("«Μεταφόρτωση αρχείου»"), "{line}");
+        assert!(frame_player_line_el(ErrorCode::UnsupportedUrl, None, &h).is_some());
+        assert_eq!(frame_player_line_el(ErrorCode::VideoUnresolved, Some("Βρέθηκε βίντεο"), &h), None);
+        assert_eq!(frame_player_line_el(ErrorCode::NoStreamFound, Some("άλλη αιτία"), &h), None);
+        assert_eq!(frame_player_line_el(ErrorCode::NoStreamFound, None, &[]), None);
+        assert_eq!(frame_player_line_el(ErrorCode::Http403, None, &h), None);
+        assert!(frame_player_line_el(ErrorCode::NoVideoOnPage, Some("Δεν βρέθηκε βίντεο ούτε στον δεύτερο έλεγχο"), &h).is_some());
+        // At most three hosts are named.
+        let four: Vec<String> = (1..=4).map(|i| format!("p{i}.example-video.test")).collect();
+        let line = frame_player_line_el(ErrorCode::NoStreamFound, None, &four).unwrap();
+        assert!(line.contains("p1.example-video.test, p2.example-video.test, p3.example-video.test"), "{line}");
+        assert!(!line.contains("p4.example-video.test"), "{line}");
+    }
+
+    #[test]
     fn the_second_look_needs_repair_on_a_page_and_nothing_proven() {
         use EvidenceClass as C;
         for passive in [None, Some(C::Weak), Some(C::None)] {
@@ -4222,6 +4281,50 @@ mod tests {
         let (code, _, _) = assess_failed_page(&repo, "someone-else", id, &live, page()).await;
         assert_eq!(code, ErrorCode::NoStreamFound, "a lost lease gets no verdict either");
         assert_eq!(notes(&repo), 1);
+        drop(repo);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// A page whose only find is an unnamed player (P21.6d): the card names
+    /// its host, the job notes it, and the snapshot kept as evidence keeps the
+    /// host, also when the diagnostic run's snapshot takes its place.
+    #[tokio::test]
+    async fn a_failed_page_with_an_unnamed_player_names_its_host_on_the_card() {
+        let db = std::env::temp_dir().join(format!("omni_p216d_frame_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let repo = Repository::new(&db).unwrap();
+        let id = repo
+            .enqueue(&omni_core::models::NewJob::new("https://news.example/b", "slug-b", "Test Person"), 24)
+            .unwrap()
+            .job_id();
+        let job = repo.lease_job("w1", 60).unwrap().expect("leased");
+        assert_eq!(job.id, id);
+        let hosts = vec!["player.example".to_string()];
+        let mut snap = omni_browser::PageSnapshot::new("https://news.example/b");
+        snap.frame_hosts = hosts.clone();
+        let page = FailedPage {
+            url: "https://news.example/b",
+            mode: RepairMode::Off,
+            snapshot: Some(snap.clone()),
+            sniffed_streams: &[],
+            original: ErrorCode::NoStreamFound,
+            named_by_site: false,
+        };
+        let (code, line, kept) = assess_failed_page(&repo, "w1", id, &CancellationToken::new(), page).await;
+        assert_eq!(code, ErrorCode::NoStreamFound, "an unnamed player alone is weak: the code stands");
+        assert_eq!(line, frame_player_line_el(ErrorCode::NoStreamFound, None, &hosts));
+        assert!(line.as_deref().is_some_and(|l| l.contains("player.example")), "{line:?}");
+        assert_eq!(kept.map(|s| s.frame_hosts), Some(hosts.clone()));
+        let events = repo.get_job_events(id, 50).unwrap();
+        assert!(events.iter().any(|e| e.message == "The article has a video player from player.example that was not read"), "{events:?}");
+        assert!(events.iter().any(|e| e.message.contains("frame:player.example")), "{events:?}");
+
+        // The diagnostic snapshot that replaces the first look keeps its hosts.
+        let diag = omni_browser::PageSnapshot::new("https://news.example/b");
+        assert_eq!(keep_frame_hosts(Some(&snap), diag).frame_hosts, hosts);
+        let mut own = omni_browser::PageSnapshot::new("https://news.example/b");
+        own.frame_hosts = vec!["other.example".into()];
+        assert_eq!(keep_frame_hosts(Some(&snap), own).frame_hosts, vec!["other.example".to_string()]);
         drop(repo);
         let _ = std::fs::remove_file(&db);
     }

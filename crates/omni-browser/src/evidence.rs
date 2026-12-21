@@ -83,8 +83,38 @@ pub struct PageSnapshot {
     /// so later checks have them from the saved snapshot alone.
     #[serde(default)]
     pub ad_media: Vec<String>,
+    /// Hosts (never addresses) of the unnamed players in the article body
+    /// (P21.6d), checked by [`frame_hosts`], so the card can name them.
+    #[serde(default)]
+    pub frame_hosts: Vec<String>,
     /// RFC 3339.
     pub captured_at: String,
+}
+
+/// Most player hosts a snapshot keeps.
+const MAX_FRAME_HOSTS: usize = 8;
+
+/// The hosts of unnamed player pages (P21.6d): lower-case DNS names only, at
+/// most 253 characters, no IP literal, no repeats, at most
+/// [`MAX_FRAME_HOSTS`], in page order. Anything else is left out, so a host
+/// is safe to show on the card.
+pub fn frame_hosts<'a>(urls: impl Iterator<Item = &'a str>) -> Vec<String> {
+    static HOST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = HOST.get_or_init(|| {
+        regex::Regex::new(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$").unwrap()
+    });
+    let mut out: Vec<String> = Vec::new();
+    for u in urls {
+        if out.len() >= MAX_FRAME_HOSTS {
+            break;
+        }
+        let Some(h) = omni_core::urlnorm::player_host(u) else { continue };
+        if h.len() > 253 || omni_core::urlnorm::is_ip_host(&h) || !re.is_match(&h) || out.contains(&h) {
+            continue;
+        }
+        out.push(h);
+    }
+    out
 }
 
 /// Cut `s` to at most `max` bytes on a char boundary.
@@ -701,6 +731,11 @@ pub fn classify(
     }
     if snap.meta.iter().any(|(k, v)| k.eq_ignore_ascii_case("og:type") && v.trim().to_ascii_lowercase().starts_with("video")) {
         push_signal(&mut weak, "og:type video".into());
+    }
+    // An unnamed player in the article body (P21.6d): something to look at,
+    // never proof of the page's own video.
+    for h in &snap.frame_hosts {
+        push_signal(&mut weak, format!("frame:{h}"));
     }
 
     let (class, mut signals) = if !protected.is_empty() {
@@ -1742,5 +1777,47 @@ mod tests {
         let not_video = r#"{"@type":"NewsArticle","thumbnailUrl":"https://img.example/t.jpg"}"#;
         assert!(pics(&[not_video], &[]).is_empty());
         assert!(pics(&["not json", "{}"], &[]).is_empty());
+    }
+
+    // ---- unnamed players (P21.6d) ----
+
+    #[test]
+    fn frame_hosts_keeps_only_checked_dns_names() {
+        let long = format!("https://{}.example-video.test/p", ["a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60)].join("."));
+        let urls = [
+            "https://Player.Example-Video.test./e/1?token=secret",
+            "http://192.0.2.1/p",
+            "http://[::1]:5555/p",
+            "https://bad_host!/p",
+            long.as_str(),
+            "ftp://files.example-video.test/p",
+            "https://player.example-video.test/e/2",
+        ];
+        assert_eq!(frame_hosts(urls.iter().copied()), vec!["player.example-video.test".to_string()]);
+        let many: Vec<String> = (0..12).map(|i| format!("https://p{i}.example-video.test/e")).collect();
+        let got = frame_hosts(many.iter().map(String::as_str));
+        assert_eq!(got.len(), MAX_FRAME_HOSTS);
+        assert_eq!(got[0], "p0.example-video.test", "page order");
+        assert_eq!(got[7], "p7.example-video.test");
+    }
+
+    #[test]
+    fn an_unnamed_player_alone_makes_the_page_weak() {
+        let mut s = snap();
+        assert_eq!(class_of(&s), EvidenceClass::None);
+        s.frame_hosts = vec!["player.example-video.test".into()];
+        let e = classify(&s, &[], None, no_ads);
+        assert_eq!(e.class, EvidenceClass::Weak);
+        assert_eq!(e.signals, vec!["frame:player.example-video.test".to_string()]);
+    }
+
+    #[test]
+    fn a_snapshot_saved_before_frame_hosts_still_loads() {
+        let old: PageSnapshot = serde_json::from_str(r#"{"page_url":"https://x.example/","final_url":null,"title":null,"canonical":null,"meta":[],"ld_json":[],"network":[],"players":[],"scripts":[],"posters":[],"html":null,"ready_state":null,"ad_media":[],"captured_at":"t"}"#).unwrap();
+        assert!(old.frame_hosts.is_empty());
+        let mut s = PageSnapshot::new("https://news.example/a");
+        s.frame_hosts = vec!["player.example-video.test".into()];
+        let back: PageSnapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.frame_hosts, s.frame_hosts);
     }
 }

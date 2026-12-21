@@ -1857,6 +1857,11 @@ impl StreamSniffer {
             net_log.lock().map(|log| log.entries().into_iter().map(|e| e.url).collect()).unwrap_or_default();
         let (declared_list, declared_meta) =
             supersede_renditions(candidates.lock().await.clone(), &*dom_meta.lock().await, &page_url, &played);
+        // The card names the article's unnamed players by host (P21.6d),
+        // whether or not one is taken.
+        snapshot.frame_hosts = crate::evidence::frame_hosts(
+            declared_list.iter().filter(|(_, u)| declared_meta.get(u).is_some_and(|m| m.frame)).map(|(_, u)| u.as_str()),
+        );
         // An unnamed player page is only the last resort (P21.6a).
         let (alone_list, alone_meta) = frames_only_alone(declared_list, declared_meta);
         let (sorted_candidates, meta) = final_candidates(alone_list, &alone_meta);
