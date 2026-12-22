@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "omni-broadcast"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "omni-browser"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "omni-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "inquire",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "omni-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "omni-email"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "omni-ingest"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "omni-service"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "omni-core",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "omni-setup"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "omni-cli",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "omni-web"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",

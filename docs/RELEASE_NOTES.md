@@ -1,12 +1,95 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.4.0 (2026-12-22)  
+**Latest version:** 1.5.0 (2026-12-22)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.5.0
+
+**Date:** 2026-12-22
+
+The on-air output format did not change. The folders did not change. To
+upgrade, run the new Setup on the server
+([Administrator Guide](ADMIN_GUIDE.md) §2.2). The database and the settings of
+version 1.4.0 stay.
+
+**After the upgrade, two things are different without a change of a setting:**
+
+- a video longer than 30 minutes waits for MCR (§1);
+- if the language model is on, the system also sends it the titles and the
+  descriptions of the links (§3).
+
+You can set the two of them to off.
+
+### 1. Long videos: the whole or a piece
+
+- The system does not send a video longer than 30 minutes by itself. The video
+  waits in the group **«Μεγάλα βίντεο: ολόκληρο ή κομμάτι;»** until a person
+  selects. There is no time limit for the selection.
+- **«Ολόκληρο ή κομμάτι…»** opens a window with the video and a row of its
+  frames. Set the start and the end with the two handles, with the keys **I**
+  and **O**, or type the times.
+- If the mail contains times, the window shows them. It does not apply them by
+  itself.
+- For a video longer than 3 hours, you can send only a piece. Before, the
+  system refused such a video.
+- The system keeps the downloaded video for 3 days. After that, it downloads
+  the video again when you select.
+- The administrator can change the limit of 30 minutes, or set it to 0 to stop
+  the question.
+
+Refer to the User Guide, §4.4.
+
+### 2. Preview
+
+- **«Προεπισκόπηση»** plays a downloaded video in the browser, before or after
+  the delivery, while the system keeps the file. You can make the window
+  larger. The preview sends nothing.
+
+### 3. Names from the link
+
+- The system reads the title of each link: articles, YouTube, Instagram,
+  Facebook, TikTok and others. For a post, it reads the text of the post.
+- The card shows this title below the file name, when the name does not already
+  say it.
+- When the language model is on, it uses this title for a better file name. If
+  the journalist wrote a name, its first word stays first.
+- An open mail can show one sentence with the tag «AI»: what the journalist
+  asks for. It is information only.
+
+### 4. The language model: use and limit
+
+- For Claude, the system now uses the interface of Anthropic directly, with the
+  same key. A part of each question is kept at the provider and costs less the
+  next time.
+- One mail is at most one question. There is a limit of 300 questions each day.
+  The administrator can change it.
+- **Admin** shows the use of today and of the last 30 days, with an estimated
+  cost for Claude Haiku 5.5.
+
+### 5. Videos of articles on unknown sites
+
+- Some sites show our browser a check for human visitors in place of the
+  article, or do not show the video of the article. The system now also reads
+  the text of the article from the public WordPress interface of the site, if
+  there is one. It then downloads the videos of that text, for example a
+  YouTube video.
+- The system never tries to pass a check for human visitors. If there is no
+  other way, the job shows this reason (`SITE_CHECK`) and tells MCR what to do.
+- The system finds more videos on sites that are made with a page builder.
+
+### Known limits
+
+- You can send only one piece from each job.
+- You cannot cut a video that is already delivered.
+- The kept original of a long video can use many GB. Keep sufficient free space
+  for the long videos of 3 days.
 
 ---
 
