@@ -26,6 +26,7 @@ use omni_broadcast::downloader::{Downloader, LinkInfo};
 use omni_broadcast::errors::ErrorCode;
 use omni_broadcast::card::{self, ImageEvidence, ImageSource};
 use omni_broadcast::repair::JobKind;
+use omni_broadcast::clip_gate::ClipWait;
 use omni_broadcast::pipeline::{BroadcastEngine, DeliveryMode, LeaseLost, RunOutcome};
 use omni_broadcast::repair_gate::{self, Candidate, GateFacts, Prober, Resolver, ToolProber, Verified};
 use omni_browser::recipe::{self, Fetcher, LiveAction, Recipe, RecipeOutcome};
@@ -77,6 +78,8 @@ pub enum Disposition {
     /// A trusted recipe's video is made and verified but the watchfolder did not
     /// answer (P11.2a): the job waits for it, with its automatic-delivery marker.
     Parked,
+    /// The video found is long and the desk must choose (P23.3): park the job.
+    ClipWait(ClipWait),
     /// The job is no longer ours: write nothing more.
     Lost,
     /// End the job (REQUIRES_REVIEW) with this code and message instead of the one it had.
@@ -94,6 +97,7 @@ pub fn disposition(result: &LadderResult, mode: RepairMode, budget: Duration) ->
         LadderResult::Held { .. } => Disposition::Held,
         LadderResult::Delivered { .. } => Disposition::Delivered,
         LadderResult::Parked { .. } => Disposition::Parked,
+        LadderResult::ClipWait(wait) => Disposition::ClipWait(wait.clone()),
         LadderResult::Lost => Disposition::Lost,
         LadderResult::Exhausted if mode == RepairMode::Hold => Disposition::Finish {
             code: ErrorCode::RepairExhausted,
@@ -136,6 +140,8 @@ pub enum LadderResult {
     /// As `Delivered`, but the watchfolder did not answer: the made and verified
     /// video waits for it (P11.2a), and the attempt stays `auto_delivering`.
     Parked { recipe_hash: String },
+    /// The best verified video is long: nothing was made, the desk must choose (P23.3).
+    ClipWait(ClipWait),
     /// Shadow mode: this is what would have been used. Nothing was downloaded.
     ShadowFound { verified: Vec<Verified> },
     /// No candidate passed the gate, or the downloads of those that did failed.
@@ -1126,6 +1132,7 @@ pub async fn run(
         LadderResult::Delivered { .. } => "auto_delivered".to_string(),
         // Not delivered yet: the marker the delivery after the wait completes (P11.2a).
         LadderResult::Parked { .. } => "auto_delivering".to_string(),
+        LadderResult::ClipWait(_) => "clip_wait".to_string(),
         LadderResult::ShadowFound { .. } => "shadow_found".to_string(),
         LadderResult::NothingVerified => end.outcome.take().unwrap_or_else(|| "nothing_verified".to_string()),
         LadderResult::Exhausted => "exhausted".to_string(),
@@ -1144,7 +1151,12 @@ pub async fn run(
     // close the rung for it for 24 h (a canary pass or a new yt-dlp build reopens it).
     let found = matches!(
         result,
-        LadderResult::Held { .. } | LadderResult::Delivered { .. } | LadderResult::Parked { .. } | LadderResult::ShadowFound { .. } | LadderResult::Lost
+        LadderResult::Held { .. }
+            | LadderResult::Delivered { .. }
+            | LadderResult::Parked { .. }
+            | LadderResult::ClipWait(_)
+            | LadderResult::ShadowFound { .. }
+            | LadderResult::Lost
     );
     if end.llm_calls > 0 && !found {
         if let Some(domain) = end.domain.as_deref() {
@@ -1798,6 +1810,19 @@ async fn ladder(
                 end.next_index = index as i64;
                 return LadderResult::Parked { recipe_hash };
             }
+            HoldStep::ClipWait(wait) => {
+                // The video is found and nothing was delivered: no next candidate, and no
+                // automatic-delivery marker, since a person decides now.
+                if let (DeliveryMode::Deliver, Some(attempt_id)) = (mode, attempt) {
+                    if let Err(e) = ctx.repo.clear_attempt_auto_delivering(attempt_id) {
+                        warn!("Job #{job_id}: the automatic-delivery marker could not be cleared: {e:#}");
+                    }
+                }
+                end.recipe_id = (recipe_id != 0).then_some(recipe_id);
+                end.recipe_hash = (!recipe_hash.is_empty()).then(|| recipe_hash.clone());
+                end.next_index = index as i64;
+                return LadderResult::ClipWait(wait);
+            }
             HoldStep::Skipped | HoldStep::Failed => {
                 // This candidate never reached the watchfolder: its marker must not outlive it.
                 if let (DeliveryMode::Deliver, Some(attempt_id)) = (mode, attempt) {
@@ -1968,6 +1993,11 @@ async fn next_step(
         HoldStep::Held { url } => url,
         // Hold never delivers (`hold_one` reports that as a stop), so it never waits for the watchfolder.
         HoldStep::Delivered { .. } | HoldStep::Parked { .. } => return NextResult::Failed,
+        // A next choice is held, and has no earlier choice of a piece: never asked about.
+        HoldStep::ClipWait(_) => {
+            restore();
+            return NextResult::Failed;
+        }
         HoldStep::Lost => return NextResult::Lost,
         HoldStep::Skipped | HoldStep::Failed => {
             restore();
@@ -2076,6 +2106,8 @@ enum HoldStep {
     /// Made and verified for `DeliveryMode::Deliver`, but the watchfolder did not
     /// answer: the video waits for it (P11.2a).
     Parked { url: String },
+    /// Downloaded, and long: nothing was made or delivered, the desk must choose (P23.3).
+    ClipWait(ClipWait),
     /// Not tried: the address or its host is no longer one to use.
     Skipped,
     /// The download failed (noted on the job).
@@ -2137,6 +2169,7 @@ async fn hold_one(
     repaired.url = url.to_string();
     match ctx.env.download(repaired, owner, referer, cancel, mode).await {
         Ok(RunOutcome::Held) => HoldStep::Held { url: url.to_string() },
+        Ok(RunOutcome::ClipWait(wait)) => HoldStep::ClipWait(wait),
         Ok(RunOutcome::Delivered) if mode == DeliveryMode::Deliver => HoldStep::Delivered { url: url.to_string() },
         Ok(RunOutcome::Delivered) => {
             // Hold never delivers; if it ever did, say so loudly and stop.
@@ -2308,7 +2341,7 @@ fn duration_counts(v: &Verified, delivered: Option<f64>) -> bool {
 fn delivered_secs(repo: &Repository, domain: &str, url: &str) -> Option<f64> {
     let row = repo.list_canaries_for(domain).ok()?.into_iter().find(|c| c.url == url)?;
     let job = repo.get_job(row.job_id?).ok().flatten()?;
-    (job.duration_secs > 0.0).then_some(job.duration_secs)
+    Some(job.video_secs()).filter(|s| *s > 0.0)
 }
 
 /// The overnight self-heal for one broken site (P10.14): the recipe rung and,

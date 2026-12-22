@@ -18,6 +18,7 @@ use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute, Pr
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
 use crate::rewrapper::Rewrapper;
+use crate::clip_gate::{ClipWait, Gate, Why};
 use crate::transcoder::{EncodeNote, LoudnessTarget, Transcoder};
 
 /// `Err(why)` when the temp or watchfolder volume lacks room for a clip of
@@ -73,12 +74,15 @@ pub enum DeliveryMode {
 
 /// How a run that returned `Ok` ended (P10.5). The worker parks or
 /// completes the job from this, not from what the database says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     /// The file is in the watchfolder.
     Delivered,
     /// The file is held for MCR; nothing was delivered.
     Held,
+    /// The video is long and the desk has not chosen (P23.3): nothing was made.
+    /// Not a failure and not a delivery; nothing more is tried for the job.
+    ClipWait(ClipWait),
 }
 
 /// How [`BroadcastEngine::deliver_ready`] ended (P11.2a) when it returned `Ok`.
@@ -905,6 +909,9 @@ pub struct BroadcastEngine {
     /// The longest source taken, in seconds (P17.66): always
     /// [`crate::probe::MAX_SOURCE_SECONDS`] outside tests.
     max_source_secs: f64,
+    /// `clip.ask_over_mins`, live (P23.3): a longer video waits for the desk.
+    /// `None`: nobody is asked, as for every engine but the daemon's workers'.
+    clip_gate: Option<omni_core::config::LiveClip>,
 }
 
 /// `retry.max_age_mins` when the daemon sets none: the owner's two hours.
@@ -1234,6 +1241,7 @@ impl BroadcastEngine {
             pacer: crate::pacing::HostPacer::default(),
             second_route: false,
             max_source_secs: crate::probe::MAX_SOURCE_SECONDS,
+            clip_gate: None,
         }
     }
 
@@ -1243,6 +1251,12 @@ impl BroadcastEngine {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_max_source_secs(mut self, secs: f64) -> Self {
         self.max_source_secs = secs;
+        self
+    }
+
+    /// Ask the desk about a video longer than this live limit (P23.3).
+    pub fn with_clip_gate(mut self, limit: omni_core::config::LiveClip) -> Self {
+        self.clip_gate = Some(limit);
         self
     }
 
@@ -1486,9 +1500,12 @@ impl BroadcastEngine {
         cookies: Option<&str>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        self.process_job_mode(job, owner, referer, user_agent, cookies, cancel, DeliveryMode::Deliver)
-            .await
-            .map(|_| ())
+        let run = self.process_job_mode(job, owner, referer, user_agent, cookies, cancel, DeliveryMode::Deliver).await?;
+        match run {
+            RunOutcome::Delivered | RunOutcome::Held => Ok(()),
+            // Only an engine with the gate on, and the daemon's workers read the outcome itself.
+            RunOutcome::ClipWait(wait) => Err(anyhow::anyhow!(wait.message()).context(ErrorCode::LongVideo.as_str())),
+        }
     }
 
     /// [`Self::process_job_mode`] with `ytdl` as this one run's yt-dlp in place
@@ -1796,6 +1813,7 @@ impl BroadcastEngine {
         };
 
         match self.finish_from_source(job, owner, source, job_temp, cancel, delivery).await {
+            Ok(wait @ RunOutcome::ClipWait(_)) => Ok(wait),
             Ok(outcome) => {
                 let _ = self.repo.record_event(job_id, "INFO", None, "The second route made a compliant file");
                 Ok(outcome)
@@ -1895,6 +1913,92 @@ impl BroadcastEngine {
         Ok(remuxed.path)
     }
 
+    /// The desk must choose what of `source` is made (P23.3): the file is
+    /// moved to the job's clip folder, or left where it is when it is not this
+    /// run's own (an attachment), and the workspace goes. A file that cannot
+    /// be moved is no reason to go on: the job waits and a choice downloads it
+    /// again. Nothing is moved for a job that is not ours any more.
+    async fn wait_for_the_desk(
+        &self,
+        job: &Job,
+        owner: &str,
+        picture_secs: f64,
+        why: Why,
+        source: PathBuf,
+        job_temp: &Path,
+        cancel: &Option<CancellationToken>,
+    ) -> Result<RunOutcome> {
+        let job_id = job.id;
+        if is_cancelled(cancel) || !self.repo.owns_lease(job_id, owner).unwrap_or(true) {
+            return Err(self.lost(job_id, JobStage::Transcode, job_temp).await);
+        }
+        let ours = source.starts_with(job_temp)
+            || source.starts_with(omni_core::locker::capture_dir(&self.temp_dir, job_id));
+        let kept = if ours {
+            let temp = self.temp_dir.clone();
+            let moved = tokio::task::spawn_blocking(move || omni_core::clip::keep_source(&temp, job_id, &source)).await;
+            match moved.map_err(anyhow::Error::from).and_then(|r| r.map_err(anyhow::Error::from)) {
+                Ok(name) => Some(name),
+                Err(e) => {
+                    warn!("Job #{job_id}: the long video could not be kept, a choice downloads it again: {e:#}");
+                    None
+                }
+            }
+        } else {
+            // The file an earlier wait kept stays the one to choose from.
+            job.clip_source.clone().filter(|n| omni_core::clip::clip_dir(&self.temp_dir, job_id).join(n) == source)
+        };
+        WatchfolderDelivery::cleanup_job_temp_files(job_temp).await;
+        let wait = ClipWait { source: kept, source_ms: (picture_secs * 1000.0).round() as i64, why };
+        info!("Job #{job_id}: {}", wait.message());
+        Ok(RunOutcome::ClipWait(wait))
+    }
+
+    /// Delivered, its source archived: what the desk chose from is not needed any more.
+    async fn discard_clip(&self, job: &Job) {
+        if job.clip_state.is_some() {
+            let (temp, id) = (self.temp_dir.clone(), job.id);
+            let _ = tokio::task::spawn_blocking(move || omni_core::clip::discard(&temp, id)).await;
+        }
+    }
+
+    /// The kept file of a decided job cannot be made into a compliant one: it
+    /// goes, and the next run downloads the link again with the choice kept.
+    /// `false`, nothing removed: the job is not this worker's any more.
+    pub async fn drop_kept_source(&self, job: &Job, owner: &str) -> Result<bool> {
+        if !self.repo.forget_kept_source(job.id, owner)? {
+            return Ok(false);
+        }
+        self.discard_clip(job).await;
+        let _ = self.repo.record_event(job.id, "WARN", None, "The kept file could not be used; the next run downloads the video again and keeps the choice");
+        Ok(true)
+    }
+
+    /// The source kept for `job` while the desk chose (P23.3), when it is still there.
+    pub fn kept_clip_source(&self, job: &Job) -> Option<PathBuf> {
+        omni_core::clip::kept_source(&self.temp_dir, job)
+    }
+
+    /// Make a decided job from the source kept while it waited (P23.3): no
+    /// download, no page. The file is outside the workspace, so a run that
+    /// fails leaves it for the next.
+    pub async fn process_kept(
+        &self,
+        job: Job,
+        owner: &str,
+        source: PathBuf,
+        cancel: Option<CancellationToken>,
+    ) -> Result<RunOutcome> {
+        let job_id = job.id;
+        let job_temp = self.temp_dir.join("jobs").join(job_id.to_string());
+        tokio::fs::create_dir_all(&job_temp)
+            .await
+            .with_context(|| format!("Failed creating the workspace for job #{job_id} at {job_temp:?}"))
+            .context(ErrorCode::PipelineFailed.as_str())?;
+        let _ = self.repo.record_event(job_id, "INFO", Some(JobStage::Download), "Using the file kept while the desk chose; nothing to download");
+        self.finish_from_source(job, owner, source, job_temp, cancel, DeliveryMode::Deliver).await
+    }
+
     /// Stages 2–6, from a source file on disk to the watchfolder.
     async fn finish_from_source(
         &self,
@@ -1935,16 +2039,45 @@ impl BroadcastEngine {
         // (P17.38); a failed probe is PROBE_FAILED below, with no
         // measurement, no encoder and no room check.
         let probed = transcoder.probe_for_transcode(job_id, &downloaded_file).await;
-        // A source over 3 hours is refused here, before any encode (P17.66):
-        // it would only end TRANSCODE_TIMEOUT after 3 hours of work.
-        let max_secs = self.max_source_secs;
-        if let Some(Err(e)) = probed.as_ref().ok().map(|p| crate::probe::check_source_length_against(p.duration_secs, max_secs)) {
-            let why = format!("{e:#}");
-            warn!("Job #{job_id}: {why}");
-            let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Transcode), &why);
-            WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
-            return Err(e);
-        }
+        // A video over the limit waits here for the desk, before any encode (P23.3);
+        // one over 3 hours nobody is asked about is refused (P17.66): it would only
+        // end TRANSCODE_TIMEOUT after 3 hours of work.
+        let ask = match delivery {
+            DeliveryMode::Deliver => self.clip_gate.as_ref().map(|g| g.ask_over_mins()),
+            DeliveryMode::Hold { .. } => None,
+        };
+        // The very file the desk chose from, not a new download of the link. A locker page's
+        // file is fetched again by every run, whatever its address here looks like.
+        let same_file = (job.url.starts_with("attachment://") && job.url != omni_core::locker::CAPTURE_URL)
+            || self.kept_clip_source(&job).as_ref() == Some(&downloaded_file);
+        let gate = probed.as_ref().ok().map(|p| (p, crate::clip_gate::judge(&job, p, same_file, ask, self.max_source_secs)));
+        let piece = match gate {
+            None | Some((_, Ok(Gate::Whole))) => None,
+            Some((_, Ok(Gate::Piece(cut)))) => Some(cut),
+            Some((p, Ok(Gate::Ask(why)))) => {
+                // A file that does not say its length: the one chosen from before.
+                let secs = Some(p.picture_secs()).filter(|s| *s > 0.0).or(job.source_secs).unwrap_or(0.0);
+                return self.wait_for_the_desk(&job, owner, secs, why, downloaded_file, &job_temp, &cancel).await;
+            }
+            Some((_, Err(e))) => {
+                let why = format!("{e:#}");
+                warn!("Job #{job_id}: {why}");
+                let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Transcode), &why);
+                WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
+                return Err(e);
+            }
+        };
+        let length_unknown = piece.is_none() && probed.as_ref().is_ok_and(|p| !(p.duration_secs.is_finite() && p.duration_secs > 0.0));
+        // From here on the source is as long as the piece.
+        let probed = match &piece {
+            None => probed,
+            Some(cut) => {
+                let line = format!("Making the piece {:.2} s to {:.2} s of the video", cut.in_ms() as f64 / 1000.0, cut.out_ms() as f64 / 1000.0);
+                let _ = self.repo.record_event(job_id, "INFO", Some(JobStage::Transcode), &line);
+                probed.map(|p| p.of_piece(cut))
+            }
+        };
+        let transcoder = transcoder.with_piece(piece);
         let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 
         // Loudness pass one runs before an encoder is taken (P18.24), so a
@@ -2039,6 +2172,24 @@ impl BroadcastEngine {
                 return Err(e);
             }
         };
+
+        // 2b. A source that does not say its length: what was made of it does.
+        // Over the limit it is dropped here, and the desk is asked (P23.3).
+        if length_unknown && (ask.is_some_and(|m| m > 0) || job.clip_state.is_some()) {
+            let made = match crate::probe::probe(&self.ffprobe_path, &intermediate_mxf).await {
+                Ok(p) => p.duration_secs,
+                Err(e) => {
+                    let err_msg = format!("The length of the made file could not be read: {e:#}");
+                    error!("Job #{job_id}: {err_msg}");
+                    let _ = self.repo.record_event(job_id, "ERROR", Some(JobStage::Transcode), &err_msg);
+                    WatchfolderDelivery::cleanup_job_temp_files(&job_temp).await;
+                    return Err(e.context(ErrorCode::ProbeFailed.as_str()));
+                }
+            };
+            if let Some(why) = crate::clip_gate::judge_made(&job, made, same_file, ask, self.max_source_secs) {
+                return self.wait_for_the_desk(&job, owner, made, why, downloaded_file, &job_temp, &cancel).await;
+            }
+        }
 
         // 3. Rewrap stage (SMPTE RDD9 OP1a MXF)
         self.enter_stage(job_id, owner, JobStage::Rewrap, &job_temp).await?;
@@ -2148,6 +2299,7 @@ impl BroadcastEngine {
         };
 
         self.after_delivery(job_id, owner, &slug, &delivered, duration, Some(&downloaded_file), &job_temp).await;
+        self.discard_clip(&job).await;
         info!("Job #{} ({}) broadcast ingest successfully finished!", job_id, slug);
         Ok(RunOutcome::Delivered)
     }
@@ -2423,7 +2575,8 @@ impl BroadcastEngine {
         let source = if job.url.starts_with("attachment://") {
             job.source_path.as_deref().map(PathBuf::from).filter(|p| p.is_file())
         } else {
-            crate::downloader::find_downloaded_file(&job_temp).await
+            // A decided long video made from its kept file has no download here (P23.3).
+            crate::downloader::find_downloaded_file(&job_temp).await.or_else(|| self.kept_clip_source(job))
         };
 
         // A stop is under way: back to waiting at once, as it is (no event).
@@ -2453,6 +2606,7 @@ impl BroadcastEngine {
                 let bytes = job.ready_bytes.unwrap_or(0).max(0) as u64;
                 let delivered = crate::delivery::Delivered { path: PathBuf::from(&path), filename, suffixed: false, bytes };
                 self.after_delivery(job_id, owner, &slug, &delivered, duration, source.as_deref(), &job_temp).await;
+                self.discard_clip(job).await;
                 return Ok(ReadyOutcome::Delivered);
             }
             None => {}
@@ -2545,6 +2699,7 @@ impl BroadcastEngine {
         };
         drop(guard);
         self.after_delivery(job_id, owner, &slug, &delivered, duration, source.as_deref(), &job_temp).await;
+        self.discard_clip(job).await;
         info!("Job #{job_id} ({slug}) delivered after waiting for the watchfolder");
         Ok(ReadyOutcome::Delivered)
     }

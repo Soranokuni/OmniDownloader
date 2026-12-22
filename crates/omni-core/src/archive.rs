@@ -286,6 +286,17 @@ pub fn archive_source(
 /// A source older than this is downloaded again, not reused (P22.4).
 pub const REUSE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
+/// `file` made plain, when it is a non-empty file inside `root`: `..` and
+/// links are followed first, so neither leads out of it.
+pub fn file_inside(root: &Path, file: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize().with_context(|| format!("no archive at {root:?}"))?;
+    let file = file.canonicalize().with_context(|| format!("{file:?} is not in the archive any more"))?;
+    anyhow::ensure!(file.starts_with(&root), "{file:?} is not inside the archive");
+    let meta = fs::metadata(&file).with_context(|| format!("cannot read {file:?}"))?;
+    anyhow::ensure!(meta.is_file() && meta.len() > 0, "{file:?} is not a file with content");
+    Ok(file)
+}
+
 /// Copy the archived source `file` into `dir` as `source.{ext}`, for a second
 /// job of the same video (P22.4). The archive's file is only read. An error
 /// when it is not a plain, non-empty file inside `root`, is older than
@@ -293,11 +304,8 @@ pub const REUSE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 
 /// The copy keeps the file's time, so a source is never reused for longer by
 /// being archived again.
 pub fn copy_for_reuse(root: &Path, file: &Path, dir: &Path) -> Result<PathBuf> {
-    let root = root.canonicalize().with_context(|| format!("no archive at {root:?}"))?;
-    let file = file.canonicalize().with_context(|| format!("{file:?} is not in the archive any more"))?;
-    anyhow::ensure!(file.starts_with(&root), "{file:?} is not inside the archive");
+    let file = file_inside(root, file)?;
     let meta = fs::metadata(&file).with_context(|| format!("cannot read {file:?}"))?;
-    anyhow::ensure!(meta.is_file() && meta.len() > 0, "{file:?} is not a file with content");
     let age = meta.modified().context("the file has no time")?.elapsed().context("the file is from the future")?;
     anyhow::ensure!(age <= REUSE_MAX_AGE, "{file:?} is too old to be used again");
 

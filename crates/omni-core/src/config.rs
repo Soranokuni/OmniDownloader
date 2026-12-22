@@ -983,6 +983,52 @@ impl Default for RetryConfig {
     }
 }
 
+/// Long videos (`clip` in config.json, P23.3). Old files without the section
+/// load with these defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipConfig {
+    /// A video longer than this many minutes is not made and delivered until
+    /// the desk chooses the whole or a piece of it. 0: never ask. Read as at
+    /// most [`MAX_CLIP_ASK_MINS`].
+    #[serde(default = "default_clip_ask_over_mins")]
+    pub ask_over_mins: u32,
+}
+
+/// The largest `clip.ask_over_mins`: 3 hours, the longest video that is made whole.
+pub const MAX_CLIP_ASK_MINS: u32 = 180;
+
+fn default_clip_ask_over_mins() -> u32 {
+    30
+}
+
+impl Default for ClipConfig {
+    fn default() -> Self {
+        Self { ask_over_mins: default_clip_ask_over_mins() }
+    }
+}
+
+/// `clip.ask_over_mins` as the running daemon uses it, shared by the engine
+/// and the admin panel (the [`LivePerformance`] pattern): a change reaches the
+/// next video.
+#[derive(Debug, Clone, Default)]
+pub struct LiveClip(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl LiveClip {
+    pub fn new(cfg: ClipConfig) -> Self {
+        let live = Self::default();
+        live.set(cfg);
+        live
+    }
+
+    pub fn ask_over_mins(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set(&self, cfg: ClipConfig) {
+        self.0.store(cfg.ask_over_mins.min(MAX_CLIP_ASK_MINS), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Alerts written to the Windows Event Log (`alerts` in config.json, P11.14).
 /// Old files without the section load with these defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1380,6 +1426,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub retry: RetryConfig,
 
+    /// Long videos wait for the desk (P23.3).
+    #[serde(default)]
+    pub clip: ClipConfig,
+
     /// File-locker links (P11.15).
     #[serde(default)]
     pub locker: LockerConfig,
@@ -1522,6 +1572,7 @@ impl Default for AppConfig {
             llm: LlmConfig::default(),
             repair: RepairConfig::default(),
             retry: RetryConfig::default(),
+            clip: ClipConfig::default(),
             locker: LockerConfig::default(),
             alerts: AlertsConfig::default(),
             pacing: PacingConfig::default(),
@@ -2342,6 +2393,26 @@ mod tests {
         // Saved and read back unchanged.
         let back: AppConfig = serde_json::from_str(&serde_json::to_string(&all).unwrap()).unwrap();
         check(&back.retry, (200, 15, 7, 90));
+    }
+
+    /// P23.3: a 1.4.0 config asks over 30 minutes; 0 stays 0; the running
+    /// value is never over 3 hours; the example has the default.
+    #[test]
+    fn clip_section_defaults_and_parses() {
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.clip.ask_over_mins, 30);
+        let empty: AppConfig = serde_json::from_str(r#"{"clip":{"_comment":"x"}}"#).unwrap();
+        assert_eq!(empty.clip, ClipConfig::default());
+        let off: AppConfig = serde_json::from_str(r#"{"clip":{"ask_over_mins":0}}"#).unwrap();
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(back.clip.ask_over_mins, 0);
+        let live = LiveClip::new(old.clip);
+        let shared = live.clone();
+        assert_eq!(shared.ask_over_mins(), 30);
+        live.set(ClipConfig { ask_over_mins: 999 });
+        assert_eq!(shared.ask_over_mins(), 180);
+        let example: AppConfig = serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        assert_eq!(example.clip, ClipConfig::default());
     }
 
     /// P17.56: the shipped example names every top-level setting the daemon

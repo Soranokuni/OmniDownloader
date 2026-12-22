@@ -14,6 +14,7 @@ pub mod novideo;
 pub mod parser;
 pub mod preview;
 pub mod source;
+pub mod timecodes;
 pub mod watcher;
 
 pub use decontaminate::decontaminate_email_body;

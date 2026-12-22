@@ -1175,6 +1175,20 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN archived_source TEXT;
         "#,
     ),
+    (
+        55,
+        // P23.3: a long video waits for the desk. `clip_state`: NULL, 'wait' (nobody has chosen
+        // yet), 'cut' (the piece `clip_in_ms`..`clip_out_ms`) or 'whole'. `clip_source`: the plain
+        // name of the downloaded file kept in temp/clip/{id} meanwhile; NULL: not kept there.
+        // `source_secs`: the length of the video the desk was asked about.
+        r#"
+        ALTER TABLE queue ADD COLUMN clip_state TEXT;
+        ALTER TABLE queue ADD COLUMN clip_in_ms INTEGER;
+        ALTER TABLE queue ADD COLUMN clip_out_ms INTEGER;
+        ALTER TABLE queue ADD COLUMN clip_source TEXT;
+        ALTER TABLE queue ADD COLUMN source_secs REAL;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2564,5 +2578,36 @@ mod tests {
             insert(how).unwrap();
         }
         assert!(insert("nightly").is_err());
+    }
+
+    /// P23.3: a 1.4.0 queue gets the long-video columns empty: no job of it waits.
+    #[test]
+    fn migration_clip_columns_start_empty_and_keep_the_jobs() {
+        let this = MIGRATIONS
+            .iter()
+            .find(|(_, sql)| sql.contains("ALTER TABLE queue ADD COLUMN clip_state"))
+            .map(|(v, _)| *v)
+            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        current_version(&conn).unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < this) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v]).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO queue (url, slug, journalist, keyword, status, error_code)
+                VALUES ('https://site.example/v', '1_ANNA_X', 'ANNA', 'X', 'REQUIRES_REVIEW', 'SOURCE_TOO_LONG');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        type Row = (String, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<f64>);
+        let row: Row = conn
+            .query_row(
+                "SELECT error_code, clip_state, clip_in_ms, clip_out_ms, clip_source, source_secs FROM queue",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("SOURCE_TOO_LONG".to_string(), None, None, None, None, None));
     }
 }

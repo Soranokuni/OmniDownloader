@@ -312,6 +312,21 @@ pub struct Job {
     /// page. `None`: typed by a person, or queued before the column existed.
     #[serde(default)]
     pub keyword_source: Option<String>,
+    /// A long video and the desk's choice (P23.3): `wait`, `cut` or `whole`
+    /// ([`crate::clip`]). `None`: never asked about.
+    #[serde(default)]
+    pub clip_state: Option<String>,
+    /// The chosen piece, with `clip_state` `cut`.
+    #[serde(default)]
+    pub clip_in_ms: Option<i64>,
+    #[serde(default)]
+    pub clip_out_ms: Option<i64>,
+    /// The plain name of the source kept in `temp/clip/{id}`. Server only.
+    #[serde(default)]
+    pub clip_source: Option<String>,
+    /// How long the video is that the desk was asked about.
+    #[serde(default)]
+    pub source_secs: Option<f64>,
 
     /// Stored timestamp, `None` when the row predates real timestamps or the
     /// value is unreadable. Never substituted with "now" (defect D-11): the MCR
@@ -372,6 +387,15 @@ pub const KEYWORD_SOURCE_PAGE_TITLE: &str = "page_title";
 pub const KEYWORD_SOURCE_PAGE_TITLE_NONE: &str = "page_title_none";
 
 impl Job {
+    /// How long the video behind the link is: the delivered file's length, or
+    /// the source's when only a piece of it was made (P23.3).
+    pub fn video_secs(&self) -> f64 {
+        match self.clip_state.as_deref() {
+            Some(crate::clip::CUT) => self.source_secs.unwrap_or(self.duration_secs),
+            _ => self.duration_secs,
+        }
+    }
+
     /// Whether only the link (or nothing) named this mail job (P21.4b).
     pub fn named_by_link_only(&self) -> bool {
         self.keyword_source.as_deref().is_some_and(|s| KEYWORD_SOURCES_FROM_LINK.contains(&s))

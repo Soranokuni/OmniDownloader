@@ -12,12 +12,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const OWNER: &str = "w1";
 
-fn loopback() -> omni_core::net::CidrSet {
+pub(super) fn loopback() -> omni_core::net::CidrSet {
     omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string(), "::1/128".to_string()]).unwrap()
 }
 
 /// A site answering `GET` from `files` (path without its query); `/hang` never answers.
-async fn site(files: Vec<(&'static str, Vec<u8>)>) -> u16 {
+pub(super) async fn site(files: Vec<(&'static str, Vec<u8>)>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let files = Arc::new(files);
@@ -55,7 +55,7 @@ async fn site(files: Vec<(&'static str, Vec<u8>)>) -> u16 {
 }
 
 /// The tools of `bin\`, or `None` with a warning.
-fn tools(browser: bool) -> Option<PathBuf> {
+pub(super) fn tools(browser: bool) -> Option<PathBuf> {
     let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin");
     let there = bin.join("ffmpeg.exe").is_file()
         && bin.join("ffprobe.exe").is_file()
@@ -68,7 +68,7 @@ fn tools(browser: bool) -> Option<PathBuf> {
     Some(bin)
 }
 
-async fn clip(bin: &Path, dir: &Path, secs: impl Into<f64>) -> Vec<u8> {
+pub(super) async fn clip(bin: &Path, dir: &Path, secs: impl Into<f64>) -> Vec<u8> {
     let secs: f64 = secs.into();
     let out = dir.join(format!("{secs}.mp4"));
     let input = format!("testsrc=duration={secs}:size=160x120:rate=10");

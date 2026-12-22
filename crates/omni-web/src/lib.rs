@@ -12,6 +12,7 @@ pub mod admin_tools;
 pub mod admin_wizard;
 pub mod assets;
 pub mod auth;
+pub mod clip_desk;
 pub mod inbox_cache;
 pub mod mail_advice;
 pub mod middleware;

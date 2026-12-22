@@ -655,6 +655,73 @@ pub(crate) async fn run_approved_delivery(
     Ok(())
 }
 
+/// A long video waits for the desk's choice (P23.3): the job goes to review as
+/// LONG_VIDEO, which is no failure. `false`: it is no longer ours and nothing
+/// was written.
+pub(crate) fn finish_clip_wait(repo: &Repository, job_id: i64, owner: &str, wait: &omni_broadcast::clip_gate::ClipWait) -> Result<bool> {
+    let ours = repo.wait_for_clip(job_id, owner, wait.source.as_deref(), wait.source_secs(), &wait.message())?;
+    if !ours {
+        warn!("Job #{job_id}: no longer ours; its long video does not wait for the desk");
+    }
+    Ok(ours)
+}
+
+/// The desk chose the whole or a piece of a long video whose file was kept
+/// (P23.3): make it from that file. No download, no page scan, and a failure is
+/// the encode's: no other video is looked for. The file stays until delivery,
+/// so a retry makes it again from there, unless the file itself is what failed.
+async fn run_decided_clip(
+    repo: &Repository,
+    engine: &Arc<BroadcastEngine>,
+    owner: &str,
+    job: &omni_core::models::Job,
+    kept: std::path::PathBuf,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    use omni_broadcast::pipeline::RunOutcome;
+    let job_id = job.id;
+    let result = engine.process_kept(job.clone(), owner, kept, Some(cancel.clone())).await;
+    if lost_lease(&result) {
+        warn!("Job #{job_id}: no longer ours; nothing more to do");
+        return Ok(());
+    }
+    match result {
+        Ok(RunOutcome::Delivered) => {
+            repo.finish(job_id, owner, JobStatus::Completed, None, None, None)?;
+        }
+        Ok(RunOutcome::ClipWait(wait)) => {
+            finish_clip_wait(repo, job_id, owner, &wait)?;
+        }
+        // Not reachable: this run is never a hold.
+        Ok(RunOutcome::Held) => {
+            finish_held(repo, job_id, owner)?;
+        }
+        Err(e) => {
+            let code = classify_pipeline_error(&e);
+            if wait_for_watchfolder(repo, engine, job_id, owner, code)? {
+                return Ok(());
+            }
+            let message = readable_cause(&e);
+            let diagnostic: String = diagnostic_chain(&e).chars().take(8192).collect();
+            let _ = repo.record_event(job_id, "DEBUG", None, &diagnostic);
+            // The kept file itself is no good: a new download may be, once per choice (the
+            // drop succeeds once), at the policy's pace or now where it has none.
+            let dropped = omni_broadcast::second_route::applies(&e).is_some()
+                && !job.url.starts_with("attachment://")
+                && engine.drop_kept_source(job, owner).await?;
+            let retried = retry_by_policy(repo, engine, job_id, owner, code, &message)?
+                || (dropped && repo.requeue_retry(job_id, owner, chrono::Duration::zero(), code.as_str(), &message, job.attempts + 1)?);
+            if !retried {
+                if still_ours(repo, job_id, owner) {
+                    note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url));
+                }
+                repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code.as_str()), Some(&message), None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What the MCR desk is told about a file-locker link a person must fetch
 /// (P11.15a): a shared folder, or a locker with no direct address. `None` for
 /// a link that is not one, or a share of one file fetched directly.
@@ -842,6 +909,15 @@ async fn run_job_steps(
     // and nothing else (no download, no encode, no page scan).
     if job.delivery_wait {
         return run_waiting_delivery(repo, engine, owner, &job, &cancel, repair).await;
+    }
+
+    // The desk chose what of a long video goes to Dalet, and its file is kept
+    // (P23.3): make it, and nothing else. Without the file the job runs as any
+    // other, and the choice is applied to what it downloads.
+    if matches!(job.clip_state.as_deref(), Some(omni_core::clip::CUT | omni_core::clip::WHOLE)) {
+        if let Some(kept) = engine.kept_clip_source(&job) {
+            return run_decided_clip(repo, engine, owner, &job, kept, &cancel).await;
+        }
     }
 
     // A mail video only its link (or nothing) named takes its page's title now
@@ -1856,6 +1932,14 @@ async fn run_job_steps(
             park_held(repo, job_id, owner, held_frame_host.as_deref())?;
             Ok(())
         }
+        Ok(omni_broadcast::pipeline::RunOutcome::ClipWait(wait)) => {
+            // The site gave its video; the desk chooses what of it goes to Dalet (P23.3).
+            let ours = finish_clip_wait(repo, job_id, owner, &wait)?;
+            if ours && !cancel.is_cancelled() && job.parent_job_id.is_none() && !locker_direct {
+                note_site_outcome(repo, health, job_id, &orig_url, SiteOutcome::Success);
+            }
+            Ok(())
+        }
         Ok(omni_broadcast::pipeline::RunOutcome::Delivered) => {
             // The row keeps the `file_path` the delivery recorded.
             let done = repo.finish(job_id, owner, JobStatus::Completed, None, None, None)?;
@@ -2005,6 +2089,11 @@ async fn run_job_steps(
                             finish_delivered(repo, job_id, owner)?;
                             return Ok(());
                         }
+                        repair::Disposition::ClipWait(wait) => {
+                            // Found, and long (P23.3): waiting, not failed, no site-health record.
+                            finish_clip_wait(repo, job_id, owner, &wait)?;
+                            return Ok(());
+                        }
                         repair::Disposition::Parked => {
                             // A trusted recipe's video waits for the watchfolder (P11.2a); its
                             // automatic-delivery marker stays for the delivery after the wait.
@@ -2119,6 +2208,14 @@ where
         None => Ok(false),
         Some(Ok(omni_broadcast::pipeline::RunOutcome::Held)) => {
             finish_held(repo, job_id, owner)?;
+            Ok(true)
+        }
+        Some(Ok(omni_broadcast::pipeline::RunOutcome::ClipWait(wait))) => {
+            if finish_clip_wait(repo, job_id, owner, &wait)? && !cancel.is_cancelled() {
+                if let Some(url) = site {
+                    note_site_outcome(repo, health, job_id, url, SiteOutcome::Success);
+                }
+            }
             Ok(true)
         }
         Some(Ok(omni_broadcast::pipeline::RunOutcome::Delivered)) => {
@@ -2980,8 +3077,8 @@ async fn found_in_article_again(
                 i = engine.stream_length(&probes, job_id, &url, session) => i.and_then(|i| i.duration_secs),
                 _ = cancel.cancelled() => return Again::Stop,
             };
-            let known: Vec<f64> = family.iter().map(|j| j.duration_secs).collect();
-            is_its_length(length, job.duration_secs, &known).then_some(url)
+            let known: Vec<f64> = family.iter().map(|j| j.video_secs()).collect();
+            is_its_length(length, job.video_secs(), &known).then_some(url)
         }
     };
     match found {
@@ -5365,3 +5462,7 @@ mod page_title_name_tests;
 #[cfg(test)]
 #[path = "article_videos_tests.rs"]
 mod article_videos_tests;
+
+#[cfg(test)]
+#[path = "clip_job_tests.rs"]
+mod clip_job_tests;

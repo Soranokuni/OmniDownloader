@@ -81,11 +81,14 @@ pub enum ErrorCode {
     /// The link opened as a photo, not a page with a video (P15.5): MCR does
     /// not take photos, so the job ends quietly as CANCELLED.
     IsPhoto,
+    /// A video over the length limit waits for the desk to choose the whole or a
+    /// piece (P23.3). Not a failure: the desk is asked, nothing is retried.
+    LongVideo,
 }
 
 impl ErrorCode {
     /// Every code. A new variant goes here too, or `from_code` cannot read it.
-    pub const ALL: [ErrorCode; 35] = [
+    pub const ALL: [ErrorCode; 36] = [
         Self::UnsupportedUrl,
         Self::Http403,
         Self::LoginRequired,
@@ -121,6 +124,7 @@ impl ErrorCode {
         Self::DeliveryUnconfirmed,
         Self::RateLimited,
         Self::IsPhoto,
+        Self::LongVideo,
     ];
 
     /// The code stored on a job, back as a code.
@@ -165,6 +169,7 @@ impl ErrorCode {
             Self::DeliveryUnconfirmed => "DELIVERY_UNCONFIRMED",
             Self::RateLimited => "RATE_LIMITED",
             Self::IsPhoto => "IS_PHOTO",
+            Self::LongVideo => "LONG_VIDEO",
         }
     }
 
@@ -277,6 +282,7 @@ impl ErrorCode {
             Self::DeliveryUnconfirmed => "Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε. Ελέγξτε πρώτα στο Dalet αν υπάρχει ήδη: αν υπάρχει, πατήστε «Ολοκληρώθηκε»· αν όχι, πατήστε «Δοκιμή ξανά».",
             Self::RateLimited => "Ο ιστότοπος περιορίζει προσωρινά τις λήψεις. Γίνεται αυτόματη επανάληψη.",
             Self::IsPhoto => "Φωτογραφία, όχι βίντεο: το MCR δεν περνάει φωτογραφίες. Αν ο δημοσιογράφος θέλει βίντεο, ζητήστε τον σύνδεσμο του βίντεο.",
+            Self::LongVideo => "Μεγάλο βίντεο: διαλέξτε αν θα πάει ολόκληρο στο Dalet ή ένα κομμάτι του.",
         }
     }
 
@@ -312,6 +318,10 @@ impl ErrorCode {
         // A source over 3 hours (P17.66) is the page's video: sniffing would
         // fetch the same video again, or deliver another one from the page.
         if *self == Self::SourceTooLong {
+            return false;
+        }
+        // A long video (P23.3) was found: there is nothing to look for.
+        if *self == Self::LongVideo {
             return false;
         }
         // A page that does not exist has no player to find.
@@ -472,6 +482,7 @@ pub const NOT_CLASSIFIED: &[(ErrorCode, &str)] = &[
     (ErrorCode::RepairExhausted, "set directly by the repair ladder"),
     (ErrorCode::NonPublicAddress, "set directly by the egress check, which ends the job itself"),
     (ErrorCode::DeliveryUnconfirmed, "set directly when a delivery was interrupted and its result is unknown"),
+    (ErrorCode::LongVideo, "set in SQL when a long video starts to wait for the desk; never in a failure"),
 ];
 
 /// The first code of [`CLASSIFIED`] that `text` names as a whole token: the
@@ -1176,6 +1187,7 @@ mod tests {
             ErrorCode::DeliveryUnconfirmed,
             ErrorCode::RateLimited,
             ErrorCode::IsPhoto,
+            ErrorCode::LongVideo,
         ] {
             let hint = code.hint_el();
             assert!(hint.len() > 20, "{code} has no useful hint");
@@ -1205,9 +1217,9 @@ mod tests {
             assert!(!c.should_try_sniffer());
             assert_eq!(ErrorCode::ALL.iter().filter(|x| **x == c).count(), 1);
         }
-        assert_eq!(ErrorCode::ALL.len(), 35);
+        assert_eq!(ErrorCode::ALL.len(), 36);
         let unique: std::collections::HashSet<_> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(unique.len(), 35);
+        assert_eq!(unique.len(), 36);
     }
 
     /// P11.2b: the code of a delivery whose result nobody knows. Appended last
@@ -1243,7 +1255,8 @@ mod tests {
     #[test]
     fn is_photo_is_the_last_code_terminal_and_never_sniffed() {
         let c = ErrorCode::IsPhoto;
-        assert_eq!(ErrorCode::ALL.last(), Some(&c));
+        // Appended last in P15.5; only LONG_VIDEO (P23.3) came after it.
+        assert_eq!(ErrorCode::ALL[34], c);
         assert_eq!(c.as_str(), "IS_PHOTO");
         assert_eq!(ErrorCode::from_code("IS_PHOTO"), Some(c));
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"IS_PHOTO\"");
@@ -1259,6 +1272,24 @@ mod tests {
             "Φωτογραφία, όχι βίντεο: το MCR δεν περνάει φωτογραφίες. Αν ο δημοσιογράφος θέλει βίντεο, ζητήστε τον σύνδεσμο του βίντεο."
         );
         assert_ne!(c.hint_el(), ErrorCode::NoStreamFound.hint_el());
+    }
+
+    /// P23.3: a long video that waits for the desk. Appended last, stable,
+    /// never retried, never sniffed, never read out of a failure's text, never
+    /// held against its site and never a reason to update yt-dlp early.
+    #[test]
+    fn long_video_is_the_last_code_and_no_failure() {
+        let c = ErrorCode::LongVideo;
+        assert_eq!(ErrorCode::ALL.last(), Some(&c));
+        assert_eq!(c.as_str(), "LONG_VIDEO");
+        assert_eq!(ErrorCode::from_code("LONG_VIDEO"), Some(c));
+        assert_eq!(serde_json::to_string(&c).unwrap(), "\"LONG_VIDEO\"");
+        assert!(!c.is_retryable());
+        assert_eq!(retry_after(c, 1, Duration::zero(), Duration::minutes(120)), None);
+        assert!(!c.should_try_sniffer() && !c.should_sniff("https://www.portal.example/story/1"));
+        assert_eq!(code_in_text("LONG_VIDEO: x"), None);
+        assert!(!omni_core::site_health::counts_against_site(c.as_str()));
+        assert!(!crate::downloader::is_dead_candidate(c));
     }
 
     /// P11.4: the code of a platform refusing us for now. Appended last, stable,

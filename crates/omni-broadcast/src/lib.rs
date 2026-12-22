@@ -1,6 +1,7 @@
 pub mod article;
 pub mod cookie_file;
 pub mod card;
+pub mod clip_gate;
 pub mod delivery;
 pub mod errors;
 pub mod imagehash;
@@ -17,6 +18,7 @@ pub mod second_route;
 pub mod verify;
 pub mod rewrapper;
 pub mod selftest;
+pub mod source_preview;
 pub mod speed_bench;
 pub mod speed_test;
 pub mod transcoder;
