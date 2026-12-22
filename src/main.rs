@@ -36,6 +36,7 @@ mod repair;
 mod report_cli;
 mod selfcheck;
 mod site_memory;
+mod social;
 mod tool_heal;
 mod tray;
 mod worker;
@@ -1823,7 +1824,9 @@ async fn run_daemon(
         // unless automatic yt-dlp updates are off: then the operator wants a fixed yt-dlp.
         .with_nightly_ytdl_try(config.ytdl_auto_update_nightly)
         // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
-        .with_second_route(true));
+        .with_second_route(true)
+        // What a finished download says of itself, for the desk (P23.2).
+        .with_source_words(worker::source_words_note(repo.clone())));
 
         health.set(
             omni_core::health::checks::CONFIG,
@@ -1853,10 +1856,20 @@ async fn run_daemon(
         // Before the self-tests (P18.25), so the desk is up while they run. Only the
         // server moves: the mail watcher, recovery and the workers still start after
         // them, and the admin panel's tool installs wait for them (`startup_hold`).
+        // What a mail's links say about their videos (P23.2); a social site's post
+        // through yt-dlp with the site's cookies.
+        let link_titles = omni_email::link_titles::TitleSource::WebAndSocial(Arc::new(social::YtDlpPosts {
+            engine: broadcast_engine.clone(),
+            repo: repo.clone(),
+            gate: update_gate.clone(),
+            ytdl: ytdl_path.clone(),
+            ffmpeg: ytdl_ffmpeg.clone(),
+            temp: temp_path.clone(),
+        }));
         // One LLM assist for the watcher, the admin panel and the health check;
         // the panel swaps it when the settings are saved (plan P4.22).
         let live_llm =
-            omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config).with_titles_when_off());
+            omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config).with_titles_when_off().with_titles(link_titles));
         // The mailbox the watcher reads, which the admin panel swaps when the mail settings
         // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
         let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));
@@ -2619,7 +2632,7 @@ async fn run_daemon(
         // The ladder's candidates do not take the second route (P11.6): the ladder has its own
         // budget and its own next candidate. A clone shares every slot, the pacer and the stop flag.
         let ladder_engine = Arc::new((*broadcast_engine).clone().with_second_route(false));
-        let mut repair_env = repair::RealEnv::new(ladder_engine, repair_ffprobe.clone(), ytdl_path.clone(), repair_ffmpeg.clone());
+        let mut repair_env = repair::RealEnv::new(ladder_engine, repair_ffprobe.clone(), ytdl_path.clone(), repair_ffmpeg.clone()).with_source_titles();
         if let (true, Some(model)) = (repair_llm_cfg.active(), repair_llm_cfg.model.as_deref()) {
             let client_cfg = omni_core::config::LlmConfig { timeout_secs: repair_llm_cfg.timeout.as_secs(), ..config.llm.clone() };
             let client = omni_email::llm::LlmClient::from_settings(&config.llm.endpoint, model, &client_cfg)

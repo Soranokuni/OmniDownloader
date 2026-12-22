@@ -5,9 +5,9 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { copyText, saveJson } from '/static/admin-common.js?v=26';
+import { copyText, saveJson } from '/static/admin-common.js?v=27';
 import { confirmDialog } from '/static/dialog.js?v=25';
-import { t } from '/static/admin-text.js?v=25';
+import { t } from '/static/admin-text.js?v=26';
 
 /** A word for a server code: `prefix.<code>` when `codes` has it, else the code itself. */
 const word = (prefix, codes, code) => (codes.includes(code) ? t(`${prefix}.${code}`) : code);

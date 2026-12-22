@@ -25,6 +25,7 @@ fn entry(call: &str) -> AssistJournalEntry {
         rejected: 0,
         latency_ms: Some(120),
         for_word: Some("DEMETRIOU".into()),
+        usage: None,
     }
 }
 
@@ -67,6 +68,7 @@ fn the_row_keeps_only_codes_surnames_and_one_bounded_word() {
         rejected: 0,
         latency_ms: None,
         for_word: Some(raw.clone()),
+        usage: None,
     };
     repo.record_assist_journal("<j2@example.test>", &e, Utc::now()).unwrap();
     let rows = all(&repo);
@@ -210,4 +212,19 @@ fn a_fresh_database_has_the_table_and_its_index() {
         )
         .unwrap();
     assert_eq!(idx, 1);
+}
+
+/// P23.1: a day's calls and tokens add up in one row; other days stay apart.
+#[test]
+fn assist_usage_adds_up_by_day() {
+    use omni_core::models::AssistUsage;
+    let (_dir, repo) = repo();
+    let u = AssistUsage { calls: 1, tokens_in: 10, tokens_cached: 20, tokens_cache_write: 30, tokens_out: 40 };
+    assert_eq!(repo.assist_usage_between("2026-12-01", "2026-12-31").unwrap(), AssistUsage::default());
+    for day in ["2026-11-30", "2026-12-21", "2026-12-22", "2026-12-22"] {
+        repo.add_assist_usage(day, &u).unwrap();
+    }
+    let twice = AssistUsage { calls: 2, tokens_in: 20, tokens_cached: 40, tokens_cache_write: 60, tokens_out: 80 };
+    assert_eq!(repo.assist_usage_between("2026-12-22", "2026-12-22").unwrap(), twice);
+    assert_eq!(repo.assist_usage_between("2026-12-01", "2026-12-31").unwrap().calls, 3);
 }

@@ -102,6 +102,13 @@ pub struct ParsedJob {
     /// it by. Not serialised: decided and used between parse and enqueue.
     #[serde(skip)]
     pub keyword_from: KeywordSource,
+    /// For [`KeywordSource::Caption`]: the line it came from. In memory only.
+    #[serde(skip)]
+    pub caption: Option<String>,
+    /// What the link itself calls the video (P23.2), once the assist has
+    /// looked it up; stored as `queue.source_title`. In memory only.
+    #[serde(skip)]
+    pub source_title: Option<String>,
 }
 
 /// Where a job's keyword came from, best first (P4.34).
@@ -221,6 +228,10 @@ pub struct ParsedEmail {
     /// it), like [`Self::open_for`].
     #[serde(skip)]
     pub routing_phrase: Option<String>,
+    /// What the journalist asks beyond the links (P23.2), as the model put it,
+    /// checked by the assist. For [`crate::mail_view::MailParseSummary`] only.
+    #[serde(skip)]
+    pub desk_note: Option<String>,
 }
 
 /// A «ΓΙΑ X» whose X looks like a surname but is not exactly one roster
@@ -2881,7 +2892,7 @@ fn keyword_from_filename(name: &str, own: &[String]) -> Option<String> {
 /// the line right above it when that line has no link of its own. Only a
 /// line with one link (two links on a line share whatever it says), and
 /// only a caption that names something (not "Καλημέρα", not "βίντεο").
-fn link_captions(lines: &[Line], own: &[String]) -> HashMap<String, String> {
+fn link_captions(lines: &[Line], own: &[String]) -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
     for (i, line) in lines.iter().enumerate() {
         if line.urls.len() != 1 {
@@ -2894,8 +2905,8 @@ fn link_captions(lines: &[Line], own: &[String]) -> HashMap<String, String> {
         let keyword = [same_line, above]
             .into_iter()
             .flatten()
-            .filter_map(|t| keyword_from_text_with(&t, own))
-            .find(|k| !is_generic_keyword(k));
+            .filter_map(|t| keyword_from_text_with(&t, own).map(|k| (k, t)))
+            .find(|(k, _)| !is_generic_keyword(k));
         if let Some(k) = keyword {
             out.insert(line.urls[0].clone(), k);
         }
@@ -2978,6 +2989,18 @@ pub fn keyword_verdicts(parsed: &ParsedEmail) -> Vec<KeywordVerdict> {
         }
     }
     out
+}
+
+/// The word a name begins with (P23.2): the first word of `text`, the line or
+/// title it was made from, that `keyword` starts with. The whole keyword when
+/// that cannot be told.
+pub fn leading_word<'k>(keyword: &'k str, text: Option<&str>) -> &'k str {
+    let latin = translit(text.unwrap_or_default());
+    let first = tokens(&latin)
+        .map(|t| fold_stretched(&t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase()))
+        .find(|t| t.len() >= 3 && !STOPWORDS.contains(&t.as_str()) && (keyword.starts_with(t.as_str()) || t.starts_with(keyword)));
+    first.and_then(|t| keyword.get(..t.len()))
+        .unwrap_or(keyword)
 }
 
 /// Give one job a better keyword (P4.34): from the LLM or the link's own
@@ -3716,7 +3739,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         // ΔΗΜΑΡΧΟΥ"); its lines describe the clips ("Πρώτα αυτό, είναι
         // επείγον"). A generic title is the meter's to flag, not theirs.
         let section_names_them = kw_source == KeywordSource::Title && section_kw.is_some();
-        let captions: HashMap<String, String> = if many && !section_names_them {
+        let captions: HashMap<String, (String, String)> = if many && !section_names_them {
             let found = link_captions(&s.lines, &own_labels);
             let usable = selected.iter().filter(|(u, _, _)| found.contains_key(u)).count();
             if usable >= 2 { found } else { HashMap::new() }
@@ -3730,7 +3753,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
                 let penalty = if unresolved { 0.2 } else { 0.0 };
                 let hint = if tier == Tier::Tier2 && video_hinted.contains(&url) { 0.1 } else { 0.0 };
                 let confidence = round2(base_confidence(tier, marker) + hint - penalty);
-                let (keyword, keyword_from) = if let Some(k) = captions.get(&url) {
+                let (keyword, keyword_from) = if let Some((k, _)) = captions.get(&url) {
                     (k.clone(), KeywordSource::Caption)
                 } else if let Some(k) = section_kw.clone() {
                     (k, kw_source)
@@ -3746,6 +3769,8 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
                         s.index.clone()
                     },
                     status: status_for(tier, confidence, cfg),
+                    caption: captions.get(&url).map(|(_, text)| text.clone()),
+                    source_title: None,
                     url,
                     tier,
                     keyword,
@@ -3828,6 +3853,8 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
                 },
                 url: attachment_url(&mail.internet_message_id, &a.id),
                 tier: Tier::Attachment,
+                caption: None,
+                source_title: None,
                 keyword_from: if keyword_from_filename(&a.name, &own_labels).is_some() {
                     KeywordSource::FileName
                 } else if section_kw.is_some() {
@@ -3892,6 +3919,7 @@ pub fn parse(mail: &InboundMail, roster: &[Journalist], cfg: &ParserConfig) -> P
         warnings,
         open_for,
         routing_phrase,
+        desk_note: None,
     }
 }
 

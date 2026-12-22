@@ -6,18 +6,54 @@ use tracing::info;
 
 use omni_core::config::{LlmAuth, LlmConfig};
 
-/// One OpenAI-compatible chat endpoint, local or online (plan P4.22).
+/// How a request is written (P23.1), decided once from the endpoint's host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    /// OpenAI chat completions: everybody but Anthropic.
+    Chat,
+    /// Anthropic's Messages API. Its OpenAI-compatible address refuses the
+    /// fields the chat wire sends and has no prompt cache.
+    /// Written with reqwest: Anthropic's own Rust SDK needs a C toolchain (rustls), which this project excludes.
+    Messages,
+}
+
+/// The one host the Messages API is spoken to.
+const ANTHROPIC_HOST: &str = "api.anthropic.com";
+const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// The least `max_tokens` sent to the Messages API: thinking counts toward it.
+/// A ceiling, not a cost.
+const MESSAGES_MIN_TOKENS: u32 = 2048;
+/// The `output_config.effort` values the Messages API knows.
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+impl Wire {
+    fn of(endpoint: &str) -> Self {
+        let host = reqwest::Url::parse(endpoint.trim()).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        if host.as_deref() == Some(ANTHROPIC_HOST) {
+            Self::Messages
+        } else {
+            Self::Chat
+        }
+    }
+}
+
+/// One chat endpoint, local or online (plan P4.22).
 ///
-/// Nearly every runtime and provider speaks this protocol: LM Studio,
-/// Ollama, GenieX, llama.cpp and vLLM locally; OpenAI, Azure OpenAI (v1 API),
-/// Google Gemini, Anthropic, OpenRouter, Mistral and Groq online. What
+/// Nearly every runtime and provider speaks OpenAI's chat completions: LM
+/// Studio, Ollama, GenieX, llama.cpp and vLLM locally; OpenAI, Azure OpenAI
+/// (v1 API), Google Gemini, OpenRouter, Mistral and Groq online. Anthropic is
+/// asked through its own Messages API ([`Wire`], P23.1). What
 /// differs is how the key is sent (`LlmAuth`) and which optional request
 /// fields a server accepts. The client sends the most useful form first and,
 /// when a server answers 400/422, drops the field it objects to and
 /// remembers that, so one configuration works everywhere.
 pub struct LlmClient {
     client: Client,
-    /// `…/chat/completions`.
+    wire: Wire,
+    /// Mail content sent here leaves the station.
+    online: bool,
+    /// `…/chat/completions`, or `…/v1/messages` on the Messages wire.
     endpoint: String,
     model: String,
     auth: LlmAuth,
@@ -37,6 +73,14 @@ pub struct LlmClient {
     no_temperature: AtomicBool,
     /// Wants `max_completion_tokens` instead of `max_tokens` (newer OpenAI).
     use_max_completion_tokens: AtomicBool,
+    /// Messages wire: refused `output_config.effort` (an older model).
+    no_effort: AtomicBool,
+    /// Messages wire: refused `output_config.format`.
+    no_output_format: AtomicBool,
+    /// Messages wire: refused `cache_control`.
+    no_cache_control: AtomicBool,
+    /// Messages wire: refused the cache's `ttl`.
+    no_cache_ttl: AtomicBool,
 }
 
 impl std::fmt::Debug for LlmClient {
@@ -53,8 +97,24 @@ impl std::fmt::Debug for LlmClient {
 /// The tokens one completion used, as the provider reports them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// On the Messages wire without the two cache counts below.
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Prompt tokens read from the provider's prompt cache (Messages wire).
+    pub cached_tokens: u32,
+    /// Prompt tokens written to it.
+    pub cache_write_tokens: u32,
+}
+
+/// A token count of an answer, 0 when it is not there.
+fn token_count(data: &serde_json::Value, pointer: &str) -> u32 {
+    data.pointer(pointer).and_then(|v| v.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX)) as u32)
+}
+
+/// Whether an error text names the request field `field` as a word of its own
+/// («ttl», not «throttled»).
+fn names_field(body: &str, field: &str) -> bool {
+    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w.eq_ignore_ascii_case(field))
 }
 
 /// Strip a Markdown code fence some models wrap JSON in.
@@ -141,6 +201,18 @@ pub fn failure_kind(e: &anyhow::Error) -> &'static str {
     "http_error"
 }
 
+/// Whether a failed call says the provider itself is out for now: no
+/// connection, no answer in time, a refused key (401, 403), a limit (429) or
+/// its own error (5xx). An answer that is no use (a refusal, a spent budget,
+/// no JSON) or a rejected request says nothing about the next mail.
+pub fn provider_is_out(e: &anyhow::Error) -> bool {
+    if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<HttpStatus>()) {
+        return matches!(s.0, 401 | 403 | 408 | 429 | 500..=599);
+    }
+    // A request that never got its answer is one, whatever broke it.
+    failure_kind(e) != "malformed" && e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+}
+
 fn malformed(message: String) -> anyhow::Error {
     anyhow::Error::new(MalformedAnswer).context(message)
 }
@@ -214,14 +286,23 @@ impl LlmClient {
 
     /// A client for the configured provider: key, auth style, thinking.
     pub fn from_settings(endpoint: &str, model: &str, cfg: &LlmConfig) -> Self {
-        let client = Client::builder()
+        let wire = Wire::of(endpoint);
+        let builder = Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_secs.clamp(1, 600)))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
+            .connect_timeout(Duration::from_secs(10));
+        // reqwest would carry `x-api-key` along to wherever a redirect points.
+        let builder = if wire == Wire::Messages { builder.redirect(reqwest::redirect::Policy::none()) } else { builder };
+        let client = builder.build().unwrap_or_default();
+        let endpoint = match wire {
+            Wire::Chat => chat_url(endpoint),
+            // Whatever path the panel saved (`/v1`, `/v1/chat/completions`): the key goes nowhere else.
+            Wire::Messages => ANTHROPIC_MESSAGES_URL.to_string(),
+        };
         Self {
             client,
-            endpoint: chat_url(endpoint),
+            wire,
+            online: !is_local_endpoint(&endpoint),
+            endpoint,
             model: model.trim().to_string(),
             auth: cfg.auth,
             api_key: cfg.api_key.trim().to_string(),
@@ -232,7 +313,34 @@ impl LlmClient {
             no_reasoning_param: AtomicBool::new(false),
             no_temperature: AtomicBool::new(false),
             use_max_completion_tokens: AtomicBool::new(false),
+            no_effort: AtomicBool::new(false),
+            no_output_format: AtomicBool::new(false),
+            no_cache_control: AtomicBool::new(false),
+            no_cache_ttl: AtomicBool::new(false),
         }
+    }
+
+    /// Speak the Messages API to the server this client already points at
+    /// (tests: a fake server is never `api.anthropic.com`).
+    #[doc(hidden)]
+    pub fn with_messages_wire(mut self) -> Self {
+        self.endpoint = self.endpoint.replace("/chat/completions", "/messages");
+        self.wire = Wire::Messages;
+        self
+    }
+
+    /// Treat this endpoint as online: redaction and the daily limit apply
+    /// (tests: a fake server is always local). Never the other way round.
+    #[doc(hidden)]
+    pub fn treated_as_online(mut self) -> Self {
+        self.online = true;
+        self
+    }
+
+    /// Keywords are asked for and answered as lists of `{id, keyword}`: the
+    /// Messages API's structured outputs allow no open map.
+    pub(crate) fn wants_lists(&self) -> bool {
+        self.wire == Wire::Messages
     }
 
     /// Send this `reasoning_effort` (when not blank) instead of the one
@@ -253,10 +361,15 @@ impl LlmClient {
 
     /// Mail content sent here leaves the station.
     pub fn is_online(&self) -> bool {
-        !is_local_endpoint(&self.endpoint)
+        self.online
     }
 
     fn authed(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.wire == Wire::Messages {
+            // Always `x-api-key`, whatever `auth` an older panel saved for the compatible address.
+            let rb = rb.header("anthropic-version", ANTHROPIC_VERSION);
+            return if self.api_key.is_empty() { rb } else { rb.header("x-api-key", &self.api_key) };
+        }
         if self.api_key.is_empty() {
             return rb;
         }
@@ -277,12 +390,16 @@ impl LlmClient {
                     .or_else(|| v.pointer("/message"))
                     .and_then(|m| m.as_str().map(String::from))
             })
-            .unwrap_or_else(|| body.to_string())
+            .unwrap_or_else(|| body.to_string());
+        // A provider that repeats the key it refused does not get it into a log line.
+        let detail = if self.api_key.is_empty() { detail } else { detail.replace(&self.api_key, "[key]") };
+        let detail: String = detail
             .chars()
             .take(200)
             .collect();
         let hint = match status.as_u16() {
-            401 | 403 => "the provider refused the API key: check the key and how it is sent (Bearer, or api-key for Azure)",
+            401 | 403 if self.wire == Wire::Messages => "the provider refused the API key: check the key",
+            401 | 403 =>"the provider refused the API key: check the key and how it is sent (Bearer, or api-key for Azure)",
             404 => "not found: check the base URL and that the model id is exactly as the provider lists it",
             408 | 504 => "the provider timed out",
             429 => "rate limited or out of quota at the provider; parsing continues without the assist",
@@ -319,6 +436,136 @@ impl LlmClient {
         schema: &serde_json::Value,
         max_tokens: u32,
     ) -> Result<(serde_json::Value, Usage)> {
+        let (answer, usage) = self.chat_json_counted(system, user, schema, max_tokens).await;
+        Ok((answer?, usage))
+    }
+
+    /// [`Self::chat_json_usage`], with the tokens of an answer that could not
+    /// be used too: they were paid for (P23.1).
+    pub async fn chat_json_counted(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &serde_json::Value,
+        max_tokens: u32,
+    ) -> (Result<serde_json::Value>, Usage) {
+        let mut usage = Usage::default();
+        let answer = match self.wire {
+            Wire::Chat => self.ask_chat(system, user, schema, max_tokens, &mut usage).await,
+            Wire::Messages => self.ask_messages(system, user, schema, max_tokens, &mut usage).await,
+        };
+        (answer, usage)
+    }
+
+    /// One call to Anthropic's Messages API (P23.1). `system` is the cached
+    /// prefix: the same bytes on every call. A 400 that names an optional
+    /// field drops that field for the life of the client.
+    async fn ask_messages(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &serde_json::Value,
+        max_tokens: u32,
+        usage: &mut Usage,
+    ) -> Result<serde_json::Value> {
+        let budget = max_tokens.max(MESSAGES_MIN_TOKENS);
+        let effort = self.reasoning_effort.as_deref().filter(|e| EFFORTS.contains(e)).unwrap_or("low");
+        let on = |refused: &AtomicBool| !refused.load(Ordering::Relaxed);
+        for attempt in 1..=3 {
+            let (send_effort, send_format) = (on(&self.no_effort), on(&self.no_output_format));
+            let (send_cache, send_ttl) = (on(&self.no_cache_control), on(&self.no_cache_ttl));
+            let mut block = serde_json::json!({ "type": "text", "text": system });
+            if send_cache {
+                block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                if send_ttl {
+                    block["cache_control"]["ttl"] = serde_json::json!("1h");
+                }
+            }
+            let mut payload = serde_json::json!({
+                "model": self.model,
+                "max_tokens": budget,
+                "system": [block],
+                "messages": [{ "role": "user", "content": user }],
+            });
+            if send_effort {
+                payload["output_config"]["effort"] = serde_json::json!(effort);
+            }
+            if send_format {
+                payload["output_config"]["format"] = serde_json::json!({ "type": "json_schema", "schema": schema });
+            }
+            let resp = self
+                .authed(self.client.post(&self.endpoint))
+                .json(&payload)
+                .send()
+                .await
+                .with_context(|| format!("LLM unreachable at {}", self.endpoint))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if status.as_u16() == 400 && attempt < 3 {
+                    // The narrowest name first: an error about the ttl names cache_control too.
+                    let drop: &[&AtomicBool] = if send_effort && names_field(&body, "effort") {
+                        &[&self.no_effort]
+                    } else if send_cache && send_ttl && names_field(&body, "ttl") {
+                        &[&self.no_cache_ttl]
+                    } else if send_cache && names_field(&body, "cache_control") {
+                        &[&self.no_cache_control]
+                    } else if send_format && names_field(&body, "format") {
+                        &[&self.no_output_format]
+                    } else if (send_effort || send_format) && names_field(&body, "output_config") {
+                        &[&self.no_effort, &self.no_output_format]
+                    } else {
+                        &[]
+                    };
+                    if !drop.is_empty() {
+                        drop.iter().for_each(|f| f.store(true, Ordering::Relaxed));
+                        info!("LLM at {} refused a request field; retrying without it", self.endpoint);
+                        continue;
+                    }
+                }
+                return Err(self.explain(status, &body));
+            }
+            let data: serde_json::Value = resp.json().await.context("LLM answer is not JSON")?;
+            *usage = Usage {
+                prompt_tokens: token_count(&data, "/usage/input_tokens"),
+                completion_tokens: token_count(&data, "/usage/output_tokens"),
+                cached_tokens: token_count(&data, "/usage/cache_read_input_tokens"),
+                cache_write_tokens: token_count(&data, "/usage/cache_creation_input_tokens"),
+            };
+            let stop = data.get("stop_reason").and_then(|v| v.as_str()).unwrap_or_default();
+            if stop == "refusal" {
+                return Err(malformed("the model declined the mail".into()));
+            }
+            // Text blocks only: a thinking block may stand before them.
+            let text: String = data
+                .get("content")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect();
+            return match extract_json_object(&text) {
+                Ok(v) => Ok(v),
+                Err(_) if stop == "max_tokens" => Err(malformed(format!(
+                    "the model used its whole budget of {budget} tokens before it finished its answer: raise the token limit"
+                ))),
+                Err(_) if text.trim().is_empty() => Err(malformed("LLM answer is empty".into())),
+                Err(e) => Err(e),
+            };
+        }
+        bail!("LLM at {} kept refusing the request", self.endpoint)
+    }
+
+    /// One call in OpenAI's chat completions form.
+    async fn ask_chat(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &serde_json::Value,
+        max_tokens: u32,
+        usage: &mut Usage,
+    ) -> Result<serde_json::Value> {
         for _attempt in 0..6 {
             let mut payload = serde_json::json!({
                 "model": self.model,
@@ -389,6 +636,11 @@ impl LlmClient {
                 return Err(self.explain(status, &body));
             }
             let data: serde_json::Value = resp.json().await.context("LLM answer is not JSON")?;
+            *usage = Usage {
+                prompt_tokens: token_count(&data, "/usage/prompt_tokens"),
+                completion_tokens: token_count(&data, "/usage/completion_tokens"),
+                ..Usage::default()
+            };
             let choice = data.pointer("/choices/0").ok_or_else(|| malformed("LLM answer has no choices".into()))?;
             let content = message_text(choice.pointer("/message/content"));
             if content.trim().is_empty() {
@@ -400,16 +652,17 @@ impl LlmClient {
                 }
                 return Err(malformed("LLM answer is empty".into()));
             }
-            let count = |p: &str| data.pointer(p).and_then(|v| v.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
-            let usage = Usage { prompt_tokens: count("/usage/prompt_tokens"), completion_tokens: count("/usage/completion_tokens") };
-            return Ok((extract_json_object(&content)?, usage));
+            return extract_json_object(&content);
         }
         bail!("LLM at {} kept refusing the request", self.endpoint)
     }
 
     /// Model ids the server offers (`GET …/models`), for the admin panel.
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        let url = self.endpoint.replace("/chat/completions", "/models");
+        let url = match self.wire {
+            Wire::Chat => self.endpoint.replace("/chat/completions", "/models"),
+            Wire::Messages => self.endpoint.replace("/v1/messages", "/v1/models"),
+        };
         let resp = self
             .authed(self.client.get(&url))
             .timeout(Duration::from_secs(10))

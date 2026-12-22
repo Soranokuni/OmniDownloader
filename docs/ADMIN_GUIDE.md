@@ -1452,8 +1452,8 @@ an entry.
 ### 5.4 LLM assist (optional)
 
 Use **Admin → Settings → LLM assist**. The parser makes the decision for each
-job. The service asks the model only where the parser is not sure: who the mail
-is for, or a keyword.
+job. The service asks the model where the parser is not sure (who the mail is
+for, or a keyword), and for better names from what the links say (below).
 
 1. Select a provider: LM Studio, Ollama, OpenAI, Azure OpenAI, Gemini,
    Anthropic, OpenRouter, Mistral, Groq or an OpenAI-compatible server.
@@ -1477,15 +1477,49 @@ the title. This step takes at most 20 seconds and never stops the job. It
 occurs one time for each job and only before the download. It also occurs when
 the repair mode is off.
 
-After a call fails (no answer in the time limit, or an error), the service does
-not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
-the queue behind it. The service marks each mail in that time
-`LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail.
+The service does not ask the model for 5 minutes after one of these failures:
+no connection, no answer in the time limit, a refused key, a limit of the
+provider, or an internal error of the provider. Thus a model that hangs delays
+one mail, not the queue behind it. The service marks each mail in that time
+`LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail. If the
+model answers but the service cannot use the answer, only that mail continues
+without the model.
 
-**NOTE:** For a Claude model through the OpenAI-compatible address
-`https://api.anthropic.com/v1/`, set **Answer token limit** to 2000. The model
-thinks before it answers, and that thinking uses tokens. On that address,
-**Disable thinking** has no effect.
+**What the service sends.** The model gets the roster, the groups, the subject
+and the text of the mail, and what each link says about itself: the title, the
+description and the account. For a post on Instagram, Facebook or TikTok, the
+service asks yt-dlp for these words, with the cookies of the site if you gave
+them. It does not download the video for this. It does not ask while a download
+uses or waits for that platform, or during an update of yt-dlp. Then the name
+comes from the mail and the link. The parts of a link after `?`
+do not go into the list of videos. The mail text goes as the journalist wrote
+it. For an online provider, the service first removes the email addresses and
+the phone numbers from all of this. It never writes the text that it sends, or
+the answer, in the log file.
+
+**Names from links.** With **Let the model name the videos also from the title
+or description of their link** on (`llm.names_from_links`, the default), the
+model can give a better name to each video whose link says what it shows. Thus
+«ΣΕΙΣΜΟΣ» can become `SEISMOSSITEIA`. If the journalist wrote a name for that
+video or for its section, and the name is certain, its first word always stays
+first. The service refuses a different name. Set the check box to off to ask
+only about the uncertain names. The service waits at most 15 seconds for the
+links of one mail.
+
+**Daily limit.** The service makes at most `llm.max_calls_per_day` (300) calls
+each day to an online provider. `0` = no limit. A model on this computer or on
+the local network has no limit. At the limit, the parser makes all the
+decisions until the next day, and the log file has one warning.
+
+**Cost.** One mail is at most one call. The **Assist journal (LLM)** card
+shows the calls and the tokens of today and of the last 30 days. For
+`claude-haiku-5-5` it also shows an estimated cost in US dollars. This is an
+estimate: the invoice of the provider is correct.
+
+**NOTE:** For Anthropic, the service uses the Messages API of Anthropic with
+the same key. The usual **Answer token limit** (400) is sufficient. When a
+mail has many videos, the service uses a higher limit for that call.
+**Disable thinking** has no effect there.
 
 A model answer that is not valid does not go into the log file. The **Assist
 journal (LLM)** card (§6) shows each mail where the service asked the model,
@@ -1808,6 +1842,7 @@ MCR, and the usual answer time (median).
 | A section has no keyword | A part of the mail has no keyword. |
 | The keyword of a video is not certain | The keyword of a video has a low score. |
 | Keyword polish (setting) | The setting that lets the model write each keyword is on. |
+| A name from the title or description of the link (setting) | The name was certain, but the link says what the video shows (`llm.names_from_links`, §5.4). |
 | MCR changed the name | MCR changed the name of a video. The service did not ask the model. |
 | “STO ONOMA” (in the name of), “GIA TON/TIN” (for), “ek merous” (on behalf of) or “gia logariasmo” (for) in an email from a known sender | The mail has such a phrase with a name of a different journalist on the roster, but the rules gave the sender (or the writer of a forwarded mail). The service uses the answer only if the phrase names that journalist. |
 
@@ -1818,7 +1853,8 @@ MCR, and the usual answer time (median).
 | Not reachable | The service could not connect to the model. |
 | Provider error | The provider sent an error. |
 | Incorrect answer format | The answer was not in the correct format. The service did not use it. |
-| Paused after an error | A call failed less than 5 minutes before. The service did not ask (§5.4). |
+| Paused after an error | The model or its provider was not available less than 5 minutes before. The service did not ask (§5.4). |
+| Daily call limit reached | The calls of the day are used (`llm.max_calls_per_day`, §5.4). The service did not ask. |
 | The model is off | The LLM assist is off. The line shows what the service would ask. |
 | Not asked | The service did not ask the model. |
 

@@ -14,7 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use omni_core::models::{AssistJournalRow, ASSIST_CALLS, ASSIST_JOURNALIST_OUTCOMES, ASSIST_TRIGGERS};
+use omni_core::models::{AssistJournalRow, AssistUsage, ASSIST_CALLS, ASSIST_JOURNALIST_OUTCOMES, ASSIST_TRIGGERS};
 use omni_core::repository::{ASSIST_JOURNAL_KEEP_DAYS, ASSIST_JOURNAL_MAX_ROWS};
 
 use crate::auth::{internal_error, ApiError, RequireAdmin};
@@ -88,6 +88,43 @@ fn counts(rows: &[AssistJournalRow]) -> Value {
     })
 }
 
+/// USD per million tokens (P23.1): model id prefix, input, cache read, 1 h
+/// cache write, output. An estimate for the admin, never a bill.
+const PRICES: &[(&str, f64, f64, f64, f64)] = &[("claude-haiku-5-5", 0.10, 0.01, 0.20, 0.50)];
+
+/// What `u` cost at `model`'s prices; `None` for a model without known prices.
+fn cost_usd(model: &str, u: &AssistUsage) -> Option<f64> {
+    let (_, input, read, write, output) = PRICES.iter().find(|(id, ..)| model.starts_with(id))?;
+    let usd = (u.tokens_in as f64 * input
+        + u.tokens_cached as f64 * read
+        + u.tokens_cache_write as f64 * write
+        + u.tokens_out as f64 * output)
+        / 1_000_000.0;
+    Some((usd * 10_000.0).round() / 10_000.0)
+}
+
+/// The assist's calls, tokens and estimated cost, today and in the last 30
+/// local days (today included). The prices are those of the model in use now.
+async fn usage(state: &AppState) -> anyhow::Result<Value> {
+    let (model, limit) = {
+        let cfg = state.config.read().await;
+        (cfg.llm.model.clone(), cfg.llm.max_calls_per_day)
+    };
+    let today = chrono::Local::now().date_naive();
+    let day = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+    let span = |from: chrono::NaiveDate| -> anyhow::Result<Value> {
+        let u = state.repo.assist_usage_between(&day(from), &day(today))?;
+        let mut v = serde_json::to_value(u)?;
+        v["cost_usd"] = json!(cost_usd(&model, &u));
+        Ok(v)
+    };
+    Ok(json!({
+        "today": span(today)?,
+        "last_30_days": span(today - Duration::days(VIEW_DAYS - 1))?,
+        "max_calls_per_day": limit,
+    }))
+}
+
 /// `GET /api/admin/assist-journal?trigger=&outcome=&limit=`: the last 30
 /// days' rows (filtered, newest first) and the counts over all of them.
 pub async fn api_admin_assist_journal(
@@ -116,7 +153,8 @@ pub async fn api_admin_assist_journal(
         })
         .take(limit)
         .collect();
-    Ok(Json(json!({ "days": VIEW_DAYS, "rows": rows, "counts": counts(&all) })))
+    let usage = usage(&state).await.map_err(internal_error("Could not read the assist's usage."))?;
+    Ok(Json(json!({ "days": VIEW_DAYS, "rows": rows, "counts": counts(&all), "usage": usage })))
 }
 
 fn time(t: Option<DateTime<Utc>>) -> String {

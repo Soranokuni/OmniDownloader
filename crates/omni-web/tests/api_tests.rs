@@ -644,6 +644,30 @@ async fn the_mail_view_lists_a_mail_and_shows_its_text_links_and_jobs() -> Resul
     Ok(())
 }
 
+/// P23.2: the desk gets what the link calls the video with each job, and the
+/// note the assist read in the mail; `null` when there is none.
+#[tokio::test]
+async fn the_mail_view_gives_the_links_title_and_the_desk_note() -> Result<()> {
+    let app = App::new()?;
+    let link = "https://www.youtube.com/watch?v=api0000note";
+    let id = seed_mail(&app, "<n1@example.gr>", &format!("1. ΣΕΙΣΜΟΣ\n{link}"), link)?;
+    let uri = format!("/api/mails/view?key={}", q("<n1@example.gr>"));
+    let (_, view) = app.send("GET", &uri, &app.mcr_token, None).await?;
+    assert!(view.as_object().unwrap().contains_key("desk_note") && view["desk_note"].is_null(), "{view}");
+    assert!(view["jobs"][0]["source_title"].is_null());
+
+    assert!(app.repo.set_source_title(id, link, "Σεισμός 4,8 Ρίχτερ στη Σητεία")?);
+    let mut mail = app.repo.get_processed_mail("<n1@example.gr>")?.unwrap();
+    let mut parse: Value = serde_json::from_str(mail.parse_json.as_deref().unwrap())?;
+    parse["desk_note"] = json!("Μόνο το πρώτο λεπτό");
+    mail.parse_json = Some(parse.to_string());
+    app.repo.record_processed_mail(&mail)?;
+    let (_, view) = app.send("GET", &uri, &app.mcr_token, None).await?;
+    assert_eq!(view["desk_note"], "Μόνο το πρώτο λεπτό");
+    assert_eq!(view["jobs"][0]["source_title"], "Σεισμός 4,8 Ρίχτερ στη Σητεία");
+    Ok(())
+}
+
 /// The mail's text reaches the panel as JSON strings, never as markup.
 #[tokio::test]
 async fn a_hostile_mail_text_is_returned_as_data() -> Result<()> {

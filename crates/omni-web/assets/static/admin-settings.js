@@ -5,10 +5,10 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { runWizard } from '/static/wizard.js?v=36';
-import { sectionShown } from '/static/admin-common.js?v=26';
+import { runWizard } from '/static/wizard.js?v=37';
+import { sectionShown } from '/static/admin-common.js?v=27';
 import { confirmDialog } from '/static/dialog.js?v=25';
-import { t, language } from '/static/admin-text.js?v=25';
+import { t, language } from '/static/admin-text.js?v=26';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -159,7 +159,7 @@ function showTest(message, ok) {
  * LLM assist (plan P4.22)
  * ------------------------------------------------------------------ */
 
-// Presets only fill the base URL and how the key is sent; every field stays
+// Presets only fill the base URL, how the key is sent and (Anthropic) the model; every field stays
 // editable, and "Custom" is any other OpenAI-compatible server.
 const LLM_PRESETS = [
   ['lmstudio', t('admin.llm.preset.lmstudio'), 'http://127.0.0.1:1234/v1', 'none'],
@@ -169,7 +169,7 @@ const LLM_PRESETS = [
   ['openai', 'OpenAI', 'https://api.openai.com/v1', 'bearer'],
   ['azure', 'Azure OpenAI', 'https://YOUR-RESOURCE.openai.azure.com/openai/v1', 'api_key_header'],
   ['gemini', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', 'bearer'],
-  ['anthropic', 'Anthropic Claude', 'https://api.anthropic.com/v1', 'bearer'],
+  ['anthropic', 'Anthropic Claude', 'https://api.anthropic.com/v1', 'bearer', 'claude-haiku-5-5'],
   ['openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1', 'bearer'],
   ['mistral', 'Mistral', 'https://api.mistral.ai/v1', 'bearer'],
   ['groq', 'Groq', 'https://api.groq.com/openai/v1', 'bearer'],
@@ -208,6 +208,7 @@ llm('llm-provider').addEventListener('change', () => {
   if (preset && preset[2]) {
     llm('llm-base').value = preset[2];
     llm('llm-auth').value = preset[3];
+    if (preset[4]) llm('llm-model').value = preset[4];
   }
   syncOnline();
 });
@@ -225,6 +226,8 @@ function llmPayload() {
     max_tokens: Number(llm('llm-tokens').value) || 400,
     disable_thinking: llm('llm-no-thinking').checked,
     keyword_polish: llm('llm-polish').checked,
+    names_from_links: llm('llm-names-from-links').checked,
+    max_calls_per_day: Math.max(0, Math.trunc(Number(llm('llm-max-calls').value) || 0)),
   };
 }
 
@@ -248,6 +251,8 @@ async function loadLlm() {
   llm('llm-tokens').value = s.max_tokens;
   llm('llm-no-thinking').checked = !!s.disable_thinking;
   llm('llm-polish').checked = !!s.keyword_polish;
+  llm('llm-names-from-links').checked = s.names_from_links !== false;
+  llm('llm-max-calls').value = s.max_calls_per_day;
   llm('llm-in-use').textContent = t('admin.llm.in_use', { what: s.mode === 'off' ? t('admin.llm.off') : s.in_use });
   syncOnline();
 }

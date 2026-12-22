@@ -209,7 +209,7 @@ async fn token_usage_is_read_from_the_answer_and_is_zero_when_absent() {
     let (_m, addr) = start(Mock { usage: Some(usage), ..Default::default() }).await;
     let (v, u) = client(addr, LlmAuth::None, "").chat_json_usage("Answer JSON.", "x", &schema(), 100).await.unwrap();
     assert_eq!(v["word"], "LIMANI");
-    assert_eq!(u, Usage { prompt_tokens: 1234, completion_tokens: 56 });
+    assert_eq!(u, Usage { prompt_tokens: 1234, completion_tokens: 56, ..Usage::default() });
 
     let (_m, addr) = start(Mock::default()).await;
     let (_, u) = client(addr, LlmAuth::None, "").chat_json_usage("Answer JSON.", "x", &schema(), 100).await.unwrap();

@@ -189,3 +189,43 @@ async fn deactivating_an_account_signs_it_out_and_the_last_admin_is_protected() 
     assert_eq!(status, StatusCode::OK);
     Ok(())
 }
+
+/// P23.1: the daily limit is saved and shown; a page that does not know it
+/// leaves the saved one.
+#[tokio::test]
+async fn the_daily_call_limit_is_saved_and_an_older_page_does_not_reset_it() -> Result<()> {
+    let (_seen, base) = provider().await;
+    let app = app()?;
+    assert_eq!(call(&app, "GET", "/api/admin/llm", None).await.1["max_calls_per_day"], 300);
+    let mut with = settings(&base, "k");
+    with["max_calls_per_day"] = json!(40);
+    assert_eq!(call(&app, "POST", "/api/admin/llm", Some(with)).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/api/admin/llm", Some(settings(&base, "k"))).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "GET", "/api/admin/llm", None).await.1["max_calls_per_day"], 40);
+    assert_eq!(app.state.config.read().await.llm.max_calls_per_day, 40);
+    Ok(())
+}
+
+/// P23.2: the switch is saved and shown, a page that does not know it leaves
+/// it, and saving keeps where the assist looks links up (the daemon's social
+/// lookup is given once, at start).
+#[tokio::test]
+async fn names_from_links_is_saved_and_the_link_lookup_survives_a_save() -> Result<()> {
+    use omni_email::link_titles::TitleSource;
+    let (_seen, base) = provider().await;
+    let app = app()?;
+    let link = "https://www.example-portal.gr/a".to_string();
+    app.state.llm.replace(
+        omni_email::assist::Assist::from_config(&AppConfig::default())
+            .with_titles(TitleSource::Fixed([(link.clone(), "Τίτλος".into())].into())),
+    );
+    assert_eq!(call(&app, "GET", "/api/admin/llm", None).await.1["names_from_links"], true);
+    let mut off = settings(&base, "k");
+    off["names_from_links"] = json!(false);
+    assert_eq!(call(&app, "POST", "/api/admin/llm", Some(off)).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/api/admin/llm", Some(settings(&base, "k"))).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "GET", "/api/admin/llm", None).await.1["names_from_links"], false);
+    let found = app.state.llm.current().titles().lookup(std::slice::from_ref(&link)).await;
+    assert_eq!(found[&link].title.as_deref(), Some("Τίτλος"));
+    Ok(())
+}

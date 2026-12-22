@@ -3414,6 +3414,8 @@ pub async fn api_get_mail_view(
         "how": summary.as_ref().map(|s| omni_email::mail_view::how_el(s.how)),
         "group_code": summary.as_ref().and_then(|s| s.group.as_ref().map(|g| g.code.clone())),
         "urgent": summary.as_ref().is_some_and(|s| s.urgent),
+        // What the journalist asks beyond the links (P23.2), or null.
+        "desk_note": summary.as_ref().and_then(|s| s.desk_note.clone()),
         "notes": view.notes,
         "text": view.text,
         "links": links,
@@ -4225,6 +4227,12 @@ pub struct LlmSettingsPayload {
     /// could not make.
     #[serde(default)]
     keyword_polish: bool,
+    /// Left out (a page from before P23.1): the saved limit stays.
+    #[serde(default)]
+    max_calls_per_day: Option<u32>,
+    /// Left out (a page from before P23.2): the saved choice stays.
+    #[serde(default)]
+    names_from_links: Option<bool>,
 }
 
 fn default_llm_timeout_payload() -> u64 {
@@ -4265,6 +4273,8 @@ fn llm_settings(
         timeout_secs: p.timeout_secs.clamp(5, 300),
         max_tokens: p.max_tokens.clamp(50, 8000),
         keyword_polish: p.keyword_polish,
+        max_calls_per_day: p.max_calls_per_day.unwrap_or(saved.llm.max_calls_per_day).min(100_000),
+        names_from_links: p.names_from_links.unwrap_or(saved.llm.names_from_links),
         provider: {
             let v = p.provider.trim().to_lowercase();
             if v.is_empty() { "custom".into() } else { v.chars().take(30).collect() }
@@ -4288,6 +4298,8 @@ pub async fn api_admin_get_llm(RequireAdmin(_): RequireAdmin, State(state): Stat
         "max_tokens": cfg.llm.max_tokens,
         "disable_thinking": cfg.llm.disable_thinking,
         "keyword_polish": cfg.llm.keyword_polish,
+        "max_calls_per_day": cfg.llm.max_calls_per_day,
+        "names_from_links": cfg.llm.names_from_links,
         "key_set": !cfg.llm.api_key.is_empty(),
         "online": !omni_email::llm::is_local_endpoint(&cfg.llm.endpoint),
         "in_use": state.llm.current().describe(),
@@ -4318,7 +4330,8 @@ pub async fn api_admin_save_llm(
     cfg.llm = llm;
     cfg.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;
     // The daemon's assist: page titles with the model off too (P21.4).
-    let assist = omni_email::assist::Assist::from_config(&cfg).with_titles_when_off();
+    // The new one looks links up as the old one did (P23.2: the social lookup is set once, at start).
+    let assist = omni_email::assist::Assist::from_config(&cfg).with_titles_when_off().with_titles(state.llm.current().titles());
     let described = assist.describe();
     state.llm.replace(assist);
     let _ = state.repo.log_audit(

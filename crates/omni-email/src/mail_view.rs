@@ -71,6 +71,10 @@ pub struct MailParseSummary {
     /// recorded before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<bool>,
+    /// What the journalist asks beyond the links, in one line (P23.2), as the
+    /// model read it and the assist checked it. `None`: nothing, or not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desk_note: Option<String>,
 }
 
 /// A link (or attached video) of a mail that an earlier copy of the same mail
@@ -135,6 +139,7 @@ impl MailParseSummary {
             unread_offers: None,
             bulk: false,
             asks: None,
+            desk_note: parsed.desk_note.clone(),
         }
     }
 

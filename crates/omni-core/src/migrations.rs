@@ -1175,6 +1175,24 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN archived_source TEXT;
         "#,
     ),
+    (
+        55,
+        // P23.1: `assist_usage`, one row per local day: the mail assist's calls (failed ones too) and
+        // the tokens the provider counted, for the daily limit and the admin's estimate. P23.2:
+        // `queue.source_title`, what the job's own link says it is (its page's title or the start of
+        // its caption). NULL: nothing found, or queued before.
+        r#"
+        CREATE TABLE IF NOT EXISTS assist_usage (
+            day                TEXT PRIMARY KEY,
+            calls              INTEGER NOT NULL DEFAULT 0,
+            tokens_in          INTEGER NOT NULL DEFAULT 0,
+            tokens_cached      INTEGER NOT NULL DEFAULT 0,
+            tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+            tokens_out         INTEGER NOT NULL DEFAULT 0
+        );
+        ALTER TABLE queue ADD COLUMN source_title TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2564,5 +2582,49 @@ mod tests {
             insert(how).unwrap();
         }
         assert!(insert("nightly").is_err());
+    }
+
+    /// P23: a 1.4.0 database (every migration before this one) with jobs upgrades with its rows as
+    /// they were: no title made up, no usage counted.
+    #[test]
+    fn migration_assist_usage_and_source_title_keep_the_jobs_and_start_empty() {
+        let this = MIGRATIONS
+            .iter()
+            .find(|(_, sql)| sql.contains("CREATE TABLE IF NOT EXISTS assist_usage"))
+            .map(|(v, _)| *v)
+            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        current_version(&conn).unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < this) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v]).unwrap();
+        }
+        assert!(columns_of(&conn, "assist_usage").is_empty(), "the table exists before its migration");
+        assert!(!columns_of(&conn, "queue").iter().any(|c| c == "source_title"));
+        conn.execute_batch(
+            "INSERT INTO queue (id, url, slug, status, keyword_source) VALUES (5, 'https://a.example/1', '1_ANNA_X', 'COMPLETED', 'subject');
+             INSERT INTO queue (id, url, slug, status) VALUES (6, 'https://a.example/2', '2_ANNA_X', 'REQUIRES_REVIEW');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = conn
+            .prepare("SELECT id, status, keyword_source, source_title FROM queue ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(5, "COMPLETED".to_string(), Some("subject".to_string()), None), (6, "REQUIRES_REVIEW".to_string(), None, None)]
+        );
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assist_usage", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        conn.execute("INSERT INTO assist_usage (day) VALUES ('2026-12-22')", []).unwrap();
+        let zero: i64 = conn
+            .query_row("SELECT calls + tokens_in + tokens_cached + tokens_cache_write + tokens_out FROM assist_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(zero, 0);
+        assert!(conn.execute("INSERT INTO assist_usage (day) VALUES ('2026-12-22')", []).is_err(), "one row per day");
     }
 }
