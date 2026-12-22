@@ -922,3 +922,39 @@ async fn an_unnamed_player_in_another_articles_card_is_not_taken() {
         assert!(!media.all_streams.iter().any(|u| u.ends_with(card)), "{card}: {:?}", media.all_streams);
     }
 }
+
+/// P23.5 KEY: a page builder's post-content element is the story's body, though no class of a
+/// theme names it and the layout wrapper is called `sidebar-none`. A related box in it and the
+/// real right column beside it are still outside.
+#[tokio::test]
+async fn a_page_builders_post_content_is_the_article() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/builder_elementor_post.html")).await;
+    assert_eq!(media.meta[&yt("bUiLdErVid1")].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.primary_stream, yt("bUiLdErVid1"), "all: {:?}", media.all_streams);
+    for id in ["bUiLdErReL1", "bUiLdErSiD1"] {
+        assert_eq!(media.meta[&yt(id)].in_article, Some(false), "{id}: {:?}", media.meta);
+    }
+    within_budget(took);
+}
+
+/// P23.5: `sidebar-none` on the wrapper of the whole story is the layout's state, not a widget:
+/// with no known container the embed's place is unknown, not outside. The real column is outside.
+#[tokio::test]
+async fn a_layout_wrappers_sidebar_state_is_no_outside_marker() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/layout_state_no_container.html")).await;
+    assert_eq!(media.meta[&yt("wRaPpErVid1")].in_article, None, "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&yt("wRaPpErSiD1")].in_article, Some(false), "meta: {:?}", media.meta);
+    within_budget(took);
+}
+
+/// P23.5 control: the same wrapper around a body the script already knew.
+#[tokio::test]
+async fn a_sidebar_state_around_a_known_body_changes_nothing() {
+    need_browser!();
+    let (_, media, took) = sniff(include_str!("fixtures/layout_state_known_container.html")).await;
+    assert_eq!(media.meta[&yt("kNoWnBoDy01")].in_article, Some(true), "meta: {:?}", media.meta);
+    assert_eq!(media.meta[&yt("kNoWnSiDe01")].in_article, Some(false), "meta: {:?}", media.meta);
+    within_budget(took);
+}

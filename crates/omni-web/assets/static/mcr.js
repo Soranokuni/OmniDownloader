@@ -27,8 +27,8 @@ import {
 import { deferAction, visible, withReceipts } from '/static/undo.js?v=26';
 import { infoDialog } from '/static/dialog.js?v=25';
 import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=25';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=24';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=51';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=25';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=52';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO, forMcr, stopsVideos,

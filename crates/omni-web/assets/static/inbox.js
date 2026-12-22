@@ -30,7 +30,7 @@ import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
 } from '/static/status.js?v=25';
-import { whyText } from '/static/worklist.js?v=24';
+import { whyText } from '/static/worklist.js?v=25';
 import { t, tn } from '/static/text.js?v=23';
 import { navCard } from '/static/keys.js?v=23';
 import { confirmDialog, formDialog } from '/static/dialog.js?v=25';

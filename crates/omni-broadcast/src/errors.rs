@@ -81,11 +81,14 @@ pub enum ErrorCode {
     /// The link opened as a photo, not a page with a video (P15.5): MCR does
     /// not take photos, so the job ends quietly as CANCELLED.
     IsPhoto,
+    /// The site shows a robot check instead of the page (P23.5). It is left as it
+    /// is: not "no video", never retried by itself; MCR sends the video's own link.
+    SiteCheck,
 }
 
 impl ErrorCode {
     /// Every code. A new variant goes here too, or `from_code` cannot read it.
-    pub const ALL: [ErrorCode; 35] = [
+    pub const ALL: [ErrorCode; 36] = [
         Self::UnsupportedUrl,
         Self::Http403,
         Self::LoginRequired,
@@ -121,6 +124,7 @@ impl ErrorCode {
         Self::DeliveryUnconfirmed,
         Self::RateLimited,
         Self::IsPhoto,
+        Self::SiteCheck,
     ];
 
     /// The code stored on a job, back as a code.
@@ -165,6 +169,7 @@ impl ErrorCode {
             Self::DeliveryUnconfirmed => "DELIVERY_UNCONFIRMED",
             Self::RateLimited => "RATE_LIMITED",
             Self::IsPhoto => "IS_PHOTO",
+            Self::SiteCheck => "SITE_CHECK",
         }
     }
 
@@ -277,6 +282,7 @@ impl ErrorCode {
             Self::DeliveryUnconfirmed => "Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε. Ελέγξτε πρώτα στο Dalet αν υπάρχει ήδη: αν υπάρχει, πατήστε «Ολοκληρώθηκε»· αν όχι, πατήστε «Δοκιμή ξανά».",
             Self::RateLimited => "Ο ιστότοπος περιορίζει προσωρινά τις λήψεις. Γίνεται αυτόματη επανάληψη.",
             Self::IsPhoto => "Φωτογραφία, όχι βίντεο: το MCR δεν περνάει φωτογραφίες. Αν ο δημοσιογράφος θέλει βίντεο, ζητήστε τον σύνδεσμο του βίντεο.",
+            Self::SiteCheck => "Ο ιστότοπος ελέγχει αν ο επισκέπτης είναι άνθρωπος και δεν μας αφήνει να δούμε τη σελίδα. Άνοιξε το άρθρο και στείλε τον σύνδεσμο του ίδιου του βίντεο.",
         }
     }
 
@@ -472,6 +478,7 @@ pub const NOT_CLASSIFIED: &[(ErrorCode, &str)] = &[
     (ErrorCode::RepairExhausted, "set directly by the repair ladder"),
     (ErrorCode::NonPublicAddress, "set directly by the egress check, which ends the job itself"),
     (ErrorCode::DeliveryUnconfirmed, "set directly when a delivery was interrupted and its result is unknown"),
+    (ErrorCode::SiteCheck, "set directly by the worker when the browser ended on the site's robot check"),
 ];
 
 /// The first code of [`CLASSIFIED`] that `text` names as a whole token: the
@@ -1176,6 +1183,7 @@ mod tests {
             ErrorCode::DeliveryUnconfirmed,
             ErrorCode::RateLimited,
             ErrorCode::IsPhoto,
+            ErrorCode::SiteCheck,
         ] {
             let hint = code.hint_el();
             assert!(hint.len() > 20, "{code} has no useful hint");
@@ -1205,9 +1213,9 @@ mod tests {
             assert!(!c.should_try_sniffer());
             assert_eq!(ErrorCode::ALL.iter().filter(|x| **x == c).count(), 1);
         }
-        assert_eq!(ErrorCode::ALL.len(), 35);
+        assert_eq!(ErrorCode::ALL.len(), 36);
         let unique: std::collections::HashSet<_> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(unique.len(), 35);
+        assert_eq!(unique.len(), 36);
     }
 
     /// P11.2b: the code of a delivery whose result nobody knows. Appended last
@@ -1241,9 +1249,10 @@ mod tests {
     /// retried, never sniffed (the browser is what found it), and its Greek
     /// hint says it is a photo, not a video.
     #[test]
-    fn is_photo_is_the_last_code_terminal_and_never_sniffed() {
+    fn is_photo_is_terminal_and_never_sniffed() {
         let c = ErrorCode::IsPhoto;
-        assert_eq!(ErrorCode::ALL.last(), Some(&c));
+        // Appended last in P15.5; only SITE_CHECK (P23.5) came after it.
+        assert_eq!(ErrorCode::ALL[34], c);
         assert_eq!(c.as_str(), "IS_PHOTO");
         assert_eq!(ErrorCode::from_code("IS_PHOTO"), Some(c));
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"IS_PHOTO\"");
@@ -1259,6 +1268,20 @@ mod tests {
             "Φωτογραφία, όχι βίντεο: το MCR δεν περνάει φωτογραφίες. Αν ο δημοσιογράφος θέλει βίντεο, ζητήστε τον σύνδεσμο του βίντεο."
         );
         assert_ne!(c.hint_el(), ErrorCode::NoStreamFound.hint_el());
+    }
+
+    /// P23.5: a site's robot check. Appended last, stable, never retried by itself, never
+    /// sniffed again, set directly (not read out of text), and nothing against the site.
+    #[test]
+    fn site_check_is_the_last_code_and_terminal() {
+        let c = ErrorCode::SiteCheck;
+        assert_eq!(ErrorCode::ALL.last(), Some(&c));
+        assert_eq!((c.as_str(), ErrorCode::from_code("SITE_CHECK")), ("SITE_CHECK", Some(c)));
+        assert_eq!(serde_json::to_string(&c).unwrap(), "\"SITE_CHECK\"");
+        assert!(!c.is_retryable() && !c.should_try_sniffer() && !c.uses_exhausted_hint());
+        assert_eq!(code_in_text("SITE_CHECK: x"), None);
+        assert!(!omni_core::site_health::counts_against_site(c.as_str()));
+        assert_ne!(c.hint_el(), ErrorCode::NoVideoOnPage.hint_el());
     }
 
     /// P11.4: the code of a platform refusing us for now. Appended last, stable,
