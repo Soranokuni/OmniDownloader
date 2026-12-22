@@ -1,12 +1,112 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.3.0 (2026-12-21)  
+**Latest version:** 1.4.0 (2026-12-22)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.4.0
+
+**Date:** 2026-12-22
+
+The on-air output format did not change. File names and folders did not
+change. To upgrade, run the new Setup on the server
+([Administrator Guide](ADMIN_GUIDE.md) §2.2). The database and the settings of
+version 1.3.0 stay.
+
+### 1. The Email tab shows first what needs you
+
+- The mail of today is in groups: **«Θέλουν εσάς»** (they need you),
+  **«Ίσως ζητούν κάτι»** (they possibly ask for something), **«Σε εξέλιξη»**
+  (in progress) and **«Έτοιμα για ingest»** (ready for ingest).
+- Finished mail and mail without a video are in two folded lines at the end:
+  **«Τελείωσαν»** and **«Χωρίς βίντεο»**.
+- The full list of today is always on page 1.
+- «Ίσως ζητούν κάτι» shows mail without a video whose text is about video,
+  the archive or Dalet, or that names a network folder. Such mail is never
+  folded.
+- A mail that you retry today stays in the list of today.
+- The rows have fewer colours and labels. The opened mail did not change.
+- «Καθαρισμός λίστας» is now in **«Περισσότερα»**. The button «Αρχειοθέτηση
+  όλων» on the line «Τελείωσαν» archives only the mail of that line.
+
+Refer to the User Guide.
+
+### 2. Recommended rejection
+
+- When the system is sure that a mail is not a video request, the row shows
+  **«Απόρριψη · δεν είναι βίντεο»** and the reason.
+- One button on the line «Χωρίς βίντεο» rejects all the recommended mails.
+  «Αναίρεση» brings them back.
+- The system never recommends the rejection of mail from the station or from a
+  journalist of the roster.
+- The system keeps a record of each rejection for 365 days: the mail, the
+  time, who did it, and if it was a recommendation.
+
+### 3. The system suggests what to ignore
+
+- After you reject three mails of the same outside sender, and no mail of that
+  sender had a video, the desk asks if it must ignore that sender from now on.
+- The system makes a rule only when you press «Ναι, να αγνοούνται».
+- Ignored mail stays in «Αγνοημένα». You can remove the rule.
+
+### 4. All the videos of an article
+
+- When an article contains more than one video, the system now also downloads
+  the videos of the site's own player. Before, it only offered them.
+- The system does this only when all these conditions are true:
+  - the video is in the text of the article;
+  - the video is a player, not a link;
+  - the system knows its length;
+  - it is not the same video as a different one of the article.
+- Videos in side columns, in cards of other articles, advertisements and live
+  streams do not download. The system offers or refuses them, as before.
+- A short clip on a page with video advertisements waits for MCR.
+- The system reads all the YouTube links in the text, not only the first.
+
+### 5. Corrected: own videos of many Greek sites were refused
+
+- Earlier versions refused each video that some sites keep on their own
+  server. The reason was an error in the system: a rule of the Greek
+  advertisement list against one old picture blocked the full site.
+- This applied to about 200 sites, for example newsit.gr, in.gr, protothema.gr,
+  skai.gr, kathimerini.gr, gazzetta.gr, zougla.gr, newsbomb.gr and neakriti.gr.
+- The system now blocks only the picture or the folder that the rule names.
+- Videos from YouTube, X, Facebook and other platforms did not have this
+  problem.
+
+### 6. More sites, less delay
+
+- The system can read more players that it does not know. Their video waits
+  for the approval of MCR, as before.
+- When a site refuses the request (403), the system tries one more time as a
+  browser. It does not do this for YouTube, X, Facebook and the other
+  platforms.
+- When the page has shown its video, the system does not wait the full time.
+- Some short videos failed with the error «Read fewer samples» or lost their
+  last two frames. This is corrected.
+- When a second journalist asks for the same video, the system uses the file
+  that it already downloaded. Each journalist gets an own file with an own
+  name, as before.
+
+### 7. Performance settings
+
+- **Admin → Settings → Performance** is new. You can set how much of the
+  processor the encoder uses, its priority, and how many videos it encodes at
+  the same time.
+- The button **Speed test** measures this PC. The system also does the test
+  one time, at night, when there is no job. It then sets one or two encodes at
+  the same time. It never changes a number that you set.
+- Decoding with a graphics card is possible, but it is off. A graphics card can
+  decode a damaged video incorrectly and give no error.
+- Encoding now has a lower priority than the other programs of the PC.
+
+Refer to the Administrator Guide.
 
 ---
 
