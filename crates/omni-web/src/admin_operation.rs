@@ -12,7 +12,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::Deserialize;
 
-use omni_core::config::{AppConfig, RepairMode};
+use omni_core::config::{AppConfig, GpuDecode, RepairMode, CPU_PERCENTS};
 
 use crate::auth::{internal_error, ApiError, RequireAdmin};
 use crate::state::AppState;
@@ -25,6 +25,10 @@ pub fn operation_json(cfg: &AppConfig) -> serde_json::Value {
         "repair_mode": cfg.repair.mode,
         "max_concurrent_downloads": cfg.max_concurrent_downloads,
         "max_concurrent_transcodes": cfg.max_concurrent_transcodes,
+        "performance_cpu_percent": cfg.performance.cpu_percent_used(),
+        "performance_low_priority": cfg.performance.low_priority,
+        "performance_gpu_decode": cfg.performance.gpu_decode,
+        "performance_auto_tune": cfg.performance.auto_tune,
         "mail_poll_interval_secs": cfg.mail.poll_interval_secs,
         "graph_write_access": cfg.graph.write_access,
         "graph_processed_folder": cfg.graph.processed_folder,
@@ -43,6 +47,11 @@ pub struct OperationPayload {
     repair_mode: Option<RepairMode>,
     max_concurrent_downloads: Option<i64>,
     max_concurrent_transcodes: Option<i64>,
+    // The «Απόδοση» card (P22.6) saves through this route too.
+    performance_cpu_percent: Option<i64>,
+    performance_low_priority: Option<bool>,
+    performance_gpu_decode: Option<GpuDecode>,
+    performance_auto_tune: Option<bool>,
     mail_poll_interval_secs: Option<i64>,
     graph_write_access: Option<bool>,
     graph_processed_folder: Option<String>,
@@ -53,6 +62,25 @@ pub struct OperationPayload {
     retry_late_after_mins: Option<i64>,
     retry_late_after_urgent_mins: Option<i64>,
     retry_second_chance_window_mins: Option<i64>,
+}
+
+impl OperationPayload {
+    /// Whether the performance card sent this.
+    fn has_performance(&self) -> bool {
+        self.performance_cpu_percent.is_some()
+            || self.performance_low_priority.is_some()
+            || self.performance_gpu_decode.is_some()
+            || self.performance_auto_tune.is_some()
+    }
+
+    /// Only the setting the speed test chooses (P22.6); `None` leaves the
+    /// number as it is written.
+    pub fn tuning(encodes_at_once: Option<usize>) -> Self {
+        Self {
+            max_concurrent_transcodes: encodes_at_once.map(|n| n as i64),
+            ..Self::default()
+        }
+    }
 }
 
 /// `value` if it is in `lo..=hi`, else the refusal naming key, value and range.
@@ -86,6 +114,26 @@ pub fn apply(cfg: &AppConfig, p: &OperationPayload) -> Result<AppConfig, ApiErro
     }
     if let Some(v) = p.max_concurrent_transcodes {
         n.max_concurrent_transcodes = ranged("max_concurrent_transcodes", v, 1, 8)? as usize;
+    }
+    if let Some(v) = p.performance_cpu_percent {
+        if !CPU_PERCENTS.contains(&v) {
+            return Err(ApiError::bad_request(format!("performance.cpu_percent = {v} is not one of 25, 50, 75, 100.")));
+        }
+        n.performance.cpu_percent = v;
+    }
+    if let Some(v) = p.performance_low_priority {
+        n.performance.low_priority = v;
+    }
+    if let Some(v) = p.performance_auto_tune {
+        n.performance.auto_tune = v;
+    }
+    if let Some(v) = p.performance_gpu_decode {
+        n.performance.gpu_decode = v;
+    }
+    // The number the speed test would set, chosen by hand: the test may not
+    // change it back.
+    if n.max_concurrent_transcodes != cfg.max_concurrent_transcodes {
+        n.performance.auto_tune = false;
     }
     if let Some(v) = p.mail_poll_interval_secs {
         n.mail.poll_interval_secs = ranged("mail.poll_interval_secs", v, 10, 3600)? as u64;
@@ -121,12 +169,12 @@ pub fn apply(cfg: &AppConfig, p: &OperationPayload) -> Result<AppConfig, ApiErro
 }
 
 /// Whether going from `old` to `new` needs a restart: everything here except
-/// the late strip (read per request) and the Graph settings (the watcher's
+/// the late strip (read per request), the performance settings
+/// ([`crate::admin_performance::resize_encoders`]) and the Graph settings (the watcher's
 /// source is rebuilt).
 pub fn needs_restart(old: &AppConfig, new: &AppConfig) -> bool {
     old.repair.mode != new.repair.mode
         || old.max_concurrent_downloads != new.max_concurrent_downloads
-        || old.max_concurrent_transcodes != new.max_concurrent_transcodes
         || old.mail.poll_interval_secs != new.mail.poll_interval_secs
         || old.pacing.per_host_concurrency != new.pacing.per_host_concurrency
         || old.pacing.min_gap_secs != new.pacing.min_gap_secs
@@ -141,13 +189,25 @@ pub async fn api_admin_save_operation(
 ) -> JsonResult {
     let mut cfg = state.config.write().await;
     let next = apply(&cfg, &p)?;
-    let restart = needs_restart(&cfg, &next);
+    let mut restart = needs_restart(&cfg, &next);
+    let auto_tune_off = cfg.performance.auto_tune && !next.performance.auto_tune;
+    let encodes_changed = cfg.max_concurrent_transcodes != next.max_concurrent_transcodes;
     let graph_changed = next.graph.write_access != cfg.graph.write_access
         || next.graph.processed_folder != cfg.graph.processed_folder
         || next.graph.failed_folder != cfg.graph.failed_folder;
+    if encodes_changed {
+        // Before the save: a number chosen here is never taken for a tuned one.
+        crate::admin_performance::encodes_set_by_hand(&state);
+    }
     next.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;
     // Under the config lock, as the Mailbox card: saves reach the watcher in order.
     let graph_live = !graph_changed || state.apply_mail_settings(&next.graph);
+    if p.has_performance() || next.performance != cfg.performance {
+        // Also starts GPU decoding again after it switched itself off.
+        state.performance.set(next.performance);
+    }
+    let live = crate::admin_performance::resize_encoders(&state, &next);
+    restart |= encodes_changed && !live;
     *cfg = next;
     let doc = operation_json(&cfg);
     drop(cfg);
@@ -155,6 +215,7 @@ pub async fn api_admin_save_operation(
     Ok(Json(serde_json::json!({
         "status": "ok",
         "restart_required": restart || !graph_live,
+        "auto_tune_off": auto_tune_off,
         "operation": doc,
     })))
 }
@@ -199,5 +260,20 @@ mod tests {
         let cfg = AppConfig::default();
         let live = apply(&cfg, &payload(serde_json::json!({ "retry_late_after_mins": 20, "graph_write_access": true }))).unwrap();
         assert!(!needs_restart(&cfg, &live));
+    }
+
+    /// P22.6: a value the speed test chooses, set by hand, ends the tuning;
+    /// the owner's own (CPU share, priority, GPU decoding) do not.
+    #[test]
+    fn a_hand_set_value_switches_the_tuning_off() {
+        let cfg = AppConfig::default();
+        let auto = |v| apply(&cfg, &payload(v)).unwrap().performance.auto_tune;
+        assert!(auto(serde_json::json!({ "performance_cpu_percent": 50, "performance_low_priority": false, "performance_gpu_decode": "auto" })));
+        assert!(auto(serde_json::json!({ "max_concurrent_transcodes": 2 })), "sent unchanged");
+        assert!(!auto(serde_json::json!({ "max_concurrent_transcodes": 3 })));
+        assert!(!auto(serde_json::json!({ "max_concurrent_transcodes": 1, "performance_auto_tune": true })), "the value wins");
+        assert!(!auto(serde_json::json!({ "performance_auto_tune": false })));
+        let e = apply(&cfg, &payload(serde_json::json!({ "performance_cpu_percent": 60 }))).expect_err("refused");
+        assert!(e.message.contains("performance.cpu_percent = 60"), "{}", e.message);
     }
 }

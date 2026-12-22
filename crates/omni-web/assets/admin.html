@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-t="admin.page.title">OmniDownloader</title>
-<link rel="stylesheet" href="/static/app.css?v=18">
+<link rel="stylesheet" href="/static/app.css?v=19">
 <link rel="icon" href="data:,">
 <style>
   .admin-layout { display:grid; grid-template-columns: 220px 1fr; gap:20px; align-items:start; }
@@ -258,7 +258,6 @@
       </div>
       <div class="grid-2">
         <div><label for="op-downloads" data-t="admin.op.downloads"></label><input type="number" id="op-downloads" min="1" max="10"></div>
-        <div><label for="op-transcodes" data-t="admin.op.transcodes"></label><input type="number" id="op-transcodes" min="1" max="8"></div>
       </div>
       <label class="row tight" style="margin:0"><input type="checkbox" id="op-write" style="width:auto"><span data-t="admin.op.write"></span></label>
       <div class="grid-2">
@@ -279,6 +278,57 @@
       </div>
       <button class="btn btn-primary" type="button" id="op-save" data-t="admin.save"></button>
       <p id="op-result" class="note" style="white-space:pre-line"></p>
+    </section>
+
+    <section class="card stack" id="performance" data-keywords="performance cpu gpu speed encodes priority benchmark ryzen threads">
+      <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.perf.title"></h2>
+      <p class="note" style="margin:0" data-t="admin.perf.about"></p>
+      <div class="grid-2">
+        <div>
+          <label for="perf-cpu" data-t="admin.perf.cpu"></label>
+          <select id="perf-cpu">
+            <option value="25" data-t="admin.perf.cpu.25"></option>
+            <option value="50" data-t="admin.perf.cpu.50"></option>
+            <option value="75" data-t="admin.perf.cpu.75"></option>
+            <option value="100" data-t="admin.perf.cpu.100"></option>
+          </select>
+          <p class="note" id="perf-pc" aria-live="polite"></p>
+        </div>
+        <div>
+          <label for="perf-transcodes" data-t="admin.perf.transcodes"></label>
+          <input type="number" id="perf-transcodes" min="1" max="8">
+          <p class="note" data-t="admin.perf.transcodes.help"></p>
+          <p class="note" id="perf-by-hand" data-t="admin.perf.by_hand" hidden></p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label for="perf-gpu" data-t="admin.perf.gpu"></label>
+          <select id="perf-gpu">
+            <option value="off" data-t="admin.perf.gpu.off"></option>
+            <option value="auto" data-t="admin.perf.gpu.auto"></option>
+          </select>
+          <p class="note" data-t="admin.perf.gpu.help"></p>
+          <p class="note bad" id="perf-gpu-off" data-t="admin.perf.gpu_off" hidden></p>
+        </div>
+        <div>
+          <label class="row tight" style="margin:0"><input type="checkbox" id="perf-low" style="width:auto"><span data-t="admin.perf.low"></span></label>
+          <p class="note" data-t="admin.perf.low.help"></p>
+          <label class="row tight" style="margin:0"><input type="checkbox" id="perf-auto" style="width:auto"><span data-t="admin.perf.auto"></span></label>
+          <p class="note" data-t="admin.perf.auto.help"></p>
+        </div>
+      </div>
+      <button class="btn btn-primary" type="button" id="perf-save" data-t="admin.save"></button>
+      <p id="perf-result" class="note" style="white-space:pre-line" aria-live="polite"></p>
+      <h3 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.perf.test.title"></h3>
+      <p class="note" style="margin:0" data-t="admin.perf.test.about"></p>
+      <div class="row">
+        <button class="btn" type="button" id="perf-test" data-t="admin.perf.test.start"></button>
+        <button class="btn" type="button" id="perf-cancel" data-t="admin.perf.test.cancel" hidden></button>
+        <button class="btn btn-primary" type="button" id="perf-apply" data-t="admin.perf.test.apply" hidden></button>
+      </div>
+      <p id="perf-state" class="note" aria-live="polite"></p>
+      <div id="perf-numbers"></div>
     </section>
   </div>
 
@@ -781,6 +831,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=66"></script>
+<script type="module" src="/static/admin.js?v=67"></script>
 </body>
 </html>

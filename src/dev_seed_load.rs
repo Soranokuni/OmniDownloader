@@ -190,6 +190,8 @@ fn candidates_json(id: i64) -> Result<String> {
             url: format!("https://news.seed.example/video/{id}-{}", s.to_lowercase()),
             index_str: format!("1{s}"),
             queued_job_id: None,
+            confidence: None,
+            why: None,
         })
         .collect();
     Ok(serde_json::to_string(&offers)?)

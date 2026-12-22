@@ -61,6 +61,16 @@ pub struct MailParseSummary {
     /// walk ([`text_offers`]). `None` on a summary stored before: unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_offers: Option<u32>,
+    /// The mail's headers say no person wrote it to us (P22.1,
+    /// [`crate::mail::InboundMail::is_bulk`]). False on mail recorded before.
+    #[serde(default)]
+    pub bulk: bool,
+    /// The whole text speaks of video or archive work (P22.1,
+    /// [`crate::novideo::asks_for_something`]); worked out when the mail was
+    /// read, since the list reads only the start of the text. `None` on mail
+    /// recorded before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<bool>,
 }
 
 /// A link (or attached video) of a mail that an earlier copy of the same mail
@@ -123,14 +133,17 @@ impl MailParseSummary {
             origin: None,
             same_as_earlier: Vec::new(),
             unread_offers: None,
+            bulk: false,
+            asks: None,
         }
     }
 
-    /// This summary with [`Self::unread_offers`] counted over the text the mail
+    /// This summary with [`Self::unread_offers`] and [`Self::asks`] worked out over the text the mail
     /// is stored with (`body`, as [`stored_text`] keeps it) and what was queued
     /// from it. Every path that stores a summary calls it last (P19.2).
     pub fn with_offers(mut self, body: &str, subject: &str, outcome: &str, queued: &[QueuedFromMail], cfg: &ParserConfig) -> Self {
         self.unread_offers = Some(text_offers(body, subject, &self, outcome, queued, cfg));
+        self.asks = Some(crate::novideo::asks_for_something(subject, body));
         self
     }
 

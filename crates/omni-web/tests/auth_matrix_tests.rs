@@ -657,6 +657,23 @@ const MATRIX: &[Row] = &[
         "/api/mails/unarchive",
         &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
     ),
+    // The recommended dismissals and the suggested ignore rules (P22.1): the policy of the mail
+    // routes. The matrix's `{}` is a 422 for the two posts.
+    (
+        "POST",
+        "/api/mails/dismiss-advised",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "GET",
+        "/api/mails/suggestions",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "POST",
+        "/api/mails/suggestions/decline",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
     // «Καθαρισμός λίστας» and its «Αναίρεση» (P18.15): the policy of the mail routes.
     (
         "POST",
@@ -773,6 +790,10 @@ const MATRIX: &[Row] = &[
     ("POST", "/api/admin/journalists/import", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     // The operation form (P13.5): admin only.
     ("POST", "/api/admin/settings/operation", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
+    // The speed test (P22.6): admin only. The harness has none, so the start is a 409, which is reaching it.
+    ("GET", "/api/admin/performance/test", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
+    ("POST", "/api/admin/performance/test", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
+    ("POST", "/api/admin/performance/test/cancel", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     // The diagnostics package (P13.8): admin only; it holds the logs.
     ("GET", "/api/admin/diagnostics.zip", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     // «Επανεκκίνηση υπηρεσίας» (P13.2): admin only. The harness has no service, so the

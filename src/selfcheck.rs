@@ -887,6 +887,8 @@ mod route_tests {
                     user_agent: "UA".into(),
                     referer: url.to_string(),
                     cookies: None,
+                    frame_of: Default::default(),
+                    players: Default::default(),
                 }),
                 None => Err(anyhow::anyhow!("nothing")),
             };

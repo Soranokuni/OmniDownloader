@@ -924,3 +924,19 @@ async fn a_cool_down_is_recorded_as_rate_limited_not_as_a_timeout() {
     assert_eq!(extract_with(&steps, "https://youtu.be/abcdefghijk").await.err().as_deref(), Some(ErrorCode::RateLimited.as_str()));
     assert_eq!(steps.asked(), ["site-api", "yt-dlp"]);
 }
+
+/// P22.6: a benchmark's encode reads the daemon's live settings, and the
+/// daemon hands them over.
+#[test]
+fn a_benchmark_encodes_under_the_live_performance_settings() {
+    use omni_core::config::{LivePerformance, PerformanceConfig};
+    let (_db, repo) = crate::site_memory::tests::repo();
+    let live = LivePerformance::default();
+    let tools = Tools { ytdl: PathBuf::new(), ffmpeg: PathBuf::new(), ffprobe: PathBuf::new(), bmxtranswrap: PathBuf::new() };
+    let stages = RealStages::new(repo, tools, PathBuf::new()).with_performance(live.clone());
+    let changed = PerformanceConfig { cpu_percent: 25, ..PerformanceConfig::default() };
+    live.set(changed);
+    assert_eq!(stages.transcoder().performance().get(), changed);
+    assert!(include_str!("benchmark.rs").contains("let transcoder = self.transcoder();"), "the encode does not use it");
+    assert!(include_str!("main.rs").contains(".with_performance(live_performance.clone())),"), "the daemon does not hand its settings over");
+}

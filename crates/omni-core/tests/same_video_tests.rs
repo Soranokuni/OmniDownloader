@@ -229,3 +229,86 @@ fn an_old_database_upgrades_and_its_rows_have_no_mark() -> Result<()> {
     assert_eq!(jobs[0].same_video_as, None);
     Ok(())
 }
+
+// ------------------------------------------------------------------ the first job's file (P22.4)
+
+fn sql(dir: &TempDir, text: &str, id: i64) {
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    conn.execute(text, rusqlite::params![id]).unwrap();
+}
+
+/// John's job delivered with its source in the archive, and George's leased for its first run.
+fn john_archived_george_running() -> (TempDir, Repository, i64, i64) {
+    let (dir, repo) = repo();
+    let john = queue(&repo, "JOHNSON").job_id();
+    assert!(repo.lease_job_by_id(john, "w", 180).unwrap());
+    assert!(repo.set_archived_source(john, "w", r"C:\archive\2026\12\21\1.mp4").unwrap());
+    assert!(repo.finish(john, "w", JobStatus::Completed, None, None, None).unwrap());
+    let george = queue(&repo, "GEORGES").job_id();
+    assert!(repo.lease_job_by_id(george, "w", 180).unwrap());
+    (dir, repo, john, george)
+}
+
+#[test]
+fn a_second_journalists_job_is_given_the_first_ones_archived_file() -> Result<()> {
+    let (_d, repo, john, george) = john_archived_george_running();
+    assert_eq!(repo.reusable_source(george)?, Some((john, r"C:\archive\2026\12\21\1.mp4".to_string())));
+    assert_eq!(repo.reusable_source(john)?, None, "the first job is nobody's copy");
+    Ok(())
+}
+
+/// Everything that makes the first job's file not plainly this link's one video.
+#[test]
+fn a_file_that_may_be_another_video_is_never_given() -> Result<()> {
+    let first: &[(&str, &str)] = &[
+        ("made by 1.3.0, or not archived", "UPDATE queue SET archived_source = NULL WHERE id = ?1"),
+        ("still running", "UPDATE queue SET status = 'RUNNING' WHERE id = ?1"),
+        ("closed by hand", "UPDATE queue SET status = 'COMPLETED_MANUAL' WHERE id = ?1"),
+        ("removed", "UPDATE queue SET removed_at = 'x' WHERE id = ?1"),
+        ("given another link", "UPDATE queue SET url_normalized = 'https://other.example/' WHERE id = ?1"),
+        ("given a file", "UPDATE queue SET source_path = 'C:\\a.mp4' WHERE id = ?1"),
+        ("a count of videos asked for", "UPDATE queue SET max_videos = 2 WHERE id = ?1"),
+        ("from an unnamed player", "UPDATE queue SET extraction_method = 'player' WHERE id = ?1"),
+        ("held for MCR", "INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at, decision) VALUES (?1, 'p', 1, 'x', 'x', 'x', 'approved')"),
+        ("repaired", "INSERT INTO repair_attempts (job_id, started_at, mode) VALUES (?1, 'x', 'hold')"),
+        ("an article with offers", "UPDATE queue SET candidates_json = '[]' WHERE id = ?1"),
+        ("the first of an article's videos", "UPDATE queue SET index_str = '1A' WHERE id = ?1"),
+        ("an article with siblings", "INSERT INTO queue (url, slug, status, parent_job_id) VALUES ('https://a.example/2', '1B_X', 'PENDING', ?1)"),
+    ];
+    for (why, change) in first {
+        let (d, repo, john, george) = john_archived_george_running();
+        sql(&d, change, john);
+        assert_eq!(repo.reusable_source(george)?, None, "{why}");
+    }
+    let second: &[(&str, &str)] = &[
+        ("its second run", "UPDATE queue SET attempts = 2 WHERE id = ?1"),
+        ("tried again by MCR", "UPDATE queue SET retry_from = 'x' WHERE id = ?1"),
+        ("a count of videos asked for", "UPDATE queue SET max_videos = 2 WHERE id = ?1"),
+    ];
+    for (why, change) in second {
+        let (d, repo, _, george) = john_archived_george_running();
+        sql(&d, change, george);
+        assert_eq!(repo.reusable_source(george)?, None, "{why}");
+    }
+    // A sibling's own index ends in a letter: it is one video all the same.
+    let (d, repo, john, george) = john_archived_george_running();
+    sql(&d, "UPDATE queue SET index_str = '1B', parent_job_id = 999 WHERE id = ?1", john);
+    assert!(repo.reusable_source(george)?.is_some());
+    Ok(())
+}
+
+/// A new run may be of another link: the last run's file is forgotten when it starts. And only
+/// the worker holding the lease, of a job never held, records one.
+#[test]
+fn a_new_run_forgets_the_archived_file_and_a_held_job_records_none() -> Result<()> {
+    let (d, repo, john, george) = john_archived_george_running();
+    sql(&d, "UPDATE queue SET status = 'PENDING' WHERE id = ?1", john);
+    assert!(repo.lease_job_by_id(john, "w2", 180)?);
+    sql(&d, "UPDATE queue SET status = 'COMPLETED' WHERE id = ?1", john);
+    assert_eq!(repo.reusable_source(george)?, None);
+
+    assert!(!repo.set_archived_source(george, "another", "p")?);
+    sql(&d, "INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at) VALUES (?1, 'p', 1, 'x', 'x', 'x')", george);
+    assert!(!repo.set_archived_source(george, "w", "p")?);
+    Ok(())
+}

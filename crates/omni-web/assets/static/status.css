@@ -294,10 +294,6 @@ select.auto, input.auto { width: auto; }
 .url-cell { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row.row-end { justify-content: flex-end; flex-wrap: nowrap; }
 strong.block { display: block; }
-.fchip .pip.run  { background: var(--info); }
-.fchip .pip.warn { background: var(--warn); }
-.fchip .pip.ok   { background: var(--ok); }
-.fchip .pip.none { background: #3a4762; }
 
 /* Health in plain Greek (plan P12.6): what happened, what it means for the
  * videos, what to do and who does it; the tool's words folded away. */
@@ -326,26 +322,22 @@ strong.block { display: block; }
 .toast.with-act .toast-text { flex: 1 1 auto; min-width: 0; }
 .toast .toast-act { flex: none; min-height: 28px; padding: 3px 10px; font-size: 13px; }
 
-/* On the desk the messages sit at the top right, under the header and the sticky tab strip, so
- * they never cover the rows' buttons at the bottom nor the pager; nothing is bottom right any
- * more (P19.3's «Αναίρεση» strip stays bottom centre). An empty host takes no place and no press.
- * The top follows the tab strip's bottom edge as it is now (mcr.js `--msg-top`); they step aside for
- * the add-link side panel, and only the errors stay over the pill's open panel. A narrow
- * window: across, under the header. /user and the admin pages keep theirs bottom right. */
-.desk-page .desk-toasts {
-  top: var(--msg-top, calc(var(--sticky-top, 61px) + 8px)); bottom: auto; right: 16px;
-  width: min(420px, calc(100vw - 32px)); pointer-events: none;
-}
+/* On the desk the messages sit at the bottom right (P22.2): they never cover the toolbar nor the
+ * first rows, where the work is. An empty host takes no place and no press. Under 1460 px the
+ * «Αναίρεση» strip (bottom centre) moves to the left edge, so the two never meet. They step aside
+ * for the add-link side panel, and only the errors stay over the pill's open panel. */
+.desk-page .desk-toasts { width: min(420px, calc(100vw - 32px)); pointer-events: none; }
 .desk-page .desk-toasts .toast { pointer-events: auto; }
-/* Unseen until mcr.js has measured its place (`data-msg-placed`): never over the strip's buttons. */
-.desk-page .desk-toasts { visibility: hidden; }
-html[data-msg-placed] .desk-page .desk-toasts { visibility: visible; }
+@media (max-width: 1460px) {
+  .desk-page .undo-host { left: 16px; transform: none; max-width: min(560px, calc(100vw - 468px)); }
+}
 /* The pill's panel open: the errors of MCR's own clicks stay over it (never hidden); news and notes
  * do not cover it (their facts are in the panel and on the desk). */
 body.desk-page:has(#health-panel:not([hidden])) .desk-toasts > .toast-stack:not([role="alert"]) { display: none; }
 body.desk-page:has(#add-panel:not([hidden])) .desk-toasts { right: calc(min(480px, 100vw) + 16px); width: min(420px, calc(100vw - min(480px, 100vw) - 32px)); }
 @media (max-width: 700px) {
-  .desk-page .desk-toasts { left: 8px; right: 8px; width: auto; max-width: none; }
+  .desk-page .desk-toasts { left: 8px; right: 8px; bottom: 72px; width: auto; max-width: none; }
+  .desk-page .undo-host { left: 8px; right: 8px; width: auto; max-width: none; }
   body.desk-page:has(#add-panel:not([hidden])) .desk-toasts { right: 8px; width: auto; }
 }
 .toast-close {
@@ -511,9 +503,6 @@ thead th { font-size: 12px; }
 .reason { font-size: 12.5px; }
 .fchip .n { font-size: 12px; }
 .ib-day { font-size: 12px; }
-.mail-from .clip { font-size: 12px; }
-.new-pill { font-size: 12px; }
-.mail-sum { font-size: 12.5px; }
 .pane-title { font-size: 12px; }
 .legend { font-size: 12px; }
 .tag { font-size: 12px; }
@@ -528,6 +517,3 @@ thead th { font-size: 12px; }
 .skipcard .u { font-size: 12.5px; }
 .skipcard .why { font-size: 12.5px; }
 .mail-link { font-size: 12.5px; }
-@media (max-width: 760px) {
-  .avatar { font-size: 12px; }
-}

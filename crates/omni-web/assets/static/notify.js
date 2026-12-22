@@ -24,12 +24,12 @@
  */
 
 import { api, el } from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=24';
-import { clearNews } from '/static/toast.js?v=24';
-import { t, tn, has } from '/static/text.js?v=22';
+import { toast } from '/static/toast.js?v=25';
+import { clearNews } from '/static/toast.js?v=25';
+import { t, tn, has } from '/static/text.js?v=23';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=21';
+} from '/static/sound.js?v=22';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;

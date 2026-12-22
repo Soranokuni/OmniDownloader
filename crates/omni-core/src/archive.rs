@@ -283,6 +283,39 @@ pub fn archive_source(
     Ok(dest)
 }
 
+/// A source older than this is downloaded again, not reused (P22.4).
+pub const REUSE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Copy the archived source `file` into `dir` as `source.{ext}`, for a second
+/// job of the same video (P22.4). The archive's file is only read. An error
+/// when it is not a plain, non-empty file inside `root`, is older than
+/// [`REUSE_MAX_AGE`], or its copy is not whole: the caller downloads instead.
+/// The copy keeps the file's time, so a source is never reused for longer by
+/// being archived again.
+pub fn copy_for_reuse(root: &Path, file: &Path, dir: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize().with_context(|| format!("no archive at {root:?}"))?;
+    let file = file.canonicalize().with_context(|| format!("{file:?} is not in the archive any more"))?;
+    anyhow::ensure!(file.starts_with(&root), "{file:?} is not inside the archive");
+    let meta = fs::metadata(&file).with_context(|| format!("cannot read {file:?}"))?;
+    anyhow::ensure!(meta.is_file() && meta.len() > 0, "{file:?} is not a file with content");
+    let age = meta.modified().context("the file has no time")?.elapsed().context("the file is from the future")?;
+    anyhow::ensure!(age <= REUSE_MAX_AGE, "{file:?} is too old to be used again");
+
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let to = dir.join(format!("source.{ext}"));
+    let copied = fs::copy(&file, &to)
+        .with_context(|| format!("cannot copy {file:?}"))
+        .and_then(|n| {
+            anyhow::ensure!(n == meta.len(), "the copy of {file:?} is not whole");
+            make_writable(&to).with_context(|| format!("cannot make {to:?} writable"))
+        });
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&to);
+        return Err(e);
+    }
+    Ok(to)
+}
+
 fn is_real_dir(entry: &fs::DirEntry) -> bool {
     entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false)
 }
@@ -435,6 +468,43 @@ mod tests {
         let p = dir.join(name);
         fs::write(&p, b"x").unwrap();
         p
+    }
+
+    /// P22.4: a second job copies the archived file; the archive keeps it as it is.
+    #[test]
+    fn only_a_whole_recent_file_of_the_archive_is_copied_for_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, job) = (tmp.path().join("archive"), tmp.path().join("temp").join("7"));
+        let day = root.join("2026").join("12").join("21");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&job).unwrap();
+        let file = |dir: &Path, name: &str, body: &[u8], age_days: u64| {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_days * 24 * 3600 + 60);
+            fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(at).unwrap();
+            p
+        };
+        let good = file(&day, "1_ANNA_X.mp4", b"video", 6);
+        let copy = copy_for_reuse(&root, &good, &job).unwrap();
+        assert_eq!((copy.file_name().unwrap().to_str(), fs::read(&copy).unwrap()), (Some("source.mp4"), b"video".to_vec()));
+        assert!(good.is_file(), "never moved out of the archive");
+        let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(time(&copy), time(&good), "the copy is as old as the file: archived again, it does not start over");
+        fs::remove_file(&copy).unwrap();
+
+        let outside = file(tmp.path(), "outside.mp4", b"video", 0);
+        for (why, p) in [
+            ("missing", day.join("gone.mp4")),
+            ("empty", file(&day, "empty.mp4", b"", 0)),
+            ("too old", file(&day, "old.mp4", b"video", 7)),
+            ("outside the archive", outside),
+            ("outside by its path", day.join("../../../../outside.mp4")),
+            ("a folder", day.clone()),
+        ] {
+            assert!(copy_for_reuse(&root, &p, &job).is_err(), "{why}");
+            assert_eq!(fs::read_dir(&job).unwrap().count(), 0, "{why}: something was left in the workspace");
+        }
     }
 
     #[test]

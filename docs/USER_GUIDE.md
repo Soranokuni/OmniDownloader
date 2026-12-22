@@ -278,7 +278,8 @@ it moves files, thus it is always a click.
 
 ### 4.3 The «Εισερχόμενα» tab (the mails)
 
-The filters are at the top:
+The filters are at the top. «Αρχειοθετημένα» and «Αγνοημένα» are under
+**«Περισσότερα ▾»** (More):
 
 | Filter | Shows |
 |---|---|
@@ -290,52 +291,68 @@ The filters are at the top:
 | «Αρχειοθετημένα» | mails that a person or the nightly task archived (see *Discard and archive* below); they are not in «Όλα» |
 | «Αγνοημένα» | mails that an ignore rule stopped (see *Ignored mail* below); they are not in «Όλα» |
 
-**Days.** The list shows the mails of today first. Each earlier day is one
-line: the date, the number of mails («N email») and the number that still
-need MCR («N θέλουν προσοχή»).
+**Today, by what each mail needs.** With the filter «Όλα» and no search, the
+mails of today are in sections. An empty section does not show.
+
+| Section | Contains |
+|---|---|
+| «Θέλουν εσάς» (They need you) | a video failed, needs a check, a manual download or an approval, or the system could not read the mail |
+| «Ίσως ζητούν κάτι» (They possibly ask for something) | the system found no video, but the text speaks of video or archive material, or a link did not download |
+| «Σε εξέλιξη» (In progress) | the videos wait or run |
+| «Έτοιμα για ingest» (Ready for ingest) | the videos are delivered and wait for «Έγινε ingest» |
+| «Τελείωσαν» (Finished) | nothing more to do; one closed line |
+| «Χωρίς βίντεο» (No video) | nothing to download and nothing asked; one closed line |
+
+- «Τίποτα δεν περιμένει εσάς.» (Nothing waits for you) shows when the first
+  four sections are empty.
+- Click «Τελείωσαν» or «Χωρίς βίντεο» to open the line. Click it again to
+  close it. The line shows the number of mails and some of the senders.
+- A mail that starts to need you leaves a closed line immediately.
+- When you do «Δοκιμή ξανά» today on a video of an earlier day, its mail
+  shows in the sections of today. Its time shows its day, for example
+  «χθες 22:10».
+- A filter other than «Όλα», or a search, shows one list with no sections.
+
+**Earlier days.** Each earlier day is one line below today: the date, the
+number of mails («N email») and the number that still need MCR («N θέλουν
+προσοχή»).
 
 - Click the line of a day to open it in place. Click it again to close it.
+- An open day shows its mails with the newest first. Its mails with no video
+  are in one closed line «Χωρίς βίντεο» at the end.
 - The desk keeps the days that you opened while the browser tab stays open.
 - A filter other than «Όλα», or a search, shows the matching days open.
 - The day of the mail that you open is always open.
 - The day changes at 00:00.
-
-**«Χωρίς βίντεο» (No video) at the end of a day.** A mail goes into one
-line «Χωρίς βίντεο» at the end of its day when all these conditions are true:
-
-- the system made no video from it;
-- no journalist of the roster sent it (the mail shows «Χωρίς δημοσιογράφο»);
-- the open mail offers no link to download.
-
-The line shows the number of mails, the senders and «δεν χρειάζονται
-ενέργεια» (no action necessary). Click the line to see the mails. These mails
-need no action. The nightly archive takes them.
 
 **The list holds still.** While the pointer or the keyboard focus is in the
 list, no row moves. New mail waits in the line «↑ N νέα email · Εμφάνιση»
 above the list. Click it to show the new mail. After 30 seconds, the new mail
 comes in by itself. Urgent mail does not wait.
 
-A finished mail or video shows as one short line: the time, the sender, the
-subject and the count of videos (for example 3/3). The line is green when all
-videos are delivered or marked «Ολοκληρώθηκε», and grey when the videos were
-stopped. Click the line to see all of it. Only mails and videos that wait, run
-or need a check show at full height. The colour of a line tells the state:
-red — failed; amber — waits for you; no colour — the system works on it;
-green — complete; blue — «Έγινε ingest»; grey — stopped. Each line also keeps
-its status word and mark. Each mail has one place for its button, at the
-right of the row:
+**A row.** Each mail is one row: the time, the sender with the journalist
+below, the subject with the start of the text, the status, and the buttons. A
+cyan dot before the sender shows a mail that you did not open. A mail with no
+subject shows the start of its text. Click the row to open the mail.
 
-- a mail that is not finished: **«Απόρριψη ▾»** (see *Discard and archive*
+Only the mails that need you have a coloured edge: amber — needs you; red —
+failed; violet — waits for approval. Green words show a mail that is ready
+for ingest. Each status also has its word and mark, for example «! 2 από 5
+θέλουν έλεγχο» (2 of 5 need a check).
+
+Each row has one button and the menu **«⋯»** (More), at the right:
+
+- a mail that is not finished: **«Απόρριψη»** (see *Discard and archive*
   below);
-- a finished mail: «Αρχειοθέτηση»;
+- a mail that the system recommends to discard: **«Απόρριψη · δεν είναι
+  βίντεο»** (Discard · it is not a video). The row shows the reason;
 - a mail with delivered videos that are not yet marked: «Έγινε ingest (n)».
-  It marks all of them (see the table of card buttons). «⋯» beside it holds
-  the other button of the mail.
+  It marks all of them (see the table of card buttons);
+- a finished mail: «Αρχειοθέτηση». It has no menu.
 
 These labels can show on a mail:
 
-- «Χωρίς δημοσιογράφο» (No journalist) — the sender or the name is not in the
+- «χωρίς δημοσιογράφο» (no journalist) — the sender or the name is not in the
   roster. The files get a placeholder name. Ask the administrator to add the
   person or an alias.
 - **«Να το θυμάμαι για αυτή τη διεύθυνση»** (Remember this for this address)
@@ -344,9 +361,9 @@ These labels can show on a mail:
   from that address go to that journalist automatically. If the address
   belongs to a different journalist, the desk tells you. Only the
   administrator can change it.
-- «Δεν βρέθηκε βίντεο» — the system found no video in the mail.
-- «Μόνο φωτογραφίες· τίποτα για λήψη» — the mail has only photos; there is
-  nothing to download.
+- «δεν βρέθηκε βίντεο» — the system found no video in the mail.
+- «μόνο φωτογραφίες» — the mail has only photos; there is nothing to
+  download.
 - «Δεν διαβάστηκε» — the system could not read the mail. Open it to make the
   system read it again.
 - ««<όνομα>» ταιριάζει σε περισσότερους από έναν δημοσιογράφους: <persons>.
@@ -438,8 +455,8 @@ notices from a transfer service, newsletters, alerts. An ignore rule stops
 such mail. The administrator controls the rules (Administrator Guide §6.4).
 
 - An ignored mail makes no jobs, and the system does not keep its
-  attachments. It shows only under the filter «Αγνοημένα», in grey, with the
-  label «Αγνοήθηκε». The open mail shows «Αγνοήθηκε από τον κανόνα «<name>»».
+  attachments. It shows only under the filter «Αγνοημένα». Its row and the open
+  mail show «Αγνοήθηκε από τον κανόνα «<name>»».
 - **«Επεξεργασία κανονικά»** (Process normally) — the system reads the mail
   as usual, with no rules, in a few seconds.
 - You can also queue one link of the mail by hand, as for other links not
@@ -455,7 +472,7 @@ such mail. The administrator controls the rules (Administrator Guide §6.4).
 mail with no news video comes again and again.
 
 1. Open the mail. Click **«κανόνας…»** next to the sender. You can also use
-   **«Κανόνας για τα επόμενα…»** in the menu of **«Απόρριψη ▾»** on the row.
+   **«Κανόνας για τα επόμενα…»** in the menu **«⋯»** of the row.
 2. The window shows the sender of the mail. You cannot change it.
 3. Tick **«Όλα τα email από το <domain>»** only if all mail from that domain
    has no news video.
@@ -478,7 +495,7 @@ domain, or a phrase that is too general («βίντεο», a link).
 **Discard and archive («Αρχειοθετημένα»).** An archived mail leaves the main
 list. Nothing is deleted: the database keeps all mail and all jobs.
 
-- **«Απόρριψη»** (Discard) — the neutral button on the row of each mail that
+- **«Απόρριψη»** (Discard) — the button on the row of each mail that
   is not finished. One click is sufficient. No window opens. The key **E**
   does the same on the mail that has the focus.
   - It stops and hides each video of the mail that is not finished. It moves
@@ -488,7 +505,7 @@ list. Nothing is deleted: the database keeps all mail and all jobs.
     The answer tells you this.
   - **«Αναίρεση»** (Undo) on the answer puts the mail back. The videos that
     waited or ran go back into the queue.
-- **«▾»** beside «Απόρριψη» opens a menu. Each line tells what it does:
+- **«⋯»** beside «Απόρριψη» opens a menu. Each line tells what it does:
   - **«Απόρριψη αυτού του email»** (Discard this mail) — the same as the
     button.
   - **«Απόρριψη και αγνόηση του <address>»** (Discard and ignore this
@@ -499,7 +516,7 @@ list. Nothing is deleted: the database keeps all mail and all jobs.
     domain) — the same, for each address that ends in @<domain>.
   - **«Κανόνας για τα επόμενα…»** (A rule for the next ones) — opens the rule
     window (see *Make a rule* above).
-- The two lines «Απόρριψη και αγνόηση» show only on a mail with «Χωρίς
+- The two lines «Απόρριψη και αγνόηση» show only on a mail with «χωρίς
   δημοσιογράφο». The system does not make this rule for a journalist of the
   roster or for an address of the station. For these senders, use the rule
   window.
@@ -509,16 +526,39 @@ list. Nothing is deleted: the database keeps all mail and all jobs.
   If the rule ignored a mail in the meantime, that mail stays in
   «Αγνοημένα», and the answer tells you this. If the system cannot remove the
   rule, the answer tells you, and the administrator can delete it.
-- When you discard mail from the same sender a second time in one day, the
-  answer offers **«Αγνόηση και των επόμενων»**. No rule exists until you click
-  it.
+- On a mail with «Απόρριψη · δεν είναι βίντεο», the system is of the opinion
+  that the mail is not a video request. The row shows why:
+  - «μαζικό email» (bulk mail);
+  - «έχετε απορρίψει κι άλλα από αυτόν» (you discarded other mail from this
+    sender);
+  - «κανένας σύνδεσμος δεν είχε βίντεο» (no link had a video);
+  - «χωρίς σύνδεσμο ή βίντεο» (no link and no video).
+- **«Απόρριψη N προτεινόμενων»** (Discard the N recommended mails) — on the
+  line «Χωρίς βίντεο». One click discards the N mails that the system is sure
+  about. It does not include the mail of the newsroom. The system examines
+  each mail again. A mail that changed in the meantime stays, and the answer
+  tells you («M έμειναν: άλλαξαν στο μεταξύ»). **«Αναίρεση»** puts them back.
+- When you discard the same type of mail many times, one blue line shows above
+  the sections: «Απορρίψατε N email από <name> και κανένα δεν είχε βίντεο. Να
+  αγνοούνται από εδώ και πέρα;» (You discarded N mails from <name> and none
+  had a video. Ignore them from now on?). No rule exists until you accept it.
+  - **«Ναι, να αγνοούνται»** (Yes, ignore them) — makes the rule. «Αναίρεση»
+    on the answer removes it.
+  - **«Τι θα άλλαζε;»** (What would change?) — opens the rule window with the
+    sender, the phrase and the count.
+  - **«Όχι»** (No) — the line does not come back for 90 days.
+- In «Αρχειοθετημένα», a mail that a person discarded shows the time and the
+  person («Απορρίφθηκε 21:40 από …»), or the reason of the recommendation
+  («Απορρίφθηκε 21:40 · πρόταση: μαζικό email»).
 - **«Επαναφορά»** (Restore) — on an archived mail. It puts the mail back in
   the list, with exactly the videos that «Απόρριψη» stopped. These videos
   stay «Ακυρώθηκε» until you push «Δοκιμή ξανά» on their card.
 - While a mail is archived, the system does not read it again, and you cannot
   queue a link from it. This also applies in /admin. Do «Επαναφορά» first.
-- **«Καθαρισμός λίστας»** (Clean the list) — the button is next to the
-  search, at the top of the tab. It moves each *finished* mail to
+- **«Αρχειοθέτηση όλων»** (Archive all) — on the line «Τελείωσαν». It moves
+  the mails of that line to «Αρχειοθετημένα». The desk asks first.
+- **«Καθαρισμός λίστας»** (Clean the list) — under **«Περισσότερα ▾»**, at the
+  top of the tab. It moves each *finished* mail of all days to
   «Αρχειοθετημένα». It stops nothing and changes no video.
   - A mail is finished when each of its videos is delivered, cancelled,
     removed, or failed and cleared by MCR. A mail with no videos is also
@@ -533,12 +573,12 @@ list. Nothing is deleted: the database keeps all mail and all jobs.
 
 **Clean the list:**
 
-1. Push **«Καθαρισμός λίστας»**.
+1. Push **«Περισσότερα ▾»**, then **«Καθαρισμός λίστας»**.
 2. The window shows the number of finished mails, and the number of mails
    that stay in the list because they are not finished.
 3. Push **«Καθαρισμός λίστας»** in the window to confirm.
 4. To put back the full batch, push **«Αναίρεση»** on the answer at the
-   bottom centre.
+   bottom of the page.
 5. To find a mail later, open the filter «Αρχειοθετημένα». Push
    **«Επαναφορά»** on that mail.
 
@@ -829,8 +869,8 @@ same settings: if «Υπενθύμιση» is off, there is no reminder; if that
 off, there is no sound. The approval time of a held video counts only while a
 desk has its live connection open. The wall board does not count.
 
-**Messages.** The messages of the desk show at the top right, below the
-tabs. They do not cover the buttons of the rows. There are three types:
+**Messages.** The messages of the desk show at the bottom right. They do not
+cover the filters and the first mails of the list. There are three types:
 
 - **News** — an amber line about something that the desk saw by itself: a
   video that needs you, a health problem, a mail with failures, the reminder.

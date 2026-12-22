@@ -1,12 +1,14 @@
 /* Admin panel, «Ρυθμίσεις» (P13.5): setup and restart, watchfolder, mailbox,
- * network and TLS, credentials, the language model and the operation form.
+ * network and TLS, credentials, the language model, the operation form and
+ * the performance card.
  * Loaded when the section is first opened.
  */
 
-import { api, el, render, toast } from '/static/app.js?v=9';
-import { runWizard } from '/static/wizard.js?v=35';
-import { confirmDialog } from '/static/dialog.js?v=24';
-import { t } from '/static/admin-text.js?v=24';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
+import { runWizard } from '/static/wizard.js?v=36';
+import { sectionShown } from '/static/admin-common.js?v=26';
+import { confirmDialog } from '/static/dialog.js?v=25';
+import { t, language } from '/static/admin-text.js?v=25';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -434,7 +436,6 @@ wf('net-save').addEventListener('click', async () => {
 const OPERATION_FIELDS = [
   ['op-repair', 'repair_mode', 'text'],
   ['op-downloads', 'max_concurrent_downloads', 'number'],
-  ['op-transcodes', 'max_concurrent_transcodes', 'number'],
   ['op-poll', 'mail_poll_interval_secs', 'number'],
   ['op-write', 'graph_write_access', 'check'],
   ['op-processed', 'graph_processed_folder', 'text'],
@@ -470,16 +471,192 @@ wf('op-save').addEventListener('click', async () => {
   } catch (e) { out.className = 'note bad'; out.textContent = e.message; }
 });
 
+/* ------------------------------------------------------------------ *
+ * Performance (P22.6): the encoder's share of this PC, and the speed test.
+ * Saved through the operation form's route.
+ * ------------------------------------------------------------------ */
+
+const PERF_POLL_MS = 1500;
+let perfTimer = null;
+let perfTest = null;
+
+/** "16 threads; the limit leaves 12" for the share chosen now. */
+function showCpu() {
+  const cpu = setupState && setupState.cpu;
+  wf('perf-pc').textContent = cpu ? t('admin.perf.pc', { all: cpu.logical, used: cpu.limits[wf('perf-cpu').value] ?? cpu.logical }) : '';
+}
+
+function fillPerformance(op) {
+  wf('perf-cpu').value = String(op.performance_cpu_percent);
+  wf('perf-transcodes').value = op.max_concurrent_transcodes;
+  wf('perf-gpu').value = op.performance_gpu_decode;
+  wf('perf-low').checked = !!op.performance_low_priority;
+  wf('perf-auto').checked = !!op.performance_auto_tune;
+  perfShown = Object.fromEntries(PERFORMANCE_FIELDS.map(([key, read]) => [key, read()]));
+  showCpu();
+}
+
+async function savePerformance(body) {
+  const out = wf('perf-result');
+  try {
+    const r = await api('/api/admin/settings/operation', { method: 'POST', body });
+    fillPerformance(r.operation);
+    out.className = 'note ok';
+    out.textContent = [
+      r.restart_required ? t('admin.perf.saved_restart') : t('admin.perf.saved'),
+      r.auto_tune_off ? t('admin.perf.auto_went_off') : '',
+    ].filter(Boolean).join('\n');
+    await loadSpeedTest();
+  } catch (e) { out.className = 'note bad'; out.textContent = e.message; }
+}
+
+const PERFORMANCE_FIELDS = [
+  ['performance_cpu_percent', () => Number(wf('perf-cpu').value)],
+  ['max_concurrent_transcodes', () => Number(wf('perf-transcodes').value)],
+  ['performance_gpu_decode', () => wf('perf-gpu').value],
+  ['performance_low_priority', () => wf('perf-low').checked],
+  ['performance_auto_tune', () => wf('perf-auto').checked],
+];
+// What the card was last filled with. Only what differs from it is sent: a
+// page left open overnight must not undo what the speed test set meanwhile.
+let perfShown = {};
+const changedPerformance = () => Object.fromEntries(
+  PERFORMANCE_FIELDS.map(([key, read]) => [key, read()]).filter(([key, value]) => value !== perfShown[key]));
+
+wf('perf-cpu').addEventListener('change', showCpu);
+wf('perf-save').addEventListener('click', () => savePerformance({
+  // Always sent: a save starts GPU decoding again after it switched itself off.
+  performance_gpu_decode: wf('perf-gpu').value,
+  ...changedPerformance(),
+}));
+
+const oneDecimal = (n) => Number(n).toLocaleString(language() === 'en' ? 'en-GB' : 'el-GR', { maximumFractionDigits: 1, minimumFractionDigits: 1 });
+
+/** "2 videos at once". */
+function tuningWords(tuning) {
+  return t('admin.perf.tuning', { n: tuning.max_concurrent_transcodes });
+}
+
+const sameTuning = (a, b) => a.max_concurrent_transcodes === b.max_concurrent_transcodes;
+
+/** One step's name and what it measured, in words. */
+function stepRow(step) {
+  let name = t('admin.perf.step.half');
+  if (step.kind === 'present') name = t('admin.perf.step.present');
+  if (step.kind === 'two') name = t('admin.perf.step.two');
+  if (step.kind === 'other_gpu') name = step.gpu ? t('admin.perf.step.gpu') : t('admin.perf.step.no_gpu');
+  let value = t('admin.perf.not_measured');
+  if (step.gpu_failed) value = t('admin.perf.gpu_failed');
+  else if (step.speed) {
+    const words = { speed: oneDecimal(step.speed), minutes: oneDecimal(step.minutes_for_ten) };
+    value = step.kind === 'two' ? t('admin.perf.speed_two', words) : t('admin.perf.speed', words);
+  }
+  return el('tr', {}, el('td', {}, name), el('td', {}, value));
+}
+
+/** How much faster the graphics card was, in words; null when not measured. */
+function gpuGain(steps) {
+  const speed = (gpu) => (steps.find((s) => (s.kind === 'present' || s.kind === 'other_gpu') && s.gpu === gpu && !s.gpu_failed) || {}).speed;
+  const [on, off] = [speed(true), speed(false)];
+  if (!on || !off) return null;
+  const percent = Math.round((on / off - 1) * 100);
+  return el('p', { class: 'note' }, percent > 0 ? t('admin.perf.gpu_gain', { percent }) : t('admin.perf.gpu_no_gain'));
+}
+
+function showSpeedTest(doc) {
+  const p = doc.progress || { running: false };
+  const { last, applied } = doc;
+  wf('perf-test').hidden = p.running;
+  wf('perf-test').disabled = !doc.available;
+  wf('perf-cancel').hidden = !p.running;
+  wf('perf-by-hand').hidden = !(doc.auto_tune && doc.encodes_by_hand);
+  wf('perf-gpu-off').hidden = !doc.gpu_off_by_itself;
+  wf('perf-apply').hidden = p.running || (doc.auto_tune && !doc.encodes_by_hand) || !last || sameTuning(last.recommended, doc.current);
+
+  let state = '';
+  if (p.running) state = p.step ? t('admin.perf.running', { step: p.step, steps: p.steps }) : t('admin.perf.preparing');
+  else if (p.ended === 'cancelled') state = t('admin.perf.ended.cancelled');
+  else if (p.ended === 'job_arrived') state = t('admin.perf.ended.job');
+  else if (p.ended === 'timed_out') state = t('admin.perf.ended.time');
+  else if (p.ended) state = t('admin.perf.ended.failed');
+  else if (!last) state = t('admin.perf.never');
+  wf('perf-state').textContent = state;
+
+  const lines = [];
+  if (last) {
+    lines.push(el('p', { class: 'note' }, t('admin.perf.last', { when: fmtTime(last.at) })));
+    lines.push(el('table', {}, el('tbody', {}, ...last.steps.map(stepRow))));
+    if (last.gpu_skipped) lines.push(el('p', { class: 'note' }, t('admin.perf.gpu_skipped')));
+    lines.push(gpuGain(last.steps));
+    if (last.frames_identical === false) lines.push(el('p', { class: 'note bad' }, t('admin.perf.gpu_differs')));
+    lines.push(el('p', { class: 'note' }, t('admin.perf.recommended', { tuning: tuningWords(last.recommended) })));
+  }
+  if (applied) {
+    const words = { when: fmtTime(applied.at), to: tuningWords(applied.to), from: tuningWords(applied.from) };
+    let text = t('admin.perf.applied', words);
+    if (sameTuning(applied.from, applied.to)) text = t('admin.perf.applied_same', words);
+    lines.push(el('p', { class: 'note ok' }, text));
+  }
+  render('perf-numbers', ...lines);
+}
+
+/** The test's state; asked again while it runs and the section is open. */
+async function loadSpeedTest() {
+  clearTimeout(perfTimer);
+  const wasRunning = Boolean(perfTest && perfTest.progress && perfTest.progress.running);
+  try {
+    perfTest = await api('/api/admin/performance/test');
+  } catch (e) {
+    wf('perf-state').textContent = e.message;
+    return;
+  }
+  showSpeedTest(perfTest);
+  const running = Boolean(perfTest.progress && perfTest.progress.running);
+  if (wasRunning && !running) {
+    // Its result may have changed the number.
+    const { max_concurrent_transcodes: encodes } = perfTest.current;
+    wf('perf-transcodes').value = encodes;
+    Object.assign(perfShown, { max_concurrent_transcodes: encodes });
+  }
+  if (running && sectionShown('settings')) perfTimer = setTimeout(loadSpeedTest, PERF_POLL_MS);
+}
+
+wf('perf-test').addEventListener('click', async () => {
+  try {
+    await api('/api/admin/performance/test', { method: 'POST', body: {} });
+    await loadSpeedTest();
+  } catch (e) {
+    let text = e.message;
+    if (e.code === 'JOBS_RUNNING') text = t('admin.perf.refused.jobs');
+    if (e.code === 'ALREADY_RUNNING') text = t('admin.perf.refused.running');
+    if (e.code === 'TOOLS_BUSY') text = t('admin.perf.refused.tools');
+    wf('perf-state').textContent = text;
+  }
+});
+wf('perf-cancel').addEventListener('click', async () => {
+  try {
+    await api('/api/admin/performance/test/cancel', { method: 'POST', body: {} });
+    await loadSpeedTest();
+  } catch (e) { toast(e.message, 'bad'); }
+});
+wf('perf-apply').addEventListener('click', () => savePerformance({
+  max_concurrent_transcodes: perfTest.last.recommended.max_concurrent_transcodes,
+}));
+
 /** The section opened: every card from the saved settings. */
 export function init() {
   loadSecrets();
   loadLlm();
+  loadSpeedTest();
   if (setupState) {
     wf('wf-path').value = setupState.watchfolder_path || '';
     wf('wf-per-day').checked = !!setupState.watchfolder_per_journalist_day;
     wfSaved = { path: wf('wf-path').value, perDay: wf('wf-per-day').checked };
     wf('wf-in-use').textContent = setupState.watchfolder_in_use ? t('admin.wf.in_use', { path: setupState.watchfolder_in_use }) : '';
     fillNetwork(setupState);
-    if (setupState.operation) fillOperation(setupState.operation);
+    if (setupState.operation) {
+      fillOperation(setupState.operation);
+      fillPerformance(setupState.operation);
+    }
   }
 }

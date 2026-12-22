@@ -16,6 +16,7 @@ use crate::admin_sites;
 use crate::admin_wizard;
 use crate::admin_tools;
 use crate::assets::serve_static;
+use crate::mail_advice;
 use crate::middleware::{csrf_guard, host_guard, security_headers};
 use crate::routes::*;
 use crate::state::AppState;
@@ -109,6 +110,10 @@ impl WebServer {
             .route("/api/mails/reprocess", post(api_mail_reprocess))
             .route("/api/mails/archive", post(api_mail_archive))
             .route("/api/mails/unarchive", post(api_mail_unarchive))
+            // The recommended dismissals and the suggested ignore rules (P22.1).
+            .route("/api/mails/dismiss-advised", post(mail_advice::api_mail_dismiss_advised))
+            .route("/api/mails/suggestions", get(mail_advice::api_mail_suggestions))
+            .route("/api/mails/suggestions/decline", post(mail_advice::api_mail_suggestion_decline))
             .route("/api/mails/archive-finished", post(api_mail_archive_finished))
             .route("/api/mails/unarchive-batch", post(api_mail_unarchive_batch))
             .route("/api/mails/ingested", post(api_mail_ingested))
@@ -142,6 +147,12 @@ impl WebServer {
             .route("/api/admin/journalists/import", post(admin_wizard::api_admin_import_journalists))
             // The Settings section's operation form (P13.5).
             .route("/api/admin/settings/operation", post(crate::admin_operation::api_admin_save_operation))
+            // The performance card's speed test (P22.6).
+            .route(
+                "/api/admin/performance/test",
+                get(crate::admin_performance::api_admin_performance_test).post(crate::admin_performance::api_admin_start_performance_test),
+            )
+            .route("/api/admin/performance/test/cancel", post(crate::admin_performance::api_admin_cancel_performance_test))
             // The diagnostics package (P13.8).
             .route("/api/admin/diagnostics.zip", get(crate::admin_diagnostics::api_admin_diagnostics))
             .route("/api/admin/restart-service", post(crate::admin_delivery::api_admin_restart_service))

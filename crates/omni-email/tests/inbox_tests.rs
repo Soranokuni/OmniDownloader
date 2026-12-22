@@ -8,6 +8,7 @@ use chrono::{Duration, Utc};
 use omni_core::models::{JobStatus, NewJob, ProcessedMail};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
 use omni_email::inbox::{self, EntryKind, EntryState, InboxFilter};
+use omni_email::novideo::Section;
 use omni_email::parser::ParserConfig;
 
 fn repo() -> (tempfile::TempDir, Repository) {
@@ -283,7 +284,8 @@ fn the_page_that_holds_an_entry_is_found_by_its_id() {
         mail(&repo, &format!("<f{i:02}@x>"), "ΘΕΜΑ", 100 - i, &[(&format!("https://youtu.be/f{i}"), JobStatus::Pending)]);
     }
     // Newest first: <f11@x> is on page 1, <f00@x> on page 3 of 5 per page.
-    let today = omni_core::timestamps::desk_today_since(Utc::now());
+    // None of them is today's here: today's all go on page 1 (P22.1).
+    let today = Utc::now() + Duration::minutes(1);
     let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 5, Some("mail:<f00@x>"), today);
     assert_eq!(p.page, 3);
     assert!(p.entries.iter().any(|e| e.key == "<f00@x>"));
@@ -297,6 +299,44 @@ fn the_page_that_holds_an_entry_is_found_by_its_id() {
 /// when its waiting videos were made or MCR last retried them; an entry with
 /// no waiting video (a failed mail) by when it came in.
 /// Negative control: deciding from `e.at` only fails on `<retried@x>`.
+/// Yesterday's mail that MCR retried today stays in today's list whatever its video does next, and
+/// so does a mail of today whose link is an older video still waiting. The chime's count is not the list's.
+/// Negative control: `Entry::today` from `is_todays` alone fails for PENDING, RUNNING, COMPLETED and the re-sent mail.
+#[test]
+fn a_mail_worked_on_today_is_listed_today() {
+    let (d, repo) = repo();
+    let since = Utc::now() - Duration::hours(5);
+    let conn = rusqlite::Connection::open(d.path().join("omni.db")).unwrap();
+    let url = "https://youtu.be/w1";
+    let id = mail(&repo, "<y@x>", "ΣΕΙΣΜΟΣ", 30 * 60, &[(url, JobStatus::AwaitingApproval)])[0];
+    let yesterday = omni_core::timestamps::format(Utc::now() - Duration::hours(30));
+    conn.execute("UPDATE queue SET created_at = ? WHERE id = ?", rusqlite::params![yesterday, id]).unwrap();
+    let today = |key: &str| {
+        let p = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 20, None, since);
+        let e = p.entries.iter().find(|e| e.key == key).unwrap();
+        (e.today, e.section, p.counts.attention_today)
+    };
+    assert_eq!(today("<y@x>"), (false, Section::Needs, 0));
+    // The same link again today: this mail points at yesterday's waiting video.
+    mail(&repo, "<again@x>", "ΣΕΙΣΜΟΣ ΞΑΝΑ", 0, &[(url, JobStatus::AwaitingApproval)]);
+    assert_eq!(today("<again@x>"), (true, Section::Needs, 0));
+    assert!(!today("<y@x>").0);
+
+    set_status(&repo, id, JobStatus::RequiresReview);
+    assert!(repo.retry_job(id, None).unwrap());
+    for (status, section) in [
+        (JobStatus::Pending, Section::Active),
+        (JobStatus::Running, Section::Active),
+        (JobStatus::RequiresReview, Section::Needs),
+        (JobStatus::Completed, Section::Ready),
+    ] {
+        set_status(&repo, id, status);
+        let (listed, now, _) = today("<y@x>");
+        assert!(listed, "{status:?} went back to yesterday");
+        assert!(now == section || status == JobStatus::Completed, "{status:?}: {now:?}");
+    }
+}
+
 #[test]
 fn the_attention_count_splits_today_and_older() {
     let (d, repo) = repo();
@@ -567,7 +607,8 @@ fn an_archived_mail_is_listed_only_under_archived() {
     }
 
     let all = inbox::page(list(&repo), InboxFilter::All, "", 1, 20);
-    assert_eq!(all.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["<none@x>", "<busy@x>"]);
+    // Both today's: what is in work is listed before a mail with no video (P22.1).
+    assert_eq!(all.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["<busy@x>", "<none@x>"]);
     let c = &all.counts;
     assert_eq!((c.all, c.active, c.attention, c.done, c.empty, c.ignored, c.archived), (2, 1, 0, 0, 1, 0, 3));
     assert_eq!(c.active + c.attention + c.done + c.empty, c.all, "the chips of «Όλα» do not add up");
@@ -763,4 +804,192 @@ fn to_ingest_and_ingested_counts() {
     let marked = e.jobs.iter().find(|j| j.id == ids[1]).unwrap();
     assert!(marked.ingested_at.is_some());
     assert!(e.jobs.iter().filter(|j| j.id != ids[1]).all(|j| j.ingested_at.is_none()));
+}
+
+// ---- P22.1: the advice, the sections and today's page ----
+
+/// The list with the advice context the desk's build reads.
+fn advised_list(repo: &Repository) -> Vec<inbox::Entry> {
+    let since = Utc::now() - Duration::days(30);
+    let mails = repo.inbox_mail_rows(since).unwrap();
+    let jobs = repo.inbox_job_rows(since, &inbox::referenced_job_ids(&mails)).unwrap();
+    let ctx = inbox::AdviceContext {
+        roster: repo.list_journalists().unwrap(),
+        senders: repo.dismissed_senders().unwrap(),
+        dismissals: repo.mail_dismissals_since(since).unwrap().into_iter().map(|d| (d.key.clone(), d)).collect(),
+    };
+    inbox::entries_advised(mails, jobs, since, &ParserConfig::default(), &ctx)
+}
+
+/// A mail read from its headers and text as the watcher reads it, with its
+/// jobs ended as given (`None`: as the parser left them).
+async fn read(repo: &Repository, key: &str, headers: &str, body: &str, end: Option<(JobStatus, &str)>) {
+    let raw = format!("Message-ID: {key}\r\nDate: {}\r\n{headers}\r\n\r\n{body}", Utc::now().to_rfc2822());
+    let mail = omni_email::InboundMail::from_rfc822(key, raw.as_bytes()).unwrap();
+    let source = std::sync::Arc::new(omni_email::eml::EmlSource::new([(key.to_string(), raw.into_bytes())]));
+    let watcher = omni_email::EmailWatcher::with_source(omni_core::config::AppConfig::default(), repo.clone(), source);
+    watcher.ingest(&mail).await.unwrap();
+    if let Some((status, code)) = end {
+        for j in repo.jobs_for_mail(key, &[]).unwrap() {
+            assert!(repo.lease_job_by_id(j.id, "host:1:0", 120).unwrap());
+            assert!(repo.finish(j.id, "host:1:0", status, Some(code), Some("ended"), None).unwrap());
+        }
+    }
+}
+
+/// The spec's cases, from the raw mail to the row's advice and section.
+#[tokio::test]
+async fn real_kinds_of_mail_get_their_advice_and_section() {
+    use omni_email::novideo::{AdviceCode, Section};
+    let (_d, repo) = repo();
+    repo.save_journalist("GEORGIOU", "Eleni Georgiou", &["e.georgiou@station.example".into()], 0).unwrap();
+    // The built-in rule for bulk mail would keep the newsletters off the list.
+    for r in repo.list_mail_ignore_rules().unwrap() {
+        repo.set_mail_ignore_rule_enabled(r.id, false, "test").unwrap();
+    }
+    let text = "Content-Type: text/plain; charset=utf-8";
+    let staff = "From: Eleni <e.georgiou@station.example>";
+    let links: String = (1..=7).map(|n| format!("https://www.casino.example/offers/spring-{n}-bonus-for-you\n")).collect();
+
+    read(&repo, "<staff-news@x>", &format!("{staff}\r\nSubject: Weekly\r\nList-Id: <all.station.example>\r\n{text}"), "Τίτλοι ημέρας", None).await;
+    read(&repo, "<casino@x>", &format!("From: N <news@casino.example>\r\nSubject: Bonus\r\nPrecedence: bulk\r\n{text}"), &links, None).await;
+    read(
+        &repo,
+        "<audio@x>",
+        "From: P <p@press.example>\r\nSubject: =?utf-8?B?zqTOr8+EzrvOv865?=\r\nContent-Type: audio/mpeg; name=\"d.mp3\"\r\nContent-Disposition: attachment; filename=\"d.mp3\"",
+        "AAAA",
+        None,
+    )
+    .await;
+    read(
+        &repo,
+        "<transfer@x>",
+        &format!("From: T <noreply@wetransfer.com>\r\nSubject: a@b.example sent you files via WeTransfer\r\nPrecedence: bulk\r\n{text}"),
+        "a@b.example sent you 1 item",
+        None,
+    )
+    .await;
+    read(&repo, "<archive@x>", &format!("{staff}\r\nSubject: x\r\n{text}"), "Να βρεθούν από το αρχείο μας", None).await;
+    read(&repo, "<photos@x>", &format!("{staff}\r\nSubject: x\r\n{text}"), "Σας στέλνω φωτογραφίες", None).await;
+    read(&repo, "<titles@x>", &format!("From: P <p@press.example>\r\nSubject: x\r\n{text}"), "Δελτίο τύπου", None).await;
+    let link = |n: u32| format!("https://www.youtube.com/watch?v=abcdefgh{n:03}");
+    let outside = format!("From: P <p@press.example>\r\nSubject: Δελτίο\r\n{text}");
+    read(&repo, "<login@x>", &outside, &link(1), Some((JobStatus::RequiresReview, "LOGIN_REQUIRED"))).await;
+    read(&repo, "<none@x>", &outside, &link(2), Some((JobStatus::RequiresReview, "NO_VIDEO_ON_PAGE"))).await;
+
+    let entries = advised_list(&repo);
+    let got = |key: &str| {
+        let e = entries.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not listed"));
+        (e.advice.map(|a| (a.code, a.sure)), e.section)
+    };
+    assert_eq!(got("<staff-news@x>"), (None, Section::NoVideo), "staff mail is never advised");
+    assert_eq!(got("<casino@x>"), (Some((AdviceCode::Bulk, true)), Section::NoVideo));
+    assert_eq!(got("<audio@x>").0, None, "an attached sound");
+    assert_eq!(got("<transfer@x>").0, None, "files sent to us");
+    assert_eq!(got("<archive@x>"), (None, Section::Ask));
+    assert_eq!(got("<photos@x>"), (None, Section::NoVideo));
+    assert_eq!(got("<titles@x>"), (Some((AdviceCode::OutsideNoLink, false)), Section::NoVideo));
+    assert_eq!(got("<login@x>"), (None, Section::Needs));
+    assert_eq!(got("<none@x>"), (Some((AdviceCode::NoVideoFound, true)), Section::NoVideo));
+    // Without the roster nobody is known to be outside.
+    assert!(list(&repo).iter().all(|e| e.advice.is_none()));
+}
+
+/// A mail recorded by 1.3.0 (no `bulk`, no `asks`): read from the start of its
+/// text; a text cut at that start may ask further down, so it stays in sight.
+#[test]
+fn a_mail_recorded_before_the_advice_still_gets_a_section() {
+    use omni_email::novideo::{AdviceCode, Section};
+    let (_d, repo) = repo();
+    repo.save_journalist("GEORGIOU", "Eleni Georgiou", &["e.georgiou@station.example".into()], 0).unwrap();
+    let stored = |key: &str, body: &str, offers: &str| {
+        repo.record_processed_mail(&ProcessedMail {
+            internet_message_id: key.into(),
+            outcome: "NO_LINKS".into(),
+            jobs_json: "[]".into(),
+            from_address: Some("p@press.example".into()),
+            subject: Some("Τίτλοι".into()),
+            received_at: Some(Utc::now()),
+            body_text: Some(body.into()),
+            parse_json: Some(format!(r#"{{"journalist":"MCR","how":"unresolved","outcome":"NO_LINKS"{offers}}}"#)),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    stored("<short@x>", "Δελτίο τύπου", r#","unread_offers":0"#);
+    stored("<asks@x>", "Θέλετε το βίντεο;", r#","unread_offers":0"#);
+    stored("<long@x>", &"Δελτίο ".repeat(900), r#","unread_offers":0"#);
+    stored("<unknown@x>", "Δελτίο τύπου", "");
+    let entries = advised_list(&repo);
+    let got = |key: &str| {
+        let e = entries.iter().find(|e| e.key == key).unwrap();
+        (e.advice.map(|a| a.code), e.section)
+    };
+    assert_eq!(got("<short@x>"), (Some(AdviceCode::OutsideNoLink), Section::NoVideo));
+    assert_eq!(got("<asks@x>"), (None, Section::Ask));
+    assert_eq!(got("<long@x>"), (None, Section::Ask));
+    assert_eq!(got("<unknown@x>"), (None, Section::NoVideo), "links never counted: no advice");
+}
+
+/// 45 of today and 70 older, 20 to a page: page 1 is all of today by section,
+/// each page after it 20 older ones; nothing twice, nothing missing.
+/// Negative control: `first = per_page` fails the page 1 check.
+#[test]
+fn today_is_all_on_page_one_and_no_entry_is_lost_between_pages() {
+    use omni_email::novideo::Section;
+    let (_d, repo) = repo();
+    for i in 0..45i64 {
+        let key = format!("<t{i:02}@x>");
+        match i % 3 {
+            0 => mail(&repo, &key, "ΘΕΜΑ", i, &[]),
+            1 => mail(&repo, &key, "ΘΕΜΑ", i, &[(&format!("https://youtu.be/t{i}"), JobStatus::Pending)]),
+            _ => mail(&repo, &key, "ΘΕΜΑ", i, &[(&format!("https://youtu.be/t{i}"), JobStatus::RequiresReview)]),
+        };
+    }
+    for i in 0..70i64 {
+        mail(&repo, &format!("<o{i:02}@x>"), "ΘΕΜΑ", 3 * 24 * 60 + i, &[]);
+    }
+    let today = Utc::now() - Duration::minutes(90);
+    let get = |filter, q: &str, page, focus: Option<&str>| inbox::page_with_focus(list(&repo), filter, q, page, 20, focus, today);
+
+    let first = get(InboxFilter::All, "", 1, None);
+    assert_eq!((first.total, first.pages, first.entries.len()), (115, 5, 45));
+    assert!(first.entries.iter().all(|e| e.today));
+    let order: Vec<Section> = first.entries.iter().map(|e| e.section).collect();
+    assert!(order.is_sorted(), "{order:?}");
+    for pair in first.entries.windows(2) {
+        assert!(pair[0].section != pair[1].section || pair[0].at >= pair[1].at, "not newest first in its section");
+    }
+    let s = &first.sections;
+    assert_eq!((s.needs, s.active, s.ask + s.novideo, s.ready + s.finished), (15, 15, 15, 0), "{s:?}");
+
+    let mut keys: Vec<String> = Vec::new();
+    for p in 1..=first.pages {
+        let page = get(InboxFilter::All, "", p, None);
+        assert_eq!((page.page, page.total, page.pages), (p, 115, 5));
+        assert_eq!(page.entries.len(), [45, 20, 20, 20, 10][p - 1], "page {p}");
+        keys.extend(page.entries.into_iter().map(|e| e.key));
+    }
+    assert_eq!(keys.len(), 115);
+    assert_eq!(keys[45], "<o00@x>", "older mail newest first");
+    let distinct: std::collections::HashSet<&String> = keys.iter().collect();
+    assert_eq!(distinct.len(), 115, "an entry is on two pages");
+    // A page past the end is the last one; focus finds the page of each.
+    assert_eq!(get(InboxFilter::All, "", 9, None).page, 5);
+    for (key, page) in [("<t44@x>", 1), ("<o00@x>", 2), ("<o19@x>", 2), ("<o20@x>", 3), ("<o69@x>", 5)] {
+        let p = get(InboxFilter::All, "", 1, Some(&format!("mail:{key}")));
+        assert_eq!(p.page, page, "{key}");
+        assert!(p.entries.iter().any(|e| e.key == key), "{key}");
+    }
+
+    // A filter or a search: newest first and 20 to a page, as before.
+    let search = get(InboxFilter::All, "θεμα", 1, None);
+    assert_eq!((search.entries.len(), search.pages, search.entries[0].key.as_str()), (20, 6, "<t00@x>"));
+    let empty = get(InboxFilter::Empty, "", 1, None);
+    assert_eq!((empty.entries.len(), empty.total, empty.pages), (20, 85, 5));
+
+    // Fewer of today than a page (the 15 in review, by when their videos were made, and the
+    // 4 newest others): an older one fills it.
+    let later = inbox::page_with_focus(list(&repo), InboxFilter::All, "", 1, 20, None, Utc::now() - Duration::seconds(270));
+    assert_eq!((later.entries.len(), later.entries.iter().filter(|e| e.today).count(), later.pages), (20, 19, 6));
 }

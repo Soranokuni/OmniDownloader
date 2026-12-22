@@ -2614,3 +2614,30 @@ async fn a_mail_job_stores_where_its_keyword_came_from() {
         .job_id();
     assert_eq!(repo.get_job(by_hand).unwrap().unwrap().keyword_source, None, "a person's job is never renamed");
 }
+
+/// P22.1: what the mail's headers and its whole text say is stored with it,
+/// on a normal record and on an ignored one. The request here is past the
+/// start of the text the list reads.
+/// Negative control: without `bulk: mail.is_bulk()` the first check fails.
+#[tokio::test]
+async fn a_mail_is_stored_with_whether_it_is_bulk_and_asks() {
+    let (_dir, repo) = repo();
+    let long = format!("{}\nΣτείλτε το βίντεο", "Δελτίο τύπου ".repeat(500));
+    let mut list = mail("list1", "Weekly", &long);
+    list.from_address = "news@letter.example".into();
+    list.auto_generated = true;
+    let mut pin = mail("pin2", "Ideas", "New pins for you");
+    pin.from_address = "recommendations@explore.pinterest.com".into();
+    pin.list_unsubscribe = true;
+    let person = mail("p1", "Τίτλοι", "Καλημέρα");
+    let source = FakeSource::with(vec![list, pin, person]);
+    watcher_at(test_config(), repo.clone(), source.clone()).poll_once().await.unwrap();
+    let got = |key: &str| {
+        let row = repo.get_processed_mail(key).unwrap().unwrap();
+        let s = omni_email::mail_view::MailParseSummary::stored(&row).unwrap();
+        (row.outcome, s.bulk, s.asks)
+    };
+    assert_eq!(got("<list1@example.gr>"), ("NO_LINKS".into(), true, Some(true)));
+    assert_eq!(got("<pin2@example.gr>"), ("IGNORED".into(), true, Some(false)));
+    assert_eq!(got("<p1@example.gr>"), ("NO_LINKS".into(), false, Some(false)));
+}

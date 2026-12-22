@@ -547,6 +547,33 @@ async fn every_source_shape_ends_on_one_frame_through_the_rdd9_rewrap() {
     }
 }
 
+/// P22.8, a phone clip of a news site: 110 frames of 30p (one of them missing)
+/// are 91.67 frames of 25i, so the last output frame has only its top field.
+/// The weave dropped it, the picture had one frame less than the sound, and
+/// bmxtranswrap refused the file ("Read fewer samples (90) than expected
+/// (91)"); 111 frames lost two without a word. Every length from 3.4 to 3.8 s,
+/// its sound 0.1 to 0.4 s shorter, arrives whole.
+#[tokio::test]
+async fn a_picture_that_ends_on_a_single_field_is_delivered_whole() {
+    let Some((ffmpeg, ffprobe, bmx)) = length_toolchain() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (i, n) in std::iter::once(110u32).chain((102..=114).filter(|n| *n != 110)).enumerate() {
+        let secs = f64::from(n) / 30.0;
+        let mut video = format!("testsrc2=size=320x180:rate=30:duration={:.4}", secs - 0.01);
+        if n == 110 {
+            video.push_str(",select=not(eq(n\\,72))");
+        }
+        let audio = format!("sine=f=300:r=44100:d={:.3}", secs - 0.1 * f64::from(i as u32 % 4 + 1));
+        let src = dir.path().join(format!("phone_{n}.mp4"));
+        make_lavfi_source(&ffmpeg, &src, &video, Some((&audio, 2))).await;
+        // The nearest frame, in whole numbers: n * 25 / 30.
+        let frames = u64::from((n * 5 + 3) / 6);
+        assert_delivered_whole(&ffmpeg, &ffprobe, &bmx, &src, &dir.path().join(format!("work_{n}")), frames).await;
+    }
+}
+
 /// P18.21 I2, I5: a cut source (an MP4 whose index lists 10 s, cut to its
 /// first half) is not proven, so the transcode runs the plan before P18.21
 /// byte for byte, and the encode is still refused as cut short. Its plan note

@@ -1206,7 +1206,7 @@ impl EmailWatcher {
         let outcome = serde_json::to_value(parsed.outcome)?.as_str().unwrap_or("JOBS").to_string();
         let body = crate::mail_view::stored_text(&mail.readable_body());
         // The links the mail view will offer that the summary does not list (P19.2).
-        let summary = crate::mail_view::MailParseSummary { origin, same_as_earlier, ..crate::mail_view::MailParseSummary::of(&parsed) }
+        let summary = crate::mail_view::MailParseSummary { origin, same_as_earlier, bulk: mail.is_bulk(), ..crate::mail_view::MailParseSummary::of(&parsed) }
             .with_offers(&body, &mail.subject, &outcome, &records, &self.config.parser);
         self.repo.record_processed_mail(&ProcessedMail {
             internet_message_id: key,
@@ -1320,7 +1320,7 @@ impl EmailWatcher {
         info!("EmailWatcher: '{}' from {} ignored by mail rule #{}", mail.subject, mail.from_address, rule.id);
         let body = crate::mail_view::stored_text(&mail.readable_body());
         // The links the mail view will offer that the summary does not list (P19.2).
-        let summary = crate::mail_view::MailParseSummary { origin, ..crate::mail_view::MailParseSummary::of(det) }
+        let summary = crate::mail_view::MailParseSummary { origin, bulk: mail.is_bulk(), ..crate::mail_view::MailParseSummary::of(det) }
             .with_offers(&body, &mail.subject, IGNORED_OUTCOME, &[], &self.config.parser);
         self.repo.record_processed_mail(&ProcessedMail {
             internet_message_id: mail_key(mail),

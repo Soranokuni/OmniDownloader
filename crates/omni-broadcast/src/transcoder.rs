@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::time::Duration as StdDuration;
 
+use omni_core::config::{GpuDecode, LivePerformance, PerformanceConfig};
 use omni_core::process::RunOpts;
 
 use crate::errors::{disk_full_text, ErrorCode};
@@ -19,6 +20,11 @@ pub struct Transcoder {
     ffprobe_path: PathBuf,
     /// Kills the running ffmpeg and its children when cancelled (plan P1.15).
     cancel: Option<tokio_util::sync::CancellationToken>,
+    /// CPU share, priority and GPU decoding, read as each tool starts (P22.6).
+    performance: LivePerformance,
+    /// Told how each encode ran (P22.6).
+    notes: Option<EncodeNotes>,
+    gpu_stall_limit: StdDuration,
 }
 
 
@@ -161,6 +167,21 @@ pub const COLOUR_LABELS: &str = "setparams=color_primaries=bt709:color_trc=bt709
 /// rounding up to the output's `-t`, never a frozen tail. A picture that
 /// really ends earlier still ends the output early, through `-shortest`.
 pub const VIDEO_HOLD: &str = "tpad=stop_mode=clone:stop_duration=0.08";
+
+/// Whether the last output frame of a picture `secs` long has only its top
+/// field in the source (P22.8): the picture ends in the first half of the last
+/// of its `frames` frames, as 110 frames of 30p (91.67 frames of 25i) do.
+///
+/// The weave (`tinterlace`) then drops that single field, and a hold placed
+/// after it starts one frame late, past `-t`: the output had one frame less
+/// than its audio, `-shortest` cut the MPEG-2 stream after encoding, and
+/// bmxtranswrap refused it ("Read fewer samples (90) than expected (91)") or
+/// two frames were lost without a word. Held before the weave, the field gets
+/// its partner. The exact limit is a quarter of a frame; a little under it, so
+/// that no rounding of the source's times falls between the two.
+fn ends_on_a_single_field(secs: f64, frames: u64) -> bool {
+    frames as f64 - secs * 25.0 > 0.24
+}
 
 /// How many 25 fps frames the output of a source with a proven picture
 /// length of `secs` has (P18.21): the nearest frame, at least one. Audio
@@ -492,7 +513,7 @@ pub fn build_plan_with_length(
     source: &Path,
     output: &Path,
 ) -> TranscodePlan {
-    let (video_chain, video_branch) = build_video_chain(&probe.video);
+    let (mut video_chain, video_branch) = build_video_chain(&probe.video);
 
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -520,10 +541,16 @@ pub fn build_plan_with_length(
         LengthProof::Proven(secs) => Some(output_frames(*secs)),
         LengthProof::NotProven(_) => None,
     };
-    let (video_hold, audio_pad) = match frames {
+    let (mut video_hold, audio_pad) = match frames {
         Some(_) => (format!(",{VIDEO_HOLD}"), ",apad"),
         None => (String::new(), ""),
     };
+    if let (LengthProof::Proven(secs), Some(n), Some(weave)) = (length, frames, video_chain.find(",tinterlace=")) {
+        if ends_on_a_single_field(*secs, n) {
+            video_chain.insert_str(weave, &video_hold);
+            video_hold.clear();
+        }
+    }
     let length_note = match length {
         LengthProof::Proven(secs) => format!("; length {} frames ({secs:.3} s, proven)", output_frames(*secs)),
         LengthProof::NotProven(why) => format!("; length not proven ({why}), end set by -shortest"),
@@ -748,12 +775,64 @@ pub fn build_plan_with_length(
     }
 }
 
+/// What [`Transcoder::with_notes`] is told about an encode (P22.6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EncodeNote {
+    /// The encode starts with these settings; they hold until it ends.
+    Started { settings: PerformanceConfig, gpu: bool },
+    /// It failed with GPU decoding and runs once again without it.
+    GpuRetry { why: String },
+    /// ffmpeg made the file in this time; `gpu`: with GPU decoding asked for.
+    Finished { gpu: bool, elapsed: StdDuration },
+}
+
+/// A caller's progress callback, shared by an encode and its rerun.
+type SharedProgress = std::sync::Arc<std::sync::Mutex<dyn FnMut(TranscodeProgress) + Send>>;
+
+pub type EncodeNotes = std::sync::Arc<dyn Fn(EncodeNote) + Send + Sync>;
+
+/// Whether GPU decoding is asked for (P22.6): only for what the speed test
+/// proves on this PC, progressive H.264 in 8-bit 4:2:0, however the setting
+/// came about. Everything else is decoded in software.
+pub fn gpu_decodes(video: &crate::probe::VideoStream) -> bool {
+    video.codec == "h264" && video.pix_fmt.as_deref() == Some("yuv420p") && video.scan == crate::probe::ScanType::Progressive
+}
+
+/// The plan's arguments with the source decoded on the GPU (P22.6): directly
+/// before the source's `-i`, the plan's first. The decoded frames come back
+/// to ordinary memory and are the ones software decoding gives, so nothing
+/// after the input changes. `-xerror` and the marked log lines are for
+/// [`gpu_run_error`].
+pub fn with_gpu_decode(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    if let Some(i) = args.iter().position(|a| a == "-i") {
+        args.splice(i..i, ["-xerror", "-v", "level+warning", "-hwaccel", "d3d11va"].map(String::from));
+    }
+    args
+}
+
+/// The first line of a GPU run's log that says a picture was not decoded well.
+/// ffmpeg exits 0 with such lines, and `fps` fills the gap with repeats, so
+/// neither the exit code nor the length shows it.
+///
+/// This sees what ffmpeg reports. Damage inside a slice is found only by a
+/// software decoder: the GPU driver returns a bad picture and no error.
+pub fn gpu_run_error(stderr: &str) -> Option<&str> {
+    stderr.lines().find(|l| ["[error]", "[fatal]", "[panic]", "corrupt decoded frame"].iter().any(|m| l.contains(m)))
+}
+
+/// A GPU run that makes no picture for this long has hung (P22.6). ffmpeg goes
+/// on printing progress lines meanwhile, so the picture's time is watched.
+pub const GPU_STALL_LIMIT: StdDuration = StdDuration::from_secs(60);
+
 /// The loudness measurement for a transcode, taken before an encoder slot
-/// (P18.24). `size_bytes` is the source size both pass limits are read from.
+/// (P18.24), and the source's length check, made beside it (P22.6). `size_bytes`
+/// is the source size both pass limits are read from.
 #[derive(Debug, Clone)]
 pub struct Measured {
     pub size_bytes: u64,
     pub loudness: Option<LoudnessMeasurement>,
+    pub length: LengthProof,
 }
 
 impl Transcoder {
@@ -762,6 +841,9 @@ impl Transcoder {
             ffmpeg_path: ffmpeg_path.as_ref().to_path_buf(),
             ffprobe_path: ffprobe_path.as_ref().to_path_buf(),
             cancel: None,
+            performance: LivePerformance::default(),
+            notes: None,
+            gpu_stall_limit: GPU_STALL_LIMIT,
         }
     }
 
@@ -771,11 +853,54 @@ impl Transcoder {
         self
     }
 
-    fn cancellable(&self, opts: RunOpts) -> RunOpts {
-        match &self.cancel {
+    /// Run under these live settings (P22.6). Without them: the defaults,
+    /// every processor and no GPU.
+    pub fn with_performance(mut self, performance: LivePerformance) -> Self {
+        self.performance = performance;
+        self
+    }
+
+    pub fn with_notes(mut self, notes: EncodeNotes) -> Self {
+        self.notes = Some(notes);
+        self
+    }
+
+    /// Another limit than [`GPU_STALL_LIMIT`], for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gpu_stall_limit(mut self, limit: StdDuration) -> Self {
+        self.gpu_stall_limit = limit;
+        self
+    }
+
+    /// The live settings this transcoder reads.
+    pub fn performance(&self) -> &LivePerformance {
+        &self.performance
+    }
+
+    fn note(&self, note: EncodeNote) {
+        if let Some(notes) = &self.notes {
+            notes(note);
+        }
+    }
+
+    /// The cancel, and the priority the settings ask for.
+    fn tool_opts(&self, opts: RunOpts, settings: &PerformanceConfig) -> RunOpts {
+        let opts = match &self.cancel {
             Some(t) => opts.with_cancel(t.clone()),
             None => opts,
+        };
+        if settings.low_priority {
+            opts.below_normal_priority()
+        } else {
+            opts
         }
+    }
+
+    /// [`Self::tool_opts`] on the encoder's share of the processors: the same
+    /// ones for every encode and loudness pass, so together they stay in it.
+    fn encoder_opts(&self, opts: RunOpts, settings: &PerformanceConfig) -> RunOpts {
+        self.tool_opts(opts, settings)
+            .with_cpu_affinity(omni_core::process::cpu_affinity_for(settings.cpu_percent_used()))
     }
 
     /// Probe the source. An unreadable source is an error, never "no audio".
@@ -817,7 +942,7 @@ impl Transcoder {
         let run = omni_core::process::run(
             &self.ffmpeg_path,
             &args,
-            self.cancellable(RunOpts::new(timeout)),
+            self.encoder_opts(RunOpts::new(timeout), &self.performance.get()),
         )
         .await;
 
@@ -837,7 +962,7 @@ impl Transcoder {
             return LengthProof::NotProven(why);
         }
         let args = crate::probe::packet_scan_args(source, probe.video.index);
-        let opts = self.cancellable(RunOpts::new(crate::probe::PROBE_TIMEOUT).capture_stdout());
+        let opts = self.tool_opts(RunOpts::new(crate::probe::PROBE_TIMEOUT).capture_stdout(), &self.performance.get());
         match omni_core::process::run(&self.ffprobe_path, &args, opts).await {
             Ok(out) if out.success => crate::probe::prove_length(probe, &out.stdout),
             Ok(out) => LengthProof::NotProven(if out.timed_out {
@@ -851,7 +976,7 @@ impl Transcoder {
         }
     }
 
-    /// The ffmpeg plan the transcode runs for this source: its length checked
+    /// The ffmpeg plan the transcode builds for this source: its length checked
     /// by [`Self::prove_length`], then [`build_plan_with_length`].
     pub async fn plan_for_source(
         &self,
@@ -943,8 +1068,15 @@ impl Transcoder {
             .await
             .map(|m| m.len())
             .unwrap_or(0);
-        let measurement = self.measure_loudness(probe, loudness, input_path, size).await?;
-        Ok(Measured { size_bytes: size, loudness: measurement })
+        // The packet scan runs beside the loudness pass (P22.6), so the encoder
+        // slot is held for the encode alone. Both end before this returns: a
+        // tool still reading would keep the job's folder from being removed.
+        let loudness_pass = async {
+            let measurement = self.measure_loudness(probe, loudness, input_path, size).await?;
+            Ok::<_, anyhow::Error>(measurement)
+        };
+        let (measurement, length) = tokio::join!(loudness_pass, self.prove_length(probe, input_path));
+        Ok(Measured { size_bytes: size, loudness: measurement?, length })
     }
 
     /// Pass two: the encode, with the values [`Self::measure_for_transcode`]
@@ -957,25 +1089,62 @@ impl Transcoder {
         input_path: &Path,
         temp_dir: &Path,
         loudness: &LoudnessTarget,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<(PathBuf, f64)>
     where
         F: FnMut(TranscodeProgress) + Send + 'static,
     {
         tokio::fs::create_dir_all(temp_dir).await?;
         let duration = probe.duration_secs;
-        let size = measured.size_bytes;
-
         let intermediate_mxf = temp_dir.join(format!("{job_id}_transcode.mxf"));
-        if intermediate_mxf.exists() {
-            let _ = tokio::fs::remove_file(&intermediate_mxf).await;
-        }
-
-        let plan = self
-            .plan_for_source(probe, loudness, measured.loudness.as_ref(), input_path, &intermediate_mxf)
-            .await;
+        let plan = build_plan_with_length(probe, loudness, measured.loudness.as_ref(), &measured.length, input_path, &intermediate_mxf);
         info!("Job #{job_id}: {}", plan.note);
 
+        // Read once: a change made while this encode runs is for the next one.
+        let settings = self.performance.get();
+        let on_progress: SharedProgress = std::sync::Arc::new(std::sync::Mutex::new(on_progress));
+        let size = measured.size_bytes;
+        if settings.gpu_decode == GpuDecode::Auto && gpu_decodes(&probe.video) {
+            self.note(EncodeNote::Started { settings, gpu: true });
+            let args = with_gpu_decode(&plan.args);
+            match self.encode_once(job_id, &args, true, &settings, duration, size, &intermediate_mxf, &on_progress).await {
+                Ok(()) => {
+                    self.performance.note_gpu(true);
+                    return Ok((intermediate_mxf, duration));
+                }
+                Err(e) if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) => return Err(e),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    warn!("Job #{job_id}: the encode failed with GPU decoding; it runs again without it: {why}");
+                    self.note(EncodeNote::GpuRetry { why });
+                }
+            }
+            self.note(EncodeNote::Started { settings, gpu: false });
+            self.encode_once(job_id, &plan.args, false, &settings, duration, size, &intermediate_mxf, &on_progress).await?;
+            // The source is good and the GPU was not. When both fail, it is the source.
+            self.performance.note_gpu(false);
+        } else {
+            self.note(EncodeNote::Started { settings, gpu: false });
+            self.encode_once(job_id, &plan.args, false, &settings, duration, size, &intermediate_mxf, &on_progress).await?;
+        }
+        Ok((intermediate_mxf, duration))
+    }
+
+    /// One ffmpeg run of the plan, and the check that its output is whole.
+    async fn encode_once(
+        &self,
+        job_id: i64,
+        args: &[String],
+        gpu: bool,
+        settings: &PerformanceConfig,
+        duration: f64,
+        size: u64,
+        intermediate_mxf: &Path,
+        on_progress: &SharedProgress,
+    ) -> Result<()> {
+        if intermediate_mxf.exists() {
+            let _ = tokio::fs::remove_file(intermediate_mxf).await;
+        }
         // `-progress pipe:1` emits key=value lines; out_time_us against the
         // probed duration is an honest percentage, unlike scraping "time=" out
         // of the human-readable stderr.
@@ -988,11 +1157,21 @@ impl Transcoder {
                 size / 1_000_000
             );
         }
-        let opts = self.cancellable(RunOpts::new(timeout))
+        let on_progress = on_progress.clone();
+        // When the picture's time last moved, for the GPU run's stall limit.
+        let moved = std::sync::Arc::new(std::sync::Mutex::new((0.0f64, std::time::Instant::now())));
+        let sink = moved.clone();
+        let mut opts = self.encoder_opts(RunOpts::new(timeout), settings)
         .on_stdout_line(move |line| {
             if let Some(v) = line.strip_prefix("out_time_us=") {
                 if let Ok(us) = v.trim().parse::<f64>() {
-                    on_progress(TranscodeProgress {
+                    let mut at = sink.lock().unwrap_or_else(|p| p.into_inner());
+                    if us > at.0 {
+                        *at = (us, std::time::Instant::now());
+                    }
+                    drop(at);
+                    let mut on_progress = on_progress.lock().unwrap_or_else(|p| p.into_inner());
+                    (*on_progress)(TranscodeProgress {
                         percent: ((us / total_us) * 100.0).clamp(0.0, 99.9),
                         speed: "Transcoding".into(),
                         eta: "--:--".into(),
@@ -1001,10 +1180,35 @@ impl Transcoder {
             }
         });
 
-        let outcome = omni_core::process::run(&self.ffmpeg_path, &plan.args, opts)
-            .await
-            .with_context(|| format!("Failed running ffmpeg at {:?}", self.ffmpeg_path))?;
-        let (timed_out, cancelled) = (outcome.timed_out, outcome.cancelled);
+        let stop = self.cancel.as_ref().map(|c| c.child_token()).unwrap_or_default();
+        if gpu {
+            opts.cancel = Some(stop.clone());
+            opts.stderr_tail_bytes = 64 * 1024;
+        }
+        let run = omni_core::process::run(&self.ffmpeg_path, args, opts);
+        tokio::pin!(run);
+        let mut stalled = false;
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                r = &mut run => break r,
+                _ = tokio::time::sleep((self.gpu_stall_limit / 10).min(StdDuration::from_secs(1))), if gpu && !stalled => {
+                    if moved.lock().unwrap_or_else(|p| p.into_inner()).1.elapsed() >= self.gpu_stall_limit {
+                        stalled = true;
+                        stop.cancel();
+                    }
+                }
+            }
+        }
+        .with_context(|| format!("Failed running ffmpeg at {:?}", self.ffmpeg_path))?;
+        let (timed_out, cancelled, elapsed) = (outcome.timed_out, outcome.cancelled, outcome.elapsed);
+        if stalled {
+            let limit = self.gpu_stall_limit.as_secs();
+            return Err(anyhow!("ffmpeg made no picture for {limit} s").context(ErrorCode::TranscodeFailed.as_str()));
+        }
+        if let Some(line) = gpu_run_error(&outcome.stderr_tail).filter(|_| gpu && outcome.success) {
+            return Err(anyhow!("decoding on the GPU: {line}").context(ErrorCode::TranscodeFailed.as_str()));
+        }
         if let Err(e) = outcome.ok_or_err("ffmpeg") {
             // A cancelled run is the pipeline's to report (a lost lease), not a failure.
             if cancelled {
@@ -1030,7 +1234,7 @@ impl Transcoder {
         // ffmpeg exits 0 for a cut-short programme (loudnorm going dynamic
         // did exactly that). Catch it here, by name, rather than as a
         // baffling bmxtranswrap error or a compliance failure two stages on.
-        let produced = crate::probe::probe(&self.ffprobe_path, &intermediate_mxf)
+        let produced = crate::probe::probe(&self.ffprobe_path, intermediate_mxf)
             .await
             .map(|p| p.duration_secs)
             .unwrap_or(0.0);
@@ -1038,7 +1242,8 @@ impl Transcoder {
             return Err(cut_short(&msg));
         }
 
-        Ok((intermediate_mxf, duration))
+        self.note(EncodeNote::Finished { gpu, elapsed });
+        Ok(())
     }
 }
 
@@ -1223,6 +1428,9 @@ mod tests {
         let call = &body[calls[0].0..];
         let call = &call[..call.find(';').expect("statement")];
         assert_eq!(call, concat!("self.", "measure_loudness(probe, loudness, input_path, size).await?"), "{body}");
+        // P22.6: the length check runs beside it, and the failure still goes on.
+        assert!(body.contains(concat!("tokio::join!(loudness_pass, self.", "prove_length(probe, input_path))")), "{body}");
+        assert!(body.contains("loudness: measurement?"), "{body}");
         // The one-call path passes the measurement's failure on as well.
         let body = fn_body("transcode_with_probe");
         let call = &body[body.find(concat!("self.", "measure_for_transcode(")).expect("call")..];
@@ -1231,6 +1439,8 @@ mod tests {
         // And the encode never measures again.
         let body = fn_body("transcode_measured");
         assert!(!body.contains(concat!("measure_", "loudness(")), "{body}");
+        // Nor scans the packets: the encoder slot is held for the encode only (P22.6).
+        assert!(!body.contains(concat!("prove_", "length(")) && !body.contains("plan_for_source("), "{body}");
     }
 
     #[test]
@@ -1260,6 +1470,44 @@ mod tests {
         assert_eq!(transcode_timeout(1000.0, 0), s(6_000));
         // The ceiling is unchanged (owner question 7).
         assert_eq!(transcode_timeout(4.0 * 3600.0, 0), s(10_800));
+    }
+
+    /// P22.8: the held picture comes before the weave only where the picture
+    /// ends on a single field; everywhere else the plan is the one before.
+    #[test]
+    fn a_single_last_field_is_held_before_the_weave() {
+        use crate::probe::{ScanType, VideoStream};
+        // 110, 111 and 103 frames of 30p; 210 of 60p; whole frames of 25p.
+        for (secs, single) in [(110.0 / 30.0, true), (111.0 / 30.0, true), (103.0 / 30.0, false), (3.5, true), (3.68, false), (3.4, false)] {
+            assert_eq!(ends_on_a_single_field(secs, output_frames(secs)), single, "{secs}");
+        }
+        let graph = |scan: ScanType, fps: f64, length: &LengthProof| {
+            let probe = SourceProbe {
+                duration_secs: 3.667,
+                size_bytes: 1,
+                video: VideoStream { index: 0, codec: "h264".into(), width: 320, height: 180, fps, scan, pix_fmt: None, duration_secs: None },
+                audio: None,
+                audio_stream_count: 0,
+                container: "mp4".into(),
+                start_secs: None,
+                first_video_index: Some(0),
+            };
+            let plan = build_plan_with_length(&probe, &LoudnessTarget::default(), None, length, Path::new("a.mp4"), Path::new("a.mxf"));
+            let at = plan.args.iter().position(|a| a == "-filter_complex").unwrap();
+            plan.args[at + 1].clone()
+        };
+        let (single, whole) = (LengthProof::Proven(110.0 / 30.0), LengthProof::Proven(109.0 / 30.0));
+        for (scan, fps) in [(ScanType::Progressive, 30.0), (ScanType::Progressive, 60.0), (ScanType::InterlacedTff, 29.97)] {
+            let g = graph(scan, fps, &single);
+            assert!(g.contains(&format!(",{VIDEO_HOLD},tinterlace=")) && g.matches("tpad").count() == 1, "{g}");
+            assert!(g.ends_with(&format!("{COLOUR_LABELS}[v]")), "{g}");
+            let g = graph(scan, fps, &whole);
+            assert!(g.ends_with(&format!("{COLOUR_LABELS},{VIDEO_HOLD}[v]")) && g.matches("tpad").count() == 1, "{g}");
+        }
+        // Nothing is woven: the hold stays where it was.
+        assert!(graph(ScanType::InterlacedTff, 25.0, &single).ends_with(&format!(",{VIDEO_HOLD}[v]")));
+        let unproven = graph(ScanType::Progressive, 30.0, &LengthProof::NotProven("x".into()));
+        assert!(!unproven.contains("tpad"), "{unproven}");
     }
 
     #[test]

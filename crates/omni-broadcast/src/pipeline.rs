@@ -7,6 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use omni_core::config::LivePerformance;
 use omni_core::models::{Job, JobStage};
 use omni_core::repository::{HeldOutput, Repository};
 
@@ -17,7 +18,7 @@ use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute, Pr
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
 use crate::rewrapper::Rewrapper;
-use crate::transcoder::{LoudnessTarget, Transcoder};
+use crate::transcoder::{EncodeNote, LoudnessTarget, Transcoder};
 
 /// `Err(why)` when the temp or watchfolder volume lacks room for a clip of
 /// `duration_secs` (see [`omni_core::selftest::space_needed`]). A volume
@@ -783,6 +784,58 @@ pub async fn switch_watchfolder(
     Ok(WatchfolderSwitch::Switched { reviewed })
 }
 
+/// The encoder slots, and how many there are (P22.6): the admin panel changes
+/// the number without a restart, and the speed test takes them all.
+#[derive(Clone)]
+pub struct EncoderSlots {
+    permits: Arc<Semaphore>,
+    total: Arc<Mutex<usize>>,
+}
+
+impl EncoderSlots {
+    pub fn new(n: usize) -> Self {
+        let n = n.max(1);
+        Self { permits: Arc::new(Semaphore::new(n)), total: Arc::new(Mutex::new(n)) }
+    }
+
+    pub fn total(&self) -> usize {
+        *self.total.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `n` slots from now on (at least one). A running encode is never
+    /// stopped: a slot too many is given up when it is next free. Needs the
+    /// Tokio runtime.
+    pub fn resize(&self, n: usize) {
+        let n = n.max(1);
+        let mut total = self.total.lock().unwrap_or_else(|p| p.into_inner());
+        if n > *total {
+            self.permits.add_permits(n - *total);
+        }
+        for _ in n..*total {
+            match self.permits.clone().try_acquire_owned() {
+                Ok(p) => p.forget(),
+                Err(_) => {
+                    // In the queue like a job, so a later growth and this
+                    // slot's end cancel out whatever their order.
+                    let wait = self.permits.clone().acquire_owned();
+                    tokio::spawn(async move {
+                        if let Ok(p) = wait.await {
+                            p.forget();
+                        }
+                    });
+                }
+            }
+        }
+        *total = n;
+    }
+
+    /// Every slot, or `None` while any is in use.
+    pub fn try_take_all(&self) -> Option<OwnedSemaphorePermit> {
+        let total = self.total.lock().unwrap_or_else(|p| p.into_inner());
+        self.permits.clone().try_acquire_many_owned(*total as u32).ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct BroadcastEngine {
     repo: Repository,
@@ -803,7 +856,9 @@ pub struct BroadcastEngine {
     /// encoding CPU-bound, so they are counted apart: a job finished
     /// downloading hands back its download slot and waits here, and the
     /// next download starts instead of sitting behind someone's encode.
-    encoder_slots: Arc<Semaphore>,
+    encoder_slots: EncoderSlots,
+    /// CPU share, priority and GPU decoding, shared with the admin panel (P22.6).
+    performance: LivePerformance,
     /// The daemon's download limit, shared with the worker loop, which takes
     /// a permit before it leases a job; the second route's download takes
     /// one here (P17.38). Clones, the repair ladder's included, share it.
@@ -893,6 +948,14 @@ impl BroadcastEngine {
         })
     }
 
+    /// Writes a second try as a browser into job `job_id`'s history (P22.4).
+    fn browser_note(&self, job_id: i64, stage: JobStage) -> crate::downloader::BrowserTryNote {
+        let repo = self.repo.clone();
+        Arc::new(move || {
+            let _ = repo.record_event(job_id, "INFO", Some(stage), "The site refused a plain request; trying as a browser");
+        })
+    }
+
     /// A downloader on this engine's pacer, its waits written to job `job_id`'s history.
     fn downloader_for(&self, job_id: i64, stage: JobStage) -> Downloader {
         self.downloader_with(job_id, stage, None)
@@ -908,6 +971,7 @@ impl BroadcastEngine {
         downloader
             .for_a_job()
             .on_pace_wait(self.pace_note(job_id, stage))
+            .on_browser_try(self.browser_note(job_id, stage))
     }
 
     /// Every yt-dlp run of the jobs (and of the repair ladder, which asks
@@ -998,8 +1062,20 @@ impl BroadcastEngine {
 
     /// At most `n` encodes at once (at least one).
     pub fn with_encoder_slots(mut self, n: usize) -> Self {
-        self.encoder_slots = Arc::new(Semaphore::new(n.max(1)));
+        self.encoder_slots = EncoderSlots::new(n);
         self
+    }
+
+    /// The live performance settings the admin panel changes (P22.6). Call
+    /// before the engine is cloned.
+    pub fn with_performance(mut self, live: LivePerformance) -> Self {
+        self.performance = live;
+        self
+    }
+
+    /// The slots themselves, to change their number or take them all (P22.6).
+    pub fn encoder_slots_handle(&self) -> EncoderSlots {
+        self.encoder_slots.clone()
     }
 
     /// At most `n` downloads at once (at least one). Call before the engine
@@ -1141,7 +1217,8 @@ impl BroadcastEngine {
             bmxtranswrap_path,
             temp_dir,
             delivery: DeliveryPaths::new(watchfolder_dir, None),
-            encoder_slots: Arc::new(Semaphore::new(DEFAULT_ENCODER_SLOTS)),
+            encoder_slots: EncoderSlots::new(DEFAULT_ENCODER_SLOTS),
+            performance: LivePerformance::default(),
             download_permits: Arc::new(Semaphore::new(DEFAULT_DOWNLOAD_SLOTS)),
             download_slots: Arc::new(Mutex::new(HashMap::new())),
             login_sites: Arc::new(Mutex::new(HashMap::new())),
@@ -1218,6 +1295,27 @@ impl BroadcastEngine {
         let key = ProbeCache::key(url, false);
         let answer = cache.answer(key, || self.probe_facts(job_id, url, None, 15, std::time::Duration::from_secs(15))).await;
         crate::downloader::length(&answer)
+    }
+
+    /// Length and live flag of a video that is not a platform's, asked with the
+    /// sniffer's `session` (P22.3): a player's page or a manifest of yt-dlp, a
+    /// file (and a manifest yt-dlp gives no length for) of ffprobe. A platform's
+    /// link is [`Self::video_length`]'s. `None`: not known.
+    pub async fn stream_length(&self, cache: &ProbeCache, job_id: i64, url: &str, session: ProbeSession<'_>) -> Option<crate::downloader::PlatformInfo> {
+        use crate::downloader::{is_direct_media, is_manifest, is_video_platform, length, remote_length, PlatformInfo};
+        if is_video_platform(url) {
+            return self.video_length(cache, job_id, url).await;
+        }
+        let limit = std::time::Duration::from_secs(15);
+        if !is_direct_media(url) || is_manifest(url) {
+            let key = ProbeCache::key(url, true);
+            let info = length(&cache.answer(key, || self.probe_facts(job_id, url, Some(session), 15, limit)).await)?;
+            if info.live || info.duration_secs.is_some() || !is_manifest(url) {
+                return Some(info);
+            }
+        }
+        let secs = remote_length(&self.ffprobe_path, url, session, omni_core::egress_proxy::allow(), limit).await?;
+        Some(PlatformInfo { duration_secs: Some(secs), height: None, live: false })
     }
 
     /// How many videos the X post at `url` holds, as yt-dlp's twitter extractor
@@ -1427,6 +1525,65 @@ impl BroadcastEngine {
         delivery: DeliveryMode,
     ) -> Result<RunOutcome> {
         self.run_with(job, owner, SourceContext { referer, user_agent, cookies, ytdl: None }, cancel, delivery).await
+    }
+
+    /// Make `job` from the archived source of job `first`, the same video
+    /// delivered for another journalist (P22.4), instead of downloading it: a
+    /// copy in the job's own workspace, then probe, loudness, encode, gate and
+    /// delivery as any download. `Ok(None)`: the file cannot be used, or no
+    /// compliant video came out of it; nothing was delivered and the job is
+    /// to download its link as ever.
+    pub async fn process_reused(
+        &self,
+        job: &Job,
+        owner: &str,
+        first: i64,
+        archived: &Path,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Option<RunOutcome>> {
+        let job_id = job.id;
+        let Some(settings) = self.delivery.archive_writing() else { return Ok(None) };
+        let job_temp = self.temp_dir.join("jobs").join(job_id.to_string());
+        let (dir, file) = (job_temp.clone(), archived.to_path_buf());
+        let copied = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            omni_core::archive::copy_for_reuse(&settings.root, &file, &dir)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if is_cancelled(&cancel) {
+            return Err(self.lost(job_id, JobStage::Download, &job_temp).await);
+        }
+        let source = match copied {
+            Ok(source) => source,
+            Err(e) => {
+                info!("Job #{job_id}: job #{first}'s file cannot be used again, downloading: {e:#}");
+                return Ok(None);
+            }
+        };
+        match self.repo.set_leased_extraction_method(job_id, owner, Some("reused")) {
+            Ok(true) => {}
+            Ok(false) => return Err(self.lost(job_id, JobStage::Download, &job_temp).await),
+            Err(e) => warn!("Job #{job_id}: could not record that its source is reused: {e:#}"),
+        }
+        info!("Job #{job_id}: same video as job #{first}; using its downloaded file");
+        let _ = self.repo.record_event(
+            job_id,
+            "INFO",
+            Some(JobStage::Download),
+            &format!("Same video as job #{first}: using its downloaded file"),
+        );
+        let result = self.finish_from_source(job.clone(), owner, source, job_temp, cancel.clone(), DeliveryMode::Deliver).await;
+        match result {
+            // The file was at fault, before any delivery: the link itself may still give a good one.
+            Err(e) if !is_cancelled(&cancel) && e.downcast_ref::<LeaseLost>().is_none() && crate::second_route::applies(&e).is_some() => {
+                warn!("Job #{job_id}: no compliant video from job #{first}'s file, downloading: {e:#}");
+                let _ = self.repo.set_leased_extraction_method(job_id, owner, job.extraction_method.as_deref());
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
     }
 
     /// One run of a job, its downloads sent with `run_context` (and with its
@@ -1761,7 +1918,15 @@ impl BroadcastEngine {
         // The source is on disk: let the next download start (plan P1.13).
         self.release_download_slot(job_id, owner);
 
-        let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path);
+        let notes_repo = self.repo.clone();
+        let mut transcoder = Transcoder::new(&self.ffmpeg_path, &self.ffprobe_path)
+            .with_performance(self.performance.clone())
+            .with_notes(Arc::new(move |note| {
+                if let EncodeNote::GpuRetry { .. } = note {
+                    let text = "The encode failed with GPU decoding; it runs once again without it";
+                    let _ = notes_repo.record_event(job_id, "INFO", Some(JobStage::Transcode), text);
+                }
+            }));
         if let Some(t) = &cancel {
             transcoder = transcoder.with_cancel(t.clone());
         }
@@ -1793,7 +1958,7 @@ impl BroadcastEngine {
             Ok::<_, anyhow::Error>((probe, measured))
         };
         let take_encoder = || async {
-            match self.encoder_slots.clone().try_acquire_owned() {
+            match self.encoder_slots.permits.clone().try_acquire_owned() {
                 Ok(p) => Ok(p),
                 Err(_) => {
                     let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Waiting for encoder", "--:--");
@@ -1803,7 +1968,7 @@ impl BroadcastEngine {
                         Some(JobStage::Transcode),
                         "Downloaded; waiting for a free encoder",
                     );
-                    let wait = self.encoder_slots.clone().acquire_owned();
+                    let wait = self.encoder_slots.permits.clone().acquire_owned();
                     match &cancel {
                         Some(t) => tokio::select! {
                             _ = t.cancelled() => Err(self.lost(job_id, JobStage::Transcode, &job_temp).await),
@@ -1883,7 +2048,7 @@ impl BroadcastEngine {
         let slug = self.repo.get_job(job_id).ok().flatten().map(|j| j.slug).unwrap_or(slug);
         let _ = self.repo.update_job_progress(job_id, owner, 99.0, "Rewrapping", "--:--");
 
-        let rewrapper = Rewrapper::new(&self.bmxtranswrap_path);
+        let rewrapper = Rewrapper::new(&self.bmxtranswrap_path).with_low_priority(self.performance.get().low_priority);
         let final_temp_mxf = match rewrapper
             .rewrap_with_clip(job_id, &intermediate_mxf, &job_temp, Some(&slug), cancel.clone())
             .await {
@@ -2404,7 +2569,7 @@ impl BroadcastEngine {
     /// The encoder slots (for tests and diagnostics): a deliver-only job
     /// must never wait on them.
     pub fn encoder_slots(&self) -> Arc<Semaphore> {
-        self.encoder_slots.clone()
+        self.encoder_slots.permits.clone()
     }
 
     /// Remove job `job_id`'s held directory (best effort; the sweep retries).
@@ -2778,6 +2943,10 @@ impl BroadcastEngine {
                     match outcome {
                         Ok(dest) => {
                             info!("Job #{job_id}: source archived at {dest:?}");
+                            // Another journalist's job for the same video may copy it (P22.4).
+                            if let Err(e) = self.repo.set_archived_source(job_id, owner, &dest.to_string_lossy()) {
+                                warn!("Job #{job_id}: could not record the archived source: {e:#}");
+                            }
                             let _ = self.repo.record_event(job_id, "INFO", Some(JobStage::Archive), "Source archived");
                         }
                         Err(e) => {

@@ -15,27 +15,27 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=24';
-import { clearNews } from '/static/toast.js?v=24';
+import { toast } from '/static/toast.js?v=25';
+import { clearNews } from '/static/toast.js?v=25';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride,
   applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
-} from '/static/desk.js?v=41';
-import { deferAction, visible, withReceipts } from '/static/undo.js?v=25';
-import { infoDialog } from '/static/dialog.js?v=24';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=24';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=23';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=50';
+} from '/static/desk.js?v=42';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=26';
+import { infoDialog } from '/static/dialog.js?v=25';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=25';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=24';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=51';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO, forMcr, stopsVideos,
-} from '/static/notify.js?v=36';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=36';
-import { t, tn, applyText } from '/static/text.js?v=22';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=22';
+} from '/static/notify.js?v=37';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=37';
+import { t, tn, applyText } from '/static/text.js?v=23';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=23';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -132,42 +132,15 @@ function markStuck() {
   const stuck = window.scrollY > 0 && tabStrip.getBoundingClientRect().top <= topbar.getBoundingClientRect().bottom + 1;
   if (tabStrip.classList.contains('stuck') !== stuck) tabStrip.classList.toggle('stuck', stuck);
 }
-/* The messages sit under the tab strip's bottom edge as it is now (P19.12):
- * stuck, that is header + strip; at the top of the page, under the strips
- * above it («Προσοχή», the late videos) it is lower. `--msg-top`, once a
- * frame at most, on a scroll, a resize, and when anything above the strip
- * changes height. */
-let msgFrame = 0;
-let msgTop = '';
-function placeMessages() {
-  if (msgFrame) return;
-  msgFrame = requestAnimationFrame(() => {
-    msgFrame = 0;
-    const header = topbar ? topbar.getBoundingClientRect().bottom : 61;
-    const strip = tabStrip ? tabStrip.getBoundingClientRect() : null;
-    const top = `${Math.ceil(Math.max(header + (strip ? strip.height : 0), strip ? strip.bottom : 0)) + 8}px`;
-    if (top === msgTop) return;
-    msgTop = top;
-    document.documentElement.style.setProperty('--msg-top', top);
-    // The messages show only once their place is measured (status.css).
-    document.documentElement.dataset.msgPlaced = '1';
-  });
-}
 measureSticky();
-placeMessages();
-// Again after the first paint and once everything has loaded (fonts, the first answers), and before
-// every new message line is drawn (toast.js says so with `toast:line`).
-requestAnimationFrame(() => requestAnimationFrame(placeMessages));
-window.addEventListener('load', placeMessages);
-window.addEventListener('toast:line', placeMessages);
 if (typeof ResizeObserver === 'function') {
-  const watch = new ResizeObserver(() => { measureSticky(); markStuck(); placeMessages(); });
+  const watch = new ResizeObserver(() => { measureSticky(); markStuck(); });
   for (const node of [topbar, tabStrip, ...['offline-banner', 'health-banner', 'selfheal-lines', 'late-strip'].map((id) => document.getElementById(id))]) {
     if (node) watch.observe(node);
   }
 }
-window.addEventListener('resize', () => { measureSticky(); placeMessages(); });
-window.addEventListener('scroll', () => { markStuck(); placeMessages(); }, { passive: true });
+window.addEventListener('resize', measureSticky);
+window.addEventListener('scroll', markStuck, { passive: true });
 
 // The Email tab's «Για έγκριση» chip: open the review tab at that card.
 window.addEventListener('desk:approval', (ev) => {
@@ -397,7 +370,6 @@ function paintAttention(data) {
     banner.dataset.sig = '';
     // Nothing left to fold: a problem that comes back is new.
     if (readFold() !== null) writeFold(null);
-    placeMessages();
     return;
   }
   const sig = attnSignature(listed, data.sites);
@@ -439,8 +411,6 @@ function paintAttention(data) {
   },
   el('div', { class: 'attn-body' }, stopping ? el('strong', { class: 'attn-stop' }, t('health.banner.stopped')) : null, lines),
   fold)));
-  // The strip moved: the messages under it move too (P19.12).
-  placeMessages();
 }
 
 /* ------------------------------------------------------------------ *
