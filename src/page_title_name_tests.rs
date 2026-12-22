@@ -25,9 +25,11 @@ const TITLE_SLUG: &str = "01_PAPADAKI_FORTIGOPOUKET";
 
 /// Page titles from a table, yt-dlp's title scripted; every other call fails the test.
 struct TitleEnv {
-    titles: HashMap<String, String>,
+    titles: HashMap<String, omni_email::link_titles::LinkInfo>,
     probe_title: Option<String>,
     probes: Mutex<Vec<String>>,
+    /// Where [`remember_source_title`] asks (P23.2).
+    beside: omni_email::link_titles::TitleSource,
 }
 
 #[async_trait]
@@ -53,12 +55,15 @@ impl repair::Env for TitleEnv {
     async fn ytdl_probe(&self, url: &str, _: Duration) -> std::result::Result<LinkInfo, String> {
         self.probes.lock().unwrap().push(url.to_string());
         match &self.probe_title {
-            Some(t) => Ok(LinkInfo { extractor: "generic".into(), title: Some(t.clone()), duration_secs: None, formats: 1 }),
+            Some(t) => Ok(LinkInfo { extractor: "generic".into(), title: Some(t.clone()), duration_secs: None, formats: 1, ..Default::default() }),
             None => Err("yt-dlp found no video".into()),
         }
     }
     fn titles(&self) -> omni_email::link_titles::TitleSource {
         omni_email::link_titles::TitleSource::Fixed(self.titles.clone())
+    }
+    fn source_titles(&self) -> Option<omni_email::link_titles::TitleSource> {
+        (!matches!(self.beside, omni_email::link_titles::TitleSource::Web)).then(|| self.beside.clone())
     }
     async fn download(&self, _: Job, _: &str, _: Option<String>, _: &CancellationToken, _: DeliveryMode) -> Result<RunOutcome> {
         panic!("the naming downloaded")
@@ -98,9 +103,10 @@ fn rig(titles: &[(&str, &str)], probe_title: Option<&str>) -> Rig {
     )
     .unwrap();
     let env = Arc::new(TitleEnv {
-        titles: titles.iter().map(|(u, t)| (u.to_string(), t.to_string())).collect(),
+        titles: titles.iter().map(|(u, t)| (u.to_string(), (*t).into())).collect(),
         probe_title: probe_title.map(String::from),
         probes: Mutex::new(Vec::new()),
+        beside: Default::default(),
     });
     Rig { _dir: dir, root, repo, engine: Arc::new(engine), env }
 }
@@ -180,6 +186,7 @@ async fn a_url_named_mail_video_takes_its_page_title_before_extraction() {
     let row = r.row(id);
     assert_eq!(row.slug, TITLE_SLUG, "the headline names the video");
     assert_eq!(row.keyword, "FORTIGOPOUKET");
+    assert_eq!(row.source_title.as_deref(), Some("Φορτηγό 30 τόνων έπεσε πάνω σε εστιατόριο στο Πουκέτ - Οκτώ τραυματίες"), "kept for the desk");
     assert_eq!(row.keyword_source.as_deref(), Some("page_title"), "once: a retry does not ask again");
     assert_eq!(row.index_str, "1", "the number stays");
     assert!(!row.human_touched, "the worker's naming is not a person's");
@@ -286,4 +293,150 @@ async fn an_articles_siblings_take_the_name_from_the_page_title() {
     let sibling = r.repo.get_all_jobs().unwrap().into_iter().find(|j| j.url == x2).expect("a sibling");
     assert_eq!((sibling.slug.as_str(), sibling.keyword.as_str()), ("01B_PAPADAKI_FORTIGOPOUKET", "FORTIGOPOUKET"));
     assert_eq!(sibling.keyword_source, None, "named already: never renamed again");
+    assert!(job.id != sibling.id && r.row(job.id).source_title.is_some());
+    assert_eq!(sibling.source_title, None, "the article's title is not its own link's");
+}
+
+/// A yt-dlp title that only names the account gives way to the caption (P23.2).
+#[tokio::test]
+async fn a_posts_caption_names_the_video_not_its_account() {
+    let reel = "https://www.instagram.com/reel/EXAMPLE1/";
+    let info = LinkInfo {
+        title: Some("Video by examplekriti".into()),
+        description: Some("Φωτιά στα Χανιά 🔥\n#kriti".into()),
+        uploader: Some("Example Kriti".into()),
+        ..Default::default()
+    };
+    let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
+    let title = omni_email::link_titles::info_from_post(&post, reel).unwrap().title.unwrap();
+    assert_eq!(omni_email::parser::keyword_from_title(&title).as_deref(), Some("FOTIACHANIA"));
+    // The worker's own way to it: no such title is taken for a name.
+    let r = rig(&[], Some("Video by examplekriti"));
+    let id = r.queue(reel, Some("fallback"));
+    r.run(r.lease(id)).await;
+    assert_eq!((r.row(id).slug.as_str(), r.row(id).source_title), (URL_SLUG, None));
+}
+
+fn fixed(url: &str, title: &str) -> omni_email::link_titles::TitleSource {
+    omni_email::link_titles::TitleSource::Fixed([(url.to_string(), title.into())].into())
+}
+
+async fn title_soon(r: &Rig, id: i64) -> Option<String> {
+    for _ in 0..200 {
+        if let Some(t) = r.row(id).source_title {
+            return Some(t);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+/// P23.2: a link added by hand gets its title beside the run and keeps its
+/// name; a title already known is not asked for again. Negative control:
+/// without the call in `run_job_steps` the first title never comes.
+#[tokio::test]
+async fn a_link_added_by_hand_gets_its_title_and_keeps_its_name() {
+    let mut r = rig(&[], Some("unused"));
+    Arc::get_mut(&mut r.env).unwrap().beside = fixed(ARTICLE, "Φωτιά στα Χανιά");
+    let id = r.queue(ARTICLE, None);
+    r.run(r.lease(id)).await;
+    assert_eq!(title_soon(&r, id).await.as_deref(), Some("Φωτιά στα Χανιά"));
+    let row = r.row(id);
+    assert_eq!((row.slug.as_str(), row.keyword_source, row.human_touched), (URL_SLUG, None, false));
+    assert!(r.events(id).iter().all(|e| !e.contains("Φωτιά")), "{:?}", r.events(id));
+    assert!(r.probes().is_empty(), "never yt-dlp: it would take the job's turn at the site");
+    assert!(r.reached_download(id));
+
+    // Known already: a retry asks nothing, and nothing is written over it.
+    let mut again = rig(&[], None);
+    Arc::get_mut(&mut again.env).unwrap().beside = fixed(ARTICLE, "Άλλος τίτλος");
+    let id = again.queue(ARTICLE, Some("subject"));
+    assert!(again.repo.set_source_title(id, ARTICLE, "Ο πρώτος").unwrap());
+    again.run(again.lease(id)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(again.row(id).source_title.as_deref(), Some("Ο πρώτος"));
+}
+
+/// A lookup that never answers holds nothing up. Negative control: awaiting
+/// it in `remember_source_title` → the run does not end in time.
+#[tokio::test]
+async fn a_hanging_title_lookup_does_not_delay_the_job() {
+    #[derive(Debug)]
+    struct Never;
+    #[async_trait]
+    impl omni_email::link_titles::SocialLookup for Never {
+        async fn post(&self, _: &str) -> Option<omni_email::link_titles::RawPost> {
+            std::future::pending().await
+        }
+    }
+    let mut r = rig(&[], None);
+    Arc::get_mut(&mut r.env).unwrap().beside = omni_email::link_titles::TitleSource::WebAndSocial(Arc::new(Never));
+    let id = r.queue("https://www.instagram.com/reel/EXAMPLE1/", None);
+    tokio::time::timeout(Duration::from_secs(8), r.run(r.lease(id))).await.expect("the job waited for the title");
+    assert!(r.reached_download(id));
+    assert_eq!(r.row(id).source_title, None);
+}
+
+/// A run of yt-dlp whose file is there and which says `words`: the job's own
+/// download on an engine as the daemon has it. The probe fails after it (no
+/// ffprobe). `before` acts on the row once the job is leased, `url` is what
+/// the run downloads.
+#[cfg(windows)]
+async fn downloaded(words: &str, link: &str, url: Option<&str>, before: impl FnOnce(&Repository, i64, &std::path::Path)) -> Job {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let repo = Repository::new(root.join("omni.db")).unwrap();
+    let id = repo.enqueue(&NewJob::new(link, URL_SLUG, "PAPADAKI"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    let (shim, out) = (root.join("fake-yt-dlp.cmd"), root.join("stdout.txt"));
+    let file = omni_core::paths::job_temp_in(&root.join("temp"), id).join("source.mp4");
+    std::fs::write(&out, format!("{}\r\nOMNIWORDS {words}\r\n", file.display())).unwrap();
+    std::fs::write(&shim, format!("@echo off\r\necho x>\"{}\"\r\ntype \"{}\"\r\nexit /b 0\r\n", file.display(), out.display())).unwrap();
+    let engine = BroadcastEngine::new(
+        repo.clone(),
+        shim,
+        root.join("no-ffmpeg.exe"),
+        root.join("no-ffprobe.exe"),
+        root.join("no-bmx.exe"),
+        root.join("temp"),
+        root.join("watch"),
+    )
+    .with_pacing(1, 0)
+    .with_source_words(source_words_note(repo.clone()));
+    let mut job = repo.lease_job(OWNER, 600).unwrap().expect("a job to lease");
+    before(&repo, id, &root.join("omni.db"));
+    if let Some(u) = url {
+        job.url = u.into();
+    }
+    let e = engine.process_job(job, OWNER).await.expect_err("there is no ffprobe");
+    assert!(!format!("{e:#}").contains("Χαλάζι"), "{e:#}");
+    for told in repo.get_job_events(id, 500).unwrap() {
+        assert!(!told.message.contains("Χαλάζι") && !told.message.contains("OMNIWORDS"), "{}", told.message);
+    }
+    let row = repo.get_job(id).unwrap().unwrap();
+    assert_eq!(row.slug, URL_SLUG, "the name stays");
+    row
+}
+
+/// Fix round 2: the download itself gives the desk the title of a post nobody
+/// asked about. Negative controls: no `note_words` in `download` → the first
+/// is None; `keep_source_title` given the row's own link → the last two are stored.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_finished_download_gives_its_own_link_a_title_once() {
+    let reel = "https://www.instagram.com/reel/EXAMPLE2/";
+    let words = r#"{"title": "Video by examplekriti", "uploader": "Example Kriti", "description": "\u03a7\u03b1\u03bb\u03ac\u03b6\u03b9 \u03c3\u03c4\u03b7 \u039c\u03b5\u03c3\u03b1\u03c1\u03ac\n#kriti"}"#;
+    let title = |job: Job| job.source_title;
+    assert_eq!(title(downloaded(words, reel, None, |_, _, _| {}).await).as_deref(), Some("Χαλάζι στη Μεσαρά"));
+    assert_eq!(title(downloaded("{\"title\": \"cut", reel, None, |_, _, _| {}).await), None);
+    let known = downloaded(words, reel, None, |repo, id, _| assert!(repo.set_source_title(id, reel, "Ο πρώτος").unwrap())).await;
+    assert_eq!(known.source_title.as_deref(), Some("Ο πρώτος"));
+    let replaced = downloaded(words, reel, None, |_, id, db| {
+        let new = "https://www.instagram.com/reel/EXAMPLE3/";
+        rusqlite::Connection::open(db).unwrap().execute("UPDATE queue SET url = ?1 WHERE id = ?2", rusqlite::params![new, id]).unwrap();
+    });
+    assert_eq!(title(replaced.await), None, "a link given meanwhile");
+    let stream = downloaded(words, ARTICLE, Some("https://cdn.example-portal.gr/v/1.mp4"), |_, _, _| {}).await;
+    assert_eq!(title(stream), None, "a stream found on the page is not the article");
+    let file = "https://cdn.example-portal.gr/v/clip.mp4";
+    assert_eq!(title(downloaded(r#"{"title": "clip"}"#, file, None, |_, _, _| {}).await), None, "a file's name is no title");
 }

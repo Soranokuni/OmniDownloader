@@ -3127,8 +3127,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=67"), "admin.html does not import admin.js?v=67");
-    assert!(!admin.contains("/static/admin.js?v=66"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=68"), "admin.html does not import admin.js?v=68");
+    assert!(!admin.contains("/static/admin.js?v=67"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=10"), "login.html does not import login.js?v=10");
     assert!(!login.contains("/static/login.js?v=9\""), "login.html still imports the old login.js");
@@ -3253,7 +3253,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["36".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["37".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -4067,7 +4067,8 @@ fn the_assist_journal_is_wired_and_worded() {
     let mut keys: Vec<String> = [
         "title", "about", "csv", "all", "empty", "filter_trigger", "filter_outcome", "col.when", "col.triggers",
         "col.rules", "col.call", "col.model", "col.word", "col.ms", "col.mcr", "counts.days", "counts.triggers",
-        "counts.calls", "counts.journalist", "counts.words", "counts.renames", "counts.median", "counts.none",
+        "counts.calls", "counts.journalist", "counts.words", "counts.renames", "counts.median", "counts.none", "usage.today",
+        "usage.month", "usage.line", "usage.cost",
     ]
     .iter()
     .map(|k| format!("admin.assist.{k}"))

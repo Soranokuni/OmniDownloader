@@ -912,7 +912,13 @@ pub struct BroadcastEngine {
     /// `clip.ask_over_mins`, live (P23.3): a longer video waits for the desk.
     /// `None`: nobody is asked, as for every engine but the daemon's workers'.
     clip_gate: Option<omni_core::config::LiveClip>,
+    /// Told what each finished download says of itself, for the desk (P23.2).
+    source_words: Option<SourceWordsNote>,
 }
+
+/// Told a finished download's job, the address it was given to yt-dlp as, and
+/// what the video says of itself (P23.2). Never to be logged.
+pub type SourceWordsNote = Arc<dyn Fn(i64, &str, crate::downloader::LinkInfo) + Send + Sync>;
 
 /// `retry.max_age_mins` when the daemon sets none: the owner's two hours.
 pub const DEFAULT_RETRY_MAX_AGE_MINS: i64 = 120;
@@ -1242,6 +1248,7 @@ impl BroadcastEngine {
             second_route: false,
             max_source_secs: crate::probe::MAX_SOURCE_SECONDS,
             clip_gate: None,
+            source_words: None,
         }
     }
 
@@ -1257,6 +1264,14 @@ impl BroadcastEngine {
     /// Ask the desk about a video longer than this live limit (P23.3).
     pub fn with_clip_gate(mut self, limit: omni_core::config::LiveClip) -> Self {
         self.clip_gate = Some(limit);
+        self
+    }
+
+    /// Tell `note` what each finished download says of itself (P23.2). Every
+    /// download of a job does, a repair's and a second route's too: the note
+    /// is given the address, to tell the job's own link by.
+    pub fn with_source_words(mut self, note: SourceWordsNote) -> Self {
+        self.source_words = Some(note);
         self
     }
 
@@ -1698,7 +1713,11 @@ impl BroadcastEngine {
         cancel: &Option<CancellationToken>,
         formats: FormatRoute,
     ) -> Result<PathBuf> {
-        let downloader = self.downloader_with(job_id, JobStage::Download, context.ytdl);
+        let words = self.source_words.clone().map(|note| -> crate::downloader::WordsNote {
+            let url = url.to_string();
+            Arc::new(move |info| note(job_id, &url, info))
+        });
+        let downloader = self.downloader_with(job_id, JobStage::Download, context.ytdl).on_words(words);
         let login_site = self.login_sites.lock().unwrap_or_else(|p| p.into_inner()).get(&job_id).cloned();
         let jar_urls: Vec<&str> = std::iter::once(url).chain(login_site.as_deref()).collect();
         let cookie_file = crate::cookie_file::for_urls(&self.repo, &jar_urls, job_temp, false);

@@ -126,7 +126,7 @@ impl MockModel {
         Self {
             answers: Mutex::new(answers.into_iter().map(Ok).collect()),
             asked: Mutex::new(Vec::new()),
-            usage: Usage { prompt_tokens: 1000, completion_tokens: 100 },
+            usage: Usage { prompt_tokens: 1000, completion_tokens: 100, ..Usage::default() },
             hang: false,
             panics: AtomicBool::new(false),
         }

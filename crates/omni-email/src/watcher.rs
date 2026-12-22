@@ -194,6 +194,8 @@ pub struct EmailWatcher {
     /// When this process last finished a poll without error (P18.16 review):
     /// in memory only, so a restart starts with `None` and the strict floor.
     last_good_poll: Arc<Mutex<Option<DateTime<Utc>>>>,
+    /// The local day the "daily limit reached" warning was last written (P23.1): once a day, not per mail.
+    capped_warned: Arc<Mutex<Option<chrono::NaiveDate>>>,
     /// Second opinion on journalist and keywords (plan P4.4).
     /// Shared with the admin panel, which may swap it (plan P4.22).
     assist: LiveAssist,
@@ -286,6 +288,7 @@ impl EmailWatcher {
             clock: Arc::new(Utc::now),
             poll_clock: Arc::new(Utc::now),
             last_good_poll: Arc::new(Mutex::new(None)),
+            capped_warned: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
             stop_signal: None,
         }
@@ -1117,14 +1120,35 @@ impl EmailWatcher {
             _ => Vec::new(),
         };
 
-        let (parsed, journal) = crate::assist::interpret_with_record(
+        // The assist's daily limit (P23.1) counts by local day.
+        let today = (self.poll_clock)().with_timezone(&chrono::Local).date_naive();
+        let day = today.format("%Y-%m-%d").to_string();
+        let calls_today = self.repo.assist_usage_between(&day, &day).map(|u| u.calls).unwrap_or_else(|e| {
+            warn!("EmailWatcher: today's assist calls could not be read, counted as none: {e:#}");
+            0
+        });
+        let (parsed, journal) = crate::assist::interpret_counted(
             mail,
             &roster,
             &groups,
             &self.config.parser,
             Some(self.assist.current().as_ref()),
+            u32::try_from(calls_today).unwrap_or(u32::MAX),
         )
         .await;
+        // At once: the call was paid for whatever becomes of the mail.
+        if let Some(used) = journal.as_ref().and_then(|j| j.usage) {
+            if let Err(e) = self.repo.add_assist_usage(&day, &used) {
+                warn!("EmailWatcher: the assist call was not counted; the mail goes on: {e:#}");
+            }
+        }
+        if journal.as_ref().is_some_and(|j| j.call_outcome == "capped") {
+            let mut warned = self.capped_warned.lock().unwrap_or_else(|p| p.into_inner());
+            if *warned != Some(today) {
+                *warned = Some(today);
+                warn!("LLM assist: the daily limit of calls is reached ({calls_today}); the rules decide alone until tomorrow");
+            }
+        }
         let default_priority = roster
             .iter()
             .find(|j| j.surname == parsed.journalist.surname)
@@ -1483,6 +1507,7 @@ impl EmailWatcher {
                 mail_day: Some(folder_day),
                 // After the assist: a keyword the model or the link's title gave is `llm` / `link_title` (P21.4b).
                 keyword_source: Some(job.keyword_from.as_str().to_string()),
+                source_title: job.source_title.clone(),
             };
             // When the system reads a mail again by itself, a link of that mail
             // that already has a job gets no second one (P17.7): an interrupted

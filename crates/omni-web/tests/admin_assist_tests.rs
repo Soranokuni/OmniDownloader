@@ -9,7 +9,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode};
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -74,6 +74,7 @@ fn entry(triggers: &[&str], call: &str, journalist: Option<&str>, word: Option<&
         rejected: 0,
         latency_ms: None,
         for_word: word.map(str::to_string),
+        usage: None,
     }
 }
 
@@ -169,5 +170,40 @@ async fn the_view_filters_clamps_and_counts_thirty_days() -> Result<()> {
     let (_, _, body) = app.get("/api/admin/assist-journal.csv").await?;
     assert!(body.contains("OLDWORD"), "the CSV has 90 days");
     assert!(!body.contains("example.test"), "a mail key left");
+    Ok(())
+}
+
+/// P23.1: the card's usage, today and 30 days with today in them, and the
+/// estimate only for a model whose prices are known.
+#[tokio::test]
+async fn the_card_adds_up_the_usage_and_estimates_the_cost_of_a_known_model() -> Result<()> {
+    use omni_core::models::AssistUsage;
+    let today = chrono::Local::now().date_naive();
+    let day = |back: i64| (today - Duration::days(back)).format("%Y-%m-%d").to_string();
+    for (model, today_usd, month_usd) in
+        [("claude-haiku-5-5", json!(0.81), json!(1.62)), ("claude-haiku-5-5-20261001", json!(0.81), json!(1.62)), ("other", Value::Null, Value::Null)]
+    {
+        let dir = TempDir::new()?;
+        let repo = Repository::new(dir.path().join("omni.db"))?;
+        let id = repo.create_user("it@example.gr", "correct-horse-battery", UserRole::Admin, "Administrator", None)?;
+        let admin = omni_core::auth::generate_session_token();
+        repo.create_session(id, &admin, 1)?;
+        let mut cfg = AppConfig::default();
+        cfg.llm.model = model.into();
+        let router = WebServer::build_router(AppState::new(repo.clone(), cfg, dir.path().join("config.json")));
+        let app = App { router, repo, admin, _dir: dir };
+
+        let million = AssistUsage { calls: 2, tokens_in: 1_000_000, tokens_cached: 1_000_000, tokens_cache_write: 1_000_000, tokens_out: 1_000_000 };
+        for back in [0, 29, 30] {
+            app.repo.add_assist_usage(&day(back), &million)?;
+        }
+        let (status, v) = app.json("/api/admin/assist-journal").await?;
+        assert_eq!(status, StatusCode::OK);
+        let u = &v["usage"];
+        assert_eq!((&u["today"]["calls"], &u["last_30_days"]["calls"]), (&json!(2), &json!(4)), "{u}");
+        assert_eq!(u["last_30_days"]["tokens_cache_write"], 2_000_000);
+        assert_eq!((&u["today"]["cost_usd"], &u["last_30_days"]["cost_usd"]), (&today_usd, &month_usd), "{model}");
+        assert_eq!(u["max_calls_per_day"], 300);
+    }
     Ok(())
 }

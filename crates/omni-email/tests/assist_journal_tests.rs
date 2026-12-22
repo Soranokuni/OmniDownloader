@@ -466,3 +466,29 @@ async fn a_journalist_the_model_chose_numbers_the_mail_folder_in_her_day() {
     assert_eq!(r[0].entry.triggers, vec!["named_phrase".to_string()]);
     assert_eq!(r[0].entry.journalist_outcome.as_deref(), Some("accepted"));
 }
+
+/// P23.2: what the link calls the video goes to the job, and the note to the
+/// mail's record; neither to the journal. A record from before still reads.
+#[tokio::test]
+async fn the_links_title_and_the_desk_note_are_stored_with_the_mail() {
+    let reply = json!({ "journalist_surname_latin": null, "journalist_named_in_mail": null, "keywords": {},
+        "video_keywords": { "1": "ΣΕΙΣΜΟΣ ΖΑΚΡΟΣ" }, "group_code": null, "desk_note": " Μόνο το πρώτο\n λεπτό " });
+    let (_mock, endpoint) = start(&reply.to_string()).await;
+    let (dir, repo) = repo();
+    let m = mail("n1", "a.papadaki@example.gr", "Σεισμός στη Σητεία", LINK);
+    let a = assist(&endpoint).with_titles(TitleSource::Fixed([(LINK.to_string(), "Σεισμός στη Ζάκρο".into())].into()));
+    watcher(&dir, &repo, a).ingest(&m).await.unwrap();
+    let key = omni_email::watcher::mail_key(&m);
+    let jobs = repo.jobs_of_mail(&key).unwrap();
+    assert_eq!((jobs[0].keyword.as_str(), jobs[0].source_title.as_deref()), ("SEISMOSZAKROS", Some("Σεισμός στη Ζάκρο")));
+    let stored = repo.get_processed_mail(&key).unwrap().unwrap();
+    let summary = omni_email::mail_view::MailParseSummary::stored(&stored).unwrap();
+    assert_eq!(summary.desk_note.as_deref(), Some("Μόνο το πρώτο λεπτό"));
+    let journal = serde_json::to_string(&one_row(&repo).entry).unwrap();
+    assert!(!journal.contains("λεπτό") && !journal.contains("Ζάκρο"), "{journal}");
+
+    let mut old: Value = serde_json::from_str(stored.parse_json.as_deref().unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("desk_note");
+    let old: omni_email::mail_view::MailParseSummary = serde_json::from_value(old).unwrap();
+    assert_eq!(old.desk_note, None);
+}

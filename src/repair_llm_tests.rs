@@ -114,6 +114,19 @@ async fn a_pointer_into_a_json_script_window_is_downloaded_held_and_named_llm() 
     assert_eq!(r.repo.llm_usage_for(&today()).unwrap(), (1, 1000, 100), "the day's totals");
 }
 
+/// Fix round 1: what the provider's prompt cache read and took in is input too.
+#[tokio::test]
+async fn cached_prompt_tokens_count_as_input() {
+    let mut model = MockModel::new(vec![ptr_answer("/video/src")]);
+    model.usage = Usage { prompt_tokens: 1000, completion_tokens: 100, cached_tokens: 3000, cache_write_tokens: 40 };
+    let r = llm_rig(RepairMode::Hold, model);
+    held_once(&r);
+    go(&r, Some(llm_page("Invented story")), &Prior::default()).await;
+    let at = r.repo.latest_attempt(r.job.id).unwrap().unwrap();
+    assert_eq!((at.llm_calls, at.tokens_in, at.tokens_out), (1, 4040, 100));
+    assert_eq!(r.repo.llm_usage_for(&today()).unwrap(), (1, 4040, 100), "the day's totals");
+}
+
 // ---- acceptance (1) (2) (3) at the ladder ----
 
 #[tokio::test]
@@ -439,7 +452,7 @@ async fn contact_details_are_redacted_for_an_online_endpoint_and_not_for_a_local
     assert!(!local.redact, "127.0.0.1 is local");
     let (answer, usage) = local.ask("system", user, &json!({"type": "object"})).await.unwrap();
     assert_eq!(answer["assessment"], "not_resolvable");
-    assert_eq!(usage, Usage { prompt_tokens: 7, completion_tokens: 3 });
+    assert_eq!(usage, Usage { prompt_tokens: 7, completion_tokens: 3, ..Usage::default() });
     // An online one is, and the link survives.
     LlmModel::new(client(), 100).with_redaction(true).ask("system", user, &json!({"type": "object"})).await.unwrap();
     assert!(LlmModel::new(LlmClient::new("https://api.example.com/v1", "m"), 100).redact, "an online endpoint redacts by default");

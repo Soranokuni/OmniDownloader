@@ -1424,6 +1424,13 @@ pub struct WaitingForPerson {
     pub since: DateTime<Utc>,
 }
 
+/// A link's title as it is kept in `queue.source_title` (P23.2): one line, at
+/// most 200 characters, never empty.
+fn kept_source_title(title: &str) -> Option<String> {
+    let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(line.chars().take(200).collect::<String>()).filter(|t| !t.is_empty())
+}
+
 #[derive(Clone)]
 pub struct Repository {
     pool: Arc<Pool<SqliteConnectionManager>>,
@@ -1714,6 +1721,7 @@ impl Repository {
             mail_subject: None,
             mail_day: None,
             keyword_source: None,
+            source_title: None,
         };
         Ok(self.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id())
     }
@@ -1920,8 +1928,8 @@ impl Repository {
                 status, stage, submitted_by_user_id, notes, email_source,
                 email_message_id, extraction_method, group_code, max_videos, parent_job_id,
                 created_at, updated_at, human_touched, touch_reason, same_video_as,
-                mail_folder, mail_day, keyword_source
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mail_folder, mail_day, keyword_source, source_title
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 job.url,
@@ -1948,7 +1956,8 @@ impl Repository {
                 same_video_as,
                 mail_folder,
                 mail_day,
-                job.keyword_source
+                job.keyword_source,
+                job.source_title.as_deref().and_then(kept_source_title)
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -2997,6 +3006,22 @@ impl Repository {
              WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'
                AND keyword_source IN ('url', 'fallback')",
             params![timestamps::now_string(), job_id, owner],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Remember what a job's link calls its video (P23.2), once: only while
+    /// nothing is known, and only while the job still has the link that was
+    /// asked (`url`), so a lookup that ends after an operator's new link writes
+    /// nothing. Not an act on the job: `updated_at` stays.
+    pub fn set_source_title(&self, job_id: i64, url: &str, title: &str) -> Result<bool> {
+        let Some(title) = kept_source_title(title) else {
+            return Ok(false);
+        };
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE queue SET source_title = ? WHERE id = ? AND url = ? AND source_title IS NULL",
+            params![title, job_id, url],
         )?;
         Ok(changed == 1)
     }
@@ -4884,7 +4909,10 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL, url = COALESCE(?, url),
+                completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
+                -- The title belongs to the link it was read from (P23.2).
+                source_title = CASE WHEN COALESCE(?, url) = url THEN source_title END,
+                url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
@@ -4895,6 +4923,7 @@ impl Repository {
               AND done_at IS NULL
             "#,
             params![
+                new_url,
                 new_url,
                 new_url.map(crate::urlnorm::normalize),
                 if new_url.is_some() { "override" } else { "retry" },
@@ -6493,6 +6522,7 @@ impl Repository {
             clip_out_ms: row.get("clip_out_ms").ok().flatten(),
             clip_source: row.get("clip_source").ok().flatten(),
             source_secs: row.get("source_secs").ok().flatten(),
+            source_title: row.get("source_title").ok().flatten(),
 
             created_at: timestamps::parse_opt(row.get("created_at").ok()),
             updated_at: timestamps::parse_opt(row.get("updated_at").ok()),
@@ -11830,6 +11860,7 @@ impl Repository {
                     rejected: r.get::<_, i64>(9)?.clamp(0, i64::from(u32::MAX)) as u32,
                     latency_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
                     for_word: r.get(11)?,
+                    usage: None,
                 },
                 mcr_renames: r.get::<_, i64>(12)?.clamp(0, i64::from(u32::MAX)) as u32,
                 mcr_keyword_from: r.get(13)?,
@@ -11838,6 +11869,44 @@ impl Repository {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add the assist's calls and tokens to local day `day` (`YYYY-MM-DD`, P23.1).
+    /// One statement, so two writers never lose a count.
+    pub fn add_assist_usage(&self, day: &str, u: &crate::models::AssistUsage) -> Result<()> {
+        let n = |v: u64| v.min(i64::MAX as u64) as i64;
+        let conn = self.pool.get()?;
+        conn.execute(
+            "INSERT INTO assist_usage (day, calls, tokens_in, tokens_cached, tokens_cache_write, tokens_out)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(day) DO UPDATE SET calls = calls + excluded.calls,
+               tokens_in = tokens_in + excluded.tokens_in, tokens_cached = tokens_cached + excluded.tokens_cached,
+               tokens_cache_write = tokens_cache_write + excluded.tokens_cache_write,
+               tokens_out = tokens_out + excluded.tokens_out",
+            params![day, n(u.calls), n(u.tokens_in), n(u.tokens_cached), n(u.tokens_cache_write), n(u.tokens_out)],
+        )?;
+        Ok(())
+    }
+
+    /// The assist's calls and tokens from local day `from` to day `to`, both included (P23.1).
+    pub fn assist_usage_between(&self, from: &str, to: &str) -> Result<crate::models::AssistUsage> {
+        let conn = self.pool.get()?;
+        let n = |v: i64| v.max(0) as u64;
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_cached), 0),
+                    COALESCE(SUM(tokens_cache_write), 0), COALESCE(SUM(tokens_out), 0)
+               FROM assist_usage WHERE day BETWEEN ? AND ?",
+            params![from, to],
+            |r| {
+                Ok(crate::models::AssistUsage {
+                    calls: n(r.get(0)?),
+                    tokens_in: n(r.get(1)?),
+                    tokens_cached: n(r.get(2)?),
+                    tokens_cache_write: n(r.get(3)?),
+                    tokens_out: n(r.get(4)?),
+                })
+            },
+        )?)
     }
 
     /// The nightly retention (P18.30): rows older than [`ASSIST_JOURNAL_KEEP_DAYS`].
@@ -13084,6 +13153,41 @@ mod tests {
         assert!(repo.get_job(recent)?.is_some());
         assert!(repo.get_job(old)?.is_none());
         assert!(repo.get_job(touched)?.is_none());
+        Ok(())
+    }
+
+    /// P23.2: a link's title belongs to that link. Kept over a retry, gone with
+    /// an operator's new link, and a lookup that ends late writes nothing over
+    /// either. Negative control: `AND url = ?` or `source_title IS NULL` dropped
+    /// from `set_source_title`, or the CASE dropped from `retry_job_outcome`.
+    #[test]
+    fn a_links_title_stays_with_its_link() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let (one, two) = ("https://a.example/1", "https://a.example/2");
+        let title = |id| -> Result<Option<String>> { Ok(repo.get_job(id)?.unwrap().source_title) };
+        let mut new = crate::models::NewJob::new(one, "1_ANNA_X", "ANNA");
+        new.source_title = Some(format!("  Σεισμός\n στη Σητεία {}", "ά".repeat(400)));
+        let id = repo.enqueue(&new, 24)?.job_id();
+        let stored = title(id)?.unwrap();
+        assert!(stored.starts_with("Σεισμός στη Σητεία ά") && stored.chars().count() == 200, "{stored}");
+        assert!(!repo.set_source_title(id, one, "Άλλος")?, "only while nothing is known");
+
+        repo.pool.get()?.execute("UPDATE queue SET status = 'REQUIRES_REVIEW' WHERE id = ?", params![id])?;
+        assert!(repo.retry_job(id, None)?);
+        assert_eq!(title(id)?.as_deref(), Some(stored.as_str()), "a retry keeps it");
+        assert!(repo.retry_job(id, Some(one))?);
+        assert_eq!(title(id)?.as_deref(), Some(stored.as_str()), "the same link again");
+        assert!(repo.retry_job(id, Some(two))?);
+        assert_eq!((repo.get_job(id)?.unwrap().url.as_str(), title(id)?), (two, None), "a new link");
+
+        assert!(!repo.set_source_title(id, one, "Παλιός")?, "the old link's lookup ended late");
+        assert!(!repo.set_source_title(id, two, " \n ")?);
+        assert_eq!(title(id)?, None);
+        let before = repo.get_job(id)?.unwrap().updated_at;
+        assert!(repo.set_source_title(id, two, "Φωτιά στα Χανιά")?);
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.source_title.as_deref(), job.updated_at), (Some("Φωτιά στα Χανιά"), before));
         Ok(())
     }
 

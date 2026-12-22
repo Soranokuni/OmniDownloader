@@ -649,6 +649,14 @@ pub struct LlmConfig {
     /// back to `ASSET`.
     #[serde(default)]
     pub keyword_polish: bool,
+    /// At most this many assist calls a day to an online provider (P23.1);
+    /// 0 = no limit. A local model is never limited.
+    #[serde(default = "default_llm_max_calls_per_day")]
+    pub max_calls_per_day: u32,
+    /// Ask the model to name every video whose link says what it shows (its
+    /// title, description or caption), not only the uncertain ones (P23.2).
+    #[serde(default = "default_true")]
+    pub names_from_links: bool,
     /// Which preset the admin panel chose ("lmstudio", "openai", "custom",
     /// …). Informational: the base URL and `auth` are what count.
     #[serde(default = "default_llm_provider")]
@@ -702,6 +710,10 @@ fn default_llm_max_tokens() -> u32 {
     400
 }
 
+fn default_llm_max_calls_per_day() -> u32 {
+    300
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -711,6 +723,8 @@ impl Default for LlmConfig {
             timeout_secs: default_llm_timeout(),
             max_tokens: default_llm_max_tokens(),
             keyword_polish: false,
+            max_calls_per_day: default_llm_max_calls_per_day(),
+            names_from_links: true,
             provider: default_llm_provider(),
             auth: LlmAuth::None,
             disable_thinking: true,
@@ -2695,5 +2709,21 @@ mod tests {
         let on = AppConfig { watchfolder_per_journalist_day: true, ..AppConfig::default() };
         let back: AppConfig = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(back.watchfolder_per_journalist_day);
+    }
+
+    /// P23.1: a 1.4.0 config.json has no daily limit of assist calls: it gets
+    /// the default, everything it has is kept, and a saved 0 stays 0.
+    #[test]
+    fn an_old_llm_section_gets_the_daily_limit_and_keeps_the_rest() {
+        let old = r#"{ "llm": { "endpoint": "https://api.anthropic.com/v1/chat/completions", "model": "m", "mode": "assist",
+            "provider": "anthropic", "auth": "bearer", "disable_thinking": true, "timeout_secs": 45, "max_tokens": 2000, "keyword_polish": true } }"#;
+        let old: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(old.llm.max_calls_per_day, 300);
+        assert!(old.llm.names_from_links, "on without the key");
+        assert_eq!((old.llm.model.as_str(), old.llm.timeout_secs, old.llm.max_tokens, old.llm.keyword_polish), ("m", 45, 2000, true));
+        let mut off = AppConfig::default();
+        off.llm.max_calls_per_day = 0;
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(back.llm.max_calls_per_day, 0);
     }
 }

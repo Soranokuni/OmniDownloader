@@ -791,14 +791,68 @@ async fn page_title_of(repair: &repair::RepairCtx, job: &omni_core::models::Job)
     }
     let url = job.url.as_str();
     let tidy = |t: &str| Some(omni_email::link_titles::tidy_for(t, url)).filter(|t| !t.is_empty());
-    if let Some(t) = repair.env.titles().titles(std::slice::from_ref(&job.url)).await.get(url).and_then(|t| tidy(t)) {
+    let page = repair.env.titles().lookup(std::slice::from_ref(&job.url)).await;
+    if let Some(t) = page.get(url).and_then(|i| i.title.as_deref()).and_then(tidy) {
         return Some(t);
     }
     if matches!(job.extraction_method.as_deref(), Some("locker" | "attachment")) || omni_core::locker::is_locker(url) {
         return None;
     }
     let info = repair.env.ytdl_probe(parsed.as_str(), PAGE_TITLE_PROBE_TIMEOUT).await.ok()?;
-    info.title.as_deref().and_then(tidy)
+    // "Video by someone" is no name: the caption's first words are (P23.2).
+    let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
+    omni_email::link_titles::info_from_post(&post, url)?.title
+}
+
+/// The one lookup [`remember_source_title`] makes (P23.2).
+const SOURCE_TITLE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Keep what the job's link calls its video (P23.2), for the desk. Never the
+/// title in a log line; a failure is no harm to the job.
+fn keep_source_title(repo: &Repository, job_id: i64, url: &str, title: &str) {
+    if let Err(e) = repo.set_source_title(job_id, url, title) {
+        warn!("Job #{job_id}: its link's title could not be stored: {e:#}");
+    }
+}
+
+/// What a finished download says of its video, kept for the desk when nothing
+/// else gave the job a title (P23.2): of several Instagram links in one mail
+/// only the first is asked about beforehand. The row's own link decides: a
+/// stream found on a page, a repair's address or a link replaced meanwhile is
+/// not it. A title alone, with no account and no text, is a file's name (or
+/// what the page lookup gave already).
+/// The job's name does not change.
+pub(crate) fn source_words_note(repo: Repository) -> omni_broadcast::pipeline::SourceWordsNote {
+    Arc::new(move |job_id, url, info| {
+        if omni_core::locker::is_locker(url) || (info.uploader.is_none() && info.description.is_none()) {
+            return;
+        }
+        let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
+        if let Some(title) = omni_email::link_titles::info_from_post(&post, url).and_then(|i| i.title) {
+            keep_source_title(&repo, job_id, url, &title);
+        }
+    })
+}
+
+/// A web link whose title nobody has read yet (one added by hand, a video of
+/// an article): its page is asked once, beside the job. The job does not wait
+/// for it, is not renamed by it and does not fail with it; a daemon stop drops
+/// it. No yt-dlp: that would take the job's own turn at the platform.
+fn remember_source_title(repo: &Repository, repair: &repair::RepairCtx, job: &omni_core::models::Job) {
+    let web = job.url.starts_with("http://") || job.url.starts_with("https://");
+    if job.source_title.is_some() || !web || omni_core::locker::is_locker(&job.url) {
+        return;
+    }
+    let Some(titles) = repair.env.source_titles() else {
+        return;
+    };
+    let (repo, job_id, url) = (repo.clone(), job.id, job.url.clone());
+    tokio::spawn(async move {
+        let found = tokio::time::timeout(SOURCE_TITLE_BUDGET, titles.lookup(std::slice::from_ref(&url))).await;
+        if let Some(title) = found.ok().and_then(|mut f| f.remove(&url)).and_then(|i| i.title) {
+            keep_source_title(&repo, job_id, &url, &title);
+        }
+    });
 }
 
 /// P21.4b: a mail video whose name came only from its link (or `ASSET`) is
@@ -838,6 +892,7 @@ async fn name_from_page_title(
         }
         return;
     };
+    keep_source_title(repo, job_id, &job.url, &title);
     let keyword = omni_email::parser::keyword_from_title(&title).filter(|k| !omni_email::parser::is_generic_keyword(k));
     let Some(keyword) = keyword.filter(|k| *k != job.keyword) else {
         tried(job);
@@ -923,7 +978,11 @@ async fn run_job_steps(
     // A mail video only its link (or nothing) named takes its page's title now
     // (P21.4b), once, before the article is read: its siblings inherit the name.
     let mut job = job;
+    let asked = wants_page_title_name(&job);
     name_from_page_title(repo, repair, owner, &mut job, &cancel).await;
+    if !asked {
+        remember_source_title(repo, repair, &job);
+    }
 
     // File lockers are never handed to yt-dlp as they are: the link is a landing
     // page, not a media URL. A share of one file the vendor serves directly

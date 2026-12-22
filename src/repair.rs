@@ -332,6 +332,11 @@ pub trait Env: Send + Sync {
     fn titles(&self) -> omni_email::link_titles::TitleSource {
         omni_email::link_titles::TitleSource::Fixed(Default::default())
     }
+    /// Where a job's link is asked for its title beside the run (P23.2), only
+    /// for the desk to read. The default asks nothing.
+    fn source_titles(&self) -> Option<omni_email::link_titles::TitleSource> {
+        None
+    }
     /// yt-dlp's page scan (`--flat-playlist -J`), whose `generic_only` says the browser would choose
     /// the video (P3.15). The default has no yt-dlp: nothing is generic only.
     async fn page_scan(&self, _url: &str, _timeout: Duration) -> omni_broadcast::downloader::PageScan {
@@ -405,6 +410,8 @@ pub struct RealEnv {
     job_prober: ToolProber,
     resolver: repair_gate::SystemResolver,
     model: Option<LlmModel>,
+    /// Ask a job's link for its title beside the run (P23.2): the daemon, not a test.
+    source_titles: bool,
 }
 
 /// Article pictures over the same public-address rule as a recipe fetch, up to 2 MiB.
@@ -438,7 +445,14 @@ impl RealEnv {
             ffmpeg,
             resolver: repair_gate::SystemResolver,
             model: None,
+            source_titles: false,
         }
+    }
+
+    /// Ask a job's link for its title beside the run (P23.2).
+    pub fn with_source_titles(mut self) -> Self {
+        self.source_titles = true;
+        self
     }
 
     /// The model the LLM rung asks.
@@ -502,6 +516,9 @@ impl Env for RealEnv {
     }
     fn titles(&self) -> omni_email::link_titles::TitleSource {
         omni_email::link_titles::TitleSource::Web
+    }
+    fn source_titles(&self) -> Option<omni_email::link_titles::TitleSource> {
+        self.source_titles.then_some(omni_email::link_titles::TitleSource::Web)
     }
     async fn page_scan(&self, url: &str, timeout: Duration) -> omni_broadcast::downloader::PageScan {
         self.downloader().page_videos(url, timeout).await
@@ -1435,9 +1452,11 @@ async fn llm_rung(
                 break;
             }
         };
-        stats.tokens_in += i64::from(usage.prompt_tokens);
+        // The Messages wire counts what the prompt cache read and took in apart (P23.1).
+        let tokens_in = usage.prompt_tokens.saturating_add(usage.cached_tokens).saturating_add(usage.cache_write_tokens);
+        stats.tokens_in += i64::from(tokens_in);
         stats.tokens_out += i64::from(usage.completion_tokens);
-        if let Err(e) = ctx.repo.add_llm_tokens(&day, usage.prompt_tokens, usage.completion_tokens) {
+        if let Err(e) = ctx.repo.add_llm_tokens(&day, tokens_in, usage.completion_tokens) {
             warn!("Job #{job_id}: the repair model tokens could not be counted: {e:#}");
         }
         if lost(ctx, job_id, owner, cancel) {

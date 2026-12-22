@@ -65,7 +65,9 @@
     "disable_thinking": true,
     "timeout_secs": 30,
     "max_tokens": 400,
-    "keyword_polish": false
+    "keyword_polish": false,
+    "max_calls_per_day": 300,
+    "names_from_links": true
   },
 
   "repair": {
