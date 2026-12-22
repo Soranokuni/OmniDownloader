@@ -12,8 +12,8 @@
  * in text.el.js (`status.<STATUS>.label|short|phrase|user`, `tone.<tone>`).
  */
 
-import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=23';
+import { el } from '/static/app.js?v=10';
+import { t } from '/static/text.js?v=24';
 
 /** The colour families and their marks (a text glyph: no sprite needed, so a
  *  tag keeps it at any size). The badge classes are the tone names. */

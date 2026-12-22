@@ -3,14 +3,14 @@
  * is first opened. Words by key from admin-text.*.js (P13.6).
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { t } from '/static/admin-text.js?v=26';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
+import { t } from '/static/admin-text.js?v=27';
 
 // The autonomy report (P11.0): the soak test's figure and why people were needed.
 // Each touch reason has its words under `admin.touch.<reason>`.
 const TOUCH_REASONS = [
   'retry', 'override', 'rename', 'redownload', 'manual_done', 'approve', 'reject',
-  'next', 'wrong_video', 'cancel', 'now', 'discard', 'queued', 'remove', 'marked_done', 'archive',
+  'next', 'wrong_video', 'cancel', 'now', 'discard', 'queued', 'remove', 'marked_done', 'archive', 'clip',
 ];
 const touchLabel = (key) => (TOUCH_REASONS.includes(key) ? t(`admin.touch.${key}`) : key);
 

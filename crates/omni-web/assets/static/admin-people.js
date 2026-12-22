@@ -3,10 +3,10 @@
  * admin-text.*.js (P13.6b).
  */
 
-import { api, el, render, toast } from '/static/app.js?v=9';
-import { saveJson } from '/static/admin-common.js?v=27';
-import { confirmDialog, promptDialog } from '/static/dialog.js?v=25';
-import { t } from '/static/admin-text.js?v=26';
+import { api, el, render, toast } from '/static/app.js?v=10';
+import { saveJson } from '/static/admin-common.js?v=28';
+import { confirmDialog, promptDialog } from '/static/dialog.js?v=26';
+import { t } from '/static/admin-text.js?v=27';
 
 /* ------------------------------------------------------------------ *
  * Users

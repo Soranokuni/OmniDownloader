@@ -110,6 +110,7 @@ export default {
   'admin.touch.remove': 'Removed from the lists (can be restored)',
   'admin.touch.marked_done': 'Marked done by MCR (no file from the system)',
   'admin.touch.archive': 'Archived from the lists',
+  'admin.touch.clip': 'Choice for a long video (whole or a piece)',
 
   // ---- Overview: repair in shadow ----
   'admin.shadow.title': 'Repair in shadow',
@@ -256,6 +257,8 @@ export default {
   'admin.op.second': 'Second chance for jobs in review up to (minutes, 30–360)',
   'admin.op.late': 'Late on the desk after (minutes, 1–120)',
   'admin.op.late_urgent': 'Urgent job late after (minutes, 1–120)',
+  'admin.op.clip': 'Ask for videos longer than (minutes)',
+  'admin.op.clip.help': 'A longer video waits until MCR selects the whole video or a piece. 0 = never.',
   'admin.op.saved_restart': 'Saved. Repair mode, downloads at once, the mail interval, pacing and the retry age apply after “Restart the service” (Setup card); the late strip and the mailbox folders apply now.',
 
   // ---- Settings: performance (P22.6) ----

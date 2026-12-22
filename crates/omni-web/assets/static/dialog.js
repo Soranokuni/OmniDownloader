@@ -23,8 +23,8 @@
  * promptDialog resolves the text, or null when cancelled.
  */
 
-import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=23';
+import { el } from '/static/app.js?v=10';
+import { t } from '/static/text.js?v=24';
 
 let openNow = false;
 let seq = 0;
@@ -40,7 +40,7 @@ export function dialogOpen() {
  * Show `box` in front of an inert page, with the focus kept inside it.
  * `done(answer)` closes it and gives the focus back to whatever had it.
  */
-function present(box, onAnswer) {
+function present(box, onAnswer, { onKey: other = null, mayLeave = () => true, refocus = null } = {}) {
   const opener = document.activeElement;
   const overlay = el('div', { class: 'modal dlg-overlay' }, box);
 
@@ -50,34 +50,45 @@ function present(box, onAnswer) {
     if (!node.inert) { node.inert = true; inerted.push(node); }
   }
 
+  let open = true;
   const close = (answer) => {
+    if (!open) return;
+    open = false;
     document.removeEventListener('keydown', onKey, true);
     overlay.remove();
     for (const node of inerted) node.inert = false;
     openNow = false;
     if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus();
+    if (refocus && (opener === document.body || document.activeElement !== opener)) refocus();
     onAnswer(answer);
   };
   const onKey = (ev) => {
     if (ev.key === 'Escape') {
+      // The browser's own Escape: it leaves the full screen, not the window.
+      if (document.fullscreenElement) return;
       ev.preventDefault();
       ev.stopPropagation();
       close(false);
     } else if (ev.key === 'Tab') {
-      const items = [...box.querySelectorAll(FOCUSABLE)].filter((n) => !n.disabled);
+      const items = [...box.querySelectorAll(FOCUSABLE)].filter((n) => !n.disabled && n.getClientRects().length);
       if (!items.length) return;
       const first = items[0];
       const last = items[items.length - 1];
-      if (ev.shiftKey && (document.activeElement === first || !box.contains(document.activeElement))) {
+      if (ev.shiftKey && (document.activeElement === first || document.activeElement === box || !box.contains(document.activeElement))) {
         ev.preventDefault();
         last.focus();
       } else if (!ev.shiftKey && (document.activeElement === last || !box.contains(document.activeElement))) {
         ev.preventDefault();
         first.focus();
       }
+    } else if (other) {
+      other(ev);
     }
   };
-  overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(false); });
+  // A press that began in the box and ended outside (a dragged handle) closes nothing.
+  let pressed = null;
+  overlay.addEventListener('pointerdown', (ev) => { pressed = ev.target; });
+  overlay.addEventListener('click', (ev) => { if (ev.target === overlay && pressed !== box && !box.contains(pressed) && mayLeave()) close(false); });
   document.addEventListener('keydown', onKey, true);
   document.body.append(overlay);
   return close;
@@ -211,4 +222,21 @@ export function formDialog({ title, content, confirm, onConfirm }) {
     const first = box.querySelector('input:not([readonly]), select, textarea');
     (first || no).focus();
   });
+}
+
+/**
+ * A window with a life of its own (P23.4: the video window): `content` (nodes)
+ * under `label`, no buttons added. Returns `{ box, close }`, or null while
+ * another dialog is open. `onKey(ev)` gets every key but Escape and Tab;
+ * `mayLeave()` false keeps a click outside from closing it; `refocus()` finds
+ * a place for the focus when a refresh replaced the button that opened it;
+ * `onClose()` runs once, however it closes.
+ */
+export function panelDialog({ label, content, className = '', onKey, mayLeave, refocus, onClose }) {
+  if (openNow) return null;
+  openNow = true;
+  const box = el('div', { class: `modal-body ${className}`.trim(), role: 'dialog', 'aria-modal': 'true', 'aria-label': label, tabindex: '-1' }, content);
+  const close = present(box, onClose, { onKey, mayLeave, refocus });
+  box.focus({ preventScroll: true });
+  return { box, close };
 }

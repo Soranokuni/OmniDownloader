@@ -1012,6 +1012,9 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
 .md-meta .lnk { margin-right: 6px; }
 
 .md-notes { padding: 8px 20px 4px 74px; display: flex; flex-direction: column; gap: 6px; }
+/* The model's sentence about the mail, over its videos: «AI» and the words, no box. */
+.desk-note { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 4px 20px 12px 74px; font-size: 13px; color: var(--text); }
+.desk-note .ai-tag { flex: none; padding: 0 6px; border: 1px solid var(--field-border); border-radius: 5px; font-size: 12px; color: var(--text-dim); }
 .note-line {
   display: flex; gap: 8px; align-items: flex-start;
   font-size: 12.5px; color: var(--text-dim);
@@ -1285,7 +1288,7 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
   .reader { grid-template-columns: 1fr; }
   .rail { border-left: 0; border-bottom: 1px solid var(--line); order: -1; }
   .rail-sticky { position: static; }
-  .letter-pane, .md-meta, .md-notes, .md-loading, .md-failed, .mail-title { padding-left: 20px; }
+  .letter-pane, .md-meta, .md-notes, .desk-note, .md-loading, .md-failed, .mail-title { padding-left: 20px; }
 }
 @media (max-width: 760px) {
   .mail-top { flex-wrap: wrap; }
@@ -1354,3 +1357,122 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
 .late-reason { flex: 1 1 260px; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .late-age { color: var(--text-dim); font-size: 13px; white-space: nowrap; }
 .late-more { margin: 4px 0 0; color: var(--text-dim); font-size: 13px; }
+
+/* ---------- the video window (plan P23.4, player.js) ---------- */
+
+/* Everything is on screen at once, at 1366×768 too: only the picture gives way when the window is
+ * low. The rows under it have fixed heights, so nothing moves when a picture or a message comes. */
+.modal-body.pl {
+  max-width: 1080px;
+  max-height: calc(100vh - 36px);
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 16px 20px 14px;
+  overflow: auto;
+}
+.pl:focus, .pl:focus-visible { outline-color: transparent; }
+.pl > * { flex: none; }
+.pl-top { display: flex; align-items: flex-start; gap: 4px; }
+.pl-title { flex: 1 1 auto; min-width: 0; margin-right: 12px; }
+.pl-name { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-sub { margin: 1px 0 0; min-height: 19px; display: flex; font-size: 12.5px; color: var(--text-dim); white-space: nowrap; }
+.pl-link-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pl-link-title + .pl-about::before, .pl-about + .piece-note::before { content: "·"; margin: 0 6px; }
+.pl-sub .piece-note { margin-left: 0; }
+.pl-top .icon, .pl-ctl .icon { width: 18px; height: 18px; }
+
+.pl > .pl-view { flex: 0 1 auto; min-height: 220px; display: flex; flex-direction: column; }
+.pl-stage {
+  position: relative; flex: 0 1 min(585px, 56.25vw); min-height: 0;
+  background: #000; border-radius: 10px; overflow: hidden;
+}
+.pl-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity 0.2s; }
+.pl-video.on { opacity: 1; cursor: pointer; }
+.pl-words {
+  position: absolute; inset: 0; margin: 0; padding: 20px;
+  display: flex; align-items: center; justify-content: center;
+  text-align: center; text-wrap: balance; color: var(--text-dim);
+}
+.pl-ctl { flex: none; display: flex; align-items: center; gap: 4px; padding-top: 8px; }
+.pl-clock { margin-left: 6px; font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pl-all { color: var(--text-dim); }
+.pl-vol { width: 84px; accent-color: var(--accent); cursor: pointer; }
+.pl-speed { min-width: 52px; justify-content: center; font-variant-numeric: tabular-nums; }
+.pl-view:fullscreen { background: #000; padding: 0 12px 8px; }
+.pl-view:fullscreen .pl-stage { flex: 1 1 0; border-radius: 0; }
+
+/* The row of frames. Its sides leave room for the handles, which stand outside the piece. */
+.pl-line { position: relative; height: 56px; touch-action: none; cursor: pointer; --pl-in: 0%; --pl-out: 100%; --pl-head: 0%; }
+.pl-cut .pl-line { margin: 0 24px; }
+.pl-line::before { content: ""; position: absolute; inset: 0; background: var(--line); border-radius: 8px; }
+.pl-strip { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 8px; opacity: 0; transition: opacity 0.25s; }
+.pl-strip.on { opacity: 1; }
+.pl-dim { position: absolute; top: 0; bottom: 0; background: var(--bg); opacity: 0.7; pointer-events: none; }
+.pl-dim.before { left: 0; width: var(--pl-in); border-radius: 8px 0 0 8px; }
+.pl-dim.after { left: var(--pl-out); right: 0; border-radius: 0 8px 8px 0; }
+.pl-frame {
+  position: absolute; top: 0; bottom: 0; left: var(--pl-in); width: calc(var(--pl-out) - var(--pl-in));
+  border: solid var(--accent); border-width: 2px 0; pointer-events: none;
+}
+.pl-cursor { position: absolute; top: -5px; bottom: -5px; left: var(--pl-head); width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55); }
+.pl-grip { position: absolute; top: 0; bottom: 0; width: 44px; cursor: ew-resize; touch-action: none; }
+.pl-grip.in { right: calc(100% - var(--pl-in)); }
+.pl-grip.out { left: var(--pl-out); }
+.pl-grip::before { content: ""; position: absolute; top: 0; bottom: 0; width: 14px; background: var(--accent); }
+.pl-grip.in::before { right: 0; border-radius: 8px 0 0 8px; }
+.pl-grip.out::before { left: 0; border-radius: 0 8px 8px 0; }
+.pl-grip::after { content: ""; position: absolute; top: 20px; height: 16px; width: 2px; border-radius: 1px; background: var(--accent-ink); }
+.pl-grip.in::after { right: 6px; }
+.pl-grip.out::after { left: 6px; }
+.pl-grip:hover::before, .pl-line.dragging .pl-grip:focus::before { background: #67e8f9; }
+/* The ring goes round the handle that is seen, not round its 44 px of touch. */
+.pl-grip:focus-visible { outline-color: transparent; }
+.pl-grip:focus-visible::before { outline: 3px solid var(--text); outline-offset: 1px; }
+
+.pl-piece { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; }
+.pl-set { display: flex; align-items: center; gap: 8px; }
+.pl-label { font-size: 12.5px; color: var(--text-dim); white-space: nowrap; }
+.pl input.pl-time { width: 122px; padding: 7px 10px; text-align: center; font-family: var(--mono); font-size: 14px; }
+.pl input.pl-time[aria-invalid="true"] { border-color: var(--bad); }
+.pl-length { min-width: 66px; font-family: var(--mono); font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.pl-piece > .btn { margin-left: auto; }
+.pl-hints { display: flex; align-items: center; gap: 8px; }
+.btn.pl-hint { padding: 4px 12px; border-radius: 999px; font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; }
+.pl-acts { display: flex; align-items: center; gap: 8px; }
+.pl-say { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 12.5px; line-height: 1.35; color: var(--text-dim); text-wrap: pretty; }
+.pl-say.bad { color: var(--bad); }
+.pl-acts .btn { flex: none; }
+.pl-go { min-width: 196px; justify-content: center; font-variant-numeric: tabular-nums; }
+.pl-legend { margin: 0; font-size: 12px; color: var(--text-faint); text-align: center; }
+
+.pl-foot { display: flex; flex-direction: column; gap: 12px; }
+
+/* Bigger: the window is the whole page, its last rows are one, and the picture takes what is won. */
+.modal:has(> .pl-full) { padding: 0; }
+.modal-body.pl.pl-full { max-width: none; height: 100vh; max-height: none; border: 0; border-radius: 0; }
+.pl.pl-full .pl-foot { flex-direction: row; align-items: center; gap: 24px; }
+.pl.pl-full .pl-acts { flex: 1 1 auto; }
+.pl.pl-full .pl-legend { display: none; }
+.pl.pl-full > .pl-view { flex: 1 1 auto; }
+.pl.pl-full .pl-stage { flex: 1 1 0; }
+/* No picture to come: its place is only a line of words, and there is nothing to make bigger. */
+.pl.pl-blind > .pl-view { min-height: 0; }
+.pl.pl-blind .pl-stage { flex-basis: 96px; background: none; border: 1px dashed var(--field-border); }
+.pl.pl-blind .pl-ctl, .pl.pl-blind .pl-bigger, .pl.pl-blind:not(.pl-cut) .pl-line, .pl.pl-blind .pl-legend { display: none; }
+
+@media (max-width: 960px) {
+  .pl-legend { display: none; }
+  .pl-piece > .btn { margin-left: 0; }
+  .pl-acts { flex-wrap: wrap; justify-content: flex-end; }
+  .pl-say { flex-basis: 100%; }
+  .pl-vol { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .pl-video, .pl-strip { transition: none; } }
+
+/* The link's own title under a video's name (P23.4): one dim line, only when it says more. */
+.link-title { font-size: 12.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.piece-note { margin-left: 8px; }
+.jc-found .piece-note { margin-left: 0; }
+.jc-top .piece-note { margin-left: 0; flex: 0 0 auto; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+td > .piece-note { display: block; margin: 2px 0 0; font-size: 12.5px; color: var(--text-dim); }
+.keys-part { margin: 16px 0 8px; font-size: 13px; font-weight: 650; }
+.jcard .link-title { margin-top: 3px; }

@@ -4,11 +4,11 @@
  * Loaded when the section is first opened.
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { runWizard } from '/static/wizard.js?v=37';
-import { sectionShown } from '/static/admin-common.js?v=27';
-import { confirmDialog } from '/static/dialog.js?v=25';
-import { t, language } from '/static/admin-text.js?v=26';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
+import { runWizard } from '/static/wizard.js?v=38';
+import { sectionShown } from '/static/admin-common.js?v=28';
+import { confirmDialog } from '/static/dialog.js?v=26';
+import { t, language } from '/static/admin-text.js?v=27';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -451,6 +451,7 @@ const OPERATION_FIELDS = [
   ['op-late', 'retry_late_after_mins', 'number'],
   ['op-late-urgent', 'retry_late_after_urgent_mins', 'number'],
   ['op-second', 'retry_second_chance_window_mins', 'number'],
+  ['op-clip', 'clip_ask_over_mins', 'number'],
 ];
 
 function fillOperation(op) {

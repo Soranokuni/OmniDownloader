@@ -25,8 +25,8 @@
  * and /user use this one. Nothing here builds HTML from a string.
  */
 
-import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=23';
+import { el } from '/static/app.js?v=10';
+import { t } from '/static/text.js?v=24';
 
 export const MAX_ERRORS = 3;
 const PASSING_MS = 6000;

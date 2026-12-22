@@ -312,3 +312,76 @@ async fn a_failed_preview_says_a_code_and_no_path() {
     assert_eq!((&s["state"], &s["error"]), (&json!("failed"), &json!("UNREADABLE")));
     assert!(!s.to_string().contains("source.mp4") && !s.to_string().contains("temp"), "{s}");
 }
+
+impl App {
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(self.dir.path().join("omni.db")).unwrap().execute_batch(sql).unwrap();
+    }
+
+    /// (`has_source`, `link_title`) in the list, on the job alone and in the
+    /// opened mail: the three say the same.
+    async fn card(&self, id: i64) -> (bool, Value) {
+        let mail = MAIL.replace('<', "%3C").replace('>', "%3E").replace('@', "%40");
+        let mut list = json!({ "jobs": [] });
+        for view in ["live", "review", "completed"] {
+            let (_, page) = self.send("GET", &format!("/api/jobs?view={view}"), None).await;
+            list["jobs"].as_array_mut().unwrap().extend(page["jobs"].as_array().unwrap_or_else(|| panic!("{page}")).iter().cloned());
+        }
+        let (_, one) = self.send("GET", &format!("/api/jobs/{id}"), None).await;
+        let (_, view) = self.send("GET", &format!("/api/mails/view?key={mail}"), None).await;
+        let of = |rows: &Value| rows.as_array().and_then(|a| a.iter().find(|j| j["id"] == id).cloned());
+        let listed = of(&list["jobs"]).unwrap_or_else(|| panic!("{list}"));
+        let opened = of(&view["jobs"]).unwrap_or_else(|| panic!("{view}"));
+        let said = |j: &Value| (j["has_source"].as_bool().expect("has_source"), j["link_title"].clone());
+        assert_eq!((said(&listed), said(&opened)), (said(&one["job"]), said(&one["job"])));
+        let all = format!("{list}{one}{view}");
+        assert!(!all.contains("archived_source") && !all.contains("S:/"), "the archive's paths stay on the server");
+        said(&listed)
+    }
+}
+
+fn mail_with(app: &App) {
+    app.repo
+        .record_processed_mail(&ProcessedMail {
+            internet_message_id: MAIL.into(),
+            subject: Some("Long".into()),
+            outcome: "JOBS".into(),
+            jobs_json: "[]".into(),
+            body_text: Some("text".into()),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+/// «Προεπισκόπηση» is offered while the rules keep a file, and not after.
+#[tokio::test]
+async fn a_card_says_whether_its_source_is_still_kept() {
+    let app = app();
+    mail_with(&app);
+    let kept = app.waiting(1, 60.0, None);
+    app.sql(&format!("UPDATE queue SET clip_source = 'source.mp4' WHERE id = {kept}"));
+    assert!(app.card(kept).await.0, "kept while it waits");
+    app.sql(&format!("UPDATE queue SET updated_at = '2026-01-02T10:00:00+00:00' WHERE id = {kept}"));
+    assert!(!app.card(kept).await.0, "the sweep took it after three days");
+
+    let day = |back: i64| (chrono::Local::now() - chrono::Duration::days(back)).format("%Y/%m/%d").to_string();
+    let plain = app.job(2);
+    assert!(!app.card(plain).await.0, "nothing was kept");
+    for (back, there) in [(2, true), (30, false)] {
+        app.sql(&format!("UPDATE queue SET status = 'COMPLETED', archived_source = 'S:/archive/{}/{plain}_X.mp4' WHERE id = {plain}", day(back)));
+        assert_eq!(app.card(plain).await.0, there, "archived {back} days ago, kept for 14");
+    }
+}
+
+/// The link's own title is a second line only when it says more than the name.
+#[tokio::test]
+async fn a_card_repeats_no_title_its_name_already_says() {
+    let app = app();
+    mail_with(&app);
+    let id = app.job(1);
+    for (title, shown) in [("Λιμάνι: νέα δρομολόγια", true), ("Seed long", false), ("  ", false)] {
+        app.sql(&format!("UPDATE queue SET source_title = '{title}' WHERE id = {id}"));
+        let expected = if shown { json!(title) } else { Value::Null };
+        assert_eq!(app.card(id).await.1, expected, "{title:?}");
+    }
+}

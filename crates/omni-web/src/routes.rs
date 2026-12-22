@@ -756,7 +756,7 @@ pub async fn api_get_jobs(
                 let mut v = job_for_desk(&state.repo, j, late);
                 strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
-                v["can_choose_piece"] = can_choose_piece(&state, &extras, j).into();
+                crate::clip_desk::describe(&state, &extras, j, &mut v);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
                     v["queue_position"] = serde_json::json!(pos);
@@ -793,7 +793,7 @@ pub(crate) async fn job_as_the_desk_reads_it(state: &AppState, job: &omni_core::
     let extras = extras_for(state, &[job]);
     let mut desk_job = job_for_desk(&state.repo, job, late_after(state).await);
     desk_job["held"] = held_for_desk(&extras, job);
-    desk_job["can_choose_piece"] = can_choose_piece(state, &extras, job).into();
+    crate::clip_desk::describe(state, &extras, job, &mut desk_job);
     desk_job["repair"] = repair_for_desk(state, &extras, job, next_choice_allowed(state).await);
     desk_job
 }
@@ -3365,7 +3365,7 @@ pub async fn api_get_mail_view(
                 let mut v = job_for_desk(&state.repo, j, late);
                 strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
-                v["can_choose_piece"] = can_choose_piece(&state, &extras, j).into();
+                crate::clip_desk::describe(&state, &extras, j, &mut v);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
                     v["queue_position"] = serde_json::json!(pos);

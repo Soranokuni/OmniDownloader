@@ -11,8 +11,9 @@ use axum::Json;
 use omni_broadcast::probe::MAX_SOURCE_SECONDS;
 use omni_broadcast::source_preview::{self, SourcePreviews};
 use omni_core::clip::{self, ClipDecision, Cut, CutError};
-use omni_core::models::Job;
-use omni_core::repository::RunAgain;
+use omni_core::models::{Job, JobStatus};
+use omni_core::repository::{DeskExtras, RunAgain};
+use omni_core::slug;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -94,6 +95,48 @@ pub async fn api_clip_job(
     state.broadcast_job_event("job_updated", job_id);
     let job = job_of(&state, job_id)?;
     Ok(Json(json!({ "status": "ok", "job": job_as_the_desk_reads_it(&state, &job).await })))
+}
+
+/// What the desk's cards say of a job's source, for every list that shows jobs
+/// (P23.3, P23.4). From the row and the page's `extras`: no disk is read, so a
+/// file that is gone early is told by the window, not here.
+pub(crate) fn describe(state: &AppState, extras: &DeskExtras, job: &Job, v: &mut Value) {
+    v["can_choose_piece"] = can_choose_piece(state, extras, job).into();
+    v["has_source"] = has_source(state, extras, job).into();
+    v["link_title"] = link_title(job).into();
+}
+
+/// Whether there is a source to watch, by the rules that keep one.
+fn has_source(state: &AppState, extras: &DeskExtras, job: &Job) -> bool {
+    let waits = job.clip_state.as_deref() == Some(clip::WAIT);
+    let recent = !job.status.is_terminal() || job.updated_at.is_some_and(|at| (chrono::Utc::now() - at).to_std().unwrap_or_default() < clip::KEEP_SOURCE);
+    // Kept while the desk chooses (it goes with the delivery), or a mail's attachment.
+    let kept = (job.clip_source.is_some() && job.status != JobStatus::Completed) || job.source_path.is_some();
+    if kept && recent {
+        return true;
+    }
+    // The archive's file is of an earlier run, never of the video that waits.
+    let Some(archived) = extras.archived.get(&job.id).filter(|_| !waits) else { return false };
+    let Some(archive) = state.delivery.as_ref().and_then(|d| d.paths.current().archive) else { return false };
+    let oldest = chrono::Local::now().date_naive() - chrono::Duration::days(archive.retention_days);
+    archive_day(Path::new(archived)).is_none_or(|day| day >= oldest)
+}
+
+/// The day an archived file is kept under: `…/YYYY/MM/DD/{file}`.
+fn archive_day(file: &Path) -> Option<chrono::NaiveDate> {
+    let mut up = file.parent()?.components().rev().map(|c| c.as_os_str().to_str().and_then(|s| s.parse::<u32>().ok()));
+    let (day, month, year) = (up.next()??, up.next()??, up.next()??);
+    chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, day)
+}
+
+/// The link's own title (P23.2) for the line under the video's name; `None`
+/// when the name already says it (every word of it longer than three letters).
+fn link_title(job: &Job) -> Option<&str> {
+    let title = job.source_title.as_deref().map(str::trim).filter(|t| !t.is_empty())?;
+    let (said, name) = (slug::part(title), slug::part(&job.slug));
+    let mut words = said.split('_').filter(|w| w.len() > 3).peekable();
+    let known = if words.peek().is_some() { words.all(|w| name.split('_').any(|n| n == w)) } else { !said.is_empty() && name.contains(&said) };
+    (!known).then_some(title)
 }
 
 /// A job's source on disk and the folder its preview is made in.

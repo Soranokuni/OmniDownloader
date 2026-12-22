@@ -1285,6 +1285,8 @@ pub struct DeskExtras {
     pub approvals: HashMap<(i64, String), i64>,
     /// The jobs whose choice of a piece is open (P23.3).
     pub can_choose_piece: std::collections::HashSet<i64>,
+    /// Where the archive kept each job's source, as [`Repository::archived_source`] gives it (P23.4).
+    pub archived: HashMap<i64, String>,
 }
 
 impl DeskExtras {
@@ -3255,6 +3257,13 @@ impl Repository {
                 let h = h?;
                 extras.held.insert(h.job_id, h);
             }
+        }
+        if !jobs.is_empty() {
+            let marks = vec!["?"; jobs.len()].join(",");
+            let mut stmt = conn.prepare(&format!("SELECT id, archived_source FROM queue WHERE id IN ({marks}) AND archived_source IS NOT NULL"))?;
+            extras.archived = stmt
+                .query_map(rusqlite::params_from_iter(jobs.iter().map(|j| j.id)), |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
         }
         let long: Vec<i64> = jobs.iter().filter(|j| j.clip_state.is_some()).map(|j| j.id).collect();
         if !long.is_empty() {

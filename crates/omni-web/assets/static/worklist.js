@@ -1,6 +1,6 @@
 /* The review tab as a work list (plan P12.2): grouped by what the operator
  * has to do, not by date. «Για έγκριση» is the approval section above the
- * list (approval.js); the four groups here follow it in this order.
+ * list (approval.js); the five groups here follow it in this order.
  *
  * A job is in the list only while it waits for a person. A video that will
  * be tried again by itself is still PENDING and is on «Σε εξέλιξη», never
@@ -9,19 +9,23 @@
  * Pure: no DOM, no requests. mcr.js builds the cards from what this says.
  */
 
-import { t } from '/static/text.js?v=23';
-import EL from '/static/text.el.js?v=23';
+import { t } from '/static/text.js?v=24';
+import EL from '/static/text.el.js?v=24';
+import { lengthFrames, shortTime } from '/static/timecode.js?v=1';
 
 /** The groups after «Για έγκριση», in the order they are shown (their names
  *  are `work.group.<key>` in text.el.js). `primary` is the one action the
  *  card shows outside «Περισσότερα». */
 export const GROUPS = [
+  { key: 'long', primary: 'cut' },
   { key: 'cookies', primary: 'override' },
   { key: 'novideo', primary: 'override' },
   { key: 'manual', primary: 'markdone' },
   { key: 'other', primary: 'retry' },
 ];
 
+/** A long video (P23.3): the desk says whether all of it goes, or a piece. */
+const LONG_CODES = ['LONG_VIDEO'];
 /** A login wall: the site wants a signed-in visitor. */
 const COOKIE_CODES = ['LOGIN_REQUIRED'];
 /** The link has no video the system can find: another link is the fix. */
@@ -44,6 +48,7 @@ export function groupOf(job) {
   if (!needsYou(job)) return null;
   if (job.status === 'MANUAL_DOWNLOAD') return 'manual';
   const code = String(job.error_code || '');
+  if (LONG_CODES.includes(code)) return 'long';
   if (COOKIE_CODES.includes(code)) return 'cookies';
   if (NO_VIDEO_CODES.includes(code)) return 'novideo';
   if (MANUAL_CODES.includes(code)) return 'manual';
@@ -54,7 +59,7 @@ export function groupLabel(key) {
   return GROUPS.some((x) => x.key === key) ? t(`work.group.${key}`) : '';
 }
 
-/** The card's one primary action: 'override' (another link), 'markdone'
+/** The card's one primary action: 'cut' (whole or a piece), 'override' (another link), 'markdone'
  *  («Το έβαλα στο Dalet») or 'retry'. An interrupted delivery whose file may
  *  already be in Dalet never offers a retry first: a second copy could go on air. */
 export function primaryOf(job) {
@@ -83,6 +88,10 @@ export function inGroupOrder(jobs) {
  */
 export function whyText(job) {
   if (job.status === 'MANUAL_DOWNLOAD') return job.hint || t('work.why.locker');
+  if (job.clip_state === 'wait') {
+    const length = lengthFrames(job.source_secs);
+    return length ? t('work.why.long', { length: shortTime(length) }) : t('work.why.long_unknown');
+  }
   const hint = String(job.hint || '').trim();
   if (hint && hint.includes(EL['server.retrying'])) return t('work.why.stopped');
   if (hint) return hint;

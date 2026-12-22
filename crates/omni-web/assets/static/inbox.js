@@ -16,24 +16,24 @@
  * half-typed link is never lost.
  */
 
-import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=25';
+import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=10';
+import { toast } from '/static/toast.js?v=26';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, overrideJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, sameVideoNode, jobActions,
   keepFocus, focusAddress, restoreFocus,
-  menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder,
-} from '/static/desk.js?v=42';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=26';
+  menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder, pieceNote, linkTitleNode,
+} from '/static/desk.js?v=43';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=27';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=25';
-import { whyText } from '/static/worklist.js?v=24';
-import { t, tn } from '/static/text.js?v=23';
-import { navCard } from '/static/keys.js?v=23';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=25';
+} from '/static/status.js?v=26';
+import { whyText } from '/static/worklist.js?v=25';
+import { t, tn } from '/static/text.js?v=24';
+import { navCard } from '/static/keys.js?v=24';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=26';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -1724,6 +1724,10 @@ function detailNode(d) {
     return root;
   }
   if (d.ignored_rule) root.append(ignoredNode(d));
+  if (d.desk_note) {
+    root.append(el('p', { class: 'desk-note' },
+      el('span', { class: 'ai-tag', title: t('mail.note.ai_title') }, t('mail.note.ai')), el('span', {}, d.desk_note)));
+  }
   const rail = el('div', { class: 'rail-sticky' });
   paintRail(rail);
   root.append(el('div', { class: 'reader' },
@@ -2690,7 +2694,8 @@ function jobCard(j) {
 
 const jobSig = (j) => JSON.stringify([j.status, j.stage, pct(j), j.speed, j.eta, j.error_code, j.hint, j.file_path,
   j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair,
-  j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late, j.ingested_at, j.ingested_by]);
+  j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late, j.ingested_at, j.ingested_by,
+  j.clip_state, j.clip_in_ms, j.clip_out_ms, j.can_choose_piece, j.has_source, j.link_title]);
 
 function paintJob(card, j, force) {
   const sel = !!selected && selected.job === j.id;
@@ -2732,6 +2737,7 @@ function paintJob(card, j, force) {
       },
     }, name),
     sameVideoNode(j),
+    compact ? pieceNote(j) : null,
     compact ? el('span', { class: 'jc-when' }, clock(j.done_at || j.completed_at || j.delivered_at)) : null,
     badge);
   if (compact) {
@@ -2741,7 +2747,10 @@ function paintJob(card, j, force) {
     keepFocus(card, () => card.replaceChildren(top, ...(more ? [more] : [])));
     return;
   }
-  const parts = [top, subLine(j)];
+  const parts = [top];
+  const title = linkTitleNode(j, detail && detail.subject);
+  if (title) parts.push(title);
+  parts.push(subLine(j));
   if (j.done_at) parts.push(el('div', { class: 'jc-found' }, t('mail.job.done_by', { who: j.done_by || 'MCR', at: clock(j.done_at) })));
   if (j.ingested_at) parts.push(el('div', { class: 'jc-found' }, t('mail.job.ingested_by', { who: j.ingested_by || 'MCR', at: clock(j.ingested_at) })));
   if (j.status === 'RUNNING') {
@@ -2751,6 +2760,8 @@ function paintJob(card, j, force) {
   if (origin) parts.push(origin);
   const limit = limitNote(j);
   if (limit) parts.push(el('div', { class: 'jc-found' }, limit));
+  const piece = pieceNote(j);
+  if (piece) parts.push(el('div', { class: 'jc-found' }, piece));
   if (auto) parts.push(auto);
   const more = moreNode(j, sel, false);
   if (more) parts.push(more);
@@ -2795,7 +2806,7 @@ function subLine(j) {
       }, markNode('approval'), STATUS.AWAITING_APPROVAL.label)];
       break;
     default:
-      left = [el('span', { class: 'st' }, t('mail.job.not_auto'))];
+      left = [el('span', { class: 'st' }, t(j.clip_state === 'wait' ? 'mail.job.waits_choice' : 'mail.job.not_auto'))];
   }
   return el('div', { class: 'jc-sub' }, el('span', {}, left), el('span', {}, right));
 }
@@ -2827,7 +2838,8 @@ function moreNode(j, sel, compact) {
   if (!j.removed_at && !j.done_at && needsAttention(j)) {
     box.append(el('div', { class: `jc-hint ${j.status === 'FAILED' ? 'bad' : ''}`.trim() },
       el('strong', {}, whyText(j)),
-      j.error_code ? el('span', { class: 'note mono' }, t('card.code', { code: j.error_code })) : null));
+      // A question, not a failure: no code to report (P23.4).
+      j.error_code && j.clip_state !== 'wait' ? el('span', { class: 'note mono' }, t('card.code', { code: j.error_code })) : null));
   }
   const actions = jobActions(j, {
     ctx: 'mail',

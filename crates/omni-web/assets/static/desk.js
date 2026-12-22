@@ -8,12 +8,14 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, render, safeHref, icon } from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=25';
-import { STATUS, isPhoto } from '/static/status.js?v=25';
-import { undoToast } from '/static/undo.js?v=26';
-import { confirmDialog } from '/static/dialog.js?v=25';
-import { t, tn } from '/static/text.js?v=23';
+import { api, el, render, safeHref, icon } from '/static/app.js?v=10';
+import { toast } from '/static/toast.js?v=26';
+import { STATUS, isPhoto } from '/static/status.js?v=26';
+import { undoToast } from '/static/undo.js?v=27';
+import { confirmDialog } from '/static/dialog.js?v=26';
+import { openPlayer } from '/static/player.js?v=1';
+import { rangeText, toFrames } from '/static/timecode.js?v=1';
+import { t, tn } from '/static/text.js?v=24';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -854,6 +856,20 @@ export function sameVideoNode(job) {
   return el('span', { class: 'badge same-video', title: t('desk.same_video.title', { n }) }, t('desk.same_video', { n }));
 }
 
+/** «Κομμάτι 12:30 – 15:45» of a job that was cut; null for every other (P23.4). */
+export function pieceNote(job) {
+  if (!job || job.clip_state !== 'cut' || job.clip_in_ms == null || job.clip_out_ms == null) return null;
+  return el('span', { class: 'piece-note' }, t('card.piece', { range: rangeText(toFrames(job.clip_in_ms), toFrames(job.clip_out_ms)) }));
+}
+
+/** The link's own title, one dim line under the video's name (P23.4): `link_title` is there only
+ *  when it says more than the name; nor is it repeated where the mail's line has the same words. */
+export function linkTitleNode(job, subject = job && job.mail_subject) {
+  const title = String((job && job.link_title) || '').trim();
+  if (!title || title === String(subject || '').trim()) return null;
+  return el('div', { class: 'link-title', title }, title);
+}
+
 /** Download a delivered video again: it goes on air again, so it is asked. */
 export async function redownloadJob(job, after) {
   const name = deliveredName(job);
@@ -932,7 +948,7 @@ export async function queueOffer(jobId, offer, after) {
  * ------------------------------------------------------------------ */
 
 /** The lines of «Περισσότερα ▾», in their one order; a separator before the first of DANGER. */
-export const MORE_ORDER = ['retry', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'];
+export const MORE_ORDER = ['retry', 'cut', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'];
 const DANGER = ['cancel', 'remove'];
 
 const isLive = (job) => job.status === 'PENDING' || job.status === 'RUNNING';
@@ -945,6 +961,10 @@ const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
 
 /** Not removed or archived, not closed by MCR: a video the opened mail still works on. */
 const working = (j) => !isGone(j) && !j.done_at;
+/** The server says whether a long video's choice is open (P23.3); the page keeps no rule of its own. */
+const choosable = (j) => j.can_choose_piece === true;
+/** A source to watch: not a held video's (its approval card has its player), nor one that waits (its button opens it). */
+const watchable = (j) => j.has_source === true && j.status !== 'AWAITING_APPROVAL' && j.clip_state !== 'wait';
 const never = () => false;
 const always = () => true;
 
@@ -967,6 +987,18 @@ const GATES = {
     queue: never,
     review: (j) => RETRYABLE.includes(j.status),
     completed: never,
+  },
+  cut: {
+    mail: (j) => choosable(j),
+    queue: (j) => choosable(j),
+    review: (j) => choosable(j),
+    completed: never,
+  },
+  preview: {
+    mail: (j) => watchable(j),
+    queue: (j) => watchable(j),
+    review: (j) => watchable(j),
+    completed: (j) => watchable(j),
   },
   finish: {
     mail: (j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL',
@@ -1049,12 +1081,14 @@ export function offers(act, job, opts) {
 }
 
 /**
- * The next step of a job: 'retry' (it needs MCR), 'finish' (a file-locker link, or the review
- * card's «Ολοκληρώθηκε» first), 'ingest' (delivered, not marked), or null (running, waiting, closed,
+ * The next step of a job: 'cut' (a long video waits for the choice, P23.4), 'retry' (it needs MCR),
+ * 'finish' (a file-locker link, or the review card's «Ολοκληρώθηκε» first), 'ingest' (delivered, not
+ * marked), or null (running, waiting, closed,
  * removed in the mail). On the review tab it is its group's primary (worklist.js primaryOf),
  * whatever `removed_at`, as its card had it; 'override' is the card's link field, so no button.
  */
 export function nextStep(job, opts) {
+  if (job.clip_state === 'wait') return offers('cut', job, opts) ? 'cut' : null;
   if (opts.ctx === 'review') {
     if (job.status === 'MANUAL_DOWNLOAD' || opts.primary === 'markdone') return offers('finish', job, opts) ? 'finish' : null;
     if (opts.primary === 'override') return null;
@@ -1068,12 +1102,13 @@ export function nextStep(job, opts) {
 /** The lines of «Περισσότερα ▾» a job has, in MORE_ORDER: the gates, less what the card shows. */
 export function moreActs(job, opts) {
   const next = nextStep(job, opts);
-  return MORE_ORDER.filter((act) => offers(act, job, opts) && !(act === 'retry' && next === 'retry'));
+  return MORE_ORDER.filter((act) => offers(act, job, opts) && act !== next);
 }
 
 /** The words of an action: its label and the line of explanation under it in the menu. */
 const ACT_WORDS = {
   retry: () => [t('action.retry'), t('card.note.retry')],
+  cut: () => [t('action.cut_again'), t('card.note.cut')],
   rename: () => [t('action.rename'), t('queue.rename.title')],
   redownload: () => [t('action.redownload'), t('card.note.redownload')],
   'undo-done': () => [t('card.undo_done'), t('card.note.undo_done')],
@@ -1128,8 +1163,24 @@ export function jobActions(job, opts) {
       busy(false);
     }
   };
+  /** The video window (P23.4), to watch or to choose a piece. */
+  const watch = (j, cut) => openPlayer(j, {
+    name: isDelivered(j) ? deliveredName(j) : fileName(j),
+    title: j.link_title || '',
+    note: cut ? null : pieceNote(j),
+    cut,
+    after,
+    // The list may have been drawn again behind it: the focus goes to the same video's button, or its card.
+    refocus: () => {
+      const cards = [...document.querySelectorAll(`[data-job="${j.id}"]`)].filter((n) => n.offsetParent !== null);
+      const place = cards.map((n) => n.querySelector(`[data-act="${cut ? 'cut' : 'preview'}"], [data-act="more"], .jc-name`)).find(Boolean) || cards[0];
+      if (place) place.focus({ preventScroll: true });
+    },
+  });
   const RUN = {
     retry: (j) => retryJob(j, after),
+    cut: (j) => watch(j, true),
+    preview: (j) => watch(j, false),
     finish: (j, anchor) => finishJob(j, after, anchor),
     ingest: (j, anchor) => ingestJob(j, after, anchor),
     redownload: (j) => redownloadJob(j, after),
@@ -1151,7 +1202,8 @@ export function jobActions(job, opts) {
   // 1. The next step: an outline in the card's state colour (amber: MCR's turn; green: delivered).
   const next = nextStep(job, opts);
   let first = null;
-  if (next === 'retry') first = button('retry', 'btn btn-state warn', t('action.retry'));
+  if (next === 'cut') first = button('cut', 'btn btn-state warn', t('action.cut'), t('card.note.cut'));
+  else if (next === 'retry') first = button('retry', 'btn btn-state warn', t('action.retry'));
   else if (next === 'finish') first = button('finish', 'btn btn-state warn', t('action.done'), finishTitle(job));
   else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));
 
@@ -1179,6 +1231,11 @@ export function jobActions(job, opts) {
         run: () => window.open(href, '_blank', 'noopener,noreferrer'),
       });
     }
+  }
+
+  if (offers('preview', job, opts)) {
+    helpers.push(button('preview', 'btn btn-quiet', [icon('play'), t('action.preview')], t('card.note.preview')));
+    if (inRail) narrow.push({ act: 'preview', label: t('action.preview'), note: t('card.note.preview'), narrow: true, run: (b) => perform('preview', b, RUN.preview) });
   }
 
   // 3. At the right edge: «Ολοκληρώθηκε» (when it is not the next step), «Επαναφορά», «Περισσότερα ▾».
