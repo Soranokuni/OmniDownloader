@@ -1450,6 +1450,11 @@ pub fn is_direct_media(url: &str) -> bool {
     is_manifest(url) || path_ends(url, &[".mp4", ".m4v", ".mov", ".webm", ".mkv"])
 }
 
+/// Whether `url`'s path is one whole video file a page's player plays (P22.8).
+pub(crate) fn is_plain_file(url: &str) -> bool {
+    path_ends(url, &[".mp4", ".m4v", ".mov", ".webm"])
+}
+
 pub(crate) fn is_manifest(url: &str) -> bool {
     path_ends(url, &[".m3u8", ".mpd"])
 }
@@ -1490,19 +1495,73 @@ fn remote_length_args(url: &str, proxy: &str, session: ProbeSession<'_>) -> Vec<
 /// (P22.3): yt-dlp's generic extractor knows no length for a plain file.
 /// Through an egress proxy of its own, as every yt-dlp run; without one it is
 /// not asked. `None`: not known (a refusal, a live stream, no answer in time).
+///
+/// A plain file is asked once more after [`LENGTH_RETRY_AFTER`] (P22.8): one
+/// whose index is at its end takes three connections, each with its own name
+/// lookup, so among several asked together it is the likeliest to lose one.
 pub async fn remote_length(ffprobe: &Path, url: &str, session: ProbeSession<'_>, allow: omni_core::net::CidrSet, timeout: Duration) -> Option<f64> {
     if !is_http_url(url) {
         return None;
     }
-    let proxy = omni_core::egress_proxy::start_open(allow).await.ok()?;
+    let tries = if is_plain_file(url) { 2 } else { 1 };
+    for n in 1..=tries {
+        if n > 1 {
+            tokio::time::sleep(LENGTH_RETRY_AFTER).await;
+        }
+        match ask_remote_length(ffprobe, url, session, allow.clone(), timeout).await {
+            Ok(secs) => return Some(secs),
+            Err(why) => info!("Length of {}: not known ({why}), try {n} of {tries}", omni_core::cookies::host_and_path(url)),
+        }
+    }
+    None
+}
+
+/// The wait before a plain file's length is asked again.
+const LENGTH_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// One ask of [`remote_length`]; the error is its class, never the tool's text
+/// (that holds the whole address).
+async fn ask_remote_length(
+    ffprobe: &Path,
+    url: &str,
+    session: ProbeSession<'_>,
+    allow: omni_core::net::CidrSet,
+    timeout: Duration,
+) -> std::result::Result<f64, &'static str> {
+    let mut proxy = omni_core::egress_proxy::start_open(allow).await.map_err(|_| "no egress proxy")?;
     let args = remote_length_args(url, &proxy.url(), session);
     let opts = RunOpts::new(timeout).capture_stdout().without_env(omni_core::egress_proxy::BYPASS_ENV);
-    let out = run(ffprobe, args, opts).await.ok()?;
-    drop(proxy);
-    if !out.success || out.timed_out {
-        return None;
+    let out = run(ffprobe, args, opts).await.map_err(|_| "ffprobe could not run")?;
+    if out.timed_out {
+        return Err("no answer in time");
     }
-    out.stdout.lines().find_map(|l| l.trim().parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0)
+    let secs = out.stdout.lines().find_map(|l| l.trim().parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0);
+    match secs {
+        Some(secs) if out.success => Ok(secs),
+        _ if proxy.refused.try_recv().is_ok() => Err("the egress rule refused it, or its name was not found in time"),
+        _ => Err(length_failure(out.success, &out.stderr_tail)),
+    }
+}
+
+/// The class of an ffprobe run that gave no length.
+fn length_failure(success: bool, stderr: &str) -> &'static str {
+    let t = stderr.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&["401 unauthorized", "403 forbidden", "429 too many"]) {
+        "the server refused it"
+    } else if has(&["404 not found", "410 gone"]) {
+        "not there"
+    } else if has(&["5xx", "server error"]) {
+        "server error"
+    } else if has(&["connection", "timed out", "i/o error", "end of file", "tls", "-10054", "error number"]) {
+        "the connection failed"
+    } else if has(&["invalid data", "moov atom"]) {
+        "not a readable media file"
+    } else if success {
+        "it states no length"
+    } else {
+        "ffprobe failed"
+    }
 }
 
 /// What one merged probe said (P18.23): only what [`has_video`], [`candidate`]
@@ -3347,6 +3406,70 @@ mod tests {
         eprintln!("yt-dlp on a VOD manifest: {:?}", a.platform);
         assert!(a.success);
         server.abort();
+    }
+
+    /// P22.8: one lost connection no longer leaves a file's length unknown; a file that fails
+    /// twice has none, a list of parts is asked once, and the log's reason holds no address.
+    #[tokio::test]
+    async fn a_plain_files_length_is_asked_once_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let (ffmpeg, ffprobe) = (bin.join("ffmpeg.exe"), bin.join("ffprobe.exe"));
+        if !ffmpeg.is_file() || !ffprobe.is_file() {
+            eprintln!("WARNING: skipping -- the bin tools are not here");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let clip = tmp.path().join("clip.mp4");
+        let args = ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=7:size=160x120:rate=25", "-c:v", "mpeg4", "-movflags", "+faststart", &clip.to_string_lossy()].map(String::from);
+        assert!(run(&ffmpeg, args, RunOpts::new(Duration::from_secs(60))).await.unwrap().success);
+        let body = std::sync::Arc::new(std::fs::read(&clip).unwrap());
+        // The first `refusals` requests get a 503.
+        let serve = |refusals: usize| {
+            let (body, asked) = (body.clone(), std::sync::Arc::new(AtomicUsize::new(0)));
+            let counted = asked.clone();
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let task = tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut buf).await {
+                                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                _ => break,
+                            }
+                        }
+                        let ok = counted.fetch_add(1, Ordering::SeqCst) >= refusals;
+                        let (status, len) = if ok { ("200 OK", body.len()) } else { ("503 Service Unavailable", 0) };
+                        let _ = sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                        let _ = sock.write_all(&body[..len]).await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+                (port, task, asked)
+            }
+        };
+        let limit = Duration::from_secs(20);
+        for (refusals, name, found, least, most) in [(1, "clip.mp4", true, 2, 9), (99, "clip.mp4", false, 2, 2), (99, "index.m3u8", false, 1, 1)] {
+            let (port, task, asked) = serve(refusals).await;
+            let url = format!("http://127.0.0.1:{port}/{name}?token=secret");
+            let d = remote_length(&ffprobe, &url, ProbeSession::default(), loopback_only(), limit).await;
+            assert_eq!(d.is_some_and(|d| (d - 7.0).abs() <= 0.5), found, "{refusals} {name}: {d:?}");
+            let n = asked.load(Ordering::SeqCst);
+            assert!((least..=most).contains(&n), "{refusals} {name}: asked {n} times");
+            task.abort();
+        }
+        let (port, task, _) = serve(99).await;
+        let ask = |url: String, allow| {
+            let ffprobe = ffprobe.clone();
+            async move { ask_remote_length(&ffprobe, &url, ProbeSession::default(), allow, limit).await }
+        };
+        let url = format!("http://127.0.0.1:{port}/clip.mp4");
+        assert_eq!(ask(url.clone(), loopback_only()).await, Err("server error"));
+        assert_eq!(ask(url, omni_core::net::CidrSet::default()).await, Err("the egress rule refused it, or its name was not found in time"));
+        task.abort();
     }
 
     /// P18.9 review: on the ffmpeg route the segments go through the run's

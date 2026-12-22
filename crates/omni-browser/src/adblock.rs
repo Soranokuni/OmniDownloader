@@ -67,7 +67,19 @@ const EMBEDDED_BASELINE_RULES: &[&str] = &[
     "stat.kwikmotion.com",
     "hotjar.com",
     "clarity.ms",
+    // Seen serving advertisements on Greek news sites (P22.8)
+    "smart-ads.gr",
+    "ax-easy.com",
+    "banners.otenet.gr",
+    "fvcreatives.s3.amazonaws.com",
 ];
+
+/// Advertising folders of a host that also serves the sites' own media (P22.8):
+/// the folder is blocked, never the host.
+const EMBEDDED_PATH_RULES: &str = "\
+||static.24media.gr/interstitials/
+||static.24media.gr/push_down/
+";
 
 pub struct AdBlockStats {
     pub total_domains: usize,
@@ -122,6 +134,7 @@ impl UnifiedAdBlocker {
             refused: RwLock::new(HashMap::new()),
         };
 
+        blocker.parse_and_insert_rules(EMBEDDED_PATH_RULES);
         // Try loading existing cached files from disk if available
         blocker.load_cached_lists_from_disk();
         blocker
@@ -359,7 +372,7 @@ pub struct BlockList {
 }
 
 /// HaGeZi Light (about 54,000 rules on 2026-10-09) and the Greek filter
-/// (about 450 network rules); the floors leave a wide margin below both.
+/// (about 350 network rules); the floors leave a wide margin below both.
 pub const BLOCK_LISTS: [BlockList; 2] = [
     BlockList {
         name: "HaGeZi Light",
@@ -727,6 +740,31 @@ mod tests {
         assert!(!blocker.is_blocked("https://videostream.protothema.gr/vod/hls/video.m3u8"));
         assert!(!blocker.is_blocked("https://www.youtube.com/watch?v=sample123"));
         assert!(!blocker.is_blocked("https://player.glomex.com/integration/1/iframe-player.html"));
+    }
+
+    /// P22.8: the ad servers and ad folders a check of live news sites found.
+    #[test]
+    fn the_built_in_rules_name_the_ad_servers_of_greek_news_sites() {
+        let b = UnifiedAdBlocker::new(PathBuf::new());
+        for ad in [
+            "https://cdn.smart-ads.gr/spot.mp4",
+            "https://ax-easy.com/v/spot.mp4",
+            "https://banners.otenet.gr/spot.mp4",
+            "https://fvcreatives.s3.amazonaws.com/spot.mp4",
+            "https://static.24media.gr/interstitials/2026/spot.mp4",
+            "https://static.24media.gr/push_down/spot.mp4?x=1",
+        ] {
+            assert!(b.is_blocked(ad), "{ad}");
+        }
+        for own in [
+            "https://static.24media.gr/videos/2026/film.mp4",
+            "https://static.24media.gr/videos/interstitials/film.mp4",
+            "https://www.24media.gr/push_down/film.mp4",
+            "https://www.otenet.gr/film.mp4",
+            "https://newsroom.s3.amazonaws.com/film.mp4",
+        ] {
+            assert!(!b.is_blocked(own), "{own}");
+        }
     }
 
     /// A list body of `n` network rules.

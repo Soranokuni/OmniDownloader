@@ -2,7 +2,7 @@
 //! worst thing an article's automatic siblings could do, so every doubt here
 //! is "the same". Pure: addresses and lengths only, nothing is fetched.
 
-use crate::downloader::is_video_platform;
+use crate::downloader::{is_plain_file, is_video_platform};
 
 /// Two lengths this close (seconds, inclusive) are one video's.
 pub const SAME_LENGTH_SECS: f64 = 1.0;
@@ -63,6 +63,43 @@ pub fn same_length(a: Option<f64>, b: Option<f64>) -> bool {
 /// Whether both lengths are known and cannot be one video's.
 pub fn different_length(a: Option<f64>, b: Option<f64>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if (a - b).abs() > SAME_LENGTH_SECS)
+}
+
+/// Two files of one server whose names differ are one video only when their
+/// lengths are equal to the frame (seconds, inclusive; P22.8).
+pub const SAME_FILE_LENGTH_SECS: f64 = 0.05;
+
+/// Whether both lengths are known and equal to the frame: one clip uploaded
+/// twice. For the pairs of [`two_files_of_one_site`].
+pub fn equal_length(a: Option<f64>, b: Option<f64>) -> bool {
+    // The added part is for the rounding of the subtraction only.
+    matches!((a, b), (Some(a), Some(b)) if (a - b).abs() <= SAME_FILE_LENGTH_SECS + 1e-6)
+}
+
+/// Whether both addresses are whole video files on one server whose own names
+/// differ when the rendition words are left out (`fire1.mp4` and `fire2.mp4`,
+/// `clip-1.mp4` and `clip-2.mp4`; not `clip_720p.mp4` and `clip_1080p.mp4`, nor
+/// `a/video.mp4` and `b/video.mp4`).
+pub fn two_files_of_one_site(a: &str, b: &str) -> bool {
+    let file = |raw: &str| {
+        let u = url::Url::parse(raw).ok()?;
+        let host = (u.host_str()?.to_ascii_lowercase(), u.port_or_known_default());
+        let name = own_file_name(u.path_segments()?.next_back()?)?;
+        (is_plain_file(raw) && !is_video_platform(raw)).then_some((host, name))
+    };
+    matches!((file(a), file(b)), (Some((ha, na)), Some((hb, nb))) if ha == hb && na != nb)
+}
+
+/// The words of a file's name that are no rendition's, in lower case; `None`
+/// when it has no other. A height written onto a word (`clip720p`) goes too.
+fn own_file_name(segment: &str) -> Option<String> {
+    let lower = stem(segment).to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(['-', '_', '.'])
+        .filter(|t| !is_generic(t))
+        .map(|t| t.strip_suffix('p').map(|h| h.trim_end_matches(|c: char| c.is_ascii_digit())).filter(|w| is_rendition(&t[w.len()..])).unwrap_or(t))
+        .collect();
+    (!words.is_empty()).then(|| words.join("-"))
 }
 
 fn is_signing(key: &str, value: &str) -> bool {
@@ -480,5 +517,31 @@ mod tests {
         assert!(same_length(Some(30.0), Some(31.0)) && !same_length(Some(30.0), Some(31.1)));
         assert!(!same_length(None, Some(30.0)) && !different_length(None, Some(30.0)));
         assert!(different_length(Some(30.0), Some(31.1)));
+    }
+
+    /// P22.8: which two files' names tell two videos apart.
+    #[test]
+    fn two_files_of_one_site_need_names_of_their_own() {
+        let u = |f: &str| format!("https://www.portal.example/uploads/{f}");
+        let table = [
+            ("fire1.mp4", "fire2.mp4", true),
+            ("fire-1.mp4", "fire-2.mp4", true),
+            ("fire.mp4", "fire_1.mp4", true),
+            ("fire.mp4?v=1", "crowd-fire.MOV", true),
+            ("fire_720p.mp4", "fire_1080p.mp4", false),
+            ("fire720p.mp4", "fire1080p.mp4", false),
+            ("fire-hd.mp4", "Fire.m4v", false),
+            ("a/video.mp4", "b/video.mp4", false),
+            ("a/hd.mp4", "b/sd.mp4", false),
+            ("fire1.mp4", "fire2.m3u8", false),
+            ("fire1.mp4", "fire2", false),
+        ];
+        for (a, b, two) in table {
+            assert_eq!(two_files_of_one_site(&u(a), &u(b)), two, "{a} {b}");
+            assert_eq!(two_files_of_one_site(&u(b), &u(a)), two, "{b} {a}");
+        }
+        assert!(!two_files_of_one_site(&u("fire1.mp4"), "https://cdn.portal.example/uploads/fire2.mp4"));
+        assert!(equal_length(Some(10.17), Some(10.19)) && equal_length(Some(10.17), Some(10.22)) && !equal_length(Some(10.17), Some(10.23)));
+        assert!(!equal_length(None, Some(10.0)));
     }
 }

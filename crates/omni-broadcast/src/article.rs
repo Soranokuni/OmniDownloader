@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::downloader::is_video_platform;
-use crate::same_video::{different_length, matches_of, same_address, same_length};
+use crate::same_video::{different_length, equal_length, matches_of, same_address, same_length, two_files_of_one_site};
 
 /// More than this and the article is a listicle: the rest are offered, not
 /// all poured into Dalet.
@@ -88,6 +88,11 @@ impl VideoFacts {
         }
     }
 
+    /// Whether the page shows it as a player of its own inside the article.
+    pub fn own_player(&self) -> bool {
+        self.in_article == Some(true) && self.embedded
+    }
+
     /// Why this video is offered to MCR instead of queued, if it is.
     pub fn hold_reason(&self) -> Option<&'static str> {
         if let Some(why) = self.placement_hold() {
@@ -126,6 +131,14 @@ pub struct Confidence {
 pub struct Peer<'a> {
     pub url: &'a str,
     pub duration_secs: Option<f64>,
+    /// It is a player of its own inside the article (P22.8).
+    pub player: bool,
+}
+
+impl<'a> Peer<'a> {
+    pub fn of(url: &'a str, f: &VideoFacts) -> Self {
+        Peer { url, duration_secs: f.duration_secs, player: f.own_player() }
+    }
 }
 
 /// How sure we are that `url` is one more video of the article (owner
@@ -136,7 +149,10 @@ pub struct Peer<'a> {
 /// player (a `<video>` file, JW, Brightcove, glomex) is taken only when the
 /// page shows it as a player inside the article and its length proves that it
 /// is another video than every one taken: one video on air twice is worse than
-/// one MCR queues with a click.
+/// one MCR queues with a click. Two files of one server that are both players in
+/// the article and have names of their own are two videos unless their lengths
+/// are equal to the frame (P22.8). A post's length that is not known holds
+/// nothing back: sites show posts beside their own player all the time.
 pub fn confidence(url: &str, f: &VideoFacts, peers: &[Peer<'_>]) -> Confidence {
     let c = |score, why| Confidence { score, why };
     let platform = is_video_platform(url);
@@ -157,17 +173,20 @@ pub fn confidence(url: &str, f: &VideoFacts, peers: &[Peer<'_>]) -> Confidence {
     if platform {
         return if f.in_article == Some(true) { c(95, "in_article_post") } else { c(AUTO, "post_unplaced") };
     }
-    if peers.iter().any(|p| same_length(f.duration_secs, p.duration_secs)) {
+    // Two players of the article with files of their own: their names tell them apart (P22.8).
+    let two_files = |p: &Peer<'_>| f.own_player() && p.player && two_files_of_one_site(url, p.url);
+    let same = |p: &Peer<'_>| if two_files(p) { equal_length(f.duration_secs, p.duration_secs) } else { same_length(f.duration_secs, p.duration_secs) };
+    if peers.iter().any(same) {
         return c(0, "same_video");
     }
-    if f.in_article != Some(true) || !f.embedded {
+    if !f.own_player() {
         return c(40, "placement_unknown");
     }
     match f.duration_secs {
         None => c(55, "length_unknown"),
         Some(d) if d.is_nan() || d < MIN_SIBLING_SECS => c(10, "too_short"),
         // Not provably another video than one already taken.
-        Some(_) if peers.iter().any(|p| p.duration_secs.is_none()) => c(55, "length_unknown"),
+        Some(_) if peers.iter().any(|p| p.duration_secs.is_none() && !is_video_platform(p.url) && !two_files(p)) => c(55, "length_unknown"),
         Some(d) if f.near_ads && d <= MAX_AD_SECS => c(60, "maybe_ad"),
         Some(_) => c(90, "in_article_player"),
     }
@@ -200,7 +219,7 @@ pub fn players_to_ask(page: &str, primary: &str, all: &[String], max_videos: Opt
     let mut out = Vec::new();
     for u in all.iter().filter(|u| !is_video_platform(u)) {
         let key = facts_key(u);
-        let own = facts.get(&key).is_some_and(|f| f.in_article == Some(true) && f.embedded && f.hold_reason().is_none());
+        let own = facts.get(&key).is_some_and(|f| f.own_player() && f.hold_reason().is_none());
         if own && !seen.contains(&key) && out.len() < MAX_AUTO_SIBLINGS_IN_ARTICLE {
             seen.push(key);
             out.push(u.clone());
@@ -473,14 +492,14 @@ pub fn plan_article_videos_facts(
         return ArticlePlan { primary_index, siblings, offered, same: Vec::new() };
     }
 
-    let job_video = Peer { url: primary, duration_secs: facts_of(primary).duration_secs };
+    let job_video = Peer::of(primary, &facts_of(primary));
     // Every post of the article is a video already taken for its own players:
     // a site often shows one video in its player and as a post.
     let posts: Vec<Peer<'_>> = others
         .iter()
         .filter(|u| is_video_platform(u))
         .filter(|u| facts_of(u).placement_hold().is_none() && !facts_of(u).live)
-        .map(|u| Peer { url: u, duration_secs: facts_of(u).duration_secs })
+        .map(|u| Peer::of(u, &facts_of(u)))
         .collect();
     let mut players: Vec<Peer<'_>> = Vec::new();
     let mut rated: Vec<(&String, Confidence)> = Vec::new();
@@ -493,7 +512,7 @@ pub fn plan_article_videos_facts(
         }
         let c = confidence(u, &f, &peers);
         if c.score >= AUTO && !is_video_platform(u) {
-            players.push(Peer { url: u, duration_secs: f.duration_secs });
+            players.push(Peer::of(u, &f));
         }
         rated.push((u, c));
     }
@@ -531,7 +550,7 @@ pub fn plan_article_videos_facts(
             same.push(u.clone());
             continue;
         }
-        shown.push(Peer { url: u, duration_secs: length });
+        shown.push(Peer::of(u, &facts_of(u)));
         if offered.len() < MAX_OFFERED {
             offered.push(Offered {
                 url: u.clone(),
@@ -1382,13 +1401,92 @@ mod tests {
         assert_eq!(p.offered, vec![offer(raw, "1C", 55, "length_unknown")]);
     }
 
+    /// Changed by P22.8 B: until then a post as the job's own video held it too.
     #[test]
-    fn the_job_videos_unknown_length_never_lets_a_raw_stream_be_queued() {
+    fn an_unknown_length_holds_a_raw_stream_back_unless_it_is_a_posts() {
         let raw = "https://cdn.portal.gr/video/b.mp4";
-        let p = plan_with(&facts(&[(X1, INSIDE), (raw, own(45.0))]), &[X1, raw]);
-        assert!(p.siblings.is_empty(), "{p:?}");
-        assert_eq!(p.offered, vec![offer(raw, "1B", 55, "length_unknown")]);
+        // The live in.gr article: its own film beside an X and an Instagram post of unknown length.
+        let insta = "https://www.instagram.com/p/AbCdEfGhIjK/";
+        let p = plan_with(&facts(&[(X1, INSIDE), (insta, INSIDE), (raw, own(11.1))]), &[X1, insta, raw]);
+        assert_eq!(p.siblings, vec![(insta.to_string(), "1B".to_string()), (raw.to_string(), "1C".to_string())], "{p:?}");
+        // The film's own length must still be known, and long enough.
+        for (f, why) in [(INSIDE, "length_unknown"), (own(2.0), "too_short"), (VideoFacts { near_ads: true, ..own(11.1) }, "maybe_ad")] {
+            let p = plan_with(&facts(&[(X1, INSIDE), (raw, f)]), &[X1, raw]);
+            assert!(p.siblings.is_empty() && p.offered[0].why.as_deref() == Some(why), "{p:?}");
+        }
+        // The job's own video, no post: its unknown length still holds the film, wherever it is
+        // not the other file of the same server.
+        for own_video in ["https://cdn.portal.gr/live/master.m3u8", "https://media.portal.gr/video/a.mp4", "https://cdn.portal.gr/player/embed"] {
+            let p = plan_with_primary(&facts(&[(own_video, INSIDE), (raw, own(45.0))]), own_video, &[own_video, raw]);
+            assert!(p.siblings.is_empty(), "{own_video}: {p:?}");
+            assert_eq!(p.offered, vec![offer(raw, "1B", 55, "length_unknown")], "{own_video}");
+        }
     }
+
+    fn plan_with_primary(f: &Facts, primary: &str, all: &[&str]) -> ArticlePlan {
+        plan_article_videos_facts(ARTICLE, primary, &s(all), "1", None, f)
+    }
+
+    /// P22.8 A, the lengths of two live articles (names invented): every film with a player and a
+    /// file of its own is queued, as near as their lengths are.
+    #[test]
+    fn an_articles_own_files_of_near_lengths_are_all_queued() {
+        let u = |n: &str| format!("https://www.portal.gr/uploads/2026/10/{n}.mp4");
+        let table: [&[(&str, f64)]; 2] = [
+            &[("plateia1", 10.17), ("plateia2", 3.67), ("plateia3", 10.33), ("plateia4", 8.89), ("omada-plateia", 21.11), ("plateia-video", 17.35)],
+            &[("limani-1", 8.41), ("limani-2", 7.50), ("limani-3", 20.41), ("limani_4", 8.57)],
+        ];
+        for films in table {
+            let all: Vec<String> = films.iter().map(|(n, _)| u(n)).collect();
+            let f: Facts = films.iter().map(|(n, d)| (facts_key(&u(n)), own(*d))).collect();
+            let p = plan_article_videos_facts(ARTICLE, &all[0], &all, "1", None, &f);
+            assert_eq!(p.siblings.iter().map(|(u, _)| u.clone()).collect::<Vec<_>>(), all[1..].to_vec(), "{p:?}");
+            assert!(p.offered.is_empty() && p.same.is_empty(), "{p:?}");
+            // The length of the job's own file is not needed: the names tell them apart.
+            let mut f = f;
+            f.insert(facts_key(&all[0]), INSIDE);
+            assert_eq!(plan_article_videos_facts(ARTICLE, &all[0], &all, "1", None, &f).siblings.len(), all.len() - 1);
+        }
+    }
+
+    /// P22.8 A: whatever is not that evidence is compared within a second, as before.
+    #[test]
+    fn near_lengths_still_hold_every_other_pair() {
+        let a = "https://www.portal.gr/uploads/plateia1.mp4";
+        let held = |b: &str, fa: VideoFacts, fb: VideoFacts| {
+            let p = plan_with_primary(&facts(&[(a, fa), (b, fb)]), a, &[a, b]);
+            assert!(p.siblings.len() + p.offered.len() <= 1, "{p:?}");
+            p.siblings.is_empty()
+        };
+        let other = "https://www.portal.gr/uploads/plateia3.mp4";
+        assert!(!held(other, own(10.17), own(10.33)));
+        // One clip uploaded twice.
+        for d in [10.17, 10.19, 10.15, 10.22] {
+            assert!(held(other, own(10.17), own(d)), "{d}");
+        }
+        assert!(!held(other, own(10.17), own(10.23)));
+        for b in [
+            // Another server, with another name or the same one.
+            "https://cdn.portal.gr/uploads/plateia3.mp4",
+            "https://cdn.portal.gr/uploads/plateia1.mp4",
+            "https://www.portal.gr:8443/uploads/plateia3.mp4",
+            // A manifest or a player's page beside the file.
+            "https://www.portal.gr/hls/plateia3/master.m3u8",
+            "https://www.portal.gr/player/plateia3",
+            // The same film in another size, form or folder.
+            "https://www.portal.gr/uploads/plateia1_720p.mp4",
+            "https://www.portal.gr/uploads/Plateia1-1080p.mp4",
+            "https://www.portal.gr/uploads/plateia1.webm",
+            "https://www.portal.gr/hd/plateia1.mp4",
+        ] {
+            assert!(held(b, own(10.17), own(10.33)), "{b}");
+        }
+        // One of the two is no player inside the article.
+        assert!(held(other, VideoFacts { embedded: false, ..own(10.17) }, own(10.33)));
+        assert!(held(other, VideoFacts { in_article: None, ..own(10.17) }, own(10.33)));
+        assert!(held(other, own(10.17), VideoFacts { embedded: false, ..own(10.33) }));
+    }
+
 
     #[test]
     fn a_raw_stream_outside_the_article_is_never_queued() {
@@ -1418,7 +1516,7 @@ mod tests {
         assert!(p.siblings.is_empty(), "{p:?}");
         assert_eq!(p.offered, vec![offer(a, "1B", 0, "same_video")]);
         // As long as one already planned, or as a post further down the page.
-        let p = plan_with(&facts(&[(X1, own(20.0)), (a, own(45.0)), (b, own(45.4))]), &[X1, a, b]);
+        let p = plan_with(&facts(&[(X1, own(20.0)), (a, own(45.0)), (b, own(45.04))]), &[X1, a, b]);
         assert_eq!(p.siblings, vec![(a.to_string(), "1B".to_string())], "{p:?}");
         let p = plan_with(&facts(&[(X1, own(20.0)), (a, own(45.0)), (X2, own(45.4))]), &[X1, a, X2]);
         assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())], "{p:?}");
@@ -1474,7 +1572,7 @@ mod tests {
     #[test]
     fn every_other_row_of_the_confidence_table() {
         let raw = "https://cdn.portal.gr/video/b.mp4";
-        let peers = [Peer { url: X1, duration_secs: Some(20.0) }];
+        let peers = [Peer::of(X1, &own(20.0))];
         let c = |u: &str, f: VideoFacts| {
             let c = confidence(u, &f, &peers);
             (c.score, c.why)

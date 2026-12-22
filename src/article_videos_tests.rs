@@ -68,7 +68,8 @@ fn tools(browser: bool) -> Option<PathBuf> {
     Some(bin)
 }
 
-async fn clip(bin: &Path, dir: &Path, secs: u32) -> Vec<u8> {
+async fn clip(bin: &Path, dir: &Path, secs: impl Into<f64>) -> Vec<u8> {
+    let secs: f64 = secs.into();
     let out = dir.join(format!("{secs}.mp4"));
     let input = format!("testsrc=duration={secs}:size=160x120:rate=10");
     let args = ["-loglevel", "error", "-f", "lavfi", "-i", &input, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &out.to_string_lossy()].map(str::to_string);
@@ -106,14 +107,15 @@ fn names(repo: &Repository, parent: i64) -> Vec<(String, String)> {
 }
 
 /// The owner's case (2026-12-21): an article with three videos in the site's own player gives
-/// 01A, 01B, 01C by itself; the sidebar's and the other story's give no job.
+/// 01A, 01B, 01C by itself, two of them of nearly one length (P22.8); the sidebar's and the other
+/// story's give no job.
 #[tokio::test]
 async fn an_article_with_three_own_videos_queues_exactly_its_three() {
     let Some(bin) = tools(true) else { return };
     let dir = tempfile::tempdir().unwrap();
     omni_browser::adblock::UnifiedAdBlocker::init(dir.path().join("adblock"));
     let mut files = Vec::new();
-    for (path, secs) in [("/media/one.mp4", 4), ("/media/two.mp4", 7), ("/media/three.mp4", 10), ("/media/side.mp4", 13), ("/media/card.mp4", 16)] {
+    for (path, secs) in [("/media/one.mp4", 4.0), ("/media/two.mp4", 7.0), ("/media/three.mp4", 7.4), ("/media/side.mp4", 13.0), ("/media/card.mp4", 16.0)] {
         files.push((path, clip(&bin, dir.path(), secs).await));
     }
     let after = format!(

@@ -168,6 +168,21 @@ pub const COLOUR_LABELS: &str = "setparams=color_primaries=bt709:color_trc=bt709
 /// really ends earlier still ends the output early, through `-shortest`.
 pub const VIDEO_HOLD: &str = "tpad=stop_mode=clone:stop_duration=0.08";
 
+/// Whether the last output frame of a picture `secs` long has only its top
+/// field in the source (P22.8): the picture ends in the first half of the last
+/// of its `frames` frames, as 110 frames of 30p (91.67 frames of 25i) do.
+///
+/// The weave (`tinterlace`) then drops that single field, and a hold placed
+/// after it starts one frame late, past `-t`: the output had one frame less
+/// than its audio, `-shortest` cut the MPEG-2 stream after encoding, and
+/// bmxtranswrap refused it ("Read fewer samples (90) than expected (91)") or
+/// two frames were lost without a word. Held before the weave, the field gets
+/// its partner. The exact limit is a quarter of a frame; a little under it, so
+/// that no rounding of the source's times falls between the two.
+fn ends_on_a_single_field(secs: f64, frames: u64) -> bool {
+    frames as f64 - secs * 25.0 > 0.24
+}
+
 /// How many 25 fps frames the output of a source with a proven picture
 /// length of `secs` has (P18.21): the nearest frame, at least one. Audio
 /// that runs past the picture is cut at the picture's end, as before.
@@ -498,7 +513,7 @@ pub fn build_plan_with_length(
     source: &Path,
     output: &Path,
 ) -> TranscodePlan {
-    let (video_chain, video_branch) = build_video_chain(&probe.video);
+    let (mut video_chain, video_branch) = build_video_chain(&probe.video);
 
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -526,10 +541,16 @@ pub fn build_plan_with_length(
         LengthProof::Proven(secs) => Some(output_frames(*secs)),
         LengthProof::NotProven(_) => None,
     };
-    let (video_hold, audio_pad) = match frames {
+    let (mut video_hold, audio_pad) = match frames {
         Some(_) => (format!(",{VIDEO_HOLD}"), ",apad"),
         None => (String::new(), ""),
     };
+    if let (LengthProof::Proven(secs), Some(n), Some(weave)) = (length, frames, video_chain.find(",tinterlace=")) {
+        if ends_on_a_single_field(*secs, n) {
+            video_chain.insert_str(weave, &video_hold);
+            video_hold.clear();
+        }
+    }
     let length_note = match length {
         LengthProof::Proven(secs) => format!("; length {} frames ({secs:.3} s, proven)", output_frames(*secs)),
         LengthProof::NotProven(why) => format!("; length not proven ({why}), end set by -shortest"),
@@ -1449,6 +1470,44 @@ mod tests {
         assert_eq!(transcode_timeout(1000.0, 0), s(6_000));
         // The ceiling is unchanged (owner question 7).
         assert_eq!(transcode_timeout(4.0 * 3600.0, 0), s(10_800));
+    }
+
+    /// P22.8: the held picture comes before the weave only where the picture
+    /// ends on a single field; everywhere else the plan is the one before.
+    #[test]
+    fn a_single_last_field_is_held_before_the_weave() {
+        use crate::probe::{ScanType, VideoStream};
+        // 110, 111 and 103 frames of 30p; 210 of 60p; whole frames of 25p.
+        for (secs, single) in [(110.0 / 30.0, true), (111.0 / 30.0, true), (103.0 / 30.0, false), (3.5, true), (3.68, false), (3.4, false)] {
+            assert_eq!(ends_on_a_single_field(secs, output_frames(secs)), single, "{secs}");
+        }
+        let graph = |scan: ScanType, fps: f64, length: &LengthProof| {
+            let probe = SourceProbe {
+                duration_secs: 3.667,
+                size_bytes: 1,
+                video: VideoStream { index: 0, codec: "h264".into(), width: 320, height: 180, fps, scan, pix_fmt: None, duration_secs: None },
+                audio: None,
+                audio_stream_count: 0,
+                container: "mp4".into(),
+                start_secs: None,
+                first_video_index: Some(0),
+            };
+            let plan = build_plan_with_length(&probe, &LoudnessTarget::default(), None, length, Path::new("a.mp4"), Path::new("a.mxf"));
+            let at = plan.args.iter().position(|a| a == "-filter_complex").unwrap();
+            plan.args[at + 1].clone()
+        };
+        let (single, whole) = (LengthProof::Proven(110.0 / 30.0), LengthProof::Proven(109.0 / 30.0));
+        for (scan, fps) in [(ScanType::Progressive, 30.0), (ScanType::Progressive, 60.0), (ScanType::InterlacedTff, 29.97)] {
+            let g = graph(scan, fps, &single);
+            assert!(g.contains(&format!(",{VIDEO_HOLD},tinterlace=")) && g.matches("tpad").count() == 1, "{g}");
+            assert!(g.ends_with(&format!("{COLOUR_LABELS}[v]")), "{g}");
+            let g = graph(scan, fps, &whole);
+            assert!(g.ends_with(&format!("{COLOUR_LABELS},{VIDEO_HOLD}[v]")) && g.matches("tpad").count() == 1, "{g}");
+        }
+        // Nothing is woven: the hold stays where it was.
+        assert!(graph(ScanType::InterlacedTff, 25.0, &single).ends_with(&format!(",{VIDEO_HOLD}[v]")));
+        let unproven = graph(ScanType::Progressive, 30.0, &LengthProof::NotProven("x".into()));
+        assert!(!unproven.contains("tpad"), "{unproven}");
     }
 
     #[test]
