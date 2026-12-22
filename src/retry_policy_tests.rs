@@ -559,11 +559,11 @@ fn the_review_hint_of_an_exhausted_retry_is_the_exhausted_text() {
     assert_eq!(review_hint(&r.repo, old, ErrorCode::Network, url), omni_broadcast::errors::exhausted_hint_el(1));
 }
 
-/// The four sites that send a job to review write its hint through `review_hint`.
+/// The five sites that send a job to review write its hint through `review_hint`.
 #[test]
 fn every_review_site_writes_the_review_hint() {
     let src = include_str!("worker.rs");
-    assert_eq!(src.matches("&review_hint(repo, job_id, code, ").count(), 4, "the four review sites");
+    assert_eq!(src.matches("&review_hint(repo, job_id, code, ").count(), 5, "the five review sites");
     assert_eq!(src.matches("None, &omni_broadcast::errors::hint_for_job(").count(), 0, "a site writes the plain hint again");
 }
 

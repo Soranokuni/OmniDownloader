@@ -194,6 +194,35 @@ impl PageSnapshot {
         out
     }
 
+    /// Whether the browser ended on the site's robot check instead of the page
+    /// (P23.5): a known challenge path in the final address, or one of the
+    /// checks' own titles on a page with no article. Only told, never acted on.
+    pub fn is_site_check(&self) -> bool {
+        const PATHS: [&str; 2] = ["__browser-challenge", "/cdn-cgi/challenge-platform"];
+        const TITLES: [&str; 5] = [
+            "Browser verification",
+            "Just a moment...",
+            "Attention Required! | Cloudflare",
+            "Verifying you are human",
+            "Security check",
+        ];
+        let path = self.final_url.as_deref().and_then(|u| url::Url::parse(u).ok()).map(|u| u.path().to_ascii_lowercase());
+        path.is_some_and(|p| PATHS.iter().any(|c| p.contains(c)))
+            || (self.title.as_deref().is_some_and(|t| TITLES.contains(&t.trim())) && !self.has_article_text())
+    }
+
+    /// An article's element, or paragraphs longer than a notice, in the page read.
+    fn has_article_text(&self) -> bool {
+        const NOTICE_CHARS: usize = 1500;
+        let Some(html) = &self.html else { return false };
+        // A page too tangled to read in time is no notice.
+        let Some(doc) = crate::html_limits::document(html, std::time::Duration::from_millis(500)) else { return true };
+        let has = |css: &str| scraper::Selector::parse(css).is_ok_and(|s| doc.select(&s).next().is_some());
+        let Ok(p) = scraper::Selector::parse("p") else { return false };
+        has("article, [itemprop=\"articleBody\"], .article-body, .entry-content, .article-content, .post-content, .story-body")
+            || doc.select(&p).flat_map(|e| e.text()).map(|t| t.trim().chars().count()).sum::<usize>() > NOTICE_CHARS
+    }
+
     /// Fill the page facts from the result of the in-page read. Anything
     /// missing or of the wrong shape stays empty.
     pub fn apply_page_facts(&mut self, v: &Value) {
@@ -1819,5 +1848,29 @@ mod tests {
         s.frame_hosts = vec!["player.example-video.test".into()];
         let back: PageSnapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.frame_hosts, s.frame_hosts);
+    }
+
+    /// P23.5: a site's robot check is told by its address, or by its exact title on a page with
+    /// no article; a story about one, or with such a title, is a story.
+    #[test]
+    fn a_robot_check_page_is_told_from_an_article() {
+        let page = |url: &str, title: &str, html: &str| PageSnapshot {
+            final_url: Some(url.into()),
+            title: Some(title.into()),
+            html: Some(html.into()),
+            ..PageSnapshot::new("https://www.seed.example/nea/mia-giorti/")
+        };
+        let notice = "<h1>Checking</h1><p>One moment, please.</p>";
+        let here = "https://www.seed.example/nea/mia-giorti/";
+        assert!(page("https://www.seed.example/__browser-challenge?token=x", "", notice).is_site_check());
+        assert!(page("https://www.seed.example/cdn-cgi/challenge-platform/h/b", "x", notice).is_site_check());
+        for t in ["Browser verification", "Just a moment...", " Attention Required! | Cloudflare ", "Verifying you are human", "Security check"] {
+            assert!(page(here, t, notice).is_site_check(), "{t}");
+            assert!(!page(here, t, "<article><p>Κείμενο</p></article>").is_site_check(), "{t} on an article");
+        }
+        assert!(!page(here, "Security check", &format!("<p>{}</p>", "λέξη ".repeat(400))).is_site_check(), "a long text");
+        assert!(!page(here, "Security check at the port | Seed", notice).is_site_check());
+        assert!(!page("https://www.seed.example/nea/?from=/__browser-challenge", "Seed", notice).is_site_check(), "only the path");
+        assert!(!PageSnapshot::new(here).is_site_check(), "a page that was never read");
     }
 }

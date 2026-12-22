@@ -1423,8 +1423,9 @@ impl StreamSniffer {
                 // false only if a marker is on the path, else null (the page
                 // does not say). A fixed script; only markup structure is
                 // read, nothing from it is run or spliced.
-                const ARTICLE_SEL = 'article, [itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body';
-                const STRONG_SEL = '[itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body';
+                const BUILDER_SEL = '.elementor-widget-theme-post-content, .wp-block-post-content, .et_pb_post_content, .td-post-content, .tdb_single_content, .brxe-post-content, .fl-post-content';
+                const ARTICLE_SEL = 'article, [itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body, ' + BUILDER_SEL;
+                const STRONG_SEL = '[itemprop="articleBody"], .article-body, .entry-content, .article__main, .article-main, .article-content, .post-content, .story-body, ' + BUILDER_SEL;
                 // Ids in any case: protothema's comments are `#Comments`.
                 const COMMENT_SEL = '.comment, .comment-body, .comments, [id="comments" i], [id^="comment-" i]';
                 const OUTSIDE_TAGS = new Set(['ASIDE', 'NAV', 'FOOTER']);
@@ -1432,10 +1433,24 @@ impl StreamSniffer {
                 // end between - or _, not a state or category label.
                 const MARKER_WORD = /(^|[-_])(related|recommend\w*|sidebar|trending|taboola|outbrain|more[-_]videos?|most[-_]read)($|[-_])/;
                 const NOT_A_MARKER = /^(category|tag|no|has|with)[-_]/;
+                // A layout wrapper's own state (`sidebar-none`, `sidebar-right` on the
+                // element that holds the page's main content, P23.5) is no widget. It
+                // holds it when the story's part or the headline is in it with at least
+                // half of the page's text: a real column beside the story has neither.
+                const LAYOUT_STATE = /^sidebar-(none|left|right|no|off|enabled|disabled|divider[-\w]*)$/;
+                const mains = new Map();
+                const holdsMain = (a) => {
+                    if (!mains.has(a)) {
+                        const part = a.querySelector(STORY_PART + ', h1') !== null;
+                        mains.set(a, part && 2 * textLen(a) >= textLen(document.body));
+                    }
+                    return mains.get(a);
+                };
+                const layoutState = (a, t) => LAYOUT_STATE.test(t) && holdsMain(a);
                 const namedOutside = (a) => {
                     const tokens = String(a.getAttribute('class') || '').split(/\s+/);
                     tokens.push(a.getAttribute('id') || '');
-                    return tokens.some((t) => { t = t.toLowerCase(); return t && !NOT_A_MARKER.test(t) && MARKER_WORD.test(t); });
+                    return tokens.some((t) => { t = t.toLowerCase(); return t && !NOT_A_MARKER.test(t) && MARKER_WORD.test(t) && !layoutState(a, t); });
                 };
                 // A bare <article> is the page's story, not a card of a
                 // "related" rail or grid (P15.13), when it is not one of a
@@ -1468,7 +1483,7 @@ impl StreamSniffer {
                 const markerWords = (b) => {
                     const tokens = String(b.getAttribute('class') || '').split(/\s+/);
                     tokens.push(b.getAttribute('id') || '');
-                    return tokens.map((t) => t.toLowerCase()).filter((t) => t && !NOT_A_MARKER.test(t)).map((t) => (t.match(MARKER_WORD) || [])[2]).filter(Boolean);
+                    return tokens.map((t) => t.toLowerCase()).filter((t) => t && !NOT_A_MARKER.test(t) && !layoutState(b, t)).map((t) => (t.match(MARKER_WORD) || [])[2]).filter(Boolean);
                 };
                 const topArticles = (b) => Array.from(b.querySelectorAll('article')).filter((x) => {
                     const outer = x.parentElement && x.parentElement.closest('article');

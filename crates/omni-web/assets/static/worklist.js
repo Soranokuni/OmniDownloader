@@ -29,7 +29,7 @@ const LONG_CODES = ['LONG_VIDEO'];
 /** A login wall: the site wants a signed-in visitor. */
 const COOKIE_CODES = ['LOGIN_REQUIRED'];
 /** The link has no video the system can find: another link is the fix. */
-const NO_VIDEO_CODES = ['NO_STREAM_FOUND', 'NO_VIDEO_ON_PAGE', 'UNSUPPORTED_URL', 'PAGE_NOT_FOUND', 'PRIVATE_OR_REMOVED'];
+const NO_VIDEO_CODES = ['NO_STREAM_FOUND', 'NO_VIDEO_ON_PAGE', 'UNSUPPORTED_URL', 'PAGE_NOT_FOUND', 'PRIVATE_OR_REMOVED', 'SITE_CHECK'];
 /** The video is there but a person has to fetch it and put it in Dalet. */
 const MANUAL_CODES = ['MANUAL_DOWNLOAD', 'DRM_PROTECTED', 'VIDEO_UNRESOLVED', 'REPAIR_EXHAUSTED', 'REJECTED_BY_MCR'];
 

@@ -12,6 +12,8 @@ pub mod repair_llm;
 pub mod signin;
 pub mod sniffer;
 pub mod vendor;
+mod html_limits;
+pub mod wordpress;
 
 pub use adblock::{AdBlockStats, UnifiedAdBlocker};
 pub use error::BrowserError;

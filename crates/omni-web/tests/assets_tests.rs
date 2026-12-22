@@ -862,6 +862,9 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
             assert!(ErrorCode::from_code(code).is_some(), "{list} names {code}, which is not an error code");
         }
     }
+    // P23.5: a robot check in the page's place: another link is the way on.
+    let no_video = wl.split("const NO_VIDEO_CODES = [").nth(1).and_then(|s| s.split("];").next()).unwrap();
+    assert!(no_video.contains("'SITE_CHECK'"), "SITE_CHECK would land in «Άλλο»");
     // The state decides before the code: a file-locker link is a manual download.
     let group_of = wl.split("export function groupOf").nth(1).and_then(|s| s.split("\n}").next()).expect("groupOf");
     let state = group_of.find("job.status === 'MANUAL_DOWNLOAD'").expect("groupOf does not look at the state");
