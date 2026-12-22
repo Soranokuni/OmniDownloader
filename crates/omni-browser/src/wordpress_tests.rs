@@ -118,7 +118,7 @@ fn another_posts_text_is_refused_and_so_are_two_matches() {
     let own = post("http://seed.example/afieromata/mia-giorti", "own");
     let other = post("https://www.seed.example/nea/mia-giorti/", "other");
     let asked = "https://www.seed.example/afieromata/mia-giorti/////?utm_source=mail#top";
-    assert_eq!(own_text(&[other.clone(), own.clone()], asked), Some("own"));
+    assert_eq!(own_text(&[other.clone(), own.clone()], asked), Some(("Εφευρεμένη γιορτή", "own")));
     assert_eq!(own_text(std::slice::from_ref(&other), asked), None, "the same slug in another section is another story");
     assert_eq!(own_text(&[post("https://other.example/afieromata/mia-giorti/", "x")], asked), None);
     assert_eq!(own_text(&[own.clone(), own], asked), None, "two posts: which is the page is not known");
@@ -178,7 +178,7 @@ impl Site {
     }
 
     /// The real requests, with the invented names sent to the loopback.
-    async fn ask(&self) -> Result<Option<Vec<ArticleVideo>>> {
+    async fn ask(&self) -> Result<Option<Article>> {
         let to = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
         let client = reqwest::Client::builder().no_proxy().resolve("www.seed.example", to).resolve("www.other.example", to).build().unwrap();
         article_videos_with(&self.page(), |u| {
@@ -202,7 +202,8 @@ fn own_post(port: u16) -> String {
 
 #[tokio::test]
 async fn a_post_is_read_and_a_page_is_asked_only_when_there_is_no_post() {
-    let two = Some(vec![ArticleVideo { url: yt("aRtIcLeVid1") }, ArticleVideo { url: yt("aRtIcLeVid2") }]);
+    let videos = vec![ArticleVideo { url: yt("aRtIcLeVid1") }, ArticleVideo { url: yt("aRtIcLeVid2") }];
+    let two = Some(Article { title: "Εφευρεμένη γιορτή".into(), videos });
     let s = site(|_, port| (StatusCode::OK, JSON, own_post(port))).await;
     assert_eq!(s.ask().await.unwrap(), two);
     assert_eq!(*s.seen.lock().unwrap(), ["/wp-json/wp/v2/posts?slug=mia-giorti&_fields=link%2Ctitle%2Ccontent"]);
@@ -259,7 +260,7 @@ async fn an_answer_from_another_site_is_refused_and_one_from_the_same_site_is_no
     assert!(e.contains("another site"), "{e}");
     assert_eq!(s.asked(), 2, "the redirect was followed");
     let s = site(to("www.seed.example")).await;
-    assert_eq!(s.ask().await.unwrap().map(|v| v.len()), Some(2));
+    assert_eq!(s.ask().await.unwrap().map(|a| a.videos.len()), Some(2));
 }
 
 /// The real request goes through the strict address rule: an internal address is never connected to.

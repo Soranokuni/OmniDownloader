@@ -322,9 +322,9 @@ pub trait Env: Send + Sync {
     async fn site_api(&self, _url: &str) -> std::result::Result<Option<String>, String> {
         Ok(None)
     }
-    /// The videos an article's text embeds, from the site's public WordPress interface
+    /// An article's headline and the videos its text embeds, from the site's public WordPress interface
     /// (P23.5). The default asks nothing.
-    async fn article_videos(&self, _url: &str) -> Result<Option<Vec<omni_browser::wordpress::ArticleVideo>>> {
+    async fn article_videos(&self, _url: &str) -> Result<Option<omni_browser::wordpress::Article>> {
         Ok(None)
     }
     /// What yt-dlp says about a link without downloading it (Test URL, P10.15b).
@@ -516,7 +516,7 @@ impl Env for RealEnv {
             Err(_) => Err("the site's API did not answer in time".to_string()),
         }
     }
-    async fn article_videos(&self, url: &str) -> Result<Option<Vec<omni_browser::wordpress::ArticleVideo>>> {
+    async fn article_videos(&self, url: &str) -> Result<Option<omni_browser::wordpress::Article>> {
         omni_browser::wordpress::article_videos(url).await
     }
     async fn ytdl_probe(&self, url: &str, timeout: Duration) -> std::result::Result<LinkInfo, String> {

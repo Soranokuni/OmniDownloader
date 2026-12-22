@@ -14,7 +14,7 @@ use omni_broadcast::pipeline::{DeliveryMode, RunOutcome};
 use omni_broadcast::repair_gate::{Prober, Resolver};
 use omni_browser::recipe::Fetcher;
 use omni_browser::sniffer::{DiscoveredMedia, StreamMeta};
-use omni_browser::wordpress::ArticleVideo;
+use omni_browser::wordpress::{Article, ArticleVideo};
 use omni_browser::PageSnapshot;
 use omni_core::models::{Job, NewJob};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,10 +42,13 @@ struct Wp {
 
 #[async_trait]
 impl repair::Env for Wp {
-    async fn article_videos(&self, url: &str) -> Result<Option<Vec<ArticleVideo>>> {
+    async fn article_videos(&self, url: &str) -> Result<Option<Article>> {
         self.asked.lock().unwrap().push(url.to_string());
         match &self.answer {
-            Answer::Videos(v) => Ok(Some(v.iter().map(|u| ArticleVideo { url: u.clone() }).collect())),
+            Answer::Videos(v) => Ok(Some(Article {
+                title: "Η &#8220;γιορτή&#8221; <em>του</em> χωριού".into(),
+                videos: v.iter().map(|u| ArticleVideo { url: u.clone() }).collect(),
+            })),
             Answer::Nothing => Ok(None),
             Answer::Refused => Err(anyhow::anyhow!("refused (HTTP 403)")),
             Answer::Hangs => std::future::pending().await,
@@ -258,6 +261,7 @@ async fn the_articles_videos_behind_a_robot_check_come_from_its_public_text() {
     assert_eq!(others, [("01B_ANNA_GIORTI".to_string(), at("two"), Some(r.id))]);
     assert_eq!(r.asked(), 1);
     assert!(opened.load(Ordering::SeqCst) >= 1);
+    assert_eq!(job.source_title.as_deref(), Some("Η “γιορτή” του χωριού"), "the desk does not see what the article is called");
 }
 
 /// A story video the browser found is never replaced: the interface is not asked.

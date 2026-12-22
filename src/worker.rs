@@ -1553,7 +1553,7 @@ async fn run_job_steps(
         if let (true, Ok(seen)) = (may_ask_text, &sniffed.media) {
             other_cards.extend(seen.meta.iter().filter(|(_, m)| m.elsewhere).map(|(u, _)| u.clone()));
             if seen.all_streams.iter().any(|u| !other_cards.contains(u)) {
-                let Some(named) = wordpress_try::read_text(&*repair.env, job_id, &orig_url, &cancel).await else { return Ok(()) };
+                let Some(named) = wordpress_try::read_text(repo, &*repair.env, job_id, &orig_url, &cancel).await else { return Ok(()) };
                 text_named = Some(named);
             }
         }
@@ -2049,7 +2049,7 @@ async fn run_job_steps(
     if may_ask_text && !story_tried && !siblings_hold_the_rest && !cancel.is_cancelled() && !lost_lease(&process_result) && wordpress_try::found_no_video(&process_result) {
         let named = match text_named.take() {
             Some(named) => named,
-            None => match wordpress_try::read_text(&*repair.env, job_id, &orig_url, &cancel).await {
+            None => match wordpress_try::read_text(repo, &*repair.env, job_id, &orig_url, &cancel).await {
                 Some(named) => named,
                 None => return Ok(()),
             },

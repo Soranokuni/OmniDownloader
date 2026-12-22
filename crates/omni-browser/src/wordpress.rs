@@ -46,10 +46,20 @@ pub struct ArticleVideo {
     pub url: String,
 }
 
-/// The videos embedded in the text of the post at `page_url`, in page order.
+/// An article by its own text: its headline as the site gives it (HTML, may be empty), and its videos.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Article {
+    pub title: String,
+    pub videos: Vec<ArticleVideo>,
+}
+
+/// The longest headline that is kept, in characters.
+const MAX_TITLE: usize = 1000;
+
+/// The headline and the videos embedded in the text of the post at `page_url`, in page order.
 /// `Ok(None)`: the site has no such post, or its text embeds no video. An
 /// error says why the interface gave no answer (no address in it).
-pub async fn article_videos(page_url: &str) -> Result<Option<Vec<ArticleVideo>>> {
+pub async fn article_videos(page_url: &str) -> Result<Option<Article>> {
     article_videos_with(page_url, |url| async move {
         let how = omni_core::net::PublicGet { timeout: REQUEST_TIMEOUT, lookup: LOOKUP_TIMEOUT, user_agent: USER_AGENT };
         omni_core::net::get_public(&url, how).await
@@ -58,7 +68,7 @@ pub async fn article_videos(page_url: &str) -> Result<Option<Vec<ArticleVideo>>>
 }
 
 /// [`article_videos`] with the request given (tests have no public address).
-async fn article_videos_with<F, Fut>(page_url: &str, get: F) -> Result<Option<Vec<ArticleVideo>>>
+async fn article_videos_with<F, Fut>(page_url: &str, get: F) -> Result<Option<Article>>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<reqwest::Response>>,
@@ -70,8 +80,9 @@ where
         if items.is_empty() {
             continue;
         }
-        let Some(html) = own_text(items, page_url) else { return Ok(None) };
+        let Some((title, html)) = own_text(items, page_url) else { return Ok(None) };
         let mut videos = Vec::new();
+        let title = title.chars().take(MAX_TITLE).collect();
         let (html, page) = (html.to_string(), page_url.to_string());
         // Hostile markup costs a thread of its own, for a time.
         let read = tokio::task::spawn_blocking(move || embeds(&html, &page, READ_LIMIT));
@@ -88,7 +99,7 @@ where
                 }
             }
         }
-        return Ok((!videos.is_empty()).then_some(videos));
+        return Ok((!videos.is_empty()).then_some(Article { title, videos }));
     }
     Ok(None)
 }
@@ -144,16 +155,17 @@ fn page_key(url: &str) -> Option<String> {
     Some(decoded(rest.strip_prefix("www.").unwrap_or(rest)))
 }
 
-/// The text of the one post whose `link` is `page_url`; none, or more than
+/// The headline and the text of the one post whose `link` is `page_url`; none, or more than
 /// one: `None`.
-fn own_text<'a>(items: &'a [Value], page_url: &str) -> Option<&'a str> {
+fn own_text<'a>(items: &'a [Value], page_url: &str) -> Option<(&'a str, &'a str)> {
     let page = page_key(page_url)?;
     let mut own = items.iter().filter(|i| i.get("link").and_then(Value::as_str).and_then(page_key).as_ref() == Some(&page));
     let (first, second) = (own.next()?, own.next());
     if second.is_some() {
         return None;
     }
-    first.get("content")?.get("rendered")?.as_str()
+    let rendered = |part: &str| first.get(part)?.get("rendered")?.as_str();
+    Some((rendered("title").unwrap_or_default(), rendered("content")?))
 }
 
 /// One embed of the text.

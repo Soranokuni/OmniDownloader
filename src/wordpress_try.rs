@@ -88,10 +88,16 @@ pub(super) fn same_video(a: &str, b: &str) -> bool {
         || vimeo_number(a).is_some_and(|n| vimeo_number(b) == Some(n))
 }
 
-/// Ask the site's interface. `None`: the job was cancelled meanwhile.
-pub(super) async fn read_text(env: &dyn repair::Env, job_id: i64, url: &str, cancel: &CancellationToken) -> Option<Vec<String>> {
+/// Ask the site's interface; the article's headline is kept as the link's title when there is none
+/// yet (P23.2). `None`: the job was cancelled meanwhile.
+pub(super) async fn read_text(repo: &Repository, env: &dyn repair::Env, job_id: i64, url: &str, cancel: &CancellationToken) -> Option<Vec<String>> {
     match until_cancelled(cancel, env.article_videos(url)).await {
-        Some(Ok(found)) => Some(found.unwrap_or_default().into_iter().map(|v| v.url).collect()),
+        Some(Ok(found)) => {
+            let article = found.unwrap_or_default();
+            // The page itself may have shown its robot check to the title's lookup too.
+            keep_source_title(repo, job_id, url, &omni_email::mail::html_to_text(&article.title));
+            Some(article.videos.into_iter().map(|v| v.url).collect())
+        }
         Some(Err(e)) => {
             info!("Job #{job_id}: the site's WordPress interface was no help: {e:#}");
             Some(Vec::new())
