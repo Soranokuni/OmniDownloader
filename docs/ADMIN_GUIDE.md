@@ -995,6 +995,8 @@ folder for a command (§9).
 | `logs\omni-ingest.YYYY-MM-DD.log` | The daily log, with secrets removed. The service keeps 30 days (`log.retention_days`). The older days together can use a maximum of `log.max_total_mb` (2048 MB). Each night the service removes the oldest files first. It never removes the file that it writes now. |
 | `temp\jobs\<id>\` | The working files of a job. The service removes them when the job ends. |
 | `temp\held\<id>\` | Repaired videos that wait for approval. |
+| `temp\clip\<id>\` | The downloaded original of a long video that waits for the selection of MCR, and its preview. The service removes them when the video is delivered, or after 3 days. After that, a selection downloads the video again. CAUTION: an original of some hours can use many GB. Keep sufficient free space on this volume for the long videos of 3 days. |
+| `temp\preview_src\<id>\` | The preview of any other downloaded video («Προεπισκόπηση» on the desk). The service removes it 24 hours after the last use. |
 | `archive\YYYY\MM\DD\` | The downloaded source of each delivered job, and a `.json` sidecar. The service keeps them 14 days. |
 
 NOTE: The log never contains a web address from a Graph error or from the yt-dlp
@@ -1333,6 +1335,7 @@ forward mail to the ingest mailbox. Do these steps:
 | `log.retention_days`, `log.max_total_mb` | 30, 2048 | The number of daily log files to keep, and the maximum size (MB) of the older files together. `0` = no size limit. The service reads them at start. An environment variable `RUST_LOG` on the service replaces `log.filter`. The log then tells you this at each start. |
 | `retry.max_age_mins` | 120 | No automatic retry for a job older than this. The age starts when the job was queued, or at the last «Δοκιμή ξανά» of MCR. Range 30 to 360. See §10. |
 | `retry.late_after_mins`, `retry.late_after_urgent_mins` | 10, 5 | After this number of minutes, a job that waits or runs (not yet delivered) is late: ordinary and urgent jobs. The age is counted as for `retry.max_age_mins`. Range 1 to 120. The desk shows a late job in the «Καθυστερούν» strip with its reason, and plays a sound one time. A live stream that waits for its next check is in the strip at all ages. See the User Guide, §4.9. |
+| `clip.ask_over_mins` | 30 | A video longer than this number of minutes is not sent by itself. It waits (`LONG_VIDEO`) until MCR selects the whole video or a piece. Range 0 to 180. `0`: the service never asks, and it refuses a video longer than 3 hours (`SOURCE_TOO_LONG`). See the User Guide, §4.4. |
 | `retry.second_chance_window_mins` | 120 | See *The second chance* below. Range 30 to 360, and never longer than `retry.max_age_mins`. |
 | `locker.max_file_gb` | 20 | The largest file that a one-file share on Dropbox, Google Drive, OneDrive or SharePoint can bring when it downloads by itself (minimum 1). The service does not download a larger file. The job waits for MCR (`MANUAL_DOWNLOAD`), and its card gives the limit. |
 | `locker.direct_shares` | true | A one-file share on Dropbox, Google Drive, OneDrive or SharePoint downloads by itself through its direct address. `false`: each such link waits for MCR (`MANUAL_DOWNLOAD`). Its card tells you that direct downloads are off. |
@@ -1452,8 +1455,8 @@ an entry.
 ### 5.4 LLM assist (optional)
 
 Use **Admin → Settings → LLM assist**. The parser makes the decision for each
-job. The service asks the model only where the parser is not sure: who the mail
-is for, or a keyword.
+job. The service asks the model where the parser is not sure (who the mail is
+for, or a keyword), and for better names from what the links say (below).
 
 1. Select a provider: LM Studio, Ollama, OpenAI, Azure OpenAI, Gemini,
    Anthropic, OpenRouter, Mistral, Groq or an OpenAI-compatible server.
@@ -1477,15 +1480,49 @@ the title. This step takes at most 20 seconds and never stops the job. It
 occurs one time for each job and only before the download. It also occurs when
 the repair mode is off.
 
-After a call fails (no answer in the time limit, or an error), the service does
-not ask the model for 5 minutes. Thus a model that hangs delays one mail, not
-the queue behind it. The service marks each mail in that time
-`LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail.
+The service does not ask the model for 5 minutes after one of these failures:
+no connection, no answer in the time limit, a refused key, a limit of the
+provider, or an internal error of the provider. Thus a model that hangs delays
+one mail, not the queue behind it. The service marks each mail in that time
+`LLM_ASSIST_SKIPPED`. The parser still processes and queues the mail. If the
+model answers but the service cannot use the answer, only that mail continues
+without the model.
 
-**NOTE:** For a Claude model through the OpenAI-compatible address
-`https://api.anthropic.com/v1/`, set **Answer token limit** to 2000. The model
-thinks before it answers, and that thinking uses tokens. On that address,
-**Disable thinking** has no effect.
+**What the service sends.** The model gets the roster, the groups, the subject
+and the text of the mail, and what each link says about itself: the title, the
+description and the account. For a post on Instagram, Facebook or TikTok, the
+service asks yt-dlp for these words, with the cookies of the site if you gave
+them. It does not download the video for this. It does not ask while a download
+uses or waits for that platform, or during an update of yt-dlp. Then the name
+comes from the mail and the link. The parts of a link after `?`
+do not go into the list of videos. The mail text goes as the journalist wrote
+it. For an online provider, the service first removes the email addresses and
+the phone numbers from all of this. It never writes the text that it sends, or
+the answer, in the log file.
+
+**Names from links.** With **Let the model name the videos also from the title
+or description of their link** on (`llm.names_from_links`, the default), the
+model can give a better name to each video whose link says what it shows. Thus
+«ΣΕΙΣΜΟΣ» can become `SEISMOSSITEIA`. If the journalist wrote a name for that
+video or for its section, and the name is certain, its first word always stays
+first. The service refuses a different name. Set the check box to off to ask
+only about the uncertain names. The service waits at most 15 seconds for the
+links of one mail.
+
+**Daily limit.** The service makes at most `llm.max_calls_per_day` (300) calls
+each day to an online provider. `0` = no limit. A model on this computer or on
+the local network has no limit. At the limit, the parser makes all the
+decisions until the next day, and the log file has one warning.
+
+**Cost.** One mail is at most one call. The **Assist journal (LLM)** card
+shows the calls and the tokens of today and of the last 30 days. For
+`claude-haiku-5-5` it also shows an estimated cost in US dollars. This is an
+estimate: the invoice of the provider is correct.
+
+**NOTE:** For Anthropic, the service uses the Messages API of Anthropic with
+the same key. The usual **Answer token limit** (400) is sufficient. When a
+mail has many videos, the service uses a higher limit for that call.
+**Disable thinking** has no effect there.
 
 A model answer that is not valid does not go into the log file. The **Assist
 journal (LLM)** card (§6) shows each mail where the service asked the model,
@@ -1680,7 +1717,7 @@ The action button tells you what it does.
 | **Repair in shadow** | What the repair route can have done while `repair.mode` is `shadow`: the runs and the jobs that it can have fixed, for each site, and the latest such jobs. It shows **Switch repair to hold** when the condition is met (§5.5). |
 | **Watchfolder** | Test and save the watchfolder (the same rules as the wizard). The service applies it between jobs. The switch **A subfolder per journalist and day** puts each file into a day folder (§2.1a). |
 | **Network, TLS and archive** | Web port, MCR open networks, TLS certificate and passphrase, trusted proxies, allowed host names, archive on/off and days. |
-| **Operation** | Repair mode, downloads at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows. The card refuses a value outside its range, and gives the name and the range. The late strip and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
+| **Operation** | Repair mode, downloads at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows, and the length from which MCR is asked about a video («Ask for videos longer than»). The card refuses a value outside its range, and gives the name and the range. The late strip, the question for long videos and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
 | **Performance** | How much of the PC the encoder uses, the videos encoded at once, and the speed test (§5.3). |
 | **Setup** | If the setup wizard is complete. **Run setup wizard again** (§2.1b). A pending watchfolder. **Restart the service**. |
 | **Download engine** | yt-dlp version, update now, rollback. |
@@ -1808,6 +1845,7 @@ MCR, and the usual answer time (median).
 | A section has no keyword | A part of the mail has no keyword. |
 | The keyword of a video is not certain | The keyword of a video has a low score. |
 | Keyword polish (setting) | The setting that lets the model write each keyword is on. |
+| A name from the title or description of the link (setting) | The name was certain, but the link says what the video shows (`llm.names_from_links`, §5.4). |
 | MCR changed the name | MCR changed the name of a video. The service did not ask the model. |
 | “STO ONOMA” (in the name of), “GIA TON/TIN” (for), “ek merous” (on behalf of) or “gia logariasmo” (for) in an email from a known sender | The mail has such a phrase with a name of a different journalist on the roster, but the rules gave the sender (or the writer of a forwarded mail). The service uses the answer only if the phrase names that journalist. |
 
@@ -1818,7 +1856,8 @@ MCR, and the usual answer time (median).
 | Not reachable | The service could not connect to the model. |
 | Provider error | The provider sent an error. |
 | Incorrect answer format | The answer was not in the correct format. The service did not use it. |
-| Paused after an error | A call failed less than 5 minutes before. The service did not ask (§5.4). |
+| Paused after an error | The model or its provider was not available less than 5 minutes before. The service did not ask (§5.4). |
+| Daily call limit reached | The calls of the day are used (`llm.max_calls_per_day`, §5.4). The service did not ask. |
 | The model is off | The LLM assist is off. The line shows what the service would ask. |
 | Not asked | The service did not ask the model. |
 
@@ -2282,7 +2321,9 @@ not change. Look at job #N first.
 | `NO_STREAM_FOUND`, `NO_VIDEO_ON_PAGE` | no | No video on the page. |
 | `VIDEO_UNRESOLVED` | no | A video is on the page, but the service could not get it. Download it manually. |
 | `DRM_PROTECTED` | no | Copy-protected. Get the file from the source. |
-| `SOURCE_TOO_LONG` | no | The source is longer than 3 hours. The service refuses it immediately after the probe, before the encode. There is no second route, and the service does not look for a different video on the page. The desk shows «Το βίντεο διαρκεί πάνω από 3 ώρες. Κόψτε το σε μικρότερα κομμάτια και στείλτε τα ξανά.» Ask for the video in parts that are shorter than 3 hours. |
+| `LONG_VIDEO` | no | Not an error. The video is longer than `clip.ask_over_mins` and waits until MCR selects the whole video or a piece (User Guide, §4.4). The service keeps the original for 3 days (§4). |
+| `SITE_CHECK` | no | The site shows a check for human visitors in place of the article. The service does not try to pass this check. The public WordPress interface of the site gave no video. MCR opens the article and sends the link of the video itself. |
+| `SOURCE_TOO_LONG` | no | The source is longer than 3 hours, and MCR is not asked: `clip.ask_over_mins` is 0, or a repair found the video. The service refuses it immediately after the probe, before the encode. There is no second route, and the service does not look for a different video on the page. The desk shows «Το βίντεο διαρκεί πάνω από 3 ώρες. Κόψτε το σε μικρότερα κομμάτια και στείλτε τα ξανά.» Ask for the video in parts that are shorter than 3 hours. |
 | `MANUAL_DOWNLOAD` | no | A file-transfer link that a person must get (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder). Download it manually and mark it done. The service downloads one-file shares on Dropbox, Google Drive, OneDrive and SharePoint directly, with no account. |
 | `PROBE_FAILED` | no | The downloaded file is not readable, or is not an accepted video container. Accepted: MP4/MOV/3GP, MKV/WebM, MPEG-TS, MPEG-PS, AVI, WMV, FLV, MXF, DV, GXF, Ogg, raw H.264/HEVC/MPEG video and still images. The service always refuses playlists (HLS, DASH, concat) and scripts (AviSynth, VapourSynth). |
 | `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | The encode failed, or took longer than six times the length of the clip (minimum 10 minutes, maximum 3 hours). If the service cannot read the length, it calculates the length from the size at 1 MB for each second. A loudness measurement (EBU R128) that fails, stops at its time limit or gives no result is also `TRANSCODE_FAILED`. Its time limit is two times the length of the clip (minimum 60 seconds, maximum 6 hours). The service never delivers such a clip without loudness correction. Only a clip with silent sound, or sound too short to measure, continues without correction. `TRANSCODE_FAILED` uses the second route (above) one time, then goes to review. Report it if it occurs again. |

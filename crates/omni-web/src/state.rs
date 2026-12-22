@@ -198,6 +198,10 @@ pub struct AppState {
     pub repair_mode: omni_core::config::LiveRepairMode,
     /// The performance settings the engine reads at each encode (P22.6).
     pub performance: omni_core::config::LivePerformance,
+    /// `clip.ask_over_mins` as the engine reads it for each video (P23.3).
+    pub clip: omni_core::config::LiveClip,
+    /// What the desk watches of a long video's source (P23.3); `None` in tests that have none.
+    pub previews: Option<omni_broadcast::source_preview::SourcePreviews>,
     /// The speed test and the encoder slots; `None` in tests that have none: a
     /// new number of encodes at once then waits for a restart.
     pub speed: Option<crate::admin_performance::Performance>,
@@ -225,6 +229,7 @@ impl AppState {
         let tls_enabled = config.tls.is_enabled();
         let repair_mode = omni_core::config::LiveRepairMode::new(config.repair.mode);
         let performance = omni_core::config::LivePerformance::new(config.performance);
+        let clip = omni_core::config::LiveClip::new(config.clip);
         // One Argon2 check, and only when an `admin` account exists.
         let default_admin_live = Arc::new(AtomicBool::new(repo.default_admin_still_works()));
         let llm = omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config));
@@ -275,6 +280,8 @@ impl AppState {
             password_checks: Arc::new(AtomicUsize::new(0)),
             repair_mode,
             performance,
+            clip,
+            previews: None,
             speed: None,
             desks: omni_core::held::DeskPresence::new(),
             disks: omni_core::disk_watch::DiskWatch::new(),
@@ -297,6 +304,18 @@ impl AppState {
     /// Share the workers' repair mode (P11.9).
     pub fn with_repair_mode(mut self, mode: omni_core::config::LiveRepairMode) -> Self {
         self.repair_mode = mode;
+        self
+    }
+
+    /// The previews of kept sources (P23.3).
+    pub fn with_previews(mut self, previews: omni_broadcast::source_preview::SourcePreviews) -> Self {
+        self.previews = Some(previews);
+        self
+    }
+
+    /// Share the engine's long-video limit (P23.3).
+    pub fn with_clip(mut self, live: omni_core::config::LiveClip) -> Self {
+        self.clip = live;
         self
     }
 

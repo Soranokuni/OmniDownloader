@@ -370,6 +370,32 @@ const MATRIX: &[Row] = &[
         "/api/jobs/1/now",
         &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
     ),    // MCR desk (plan P7.1): download a delivered job again; clear the live list.
+    // A long video's source and the piece chosen of it (P23.3).
+    (
+        "POST",
+        "/api/jobs/1/clip",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "GET",
+        "/api/jobs/1/source",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "POST",
+        "/api/jobs/1/source/prepare",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
+    (
+        "GET",
+        "/api/jobs/1/source/video",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, ReachedNoFile)],
+    ),
+    (
+        "GET",
+        "/api/jobs/1/source/strip",
+        &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, ReachedNoFile)],
+    ),
     // A video held for approval (P10.5): MCR decides, nobody else.
     (
         "GET",
@@ -1581,7 +1607,7 @@ async fn w07_state_changing_requests_need_the_panel_marker_and_a_same_origin() -
 #[tokio::test]
 async fn approving_or_rejecting_a_held_video_needs_the_csrf_marker() -> Result<()> {
     let h = Harness::new(true)?;
-    for uri in ["/api/jobs/1/approve", "/api/jobs/1/reject", "/api/jobs/1/next", "/api/jobs/1/wrong-video"] {
+    for uri in ["/api/jobs/1/clip", "/api/jobs/1/source/prepare", "/api/jobs/1/approve", "/api/jobs/1/reject", "/api/jobs/1/next", "/api/jobs/1/wrong-video"] {
         let send = |headers: &[(&str, &str)]| {
             let mut builder = Request::builder()
                 .method("POST")

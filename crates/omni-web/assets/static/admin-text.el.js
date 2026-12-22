@@ -107,6 +107,7 @@ export default {
   'admin.touch.remove': 'Αφαίρεση από τις λίστες (με δυνατότητα επαναφοράς)',
   'admin.touch.marked_done': 'Ολοκληρώθηκε από το MCR (χωρίς αρχείο από το σύστημα)',
   'admin.touch.archive': 'Αρχειοθέτηση από τις λίστες',
+  'admin.touch.clip': 'Επιλογή για μεγάλο βίντεο (ολόκληρο ή κομμάτι)',
 
   // ---- Επισκόπηση: επιδιόρθωση σε σκιά ----
   'admin.shadow.title': 'Επιδιόρθωση σε σκιά',
@@ -187,7 +188,7 @@ export default {
 
   // ---- Ρυθμίσεις: βοήθεια LLM ----
   'admin.llm.title': 'Βοήθεια LLM',
-  'admin.llm.about': 'Κάθε εργασία την αποφασίζει ο αναλυτής (parser). Το μοντέλο ερωτάται μόνο όπου ο αναλυτής δεν είναι βέβαιος (δημοσιογράφος, λέξη-κλειδί, ομάδα), και η απάντησή του ελέγχεται πριν χρησιμοποιηθεί. Δουλεύει με κάθε διακομιστή συμβατό με OpenAI, σε αυτόν τον υπολογιστή ή online.',
+  'admin.llm.about': 'Κάθε εργασία την αποφασίζει ο αναλυτής (parser). Το μοντέλο ερωτάται όπου ο αναλυτής δεν είναι βέβαιος (δημοσιογράφος, λέξη-κλειδί, ομάδα) και, αν το επιλέξετε παρακάτω, για ονόματα από ό,τι λένε οι σύνδεσμοι· η απάντησή του ελέγχεται πριν χρησιμοποιηθεί. Δουλεύει με το Claude της Anthropic και με κάθε διακομιστή συμβατό με OpenAI, σε αυτόν τον υπολογιστή ή online.',
   'admin.llm.mode': 'Λειτουργία',
   'admin.llm.mode.assist': 'Βοήθεια (ερώτηση όπου ο αναλυτής δεν είναι βέβαιος)',
   'admin.llm.mode.off': 'Ανενεργή (μόνο ο αναλυτής)',
@@ -206,7 +207,9 @@ export default {
   'admin.llm.tokens': 'Όριο tokens απάντησης (50–8000)',
   'admin.llm.no_thinking': 'Χωρίς «σκέψη» (τα μοντέλα συλλογισμού απαντούν σε δευτερόλεπτα αντί για λεπτά)',
   'admin.llm.polish': 'Το LLM γράφει κάθε λέξη-κλειδί (αλλιώς μόνο όπου ο αναλυτής δεν μπορεί)· μία κλήση μοντέλου ανά mail',
+  'admin.llm.names_from_links': 'Το μοντέλο δίνει όνομα στα βίντεο και από τον τίτλο ή την περιγραφή του συνδέσμου τους (αλλιώς μόνο όπου η λέξη-κλειδί είναι αβέβαιη)',
   'admin.llm.save': 'Αποθήκευση και εφαρμογή',
+  'admin.llm.max_calls': 'Μέγιστες κλήσεις ανά ημέρα σε πάροχο online (0 = χωρίς όριο)',
   'admin.llm.preset.lmstudio': 'LM Studio (αυτός ο υπολογιστής)',
   'admin.llm.preset.ollama': 'Ollama (αυτός ο υπολογιστής)',
   'admin.llm.preset.llamacpp': 'Διακομιστής llama.cpp / vLLM',
@@ -251,6 +254,8 @@ export default {
   'admin.op.second': 'Δεύτερη ευκαιρία για εργασίες σε έλεγχο έως (λεπτά, 30–360)',
   'admin.op.late': 'Καθυστερημένο στον πάγκο μετά από (λεπτά, 1–120)',
   'admin.op.late_urgent': 'Επείγον καθυστερημένο μετά από (λεπτά, 1–120)',
+  'admin.op.clip': 'Ερώτηση για βίντεο πάνω από (λεπτά)',
+  'admin.op.clip.help': 'Ένα πιο μεγάλο βίντεο περιμένει το MCR να διαλέξει: ολόκληρο ή κομμάτι. 0 = ποτέ.',
   'admin.op.saved_restart': 'Αποθηκεύτηκε. Η λειτουργία επιδιόρθωσης, οι ταυτόχρονες λήψεις, το διάστημα ελέγχου του mail, ο ρυθμός και το όριο νέων προσπαθειών ισχύουν μετά την «Επανεκκίνηση υπηρεσίας» (κάρτα Εγκατάσταση)· η λωρίδα καθυστερήσεων και οι φάκελοι του mail ισχύουν αμέσως.',
 
   // ---- Ρυθμίσεις: απόδοση (P22.6) ----
@@ -826,6 +831,10 @@ export default {
   'admin.assist.counts.renames': 'Αλλαγές ονόματος από το MCR',
   'admin.assist.counts.median': 'Μέσος χρόνος απάντησης (διάμεσος)',
   'admin.assist.counts.none': '—',
+  'admin.assist.usage.today': 'Χρήση σήμερα',
+  'admin.assist.usage.month': 'Χρήση τις τελευταίες 30 ημέρες',
+  'admin.assist.usage.line': 'κλήσεις: {calls} · tokens εισόδου: {input}, από κρυφή μνήμη: {cached}, προς κρυφή μνήμη: {written}, εξόδου: {output}',
+  'admin.assist.usage.cost': 'εκτίμηση κόστους: ${usd}',
   'admin.assist.trigger.routed_unresolved': 'Λέει «ΓΙΑ» ή «ΣΤΟ ΟΝΟΜΑ» αλλά δεν βρέθηκε δημοσιογράφος',
   'admin.assist.trigger.open_for': '«ΓΙΑ» με όνομα που δεν ταιριάζει στον κατάλογο',
   'admin.assist.trigger.group': 'Δεν βρέθηκε ομάδα',
@@ -834,6 +843,7 @@ export default {
   'admin.assist.trigger.keyword_polish': 'Βελτίωση λέξεων-κλειδιών (ρύθμιση)',
   'admin.assist.trigger.desk': 'Αλλαγή ονόματος από το MCR',
   'admin.assist.trigger.named_phrase': '«ΣΤΟ ΟΝΟΜΑ», «ΓΙΑ ΤΟΝ/ΤΗΝ», «εκ μέρους» ή «για λογαριασμό» σε email με γνωστό αποστολέα',
+  'admin.assist.trigger.link_names': 'Όνομα από τον τίτλο ή την περιγραφή του συνδέσμου (ρύθμιση)',
   'admin.assist.call.ok': 'Απάντησε',
   'admin.assist.call.timeout': 'Δεν απάντησε εγκαίρως',
   'admin.assist.call.unreachable': 'Δεν βρέθηκε',
@@ -842,6 +852,7 @@ export default {
   'admin.assist.call.paused': 'Σε παύση μετά από σφάλμα',
   'admin.assist.call.disabled': 'Το μοντέλο είναι ανενεργό',
   'admin.assist.call.not_called': 'Δεν ρωτήθηκε',
+  'admin.assist.call.capped': 'Συμπληρώθηκε το ημερήσιο όριο κλήσεων',
   'admin.assist.j.accepted': 'Δεκτό',
   'admin.assist.j.not_on_roster': 'Όχι στον κατάλογο',
   'admin.assist.j.not_a_candidate': 'Δεν ταιριάζει με το «ΓΙΑ»',

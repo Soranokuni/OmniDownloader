@@ -23,6 +23,11 @@ use omni_core::site_health::{SiteOutcome, SiteState};
 use omni_core::task_faults::panic_text;
 
 use crate::{canary, egress, nightly_rung, repair, site_memory};
+use wordpress_try::Taken;
+
+// The article's videos by the site's public WordPress interface (P23.5).
+#[path = "wordpress_try.rs"]
+mod wordpress_try;
 
 /// How long a stop waits for jobs that have reached the watchfolder step.
 /// With the runtime's 20 s shutdown it stays inside the service's stop wait
@@ -602,6 +607,31 @@ fn finish_vendor_unread(repo: &Repository, job_id: i64, owner: &str, url: &str, 
     Ok(())
 }
 
+/// Record how the job's video was found; a failure is a warning only.
+fn mark_extraction(repo: &Repository, job_id: i64, owner: &str, method: Option<&str>) {
+    if let Err(e) = repo.set_leased_extraction_method(job_id, owner, method) {
+        warn!("Job #{job_id}: could not record how its video was found: {e:#}");
+    }
+}
+
+/// The site shows a robot check instead of the article (P23.5): review with SITE_CHECK, which
+/// says so. Not "no video": no retry (a refusal's own came first), no second look, no repair, nothing remembered of the site.
+/// A cancelled job is the canceller's; a job that is no longer ours gets nothing.
+fn finish_site_check(repo: &Repository, job_id: i64, owner: &str, url: &str, cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() || !still_ours(repo, job_id, owner) {
+        warn!("Job #{job_id}: cancelled or no longer ours; not sent to review");
+        return Ok(());
+    }
+    let code = ErrorCode::SiteCheck;
+    warn!("Job #{job_id}: {} shows a robot check instead of the page; to review", log_addr(url));
+    note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, url));
+    let cause = "The site shows a robot check instead of the page, and its public interface names no video";
+    if !repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code.as_str()), Some(cause), None)? {
+        warn!("Job #{job_id}: no longer ours; not sent to review");
+    }
+    Ok(())
+}
+
 /// An approved held video: deliver exactly that file (P10.5). No download,
 /// no encode, no site-health or evidence bookkeeping. The terminal status is
 /// set here, by the worker holding the lease, as for every other job.
@@ -645,6 +675,73 @@ pub(crate) async fn run_approved_delivery(
             let _ = repo.record_event(job_id, "DEBUG", None, &diagnostic);
             // A retry keeps the approval: the next lease delivers the same file.
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
+                if still_ours(repo, job_id, owner) {
+                    note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url));
+                }
+                repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code.as_str()), Some(&message), None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A long video waits for the desk's choice (P23.3): the job goes to review as
+/// LONG_VIDEO, which is no failure. `false`: it is no longer ours and nothing
+/// was written.
+pub(crate) fn finish_clip_wait(repo: &Repository, job_id: i64, owner: &str, wait: &omni_broadcast::clip_gate::ClipWait) -> Result<bool> {
+    let ours = repo.wait_for_clip(job_id, owner, wait.source.as_deref(), wait.source_secs(), &wait.message())?;
+    if !ours {
+        warn!("Job #{job_id}: no longer ours; its long video does not wait for the desk");
+    }
+    Ok(ours)
+}
+
+/// The desk chose the whole or a piece of a long video whose file was kept
+/// (P23.3): make it from that file. No download, no page scan, and a failure is
+/// the encode's: no other video is looked for. The file stays until delivery,
+/// so a retry makes it again from there, unless the file itself is what failed.
+async fn run_decided_clip(
+    repo: &Repository,
+    engine: &Arc<BroadcastEngine>,
+    owner: &str,
+    job: &omni_core::models::Job,
+    kept: std::path::PathBuf,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    use omni_broadcast::pipeline::RunOutcome;
+    let job_id = job.id;
+    let result = engine.process_kept(job.clone(), owner, kept, Some(cancel.clone())).await;
+    if lost_lease(&result) {
+        warn!("Job #{job_id}: no longer ours; nothing more to do");
+        return Ok(());
+    }
+    match result {
+        Ok(RunOutcome::Delivered) => {
+            repo.finish(job_id, owner, JobStatus::Completed, None, None, None)?;
+        }
+        Ok(RunOutcome::ClipWait(wait)) => {
+            finish_clip_wait(repo, job_id, owner, &wait)?;
+        }
+        // Not reachable: this run is never a hold.
+        Ok(RunOutcome::Held) => {
+            finish_held(repo, job_id, owner)?;
+        }
+        Err(e) => {
+            let code = classify_pipeline_error(&e);
+            if wait_for_watchfolder(repo, engine, job_id, owner, code)? {
+                return Ok(());
+            }
+            let message = readable_cause(&e);
+            let diagnostic: String = diagnostic_chain(&e).chars().take(8192).collect();
+            let _ = repo.record_event(job_id, "DEBUG", None, &diagnostic);
+            // The kept file itself is no good: a new download may be, once per choice (the
+            // drop succeeds once), at the policy's pace or now where it has none.
+            let dropped = omni_broadcast::second_route::applies(&e).is_some()
+                && !job.url.starts_with("attachment://")
+                && engine.drop_kept_source(job, owner).await?;
+            let retried = retry_by_policy(repo, engine, job_id, owner, code, &message)?
+                || (dropped && repo.requeue_retry(job_id, owner, chrono::Duration::zero(), code.as_str(), &message, job.attempts + 1)?);
+            if !retried {
                 if still_ours(repo, job_id, owner) {
                     note_event(repo, job_id, "ERROR", None, &review_hint(repo, job_id, code, &job.url));
                 }
@@ -724,14 +821,68 @@ async fn page_title_of(repair: &repair::RepairCtx, job: &omni_core::models::Job)
     }
     let url = job.url.as_str();
     let tidy = |t: &str| Some(omni_email::link_titles::tidy_for(t, url)).filter(|t| !t.is_empty());
-    if let Some(t) = repair.env.titles().titles(std::slice::from_ref(&job.url)).await.get(url).and_then(|t| tidy(t)) {
+    let page = repair.env.titles().lookup(std::slice::from_ref(&job.url)).await;
+    if let Some(t) = page.get(url).and_then(|i| i.title.as_deref()).and_then(tidy) {
         return Some(t);
     }
     if matches!(job.extraction_method.as_deref(), Some("locker" | "attachment")) || omni_core::locker::is_locker(url) {
         return None;
     }
     let info = repair.env.ytdl_probe(parsed.as_str(), PAGE_TITLE_PROBE_TIMEOUT).await.ok()?;
-    info.title.as_deref().and_then(tidy)
+    // "Video by someone" is no name: the caption's first words are (P23.2).
+    let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
+    omni_email::link_titles::info_from_post(&post, url)?.title
+}
+
+/// The one lookup [`remember_source_title`] makes (P23.2).
+const SOURCE_TITLE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Keep what the job's link calls its video (P23.2), for the desk. Never the
+/// title in a log line; a failure is no harm to the job.
+fn keep_source_title(repo: &Repository, job_id: i64, url: &str, title: &str) {
+    if let Err(e) = repo.set_source_title(job_id, url, title) {
+        warn!("Job #{job_id}: its link's title could not be stored: {e:#}");
+    }
+}
+
+/// What a finished download says of its video, kept for the desk when nothing
+/// else gave the job a title (P23.2): of several Instagram links in one mail
+/// only the first is asked about beforehand. The row's own link decides: a
+/// stream found on a page, a repair's address or a link replaced meanwhile is
+/// not it. A title alone, with no account and no text, is a file's name (or
+/// what the page lookup gave already).
+/// The job's name does not change.
+pub(crate) fn source_words_note(repo: Repository) -> omni_broadcast::pipeline::SourceWordsNote {
+    Arc::new(move |job_id, url, info| {
+        if omni_core::locker::is_locker(url) || (info.uploader.is_none() && info.description.is_none()) {
+            return;
+        }
+        let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
+        if let Some(title) = omni_email::link_titles::info_from_post(&post, url).and_then(|i| i.title) {
+            keep_source_title(&repo, job_id, url, &title);
+        }
+    })
+}
+
+/// A web link whose title nobody has read yet (one added by hand, a video of
+/// an article): its page is asked once, beside the job. The job does not wait
+/// for it, is not renamed by it and does not fail with it; a daemon stop drops
+/// it. No yt-dlp: that would take the job's own turn at the platform.
+fn remember_source_title(repo: &Repository, repair: &repair::RepairCtx, job: &omni_core::models::Job) {
+    let web = job.url.starts_with("http://") || job.url.starts_with("https://");
+    if job.source_title.is_some() || !web || omni_core::locker::is_locker(&job.url) {
+        return;
+    }
+    let Some(titles) = repair.env.source_titles() else {
+        return;
+    };
+    let (repo, job_id, url) = (repo.clone(), job.id, job.url.clone());
+    tokio::spawn(async move {
+        let found = tokio::time::timeout(SOURCE_TITLE_BUDGET, titles.lookup(std::slice::from_ref(&url))).await;
+        if let Some(title) = found.ok().and_then(|mut f| f.remove(&url)).and_then(|i| i.title) {
+            keep_source_title(&repo, job_id, &url, &title);
+        }
+    });
 }
 
 /// P21.4b: a mail video whose name came only from its link (or `ASSET`) is
@@ -771,6 +922,7 @@ async fn name_from_page_title(
         }
         return;
     };
+    keep_source_title(repo, job_id, &job.url, &title);
     let keyword = omni_email::parser::keyword_from_title(&title).filter(|k| !omni_email::parser::is_generic_keyword(k));
     let Some(keyword) = keyword.filter(|k| *k != job.keyword) else {
         tried(job);
@@ -844,10 +996,23 @@ async fn run_job_steps(
         return run_waiting_delivery(repo, engine, owner, &job, &cancel, repair).await;
     }
 
+    // The desk chose what of a long video goes to Dalet, and its file is kept
+    // (P23.3): make it, and nothing else. Without the file the job runs as any
+    // other, and the choice is applied to what it downloads.
+    if matches!(job.clip_state.as_deref(), Some(omni_core::clip::CUT | omni_core::clip::WHOLE)) {
+        if let Some(kept) = engine.kept_clip_source(&job) {
+            return run_decided_clip(repo, engine, owner, &job, kept, &cancel).await;
+        }
+    }
+
     // A mail video only its link (or nothing) named takes its page's title now
     // (P21.4b), once, before the article is read: its siblings inherit the name.
     let mut job = job;
+    let asked = wants_page_title_name(&job);
     name_from_page_title(repo, repair, owner, &mut job, &cancel).await;
+    if !asked {
+        remember_source_title(repo, repair, &job);
+    }
 
     // File lockers are never handed to yt-dlp as they are: the link is a landing
     // page, not a media URL. A share of one file the vendor serves directly
@@ -1330,6 +1495,17 @@ async fn run_job_steps(
     // The browser opened the page and found no video in it (P21.6b), not a timeout
     // or a browser that never started.
     let mut sniff_saw_nothing = false;
+    // The browser ended on the site's robot check, not on the page (P23.5).
+    let mut robot_check = false;
+    // The article's text by the site's WordPress interface (P23.5): whether it may be asked, and
+    // the videos it named, once it was.
+    let mut may_ask_text = false;
+    let mut text_named: Option<Vec<String>> = None;
+    // Something the browser saw is the text's too: taking it was taking the story's video.
+    let mut text_confirmed = false;
+    // What the browser saw in other articles' cards, which the text does not bring back (P21.5).
+    let mut other_cards: Vec<String> = Vec::new();
+    let mut text_failure: Option<wordpress_try::Failure> = None;
     // A sniff's own download is never the nightly build's to try again; a sniff
     // that found nothing leaves yt-dlp's failure, which it is (P18.8).
     if sniff && (orig_url.starts_with("http://") || orig_url.starts_with("https://")) {
@@ -1367,6 +1543,20 @@ async fn run_job_steps(
         if let VendorOutcome::Unread(step) = vendor {
             return finish_vendor_unread(repo, job_id, owner, &orig_url, step, &cancel);
         }
+        // The browser saw no video of the story: the article's own text, from the site's public
+        // WordPress interface, may help (P23.5). Here it is only read: what it confirms is marked
+        // below, once the site's furniture is out, and the text's own videos come after everything
+        // the usual way tries. A robot check is told, never acted on.
+        robot_check = sniffed.media.is_err() && snapshot.as_ref().is_some_and(|s| s.is_site_check());
+        let final_url = snapshot.as_ref().and_then(|s| s.final_url.as_deref());
+        may_ask_text = job.parent_job_id.is_none() && wordpress_try::asks_wordpress(&orig_url, &sniffed.media, final_url);
+        if let (true, Ok(seen)) = (may_ask_text, &sniffed.media) {
+            other_cards.extend(seen.meta.iter().filter(|(_, m)| m.elsewhere).map(|(u, _)| u.clone()));
+            if seen.all_streams.iter().any(|u| !other_cards.contains(u)) {
+                let Some(named) = wordpress_try::read_text(repo, &*repair.env, job_id, &orig_url, &cancel).await else { return Ok(()) };
+                text_named = Some(named);
+            }
+        }
         let early_end = sniff_result_end(
             sniff_first,
             sniffed.media.is_ok(),
@@ -1383,7 +1573,7 @@ async fn run_job_steps(
                     "The browser ended on a video platform's page; leaving the choice to yt-dlp",
                 );
             }
-            Ok(bundle) => {
+            Ok(mut bundle) => {
                 // An article's embedded posts are not all videos: the first
                 // X post in a news247 article was a photo, became the job's
                 // video, and sent the job to review while its two real
@@ -1397,12 +1587,21 @@ async fn run_job_steps(
                 let site_memory::SniffScreen { pool, furniture, removed_own } = site_memory::screen_sniff(
                     repo,
                     &orig_url,
-                    snapshot.as_ref(),
+                    // The check's address is no address of the article.
+                    snapshot.as_ref().filter(|_| !robot_check),
                     &bundle.all_streams,
                     job.parent_job_id.is_some(),
                     |u| omni_browser::sniffer::is_demoted(&bundle.meta, u),
                 );
                 furniture_urls.extend(furniture.iter().map(|f| f.url.clone()));
+                // A video seen outside the article that its text names too is in it (P23.5). Never
+                // furniture: a promo put into the text would push the story's own video out.
+                let confirmed = wordpress_try::confirm(&mut bundle, &pool, text_named.as_deref().unwrap_or_default());
+                text_confirmed = confirmed > 0;
+                if text_confirmed {
+                    let event = format!("The article's text names {confirmed} video(s) the browser saw (the site's public WordPress interface)");
+                    note_event(repo, job_id, "INFO", Some(JobStage::Extract), &event);
+                }
                 // An unnamed player page (P21.6a) goes through yt-dlp only as this job's
                 // video, held for MCR: never queued as a sibling or offered.
                 let is_frame = |u: &str| bundle.meta.get(u).is_some_and(|m| m.frame);
@@ -1845,15 +2044,73 @@ async fn run_job_steps(
         }
     }
 
+    // The usual way ended without a video: the ones the article's own text names (P23.5).
+    let story_tried = text_confirmed && end == SniffEnd::Found;
+    if may_ask_text && !story_tried && !siblings_hold_the_rest && !cancel.is_cancelled() && !lost_lease(&process_result) && wordpress_try::found_no_video(&process_result) {
+        let named = match text_named.take() {
+            Some(named) => named,
+            None => match wordpress_try::read_text(repo, &*repair.env, job_id, &orig_url, &cancel).await {
+                Some(named) => named,
+                None => return Ok(()),
+            },
+        };
+        let named = named.into_iter().filter(|u| !other_cards.iter().any(|c| wordpress_try::same_video(c, u))).collect();
+        let take = wordpress_try::Take {
+            repo,
+            engine,
+            owner,
+            url: &orig_url,
+            // The check's address is no address of the article.
+            snapshot: snapshot.as_ref().filter(|_| !robot_check),
+            egress_allow,
+            cancel: &cancel,
+        };
+        match wordpress_try::take_articles_video(&take, &job, named, &mut furniture_urls).await? {
+            Taken::Stop => return Ok(()),
+            Taken::Nothing => {}
+            Taken::Done(result) => process_result = result,
+            Taken::Failed(failure) => {
+                text_failure = Some(failure);
+                own_try = wordpress_try::leave_siblings_alone(repo, job_id, &orig_url, own_try, &mut furniture_urls)?;
+            }
+        }
+    }
+
     if lost_lease(&process_result) {
         warn!("Job #{job_id}: no longer ours; nothing more to do");
         return Ok(());
+    }
+
+    // The site's robot check stood in the article's place and nothing else named a video (P23.5).
+    if robot_check
+        && text_failure.is_none()
+        && process_result.as_ref().is_err_and(|e| {
+            use ErrorCode::*;
+            matches!(classify_pipeline_error(e), NoStreamFound | UnsupportedUrl | Http403 | PipelineFailed)
+        })
+    {
+        // A refusal (403) may pass, as everywhere: its retries come first.
+        if let Some(e) = process_result.as_ref().err().filter(|e| classify_pipeline_error(e) == ErrorCode::Http403) {
+            let ours = !cancel.is_cancelled() && still_ours(repo, job_id, owner);
+            if ours && retry_by_policy(repo, engine, job_id, owner, ErrorCode::Http403, &readable_cause(e))? {
+                return Ok(());
+            }
+        }
+        return finish_site_check(repo, job_id, owner, &orig_url, &cancel);
     }
 
     match process_result {
         Ok(omni_broadcast::pipeline::RunOutcome::Held) => {
             // Made and checked, but held for MCR (P10.5): nothing was delivered.
             park_held(repo, job_id, owner, held_frame_host.as_deref())?;
+            Ok(())
+        }
+        Ok(omni_broadcast::pipeline::RunOutcome::ClipWait(wait)) => {
+            // The site gave its video; the desk chooses what of it goes to Dalet (P23.3).
+            let ours = finish_clip_wait(repo, job_id, owner, &wait)?;
+            if ours && !cancel.is_cancelled() && job.parent_job_id.is_none() && !locker_direct {
+                note_site_outcome(repo, health, job_id, &orig_url, SiteOutcome::Success);
+            }
             Ok(())
         }
         Ok(omni_broadcast::pipeline::RunOutcome::Delivered) => {
@@ -1894,6 +2151,12 @@ async fn run_job_steps(
                 return Ok(());
             }
 
+            // The page's failure is final, but the article's video by its text may still come (P23.5).
+            if let Some((passing, why)) = text_failure.as_ref().filter(|(c, _)| c.is_retryable() && !code.is_retryable()) {
+                if retry_by_policy(repo, engine, job_id, owner, *passing, why)? {
+                    return Ok(());
+                }
+            }
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
                 // yt-dlp could not read the job's own link: one try with its
                 // nightly build (P18.8), before the page's second look and the
@@ -1934,6 +2197,7 @@ async fn run_job_steps(
                     && matches!(code, ErrorCode::NoStreamFound | ErrorCode::UnsupportedUrl | ErrorCode::Http403)
                     && !omni_broadcast::downloader::is_video_platform(&orig_url)
                     && !siblings_hold_the_rest
+                    && !robot_check
                 {
                     // An unnamed player page that failed says nothing of the page's own video (P21.6a).
                     let page_streams = frame_free(&sniffed_streams, &frame_streams);
@@ -1970,8 +2234,11 @@ async fn run_job_steps(
                 // Never for a file-locker share: its link is not a page (P11.15a2).
                 let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {
                     None
-                } else {
+                } else if !robot_check {
                     repair::after_failure_with(repair, &job, owner, &orig_url, code, &snapshot, tried, furniture_urls.clone(), &cancel).await
+                } else {
+                    // Behind a robot check the page is not opened again (P23.5).
+                    None
                 };
                 if let Some(ladder) = ladder {
                     match &ladder {
@@ -2005,6 +2272,11 @@ async fn run_job_steps(
                             finish_delivered(repo, job_id, owner)?;
                             return Ok(());
                         }
+                        repair::Disposition::ClipWait(wait) => {
+                            // Found, and long (P23.3): waiting, not failed, no site-health record.
+                            finish_clip_wait(repo, job_id, owner, &wait)?;
+                            return Ok(());
+                        }
                         repair::Disposition::Parked => {
                             // A trusted recipe's video waits for the watchfolder (P11.2a); its
                             // automatic-delivery marker stays for the delivery after the wait.
@@ -2027,6 +2299,10 @@ async fn run_job_steps(
                     }
                 }
 
+                // The article does have a video, which failed: that says more than "none here" (P23.5).
+                if let Some((c, why)) = text_failure.take().filter(|_| wordpress_try::says_little(code)) {
+                    (code, message) = (c, why);
+                }
                 // Nothing more is written for a job that is no longer ours.
                 if !cancel.is_cancelled() && still_ours(repo, job_id, owner) {
                     let hint_url = if locker_direct { sent_link.as_str() } else { login_site.as_deref().unwrap_or(&job.url) };
@@ -2119,6 +2395,14 @@ where
         None => Ok(false),
         Some(Ok(omni_broadcast::pipeline::RunOutcome::Held)) => {
             finish_held(repo, job_id, owner)?;
+            Ok(true)
+        }
+        Some(Ok(omni_broadcast::pipeline::RunOutcome::ClipWait(wait))) => {
+            if finish_clip_wait(repo, job_id, owner, &wait)? && !cancel.is_cancelled() {
+                if let Some(url) = site {
+                    note_site_outcome(repo, health, job_id, url, SiteOutcome::Success);
+                }
+            }
             Ok(true)
         }
         Some(Ok(omni_broadcast::pipeline::RunOutcome::Delivered)) => {
@@ -2980,8 +3264,8 @@ async fn found_in_article_again(
                 i = engine.stream_length(&probes, job_id, &url, session) => i.and_then(|i| i.duration_secs),
                 _ = cancel.cancelled() => return Again::Stop,
             };
-            let known: Vec<f64> = family.iter().map(|j| j.duration_secs).collect();
-            is_its_length(length, job.duration_secs, &known).then_some(url)
+            let known: Vec<f64> = family.iter().map(|j| j.video_secs()).collect();
+            is_its_length(length, job.video_secs(), &known).then_some(url)
         }
     };
     match found {
@@ -5365,3 +5649,11 @@ mod page_title_name_tests;
 #[cfg(test)]
 #[path = "article_videos_tests.rs"]
 mod article_videos_tests;
+
+#[cfg(test)]
+#[path = "clip_job_tests.rs"]
+mod clip_job_tests;
+
+#[cfg(test)]
+#[path = "wordpress_job_tests.rs"]
+mod wordpress_job_tests;

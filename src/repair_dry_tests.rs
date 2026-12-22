@@ -54,7 +54,7 @@ fn in_a_minute() -> Instant {
 }
 
 fn link(extractor: &str) -> LinkInfo {
-    LinkInfo { extractor: extractor.into(), title: Some("Invented story".into()), duration_secs: Some(93.0), formats: 3 }
+    LinkInfo { extractor: extractor.into(), title: Some("Invented story".into()), duration_secs: Some(93.0), formats: 3, ..Default::default() }
 }
 
 async fn dry(r: &Rig, use_llm: bool) -> DryRunReport {

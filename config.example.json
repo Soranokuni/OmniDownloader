@@ -65,7 +65,9 @@
     "disable_thinking": true,
     "timeout_secs": 30,
     "max_tokens": 400,
-    "keyword_polish": false
+    "keyword_polish": false,
+    "max_calls_per_day": 300,
+    "names_from_links": true
   },
 
   "repair": {
@@ -81,6 +83,11 @@
     "late_after_mins": 10,
     "late_after_urgent_mins": 5,
     "second_chance_window_mins": 120
+  },
+
+  "clip": {
+    "_comment": "Long videos. A video longer than ask_over_mins minutes (0-180; 0 = never ask) is not sent to Dalet until the desk chooses the whole video or a piece of it.",
+    "ask_over_mins": 30
   },
 
   "pacing": {

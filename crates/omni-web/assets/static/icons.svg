@@ -133,4 +133,25 @@
 
   <symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
 
+  <!-- The video window (P23.4) -->
+  <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14"/><path d="M16 5v14"/></symbol>
+
+  <symbol id="volume" viewBox="0 0 24 24">
+    <path d="M4 9.5v5h3.5L12 19V5L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6"/><path d="M18.3 6.3a8 8 0 0 1 0 11.4"/>
+  </symbol>
+  <symbol id="volume-off" viewBox="0 0 24 24">
+    <path d="M4 9.5v5h3.5L12 19V5L7.5 9.5z"/><path d="m16 9.5 5 5"/><path d="m21 9.5-5 5"/>
+  </symbol>
+
+  <symbol id="expand" viewBox="0 0 24 24">
+    <path d="M14 4h6v6"/><path d="m20 4-7 7"/><path d="M10 20H4v-6"/><path d="m4 20 7-7"/>
+  </symbol>
+  <symbol id="shrink" viewBox="0 0 24 24">
+    <path d="M19 11h-6V5"/><path d="m13 11 7-7"/><path d="M5 13h6v6"/><path d="m11 13-7 7"/>
+  </symbol>
+  <symbol id="fullscreen" viewBox="0 0 24 24">
+    <path d="M4 9V4h5"/><path d="M15 4h5v5"/><path d="M20 15v5h-5"/><path d="M9 20H4v-5"/>
+  </symbol>
+
 </svg>

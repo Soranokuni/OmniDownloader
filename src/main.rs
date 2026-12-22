@@ -36,6 +36,7 @@ mod repair;
 mod report_cli;
 mod selfcheck;
 mod site_memory;
+mod social;
 mod tool_heal;
 mod tray;
 mod worker;
@@ -599,6 +600,7 @@ async fn dev_hold(
             println!("Held job #{id}");
         }
         RunOutcome::Delivered => anyhow::bail!("job #{id} was delivered instead of held"),
+        RunOutcome::ClipWait(_) => anyhow::bail!("job #{id} waits for a choice instead of being held"),
     }
     Ok(())
 }
@@ -1786,6 +1788,8 @@ async fn run_daemon(
         delivery_paths.set_per_journalist_day(config.watchfolder_per_journalist_day);
         // How much of the PC the encoder may use, which the panel and the speed test change live (P22.6).
         let live_performance = omni_core::config::LivePerformance::new(config.performance);
+        // A longer video waits for the desk (P23.3); the panel changes the limit live.
+        let live_clip = omni_core::config::LiveClip::new(config.clip);
         let broadcast_engine = Arc::new(BroadcastEngine::new(
             repo.clone(),
             ytdl_path.clone(),
@@ -1823,7 +1827,11 @@ async fn run_daemon(
         // unless automatic yt-dlp updates are off: then the operator wants a fixed yt-dlp.
         .with_nightly_ytdl_try(config.ytdl_auto_update_nightly)
         // A source that failed probe, encode, wrap or the gate gets one more way in (P11.6).
-        .with_second_route(true));
+        .with_second_route(true)
+        // Only the workers ask the desk about a long video (P23.3): the ladder below is a clone.
+        .with_clip_gate(live_clip.clone())
+        // What a finished download says of itself, for the desk (P23.2).
+        .with_source_words(worker::source_words_note(repo.clone())));
 
         health.set(
             omni_core::health::checks::CONFIG,
@@ -1853,10 +1861,20 @@ async fn run_daemon(
         // Before the self-tests (P18.25), so the desk is up while they run. Only the
         // server moves: the mail watcher, recovery and the workers still start after
         // them, and the admin panel's tool installs wait for them (`startup_hold`).
+        // What a mail's links say about their videos (P23.2); a social site's post
+        // through yt-dlp with the site's cookies.
+        let link_titles = omni_email::link_titles::TitleSource::WebAndSocial(Arc::new(social::YtDlpPosts {
+            engine: broadcast_engine.clone(),
+            repo: repo.clone(),
+            gate: update_gate.clone(),
+            ytdl: ytdl_path.clone(),
+            ffmpeg: ytdl_ffmpeg.clone(),
+            temp: temp_path.clone(),
+        }));
         // One LLM assist for the watcher, the admin panel and the health check;
         // the panel swaps it when the settings are saved (plan P4.22).
         let live_llm =
-            omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config).with_titles_when_off());
+            omni_email::assist::LiveAssist::new(omni_email::assist::Assist::from_config(&config).with_titles_when_off().with_titles(link_titles));
         // The mailbox the watcher reads, which the admin panel swaps when the mail settings
         // are saved (P11.11c); a tool update asks it to read the failed mail again (P11.11b).
         let live_mail = omni_email::watcher::LiveMail::new(omni_email::watcher::MailSettings::graph(&config.graph));
@@ -1907,9 +1925,20 @@ async fn run_daemon(
             paths.data.join("performance.json"),
             broadcast_engine.encoder_slots_handle(),
         ));
+        // The desk's look at a long video's source (P23.3); its ffmpeg ends with the daemon.
+        let previews = omni_broadcast::source_preview::SourcePreviews::new(&st_ffmpeg, &st_ffprobe);
+        {
+            let (previews, mut stopped) = (previews.clone(), shutdown_tx.subscribe());
+            tokio::spawn(async move {
+                let _ = stopped.recv().await;
+                previews.stop();
+            });
+        }
         let mut web_state = AppState::new(repo.clone(), config.clone(), config_path.to_path_buf())
             .with_performance(live_performance.clone(), speed_test)
             .with_repair_mode(repair_live_mode.clone())
+            .with_clip(live_clip.clone())
+            .with_previews(previews.clone())
             .with_disk_watch(disk_watch.clone())
             .with_desks(desks.clone())
             .with_url_tester(url_tester.clone())
@@ -2391,6 +2420,13 @@ async fn run_daemon(
             Ok(removed) => info!("Swept {removed} orphaned job workspace(s) from temp/jobs."),
             Err(e) => warn!("Could not list running jobs for the temp sweep: {e:?}"),
         }
+        // Long videos kept for the desk's choice, and source previews (P23.3).
+        {
+            let (repo, temp) = (repo.clone(), temp_path.clone());
+            if let Ok(removed @ 1..) = tokio::task::spawn_blocking(move || omni_core::clip::sweep(&repo, &temp, std::time::SystemTime::now())).await {
+                info!("Swept {removed} folder(s) of kept long videos and previews from temp.");
+            }
+        }
 
         // 5b. Leftover staging files of copies a crash interrupted, in the watchfolder
         // itself (top level, only our own `.name.mxf.tmp` and probe names, 10 minutes old).
@@ -2619,7 +2655,7 @@ async fn run_daemon(
         // The ladder's candidates do not take the second route (P11.6): the ladder has its own
         // budget and its own next candidate. A clone shares every slot, the pacer and the stop flag.
         let ladder_engine = Arc::new((*broadcast_engine).clone().with_second_route(false));
-        let mut repair_env = repair::RealEnv::new(ladder_engine, repair_ffprobe.clone(), ytdl_path.clone(), repair_ffmpeg.clone());
+        let mut repair_env = repair::RealEnv::new(ladder_engine, repair_ffprobe.clone(), ytdl_path.clone(), repair_ffmpeg.clone()).with_source_titles();
         if let (true, Some(model)) = (repair_llm_cfg.active(), repair_llm_cfg.model.as_deref()) {
             let client_cfg = omni_core::config::LlmConfig { timeout_secs: repair_llm_cfg.timeout.as_secs(), ..config.llm.clone() };
             let client = omni_email::llm::LlmClient::from_settings(&config.llm.endpoint, model, &client_cfg)
@@ -4196,6 +4232,11 @@ async fn run_one_task(
                 let removed = sweep_orphan_job_dirs(&repo, &temp_path.join(omni_core::locker::CAPTURES_DIR), retention_days);
                 if removed > 0 {
                     info!("Retention: removed {removed} locker capture folder(s)");
+                }
+                // Long videos kept for the desk's choice, and source previews (P23.3).
+                let removed = omni_core::clip::sweep(&repo, &temp_path, std::time::SystemTime::now());
+                if removed > 0 {
+                    info!("Retention: removed {removed} folder(s) of kept long videos and previews");
                 }
                 sweep_evidence(&repo, &temp_path.join("evidence"), evidence_days, evidence_max_bytes);
                 // A benchmark killed mid-run leaves cookie copies behind; nothing running, nothing kept.

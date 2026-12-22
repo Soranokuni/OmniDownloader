@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-t="admin.page.title">OmniDownloader</title>
-<link rel="stylesheet" href="/static/app.css?v=19">
+<link rel="stylesheet" href="/static/app.css?v=20">
 <link rel="icon" href="data:,">
 <style>
   .admin-layout { display:grid; grid-template-columns: 220px 1fr; gap:20px; align-items:start; }
@@ -205,6 +205,10 @@
           <input type="number" id="llm-tokens" min="50" max="8000" value="400">
         </div>
       </div>
+      <div>
+        <label for="llm-max-calls" data-t="admin.llm.max_calls"></label>
+        <input type="number" id="llm-max-calls" min="0" max="100000" value="300">
+      </div>
       <label class="row tight" style="margin:0">
         <input type="checkbox" id="llm-no-thinking" style="width:auto" checked>
         <span data-t="admin.llm.no_thinking"></span>
@@ -212,6 +216,10 @@
       <label class="row tight" style="margin:0">
         <input type="checkbox" id="llm-polish" style="width:auto">
         <span data-t="admin.llm.polish"></span>
+      </label>
+      <label class="row tight" style="margin:0">
+        <input type="checkbox" id="llm-names-from-links" style="width:auto" checked>
+        <span data-t="admin.llm.names_from_links"></span>
       </label>
       <div class="row">
         <button class="btn" type="button" id="llm-test" data-t="admin.test"></button>
@@ -275,6 +283,10 @@
       <div class="grid-2">
         <div><label for="op-late" data-t="admin.op.late"></label><input type="number" id="op-late" min="1" max="120"></div>
         <div><label for="op-late-urgent" data-t="admin.op.late_urgent"></label><input type="number" id="op-late-urgent" min="1" max="120"></div>
+      </div>
+      <div>
+        <label for="op-clip" data-t="admin.op.clip"></label><input type="number" id="op-clip" min="0" max="180" aria-describedby="op-clip-help">
+        <p class="note" id="op-clip-help" style="margin:4px 0 0" data-t="admin.op.clip.help"></p>
       </div>
       <button class="btn btn-primary" type="button" id="op-save" data-t="admin.save"></button>
       <p id="op-result" class="note" style="white-space:pre-line"></p>
@@ -831,6 +843,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=67"></script>
+<script type="module" src="/static/admin.js?v=69"></script>
 </body>
 </html>

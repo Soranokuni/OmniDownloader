@@ -115,6 +115,20 @@ impl SourceProbe {
     pub fn expected_output_frames(&self) -> u64 {
         (self.duration_secs * 25.0).round().max(0.0) as u64
     }
+
+    /// Where the picture ends, in seconds from the start: the end a piece can
+    /// have. The file itself can be longer (sound after the last picture).
+    pub fn picture_secs(&self) -> f64 {
+        self.video.duration_secs.map_or(self.duration_secs, |v| v.min(self.duration_secs))
+    }
+
+    /// This source as if it held only `cut` (P23.3): everything that follows
+    /// the length (limits, free space, progress, the checks) follows the piece.
+    pub fn of_piece(mut self, cut: &omni_core::clip::Cut) -> Self {
+        self.duration_secs = cut.len_secs();
+        self.video.duration_secs = Some(cut.len_secs());
+        self
+    }
 }
 
 /// The longest source the station takes, in seconds: 3 hours (P17.66, owner
@@ -248,6 +262,9 @@ pub async fn probe(ffprobe: &Path, media: &Path) -> Result<SourceProbe> {
     parse(&out.stdout).with_context(|| format!("Could not interpret ffprobe output for {media:?}"))
 }
 
+/// The error of a file without a picture.
+pub(crate) const NO_PICTURE: &str = "Source has no usable video stream";
+
 /// Parse ffprobe's JSON. Split out so the decision matrix can be tested against
 /// recorded output without running ffprobe.
 pub fn parse(json: &str) -> Result<SourceProbe> {
@@ -294,7 +311,7 @@ pub fn parse(json: &str) -> Result<SourceProbe> {
             let h = s.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
             w * h
         })
-        .ok_or_else(|| anyhow!("Source has no usable video stream"))?;
+        .ok_or_else(|| anyhow!(NO_PICTURE))?;
 
     let width = video.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let height = video.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;

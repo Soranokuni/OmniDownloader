@@ -5,10 +5,10 @@
  * descriptions, audit messages, error codes) is shown as it comes.
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=9';
-import { sectionShown } from '/static/admin-common.js?v=26';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=25';
-import { t } from '/static/admin-text.js?v=25';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
+import { sectionShown } from '/static/admin-common.js?v=28';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=26';
+import { t } from '/static/admin-text.js?v=27';
 
 /* ------------------------------------------------------------------ *
  * Dependencies
@@ -392,8 +392,8 @@ document.getElementById('mailrules-add').addEventListener('click', () => editRul
  * Codes only, shown through the dictionary; the server keeps no text.
  * ------------------------------------------------------------------ */
 
-const ASSIST_TRIGGERS = ['routed_unresolved', 'open_for', 'group', 'keyword_missing', 'keyword_uncertain', 'keyword_polish', 'desk', 'named_phrase'];
-const ASSIST_CALLS = ['ok', 'timeout', 'unreachable', 'http_error', 'malformed', 'paused', 'disabled', 'not_called'];
+const ASSIST_TRIGGERS = ['routed_unresolved', 'open_for', 'group', 'keyword_missing', 'keyword_uncertain', 'keyword_polish', 'desk', 'named_phrase', 'link_names'];
+const ASSIST_CALLS = ['ok', 'timeout', 'unreachable', 'http_error', 'malformed', 'paused', 'disabled', 'not_called', 'capped'];
 const ASSIST_JOURNALIST = ['accepted', 'not_on_roster', 'not_a_candidate', 'sender', 'empty', 'malformed', 'named_unrostered'];
 
 /** The filter options, once; the first option («Όλα») is in the page. */
@@ -414,6 +414,16 @@ function assistCountLine(title, counts, key) {
   return el('div', {}, el('strong', {}, `${title}: `), parts.length ? parts.join(' · ') : t('admin.assist.counts.none'));
 }
 
+/** One line of what the assist used (P23.1): calls, tokens, and an estimated cost when the prices are known. */
+function assistUsageLine(title, u) {
+  const n = (v) => Number(v || 0).toLocaleString();
+  const parts = [t('admin.assist.usage.line', {
+    calls: n(u.calls), input: n(u.tokens_in), cached: n(u.tokens_cached), written: n(u.tokens_cache_write), output: n(u.tokens_out),
+  })];
+  if (u.cost_usd !== null && u.cost_usd !== undefined) parts.push(t('admin.assist.usage.cost', { usd: u.cost_usd.toFixed(4) }));
+  return el('div', {}, el('strong', {}, `${title}: `), parts.join(' · '));
+}
+
 async function loadAssistJournal() {
   fillAssistFilters();
   const params = new URLSearchParams();
@@ -430,7 +440,10 @@ async function loadAssistJournal() {
   }
   const c = data.counts || {};
   const words = (c.by_word || []).map((w) => `${w.word}: ${w.n}`);
+  const used = data.usage || {};
   render('assist-counts', [
+    used.today && assistUsageLine(t('admin.assist.usage.today'), used.today),
+    used.last_30_days && assistUsageLine(t('admin.assist.usage.month'), used.last_30_days),
     el('div', { class: 'note' }, t('admin.assist.counts.days', { n: data.days })),
     assistCountLine(t('admin.assist.counts.triggers'), c.by_trigger, 'admin.assist.trigger'),
     assistCountLine(t('admin.assist.counts.calls'), c.by_call, 'admin.assist.call'),

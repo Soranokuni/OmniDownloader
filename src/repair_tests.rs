@@ -126,7 +126,7 @@ impl MockModel {
         Self {
             answers: Mutex::new(answers.into_iter().map(Ok).collect()),
             asked: Mutex::new(Vec::new()),
-            usage: Usage { prompt_tokens: 1000, completion_tokens: 100 },
+            usage: Usage { prompt_tokens: 1000, completion_tokens: 100, ..Usage::default() },
             hang: false,
             panics: AtomicBool::new(false),
         }
@@ -2311,6 +2311,26 @@ async fn a_trusted_recipe_delivers_through_the_pipeline_and_scores_a_use_not_an_
     assert!(r.repo.get_recent_audit_logs(5).unwrap().iter().any(|a| a.message.contains("delivered without approval")), "an audit row");
     // The ladder never sets a status: the worker does.
     assert_eq!(r.repo.get_job(r.job.id).unwrap().unwrap().status, JobStatus::Running);
+}
+
+/// P23.3: a trusted recipe that found a long video delivers nothing unasked.
+/// The job waits, no other candidate is tried, no use is scored, and the
+/// attempt no longer says that an automatic delivery is under way.
+#[tokio::test]
+async fn a_long_video_of_a_trusted_recipe_waits_instead_of_being_delivered() {
+    let (r, id) = trusted_rig(5, 5);
+    let wait = omni_broadcast::clip_gate::ClipWait { source: Some("source.mp4".into()), source_ms: 2_820_000, why: omni_broadcast::clip_gate::Why::Long };
+    r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::ClipWait(wait.clone())));
+    let res = go(&r, Some(page(&next_data(A))), &Prior::default()).await;
+    assert!(matches!(&res, LadderResult::ClipWait(w) if *w == wait), "{res:?}");
+    for mode in [RepairMode::Hold, RepairMode::Shadow] {
+        assert_eq!(disposition(&res, mode, Duration::from_secs(60)), Disposition::ClipWait(wait.clone()));
+    }
+    let d = r.fake.downloads();
+    assert_eq!((d.len(), d[0].2), (1, DeliveryMode::Deliver), "it was a delivery without approval");
+    assert_eq!(site_counts(&r, id), (5, 0, 5), "no delivery is scored");
+    assert_eq!(r.repo.latest_attempt(r.job.id).unwrap().unwrap().outcome.as_deref(), Some("clip_wait"));
+    assert!(!r.repo.get_recent_audit_logs(20).unwrap().iter().any(|a| a.message.contains("delivered without approval")));
 }
 
 #[tokio::test]

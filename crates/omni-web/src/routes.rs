@@ -547,6 +547,7 @@ const DESK_SERVER_ONLY: &[&str] = &[
     "lease_owner",
     "lease_expires_at",
     "source_path",
+    "clip_source",
     "ready_path",
     "ready_sha256",
     "url_normalized",
@@ -638,7 +639,7 @@ fn auto_delivered_for_desk(extras: &DeskExtras, job: &omni_core::models::Job) ->
 
 /// [`omni_core::repository::Repository::desk_extras`] for `jobs`; empty on a
 /// database error (the cards then show no held or repair details, as before).
-fn extras_for(state: &AppState, jobs: &[&omni_core::models::Job]) -> DeskExtras {
+pub(crate) fn extras_for(state: &AppState, jobs: &[&omni_core::models::Job]) -> DeskExtras {
     state.repo.desk_extras(jobs).unwrap_or_else(|e| {
         tracing::warn!("The desk's held and repair details could not be read: {e:#}");
         DeskExtras::default()
@@ -755,6 +756,7 @@ pub async fn api_get_jobs(
                 let mut v = job_for_desk(&state.repo, j, late);
                 strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
+                crate::clip_desk::describe(&state, &extras, j, &mut v);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
                     v["queue_position"] = serde_json::json!(pos);
@@ -780,6 +782,22 @@ pub async fn api_get_jobs(
     Err(ApiError::bad_request("A view is required: live, review, approval, completed or late."))
 }
 
+/// Whether the desk may choose what of this long video is made (P23.3): the
+/// repository's rule, and no worker still stopping on it.
+pub(crate) fn can_choose_piece(state: &AppState, extras: &DeskExtras, job: &omni_core::models::Job) -> bool {
+    extras.can_choose_piece.contains(&job.id) && !state.busy_jobs.contains(job.id)
+}
+
+/// One job as `/api/jobs/:id` gives it, for the answer to a desk's action.
+pub(crate) async fn job_as_the_desk_reads_it(state: &AppState, job: &omni_core::models::Job) -> serde_json::Value {
+    let extras = extras_for(state, &[job]);
+    let mut desk_job = job_for_desk(&state.repo, job, late_after(state).await);
+    desk_job["held"] = held_for_desk(&extras, job);
+    crate::clip_desk::describe(state, &extras, job, &mut desk_job);
+    desk_job["repair"] = repair_for_desk(state, &extras, job, next_choice_allowed(state).await);
+    desk_job
+}
+
 pub async fn api_get_job(
     RequireMcr(_): RequireMcr,
     AxumPath(job_id): AxumPath<i64>,
@@ -795,11 +813,7 @@ pub async fn api_get_job(
         .repo
         .recent_job_events(job_id, 80)
         .map_err(internal_error("Could not read the job."))?;
-    let extras = extras_for(&state, &[&job]);
-    let mut desk_job = job_for_desk(&state.repo, &job, late_after(&state).await);
-    desk_job["held"] = held_for_desk(&extras, &job);
-    desk_job["repair"] = repair_for_desk(&state, &extras, &job, next_choice_allowed(&state).await);
-    Ok(Json(serde_json::json!({ "job": desk_job, "events": events })))
+    Ok(Json(serde_json::json!({ "job": job_as_the_desk_reads_it(&state, &job).await, "events": events })))
 }
 
 #[derive(Deserialize)]
@@ -929,7 +943,7 @@ pub struct OverridePayload {
 
 /// A worker that was cancelled is still stopping: the job must not start again
 /// in the same workspace yet (plan P7.20).
-fn refuse_while_stopping(state: &AppState, job_id: i64) -> Result<(), ApiError> {
+pub(crate) fn refuse_while_stopping(state: &AppState, job_id: i64) -> Result<(), ApiError> {
     if state.busy_jobs.contains(job_id) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1147,7 +1161,7 @@ fn not_retryable() -> ApiError {
 
 /// Another job already has the link (P17.63): running this one again would put
 /// a second file of the same video on air.
-fn link_has_a_twin(twin: i64) -> ApiError {
+pub(crate) fn link_has_a_twin(twin: i64) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "DUPLICATE_LINK", format!("Αυτός ο σύνδεσμος είναι ήδη η εργασία #{twin}."))
 }
 
@@ -3351,6 +3365,7 @@ pub async fn api_get_mail_view(
                 let mut v = job_for_desk(&state.repo, j, late);
                 strip_server_only(&mut v);
                 v["held"] = held_for_desk(&extras, j);
+                crate::clip_desk::describe(&state, &extras, j, &mut v);
                 v["repair"] = repair_for_desk(&state, &extras, j, next_ok);
                 if let Some(pos) = positions.get(&j.id) {
                     v["queue_position"] = serde_json::json!(pos);
@@ -3414,6 +3429,8 @@ pub async fn api_get_mail_view(
         "how": summary.as_ref().map(|s| omni_email::mail_view::how_el(s.how)),
         "group_code": summary.as_ref().and_then(|s| s.group.as_ref().map(|g| g.code.clone())),
         "urgent": summary.as_ref().is_some_and(|s| s.urgent),
+        // What the journalist asks beyond the links (P23.2), or null.
+        "desk_note": summary.as_ref().and_then(|s| s.desk_note.clone()),
         "notes": view.notes,
         "text": view.text,
         "links": links,
@@ -4225,6 +4242,12 @@ pub struct LlmSettingsPayload {
     /// could not make.
     #[serde(default)]
     keyword_polish: bool,
+    /// Left out (a page from before P23.1): the saved limit stays.
+    #[serde(default)]
+    max_calls_per_day: Option<u32>,
+    /// Left out (a page from before P23.2): the saved choice stays.
+    #[serde(default)]
+    names_from_links: Option<bool>,
 }
 
 fn default_llm_timeout_payload() -> u64 {
@@ -4265,6 +4288,8 @@ fn llm_settings(
         timeout_secs: p.timeout_secs.clamp(5, 300),
         max_tokens: p.max_tokens.clamp(50, 8000),
         keyword_polish: p.keyword_polish,
+        max_calls_per_day: p.max_calls_per_day.unwrap_or(saved.llm.max_calls_per_day).min(100_000),
+        names_from_links: p.names_from_links.unwrap_or(saved.llm.names_from_links),
         provider: {
             let v = p.provider.trim().to_lowercase();
             if v.is_empty() { "custom".into() } else { v.chars().take(30).collect() }
@@ -4288,6 +4313,8 @@ pub async fn api_admin_get_llm(RequireAdmin(_): RequireAdmin, State(state): Stat
         "max_tokens": cfg.llm.max_tokens,
         "disable_thinking": cfg.llm.disable_thinking,
         "keyword_polish": cfg.llm.keyword_polish,
+        "max_calls_per_day": cfg.llm.max_calls_per_day,
+        "names_from_links": cfg.llm.names_from_links,
         "key_set": !cfg.llm.api_key.is_empty(),
         "online": !omni_email::llm::is_local_endpoint(&cfg.llm.endpoint),
         "in_use": state.llm.current().describe(),
@@ -4318,7 +4345,8 @@ pub async fn api_admin_save_llm(
     cfg.llm = llm;
     cfg.save_to_file(&state.config_path).map_err(internal_error("Could not save the configuration."))?;
     // The daemon's assist: page titles with the model off too (P21.4).
-    let assist = omni_email::assist::Assist::from_config(&cfg).with_titles_when_off();
+    // The new one looks links up as the old one did (P23.2: the social lookup is set once, at start).
+    let assist = omni_email::assist::Assist::from_config(&cfg).with_titles_when_off().with_titles(state.llm.current().titles());
     let described = assist.describe();
     state.llm.replace(assist);
     let _ = state.repo.log_audit(

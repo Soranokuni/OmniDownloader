@@ -378,23 +378,25 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 42),
-        ("inbox.js", 51),
-        ("approval.js", 37),
-        ("notify.js", 37),
-        ("mcr.js", 81),
-        ("status.js", 25),
+        ("desk.js", 43),
+        ("inbox.js", 52),
+        ("approval.js", 38),
+        ("notify.js", 38),
+        ("mcr.js", 82),
+        ("status.js", 26),
         ("status.css", 15),
-        ("worklist.js", 24),
-        ("undo.js", 26),
-        ("dialog.js", 25),
-        ("keys.js", 23),
-        ("sound.js", 22),
-        ("board.js", 20),
-        ("user.js", 37),
-        ("toast.js", 25),
-        ("text.js", 23),
-        ("text.el.js", 23),
+        ("worklist.js", 25),
+        ("undo.js", 27),
+        ("dialog.js", 26),
+        ("keys.js", 24),
+        ("sound.js", 23),
+        ("board.js", 21),
+        ("user.js", 38),
+        ("toast.js", 26),
+        ("text.js", 24),
+        ("text.el.js", 24),
+        ("player.js", 1),
+        ("timecode.js", 1),
     ] {
         let needle = format!("/static/{module}?v=");
         let mut found = std::collections::BTreeSet::new();
@@ -829,6 +831,7 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
     let words = desk_dictionary(&assets);
     let groups = wl.split("export const GROUPS = [").nth(1).and_then(|s| s.split("];").next()).expect("GROUPS");
     let agreed = [
+        ("long", "Μεγάλα βίντεο: ολόκληρο ή κομμάτι;"),
         ("cookies", "Χρειάζεται σύνδεση (cookies)"),
         ("novideo", "Δεν βρέθηκε βίντεο"),
         ("manual", "Χειροκίνητη λήψη"),
@@ -853,12 +856,15 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
         assert!(!needs.contains(status), "{status} would be in the work list");
     }
     // Every code the groups name is a real one (a typo would silently land in «Άλλο»).
-    for list in ["COOKIE_CODES", "NO_VIDEO_CODES", "MANUAL_CODES"] {
+    for list in ["LONG_CODES", "COOKIE_CODES", "NO_VIDEO_CODES", "MANUAL_CODES"] {
         let body = wl.split(&format!("const {list} = [")).nth(1).and_then(|s| s.split("];").next()).expect(list);
         for code in body.split(',').map(|c| c.trim().trim_matches('\'')).filter(|c| !c.is_empty()) {
             assert!(ErrorCode::from_code(code).is_some(), "{list} names {code}, which is not an error code");
         }
     }
+    // P23.5: a robot check in the page's place: another link is the way on.
+    let no_video = wl.split("const NO_VIDEO_CODES = [").nth(1).and_then(|s| s.split("];").next()).unwrap();
+    assert!(no_video.contains("'SITE_CHECK'"), "SITE_CHECK would land in «Άλλο»");
     // The state decides before the code: a file-locker link is a manual download.
     let group_of = wl.split("export function groupOf").nth(1).and_then(|s| s.split("\n}").next()).expect("groupOf");
     let state = group_of.find("job.status === 'MANUAL_DOWNLOAD'").expect("groupOf does not look at the state");
@@ -905,6 +911,8 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
         match act {
             "finish" => "action.done".into(),
             "restore" => "action.restore".into(),
+            "cut" => "action.cut".into(),
+            "preview" => "action.preview".into(),
             "other-link" => "mail.other_link".into(),
             _ => {
                 let key = if act.contains('-') { format!("'{act}': ") } else { format!("{act}: ") };
@@ -914,7 +922,7 @@ fn the_review_tab_is_a_work_list_grouped_by_what_to_do() {
         }
     };
     let mut panel = format!("{history}\n{card}");
-    for act in ["retry", "finish", "other-link", "rename", "redownload", "undo-done", "undo-ingest", "history", "archive", "cancel", "remove", "restore"] {
+    for act in ["retry", "cut", "preview", "finish", "other-link", "rename", "redownload", "undo-done", "undo-ingest", "history", "archive", "cancel", "remove", "restore"] {
         if gate(desk, act, "review") != "never" {
             panel.push_str(&format!("\nt('{}')", label_key(act)));
         }
@@ -983,7 +991,7 @@ fn the_desk_uses_no_native_dialogs() {
     };
     let desk_modules = [
         "app.js", "desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js",
-        "status.js", "worklist.js", "undo.js", "dialog.js", "toast.js", "keys.js", "sound.js", "board.js",
+        "status.js", "worklist.js", "undo.js", "dialog.js", "toast.js", "keys.js", "sound.js", "board.js", "player.js", "timecode.js",
     ];
     for module in desk_modules {
         let src = code(module);
@@ -1116,7 +1124,7 @@ fn the_desk_uses_no_native_dialogs() {
     for gate in ["sel ||", "sel &&", "else if (sel)"] {
         assert!(!more.contains(gate), "an Email-tab card still hides actions until selected: {gate}");
     }
-    assert!(builder.contains("let first = null;\n  if (next === 'retry') first = button('retry',") && builder.contains("end.push(button('finish', 'btn', t('action.done'), finishTitle(job)))"), "the next step or «Ολοκληρώθηκε» is not on the card:\n{builder}");
+    assert!(builder.contains("let first = null;\n  if (next === 'cut') first = button('cut',") && builder.contains("end.push(button('finish', 'btn', t('action.done'), finishTitle(job)))"), "the next step or «Ολοκληρώθηκε» is not on the card:\n{builder}");
     // P19.9: a wrap with only the rail's helpers in its menu is there only while the rail is narrow.
     assert!(
         builder.contains("end.push(el('div', { class: moreActs(job, opts).length ? 'menu-wrap' : 'menu-wrap narrow-only' }, menuButton("),
@@ -1450,7 +1458,7 @@ fn the_desk_is_laid_out_for_the_control_room() {
     // sticky heights of P19.11) and a computed scroll margin.
     for module in [
         "desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "status.js", "worklist.js", "undo.js", "dialog.js",
-        "toast.js", "keys.js", "sound.js", "board.js",
+        "toast.js", "keys.js", "sound.js", "board.js", "player.js", "timecode.js",
     ] {
         let src = assets.get(&format!("static/{module}")).unwrap_or_else(|| panic!("{module} shipped"));
         for (i, _) in src.match_indices("style: ") {
@@ -1464,6 +1472,7 @@ fn the_desk_is_laid_out_for_the_control_room() {
                     || value.starts_with("setProperty('--header-h'")
                     || value.starts_with("setProperty('--sticky-top'")
                     || value.starts_with("setProperty('--pop-shift'")
+                    || value.starts_with("setProperty('--pl-")
                     || value.starts_with("scrollMarginTop"),
                 "{module} sets a style property: {}",
                 &value[..value.len().min(60)]
@@ -1502,10 +1511,10 @@ fn a_refused_secret_save_is_told_in_greek_on_a_greek_page() {
     );
     // The server sends that code.
     assert!(include_str!("../src/routes.rs").contains("\"SECRET_STORE_UNREADABLE\""), "the server never sends the code");
-    // app.js changed in P17.50 and again in P19: every page imports it at v=9.
+    // app.js changed in P17.50 and again in P19: every page imports it at v=10.
     for (name, src) in &assets {
         for (i, _) in src.match_indices("/static/app.js?v=") {
-            assert!(src[i..].starts_with("/static/app.js?v=9'"), "{name} imports an old app.js");
+            assert!(src[i..].starts_with("/static/app.js?v=10'"), "{name} imports an old app.js");
         }
     }
 }
@@ -1706,7 +1715,7 @@ fn every_word_of_the_desk_is_in_one_dictionary() {
     let greek = |s: &str| s.chars().any(|c| ('\u{0370}'..='\u{03FF}').contains(&c));
     let modules = [
         "desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "status.js", "worklist.js", "undo.js",
-        "dialog.js", "toast.js", "text.js", "keys.js", "sound.js", "board.js",
+        "dialog.js", "toast.js", "text.js", "keys.js", "sound.js", "board.js", "player.js", "timecode.js",
     ];
 
     // The lookup: a language switch, Greek the default and the fallback.
@@ -1843,7 +1852,7 @@ fn the_desk_works_from_the_keyboard() {
     let mcr = code("mcr.js");
     assert!(mcr.contains("initKeys({"), "the desk never listens to the keyboard");
     let card = function_body(&mcr, "reviewCard");
-    assert!(card.contains("return navCard(card, {") && card.contains("retry: locker ? null : () => retryJob(job),"), "a review card is not on the keyboard");
+    assert!(card.contains("return navCard(card, {") && card.contains("retry: locker || job.clip_state === 'wait' ? null : () => retryJob(job),"), "a review card is not on the keyboard");
     // P19.6: Enter on a review card opens its «Περισσότερα ▾» (the menu helper: focus on its first line).
     assert!(card.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"), "Enter does not open the review card's menu");
     let approval = code("approval.js");
@@ -1861,7 +1870,7 @@ fn the_desk_works_from_the_keyboard() {
     assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
     // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
     let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
-    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=26';"), "keys.js does not reach undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=27';"), "keys.js does not reach undoLast");
     assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
     // E: only on the focused card itself (not a button in its row), through the card's declared act.
     let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
@@ -1944,7 +1953,7 @@ fn the_desk_works_from_the_keyboard() {
     // Real buttons only.
     let desk_modules = [
         "desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "status.js", "worklist.js", "undo.js",
-        "dialog.js", "toast.js", "keys.js", "text.js", "sound.js", "board.js",
+        "dialog.js", "toast.js", "keys.js", "text.js", "sound.js", "board.js", "player.js", "timecode.js",
     ];
     for module in desk_modules {
         let src = code(module);
@@ -3049,8 +3058,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=37"), "user.html does not import user.js?v=37");
-    assert!(!page.contains("/static/user.js?v=36"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=38"), "user.html does not import user.js?v=38");
+    assert!(!page.contains("/static/user.js?v=37"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -3127,11 +3136,11 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=67"), "admin.html does not import admin.js?v=67");
-    assert!(!admin.contains("/static/admin.js?v=66"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=69"), "admin.html does not import admin.js?v=69");
+    assert!(!admin.contains("/static/admin.js?v=68"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
-    assert!(login.contains("/static/login.js?v=10"), "login.html does not import login.js?v=10");
-    assert!(!login.contains("/static/login.js?v=9\""), "login.html still imports the old login.js");
+    assert!(login.contains("/static/login.js?v=11"), "login.html does not import login.js?v=11");
+    assert!(!login.contains("/static/login.js?v=10\""), "login.html still imports the old login.js");
 
     let js = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(js.contains("password_change_required"), "admin.js ignores the first-run flag");
@@ -3253,7 +3262,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["36".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["38".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -3904,7 +3913,7 @@ fn job_cards_offer_done_and_archive_beside_remove() {
     let order = desk.split("export const MORE_ORDER = [").nth(1).and_then(|s| s.split("];").next()).expect("MORE_ORDER");
     assert_eq!(
         order,
-        "'retry', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'",
+        "'retry', 'cut', 'rename', 'redownload', 'undo-done', 'undo-ingest', 'history', 'archive', 'cancel', 'remove'",
         "the menu's lines are not in the agreed order"
     );
     assert!(desk.contains("const DANGER = ['cancel', 'remove'];"), "«Ακύρωση» / «Αφαίρεση» are not the red lines");
@@ -4067,7 +4076,8 @@ fn the_assist_journal_is_wired_and_worded() {
     let mut keys: Vec<String> = [
         "title", "about", "csv", "all", "empty", "filter_trigger", "filter_outcome", "col.when", "col.triggers",
         "col.rules", "col.call", "col.model", "col.word", "col.ms", "col.mcr", "counts.days", "counts.triggers",
-        "counts.calls", "counts.journalist", "counts.words", "counts.renames", "counts.median", "counts.none",
+        "counts.calls", "counts.journalist", "counts.words", "counts.renames", "counts.median", "counts.none", "usage.today",
+        "usage.month", "usage.line", "usage.cost",
     ]
     .iter()
     .map(|k| format!("admin.assist.{k}"))
@@ -4661,7 +4671,7 @@ fn a_video_card_reads_the_same_on_every_tab() {
     let open = function_body(&desk, "openMenu");
     assert!(open.contains("if (line.danger) item.classList.add('danger');"), "a red line is drawn plain:\n{open}");
     // The next step is an outline in the card's state colour.
-    for (next, cls) in [("retry", "'btn btn-state warn'"), ("finish", "'btn btn-state warn'"), ("ingest", "'btn btn-state'")] {
+    for (next, cls) in [("cut", "'btn btn-state warn'"), ("retry", "'btn btn-state warn'"), ("finish", "'btn btn-state warn'"), ("ingest", "'btn btn-state'")] {
         assert!(builder.contains(&format!("if (next === '{next}') first = button('{next}', {cls},")), "the next step {next} is not a state outline:\n{builder}");
     }
     assert!(css.contains(".btn.btn-state.warn { color: var(--warn); border-color: var(--warn); }") && css.contains(".btn.btn-quiet { background: none; border-color: transparent; }"), "no amber outline or quiet button");
@@ -4678,7 +4688,7 @@ fn a_video_card_reads_the_same_on_every_tab() {
     // rows), plus the brief's additions for a video that is not removed. Review: whatever removed_at
     // (the hidden ones shown); completed and queue: «Νέα λήψη…» on an archived delivered row too;
     // the mail rail: a removed video has «Επαναφορά» and its link only.
-    let expected: [(&str, [&str; 4]); 13] = [
+    let expected: [(&str, [&str; 4]); 15] = [
         ("retry", ["(j) => working(j) && RETRYABLE.includes(j.status)", "never", "(j) => RETRYABLE.includes(j.status)", "never"]),
         ("finish", ["(j) => canFinish(j) && j.status !== 'AWAITING_APPROVAL'", "(j) => canFinish(j)", "always", "never"]),
         ("ingest", ["(j) => !isGone(j) && canIngest(j)", "(j) => !isGone(j) && canIngest(j)", "never", "(j) => !isGone(j) && canIngest(j)"]),
@@ -4700,6 +4710,9 @@ fn a_video_card_reads_the_same_on_every_tab() {
         ("cancel", ["(j) => working(j) && isLive(j)", "(j) => isLive(j)", "never", "never"]),
         ("remove", ["(j) => !isGone(j) && !isDelivered(j) && j.status !== 'AWAITING_APPROVAL'", "(j) => isLive(j)", "(j) => !isGone(j)", "never"]),
         ("restore", ["(j) => isGone(j)", "never", "(j) => isGone(j)", "never"]),
+        // P23.4: the server decides both; the page only never offers to watch what has its own way to it.
+        ("cut", ["(j) => choosable(j)", "(j) => choosable(j)", "(j) => choosable(j)", "never"]),
+        ("preview", ["(j) => watchable(j)", "(j) => watchable(j)", "(j) => watchable(j)", "(j) => watchable(j)"]),
     ];
     for (act, by_tab) in expected {
         for (ctx, want) in ["mail", "queue", "review", "completed"].into_iter().zip(by_tab) {
@@ -4720,7 +4733,7 @@ fn a_video_card_reads_the_same_on_every_tab() {
     }
     // What is not the next step is still on the card or in the menu: «Δοκιμή ξανά» in the menu when it
     // is not the next step, «Ολοκληρώθηκε» at the right edge when it is not, beside «Επαναφορά».
-    assert!(function_body(&desk, "moreActs").contains("&& !(act === 'retry' && next === 'retry'));"), "«Δοκιμή ξανά» is lost when it is not the next step");
+    assert!(function_body(&desk, "moreActs").contains("&& act !== next);"), "«Δοκιμή ξανά» is lost when it is not the next step");
     assert!(builder.contains("if (next !== 'finish' && offers('finish', job, opts)) end.push(button('finish', 'btn', t('action.done'), finishTitle(job)));\n  if (offers('restore', job, opts))"), "«Ολοκληρώθηκε» is lost when it is not the next step, or beside «Επαναφορά»");
     // Each tab passes the hooks its gates need: the mail its rename and link field; the queue its
     // rename; the review card its rename, link field and history.
@@ -4775,7 +4788,7 @@ fn a_video_card_reads_the_same_on_every_tab() {
     assert!(order.ends_with("'cancel', 'remove'"), "«Ακύρωση» / «Αφαίρεση» are not last: {order}");
 
     // (e) R and Enter on a review card: retry, and its «Περισσότερα ▾».
-    assert!(review.contains("retry: locker ? null : () => retryJob(job),") && review.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"));
+    assert!(review.contains("retry: locker || job.clip_state === 'wait' ? null : () => retryJob(job),") && review.contains("open: () => card.querySelector('[data-act=\"more\"]')?.click(),"));
     // (f) The completed table, the opened mail and a queue card do not clip or cover an open menu.
     for rule in [
         ".card.flush:has(tr.menu-open) { overflow: visible; }",
@@ -5481,4 +5494,69 @@ fn news_is_not_an_error() {
     assert!(toast.contains("const DESK = document.body.classList.contains('desk-page');") && toast.contains("if (!DESK) {\n    setTimeout(() => node.remove(), PASSING_MS);\n    return;\n  }"), "/user's notes changed");
     assert!(toast.contains("while (notes.children.length > MAX_NOTES) drop(notes.firstElementChild);") && toast.contains("export const MAX_NOTES = 3;"), "the desk's notes pile up");
     assert!(!assets["user.html"].contains("desk-page"), "/user takes the desk's place for messages");
+}
+
+/// P23.4: the window for watching a video and for choosing a piece of a long one: the server alone
+/// says when it is offered, a waiting video offers the choice and not «Δοκιμή ξανά» first, closing
+/// frees the file, others' words are text, and every word of it is in the dictionary.
+/// How the window behaves is player_browser_tests.rs; here is only what the source must keep.
+#[test]
+fn the_video_window_is_offered_by_the_servers_word_and_lets_go_of_the_file() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    let src = |name: &str| -> String {
+        assets[&format!("static/{name}")].lines().filter(|l| !is_comment(l)).collect::<Vec<_>>().join("\n")
+    };
+    let (desk, player, inbox, mcr) = (src("desk.js"), src("player.js"), src("inbox.js"), src("mcr.js"));
+
+    assert!(desk.contains("const choosable = (j) => j.can_choose_piece === true;"), "the page has its own rule for when a piece can be chosen");
+    assert!(desk.contains("const watchable = (j) => j.has_source === true && j.status !== 'AWAITING_APPROVAL' && j.clip_state !== 'wait';"));
+    let next = function_body(&desk, "nextStep");
+    assert!(next.contains("if (job.clip_state === 'wait') return offers('cut', job, opts) ? 'cut' : null;\n  if (opts.ctx"), "a waiting video has another next step:\n{next}");
+
+    // Every way out goes through `ended`, which drops the address: a paused video keeps the file open.
+    let ended = player.split("  function ended() {").nth(1).and_then(|s| s.split("\n  }\n").next()).expect("ended");
+    for part in ["ends.abort();", "clearTimeout(timer);", "cancelAnimationFrame(ticking);", "sizes.disconnect();", "video.pause();", "video.removeAttribute('src');", "video.load();"] {
+        assert!(ended.contains(part), "closing leaves something running: {part}\n{ended}");
+    }
+    assert!(!player.contains("setInterval") && !player.contains("innerHTML") && !player.contains("blob:") && !player.contains("createObjectURL"));
+
+    // A list drawn again shows a changed choice.
+    let sig = inbox.split("const jobSig = ").nth(1).and_then(|s| s.split("]);").next()).expect("jobSig");
+    for field in ["j.clip_state", "j.clip_in_ms", "j.clip_out_ms", "j.can_choose_piece", "j.has_source", "j.link_title"] {
+        assert!(sig.contains(field), "a changed {field} does not redraw the mail's card");
+    }
+    // The link's title on the three kinds of card, the piece also on the delivered rows.
+    for card in ["activeCard", "deliveredCard", "reviewCard"] {
+        assert!(function_body(&mcr, card).contains("linkTitleNode(job)") && function_body(&mcr, card).contains("pieceNote(job)"), "{card} lacks the link's title or the piece");
+    }
+    assert!(function_body(&mcr, "completedRow").contains("pieceNote(job)"));
+    assert!(function_body(&inbox, "paintJob").contains("linkTitleNode(j, detail && detail.subject)") && function_body(&inbox, "paintJob").contains("pieceNote(j)"));
+    assert!(function_body(&inbox, "detailNode").contains("el('span', {}, d.desk_note)"), "the model's sentence is not shown as text");
+
+    // Each code the server can send has words (the page adds FAILED for one it does not know).
+    use omni_broadcast::source_preview::ErrorKind as E;
+    for code in [E::Unreadable, E::NoVideo, E::LowDisk, E::Timeout].map(|e| e.as_str()) {
+        assert!(words.contains_key(&format!("pl.error.{code}")) && player.contains(&format!("'{code}'")), "no words for {code}");
+    }
+    for key in ["pl.error.FAILED", "pl.no.whole", "pl.no.time", "pl.no.short", "pl.no.long", "pl.here_in", "pl.here_out"] {
+        assert!(words.contains_key(key), "{key} has no words");
+    }
+    let keys = src("keys.js");
+    let sheet = keys.split("export const PLAYER_SHORTCUTS = [").nth(1).and_then(|s| s.split("];").next()).expect("PLAYER_SHORTCUTS");
+    for key in ["keys.player.space", "keys.player.play", "keys.player.marks", "keys.player.frame", "keys.player.second"] {
+        assert!(sheet.contains(key) && words.contains_key(key), "the sheet lacks {key}");
+    }
+
+    // Admin: the limit is a field with its help, and the reason a job was touched has words.
+    assert!(assets["admin.html"].contains("id=\"op-clip\" min=\"0\" max=\"180\"") && assets["static/admin-settings.js"].contains("['op-clip', 'clip_ask_over_mins', 'number'],"));
+    assert!(assets["static/admin-overview.js"].contains("'clip',"));
+    for dict in ["admin-text.el.js", "admin-text.en.js"] {
+        for key in ["admin.op.clip", "admin.op.clip.help", "admin.touch.clip"] {
+            assert!(assets[&format!("static/{dict}")].contains(&format!("'{key}':")), "{dict} lacks {key}");
+        }
+    }
+    // A piece says so where the delivered video is one line, and over its preview, which plays the whole source.
+    assert!(inbox.contains("compact ? pieceNote(j) : null"), "a delivered piece looks like the whole video");
+    assert!(desk.contains("note: cut ? null : pieceNote(j)"), "the preview does not say which piece went out");
 }

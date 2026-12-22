@@ -14,28 +14,29 @@
 
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
-} from '/static/app.js?v=9';
-import { toast } from '/static/toast.js?v=25';
-import { clearNews } from '/static/toast.js?v=25';
+} from '/static/app.js?v=10';
+import { toast } from '/static/toast.js?v=26';
+import { clearNews } from '/static/toast.js?v=26';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride,
   applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
-} from '/static/desk.js?v=42';
-import { deferAction, visible, withReceipts } from '/static/undo.js?v=26';
-import { infoDialog } from '/static/dialog.js?v=25';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=25';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=24';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=51';
+  pieceNote, linkTitleNode,
+} from '/static/desk.js?v=43';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=27';
+import { infoDialog } from '/static/dialog.js?v=26';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=26';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=25';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=52';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO, forMcr, stopsVideos,
-} from '/static/notify.js?v=37';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=37';
-import { t, tn, applyText } from '/static/text.js?v=23';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=23';
+} from '/static/notify.js?v=38';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=38';
+import { t, tn, applyText } from '/static/text.js?v=24';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=24';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -810,6 +811,7 @@ function activeCard(job) {
     el('div', { class: 'job-head' },
       el('div', { class: 'head-main' },
         el('h3', { class: 'job-name' }, fileName(job), jobNumber(job)),
+        linkTitleNode(job),
         el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
         mailLink(job),
         sameVideoNode(job),
@@ -835,7 +837,7 @@ function activeCard(job) {
       el('div', { class: 'job-meta' },
         el('span', {}, t('card.journalist', { name: job.journalist }),
           job.group_code ? el('span', { class: 'badge info gap-left', title: groupName(job.group_code) }, job.group_code) : null,
-          limitNote(job)),
+          limitNote(job), pieceNote(job)),
         el('span', {}, running && job.eta && job.eta !== '--:--' ? t('queue.eta', { eta: job.eta }) : ''),
       ),
     ),
@@ -850,9 +852,10 @@ function deliveredCard(job) {
     el('div', { class: 'job-head' },
       el('div', { class: 'head-main' },
         el('h3', { class: 'job-name' }, deliveredName(job), jobNumber(job)),
+        linkTitleNode(job),
         el('p', { class: 'job-meta under-name' },
           t('queue.delivered_line', { at: fmtTime(job.completed_at || job.updated_at), length: fmtDuration(job.duration_secs), name: job.journalist }),
-          limitNote(job)),
+          limitNote(job), pieceNote(job)),
         mailLink(job),
         sameVideoNode(job),
       ),
@@ -1359,9 +1362,10 @@ function reviewCard(job) {
     el('div', { class: 'job-head' },
       el('div', { class: 'head-main' },
         el('h3', { class: 'job-name' }, fileName(job), jobNumber(job)),
+        linkTitleNode(job),
         el('p', { class: 'job-url', title: shownUrl(job.url) }, shownUrl(job.url)),
         el('p', { class: 'job-meta under-name' },
-          t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) })),
+          t('card.journalist_since', { name: job.journalist, at: fmtTime(job.updated_at) }), pieceNote(job)),
         mailLink(job),
         sameVideoNode(job),
       ),
@@ -1378,10 +1382,10 @@ function reviewCard(job) {
     history.box,
     tech,
   );
-  // J/K reach the card; Enter opens «Περισσότερα ▾»; R retries (not a file-locker link) (P12.8).
+  // J/K reach the card; Enter opens «Περισσότερα ▾»; R retries (not a file-locker link, nor a video that waits for a choice) (P12.8).
   return navCard(card, {
     open: () => card.querySelector('[data-act="more"]')?.click(),
-    retry: locker ? null : () => retryJob(job),
+    retry: locker || job.clip_state === 'wait' ? null : () => retryJob(job),
   });
 }
 
@@ -1502,6 +1506,7 @@ function completedRow(job) {
           : null),
       el('div', { class: 'note mono url-cell', title: shownUrl(job.url) }, shownUrl(job.url)),
       mailLink(job),
+      pieceNote(job),
       autoDeliveredNode(job, refresh),
     ),
     el('td', {}, el('span', { class: 'badge info' }, job.journalist)),

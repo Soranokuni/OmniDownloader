@@ -485,12 +485,12 @@ async fn low_disk_through_run_job_reaches_review_after_its_budget() {
 }
 
 /// `run_job`'s own site cannot be driven to every code without the network,
-/// so the decision is `retry_by_policy`; this keeps all three sites on it.
+/// so the decision is `retry_by_policy`; this keeps all four sites on it.
 #[test]
 fn every_failure_site_uses_the_retry_policy() {
     let src = include_str!("worker.rs");
     let call = "retry_by_policy(repo, engine, job_id, owner, code, &message)?";
-    assert_eq!(src.matches(call).count(), 3, "`{call}` must be the decision at the three failure sites");
+    assert_eq!(src.matches(call).count(), 4, "`{call}` must be the decision at the four failure sites");
     assert_eq!(src.matches("attempts < max_attempts").count(), 0, "an old attempts rule is back");
 }
 
@@ -559,11 +559,11 @@ fn the_review_hint_of_an_exhausted_retry_is_the_exhausted_text() {
     assert_eq!(review_hint(&r.repo, old, ErrorCode::Network, url), omni_broadcast::errors::exhausted_hint_el(1));
 }
 
-/// The three sites that send a job to review write its hint through `review_hint`.
+/// The five sites that send a job to review write its hint through `review_hint`.
 #[test]
 fn every_review_site_writes_the_review_hint() {
     let src = include_str!("worker.rs");
-    assert_eq!(src.matches("&review_hint(repo, job_id, code, ").count(), 3, "the three review sites");
+    assert_eq!(src.matches("&review_hint(repo, job_id, code, ").count(), 5, "the five review sites");
     assert_eq!(src.matches("None, &omni_broadcast::errors::hint_for_job(").count(), 0, "a site writes the plain hint again");
 }
 

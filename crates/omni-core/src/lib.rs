@@ -2,6 +2,7 @@ pub mod answer_file;
 pub mod benchmark;
 pub mod archive;
 pub mod busy;
+pub mod clip;
 pub mod config;
 pub mod config_v2;
 pub mod diagnostics;

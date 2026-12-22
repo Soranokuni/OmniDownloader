@@ -12,7 +12,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::Deserialize;
 
-use omni_core::config::{AppConfig, GpuDecode, RepairMode, CPU_PERCENTS};
+use omni_core::config::{AppConfig, GpuDecode, RepairMode, CPU_PERCENTS, MAX_CLIP_ASK_MINS};
 
 use crate::auth::{internal_error, ApiError, RequireAdmin};
 use crate::state::AppState;
@@ -39,6 +39,7 @@ pub fn operation_json(cfg: &AppConfig) -> serde_json::Value {
         "retry_late_after_mins": cfg.retry.late_after_mins,
         "retry_late_after_urgent_mins": cfg.retry.late_after_urgent_mins,
         "retry_second_chance_window_mins": cfg.retry.second_chance_window_mins,
+        "clip_ask_over_mins": cfg.clip.ask_over_mins.min(MAX_CLIP_ASK_MINS),
     })
 }
 
@@ -62,6 +63,7 @@ pub struct OperationPayload {
     retry_late_after_mins: Option<i64>,
     retry_late_after_urgent_mins: Option<i64>,
     retry_second_chance_window_mins: Option<i64>,
+    clip_ask_over_mins: Option<i64>,
 }
 
 impl OperationPayload {
@@ -165,11 +167,14 @@ pub fn apply(cfg: &AppConfig, p: &OperationPayload) -> Result<AppConfig, ApiErro
     if let Some(v) = p.retry_second_chance_window_mins {
         n.retry.second_chance_window_mins = ranged("retry.second_chance_window_mins", v, 30, 360)?;
     }
+    if let Some(v) = p.clip_ask_over_mins {
+        n.clip.ask_over_mins = ranged("clip.ask_over_mins", v, 0, i64::from(MAX_CLIP_ASK_MINS))? as u32;
+    }
     Ok(n)
 }
 
 /// Whether going from `old` to `new` needs a restart: everything here except
-/// the late strip (read per request), the performance settings
+/// the late strip (read per request), the long-video limit, the performance settings
 /// ([`crate::admin_performance::resize_encoders`]) and the Graph settings (the watcher's
 /// source is rebuilt).
 pub fn needs_restart(old: &AppConfig, new: &AppConfig) -> bool {
@@ -206,6 +211,7 @@ pub async fn api_admin_save_operation(
         // Also starts GPU decoding again after it switched itself off.
         state.performance.set(next.performance);
     }
+    state.clip.set(next.clip);
     let live = crate::admin_performance::resize_encoders(&state, &next);
     restart |= encodes_changed && !live;
     *cfg = next;
@@ -247,6 +253,8 @@ mod tests {
             (serde_json::json!({ "max_concurrent_downloads": 0 }), "max_concurrent_downloads = 0 is outside 1..10"),
             (serde_json::json!({ "mail_poll_interval_secs": 5 }), "mail.poll_interval_secs = 5"),
             (serde_json::json!({ "retry_max_age_mins": 600 }), "retry.max_age_mins = 600"),
+            (serde_json::json!({ "clip_ask_over_mins": 181 }), "clip.ask_over_mins = 181 is outside 0..180"),
+            (serde_json::json!({ "clip_ask_over_mins": -1 }), "clip.ask_over_mins = -1"),
             (serde_json::json!({ "pacing_per_host_concurrency": 9 }), "pacing.per_host_concurrency = 9"),
             (serde_json::json!({ "graph_failed_folder": "  " }), "graph.failed_folder"),
         ] {
@@ -256,10 +264,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_late_strip_and_graph_need_no_restart() {
+    fn the_late_strip_graph_and_the_long_video_limit_need_no_restart() {
         let cfg = AppConfig::default();
-        let live = apply(&cfg, &payload(serde_json::json!({ "retry_late_after_mins": 20, "graph_write_access": true }))).unwrap();
+        let live = apply(&cfg, &payload(serde_json::json!({ "retry_late_after_mins": 20, "graph_write_access": true, "clip_ask_over_mins": 45 }))).unwrap();
         assert!(!needs_restart(&cfg, &live));
+        assert_eq!((live.clip.ask_over_mins, operation_json(&live)["clip_ask_over_mins"].as_i64()), (45, Some(45)));
+        let never = apply(&live, &payload(serde_json::json!({ "clip_ask_over_mins": 0 }))).unwrap();
+        assert_eq!(never.clip.ask_over_mins, 0);
     }
 
     /// P22.6: a value the speed test chooses, set by hand, ends the tuning;

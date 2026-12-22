@@ -84,7 +84,7 @@ export function icon(name, extraClass = '') {
  * ------------------------------------------------------------------ */
 
 /** Cache-busting stamp, replaced per release; also on the sprite URL. */
-export const BUILD = '3';
+export const BUILD = '4';
 
 /**
  * The single API entry point.

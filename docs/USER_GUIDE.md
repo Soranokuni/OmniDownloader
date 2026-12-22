@@ -49,6 +49,10 @@ on the MCR desk, and its card shows the reason.
   first name in it (Ρωσία … Ζαπορίζια → `ROSIAZAPORIZIA`). The system removes
   the name of the site and words such as «Δείτε βίντεο» first. If the system
   cannot read the page, the keyword comes from the link itself.
+- When the language model is on, it gives a name to each video from the title
+  and the text of its link and from the mail. A word of the journalist stays
+  first in the name. The card shows the title of the link as one line below
+  the name, when the name does not already say it.
 - If the page did not answer then, the system tries again one time when the
   job starts: first the headline, then the title that yt-dlp gives. The card
   shows the new name, and the job history tells why ("Named from the page
@@ -271,6 +275,10 @@ groups). The desk does not show the roster.
 | **?** | show these shortcuts |
 | **Esc** | close a window or a field |
 
+In the window of a video (§4.4): **Space** plays or stops, **I** and **O** set
+the start and the end of the piece, **←** / **→** move one frame, and
+**Shift** + **←** / **→** move one second.
+
 The keys do nothing while you type in a field, or while a window is open.
 **E** and **Z** also do nothing while a menu is open. The letter keys also
 work when the keyboard is set to Greek. There is no key for «Έγινε ingest»:
@@ -349,6 +357,11 @@ Each row has one button and the menu **«⋯»** (More), at the right:
 - a mail with delivered videos that are not yet marked: «Έγινε ingest (n)».
   It marks all of them (see the table of card buttons);
 - a finished mail: «Αρχειοθέτηση». It has no menu.
+
+**The «AI» line.** An open mail can show one sentence with the small tag «AI»
+above its text. The language model wrote it: it tells what the journalist asks
+for, for example only a piece of a video. It is information only. It changes
+nothing by itself. Read the text of the mail before you act.
 
 These labels can show on a mail:
 
@@ -658,15 +671,18 @@ its own delivery, with its own name.
 **Buttons.** The card shows only the buttons that apply to the state of the
 job. The buttons of a video are in the same places on each tab:
 
-1. **The next step**, in the colour of the state of the video: «Δοκιμή
+1. **The next step**, in the colour of the state of the video: «Ολόκληρο ή
+   κομμάτι…» (on a long video that waits for your selection), «Δοκιμή
    ξανά», «Ολοκληρώθηκε» (for example on a video for manual download) or
    «Έγινε ingest».
-2. **Helpers**: «Άλλος σύνδεσμος…» and «Άνοιγμα συνδέσμου» (Open link).
+2. **Helpers**: «Άλλος σύνδεσμος…», «Άνοιγμα συνδέσμου» (Open link) and
+   «Προεπισκόπηση» (Preview).
 3. **At the right**: «Ολοκληρώθηκε» (when it is not the next step),
    «Επαναφορά» (on a removed video) and **«Περισσότερα ▾»** (More).
 
 «Περισσότερα ▾» holds the other actions, always in this order: «Δοκιμή
-ξανά», «Μετονομασία…», «Νέα λήψη…», «Αναίρεση ολοκλήρωσης» (Undo done),
+ξανά», «Άλλο κομμάτι ή ολόκληρο…», «Μετονομασία…», «Νέα λήψη…», «Αναίρεση
+ολοκλήρωσης» (Undo done),
 «Αναίρεση ingest» (Undo ingest), «Ιστορικό», «Αρχειοθέτηση», «Ακύρωση»,
 «Αφαίρεση». Each line has one line of explanation below it. «Ακύρωση» and
 «Αφαίρεση» are red, after a line. The focus never starts on them. When the
@@ -679,6 +695,8 @@ away («Αφαίρεση», «Ακύρωση»).
 | Button | Result |
 |---|---|
 | «Δοκιμή ξανά» | try again: the job goes back into the queue |
+| «Ολόκληρο ή κομμάτι…», «Άλλο κομμάτι ή ολόκληρο…» | on a long video: opens the window where you send the whole video or a piece (see *Long videos* below) |
+| «Προεπισκόπηση» | opens the downloaded video in a window (see *Preview* below). It sends nothing |
 | «Έγινε ingest» | on a delivered video: you put the file into Dalet. The system moves the file into the subfolder `Ingested` in its own folder (for example `PAPADAKI_2026-12-11\Ingested\`). It never replaces a file there: a name that is taken gets `_2`. The card stays as a blue line. «Αναίρεση» moves the file back if its old name is free. If the name is taken, or the watchfolder setting changed, the file and the mark stay, and a message tells you where the file is. If the file is open in another program, nothing changes: close it and push again. If the file is not in its folder, the system only sets the mark. Not for a video that you put into Dalet manually |
 | «Νέα λήψη…» | download again; if the file is already in Dalet, the new file is `…_2.mxf` (the system overwrites nothing) |
 | «Μετονομασία…» | opens a field on the card: type the keyword (Greek or Latin) and the card shows the new file name; Enter saves, Escape closes |
@@ -726,6 +744,7 @@ wait for you. It sorts them by the action that you must do, not by date:
 | Group | Do this first |
 |---|---|
 | «Για έγκριση» | watch the video and approve it (§4.5) |
+| «Μεγάλα βίντεο: ολόκληρο ή κομμάτι;» | push «Ολόκληρο ή κομμάτι…» and select (see *Long videos* below) |
 | «Χρειάζεται σύνδεση (cookies)» | paste a different link for the same video; if this occurs frequently with that site, ask the administrator for cookies |
 | «Δεν βρέθηκε βίντεο» | paste the link to the video itself, or remove the card |
 | «Χειροκίνητη λήψη» | download the file manually, put it into Dalet and push «Ολοκληρώθηκε» |
@@ -756,6 +775,44 @@ the video can go on air two times.
 
 A video that the system will try again automatically is not in this list. It
 is on «Σε εξέλιξη».
+
+**Long videos: the whole or a piece.** The system does not send a video longer
+than 30 minutes by itself (the administrator can change this limit). The video
+waits in «Θέλουν προσοχή», in the group «Μεγάλα βίντεο: ολόκληρο ή κομμάτι;».
+Its card shows the length. It is not an error.
+
+1. Push **«Ολόκληρο ή κομμάτι…»**. A window opens with the video and a row of
+   its frames. The system can need some time to prepare the picture. You can
+   type the times before the picture comes.
+2. Set the start («Από») and the end («Έως») of the piece. Use one of these
+   methods:
+   - drag the two handles on the row of frames;
+   - go to the correct frame and push «Εδώ» (Here), or the key **I** or **O**;
+   - type the time: `12:30` (minutes and seconds), `1:02:03`, or with frames
+     `1:02:03:04`;
+   - click a time next to «Από το mail:». The system found these times in the
+     mail. It does not apply them by itself.
+3. Push «Αναπαραγωγή του κομματιού» to watch only the piece.
+4. Push **«Στείλτε το κομμάτι»**. The button shows the length of the piece. To
+   send all of the video, push **«Ολόκληρο το βίντεο»**.
+
+- The job goes back into the queue. The system makes and delivers the video.
+  The card of a piece shows «Κομμάτι 12:30 – 15:45».
+- For a video longer than 3 hours, you can send only a piece. The maximum
+  length of a piece is 3 hours. The minimum length is 1 second.
+- If you close the window, your marks stay until you load the page again. A
+  click outside the window does not close it while a piece is marked.
+- If a different person selects first, the window tells you and closes.
+- The system keeps the downloaded video for 3 days. After that, the window
+  shows «Το αρχείο δεν υπάρχει πια στον δίσκο». You can type the times. The
+  system downloads the video again when you send.
+- If the job stops after your selection, or you cancel it, use «Περισσότερα ▾»
+  → «Άλλο κομμάτι ή ολόκληρο…» to select again.
+
+**Preview.** «Προεπισκόπηση» opens the downloaded video in the same window. You
+see it as it came from the site, before the conversion. The button shows only
+while the system keeps the file. ⤢ at the top makes the window larger. This
+window sends nothing and changes nothing.
 
 ### 4.5 Approvals
 
@@ -1085,7 +1142,8 @@ The card always gives the reason in Greek. The usual reasons:
 | «Η παράδοση διακόπηκε και δεν είναι βέβαιο αν το αρχείο έφτασε…» | **CAUTION:** look in Dalet first. If the video is there, push «Ολοκληρώθηκε». If it is not there, push «Δοκιμή ξανά» (§4.10). |
 | Failed the broadcast check | the system did *not* deliver the file. Push «Δοκιμή ξανά» one time. If it fails again, send the «Τεχνικές λεπτομέρειες» to support. |
 | «Απέτυχε η μετατροπή…» (the conversion failed) | the system already tried a second method one time. This also occurs when the system cannot measure the loudness of the sound. The system never sends a video with unmeasured loudness to Dalet. Push «Δοκιμή ξανά» one time. If it fails again, tell the administrator. |
-| «Το βίντεο διαρκεί πάνω από 3 ώρες…» | the system does not take a video longer than 3 hours. «Δοκιμή ξανά» does not help. Ask the journalist for the video in parts that are shorter than 3 hours. |
+| «Διάρκεια … Διαλέξτε ολόκληρο ή κομμάτι.» | it is a long video, not an error. Push «Ολόκληρο ή κομμάτι…» and send the whole video or a piece (§4.4). |
+| «Το βίντεο διαρκεί πάνω από 3 ώρες…» | the system does not send a video longer than 3 hours, and the administrator set the question for long videos off. «Δοκιμή ξανά» does not help. Ask the journalist for the video in parts that are shorter than 3 hours. |
 | File locker (WeTransfer, MyAirBridge, TransferNow, SwissTransfer, Filemail, FEX, MEGA, kDrive, or a shared folder) | download the file manually, then push «Ολοκληρώθηκε». See the notes below this table. |
 | «Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης» (on the «Εισερχόμενα» tab, no card) | a mail from a sender outside the newsroom (not the address or domain of a colleague) does not open links to sites that the system does not know. Newsletters and spam have many tracking links. YouTube, social video, known news sites and file lockers from such senders work as usual. If you need the link, push «Λήψη και αυτού» next to it. This does not apply to the mail of a colleague. |
 

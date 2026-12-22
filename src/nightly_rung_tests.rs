@@ -126,6 +126,32 @@ async fn a_link_only_the_nightly_build_reads_completes_the_job_once() {
     assert_eq!(tried_events(&repo, id), 1);
 }
 
+/// P23.3: the try found a long video: the job waits for the desk, nothing more
+/// is tried, and its site gave its video.
+#[tokio::test]
+async fn a_long_video_of_the_nightly_try_waits_and_counts_for_its_site() {
+    let (db, repo) = crate::site_memory::tests::repo();
+    let engine = BroadcastEngine::new(repo.clone(), db.0.join("y"), db.0.join("f"), db.0.join("p"), db.0.join("b"), db.0.join("temp"), db.0.join("watch")).with_nightly_ytdl_try(true);
+    let url = "https://www.youtube.com/watch?v=abcdefghijk";
+    let id = queue(&repo, url);
+    let job = repo.lease_job(OWNER, 600).unwrap().unwrap();
+    let store = FakeStore::new(&db.0.join("bin"), true);
+    let own = OwnAttempt::of(Some(job), None, &stable_failure()).unwrap();
+    let wait = omni_broadcast::clip_gate::ClipWait { source: None, source_ms: 2_820_000, why: omni_broadcast::clip_gate::Why::Long };
+    assert!(OwnAttempt::of(Some(own.job.clone()), None, &Ok(RunOutcome::ClipWait(wait.clone()))).is_none(), "a waiting video is no failure to try again");
+    let rerun = |_: OwnAttempt, _: PathBuf| async move { Ok(RunOutcome::ClipWait(wait)) };
+    let settled = crate::worker::nightly_try(
+        &repo, &engine, &HealthState::new(), OWNER, id, &CancellationToken::new(), ErrorCode::PipelineFailed, Some(own), &Rung::new(), Some(&store), Some("https://www.portal.example/story"), rerun,
+    )
+    .await
+    .unwrap();
+    assert!(settled, "the job would have gone on to other tries");
+    let job = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.clip_state.as_deref()), (JobStatus::RequiresReview, Some("wait")));
+    let site = repo.get_site("portal.example").unwrap().expect("the site's success");
+    assert_eq!((site.recent.as_str(), site.consecutive_fail), ("1", 0));
+}
+
 /// A try that does not help leaves the job to end as it would have.
 #[tokio::test]
 async fn a_nightly_build_that_does_not_help_changes_nothing() {

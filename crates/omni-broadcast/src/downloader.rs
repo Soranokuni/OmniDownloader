@@ -385,8 +385,12 @@ pub struct Downloader {
     on_wait: Option<WaitNote>,
     /// Told that a refused run is tried once more as a browser (P22.4).
     on_browser_try: Option<BrowserTryNote>,
+    /// Told what a finished download says of itself (P23.2).
+    on_words: Option<WordsNote>,
     /// Not a job's: a cool-down is reported at once, not waited out (see [`paced`]).
     fail_fast: bool,
+    /// Not started at all unless the platform has a free turn (see [`paced_if_free`]).
+    if_free: bool,
     /// The internal networks this value's egress proxy admits; `None`: the
     /// daemon's ([`omni_core::egress_proxy::allow`]).
     egress_allow: Option<omni_core::net::CidrSet>,
@@ -394,6 +398,49 @@ pub struct Downloader {
 
 /// Told the platform key and the wait when a run waited for its turn.
 pub type WaitNote = std::sync::Arc<dyn Fn(&'static str, Duration) + Send + Sync>;
+
+/// Told what a finished download says of itself: `title`, `uploader` and
+/// `description`. Never to be logged.
+pub type WordsNote = std::sync::Arc<dyn Fn(LinkInfo) + Send + Sync>;
+
+/// Starts the download's line of words ([`SOURCE_WORDS`]).
+const WORDS_MARK: &str = "OMNIWORDS";
+/// Printed with the path of the finished file. JSON, so a title's line breaks
+/// are escaped and nothing in it can start a line.
+const SOURCE_WORDS: &str = "after_move:OMNIWORDS %(.{title,uploader,description})j";
+
+/// What a download run printed besides its progress.
+#[derive(Default)]
+struct Printed {
+    /// The path of `--print after_move:filepath`, and any other line.
+    lines: Vec<String>,
+    /// The last line that began with [`WORDS_MARK`], without it: never a path.
+    words: Option<String>,
+}
+
+impl Printed {
+    fn take(&mut self, line: &str) {
+        let line = line.trim();
+        if let Some(words) = line.strip_prefix(WORDS_MARK) {
+            self.words = Some(words.to_string());
+        } else if !line.is_empty() {
+            self.lines.push(line.to_string());
+        }
+    }
+
+    /// The words; `None` when missing, broken, or cut at the line's limit.
+    fn said(&self) -> Option<LinkInfo> {
+        let line = self.words.as_deref().filter(|w| w.len() < omni_core::process::LINE_CAP)?;
+        let words = serde_json::from_str(line.trim()).ok()?;
+        let info = LinkInfo {
+            title: said_in(&words, "title", 200),
+            uploader: said_in(&words, "uploader", 200),
+            description: said_in(&words, "description", 2000),
+            ..Default::default()
+        };
+        (info != LinkInfo::default()).then_some(info)
+    }
+}
 
 /// Told that a site refused a plain request and is asked as a browser next.
 pub type BrowserTryNote = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -494,6 +541,16 @@ where
             note(key, permit.waited());
         }
     }
+    in_turn(pacer, key, permit, early, start).await
+}
+
+/// A run that has its turn on `key`: held (or kept in `early`'s slot) while it
+/// lasts, and a rate limit it meets holds the next starts ([`paced`]).
+async fn in_turn<F, Fut>(pacer: &HostPacer, key: &'static str, permit: PacePermit, early: Option<&TurnSlot>, start: F) -> Result<RunOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<RunOutcome>>,
+{
     let held = match early {
         Some(slot) => {
             *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(permit);
@@ -514,6 +571,23 @@ where
     drop(give_back);
     drop(held);
     outcome
+}
+
+/// [`paced`] for a run nothing depends on (P23.2): it takes no place in the
+/// line. When the platform has no free turn at this moment the run is not
+/// started and comes back as a failure.
+async fn paced_if_free<F, Fut>(pacer: &HostPacer, url: &str, start: F) -> Result<RunOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<RunOutcome>>,
+{
+    let Some(key) = platform_key(url) else {
+        return start().await;
+    };
+    match pacer.try_acquire(key) {
+        Some(permit) => in_turn(pacer, key, permit, None, start).await,
+        None => Ok(RunOutcome { stderr_tail: format!("ERROR: no free turn on {key}"), cancelled: false, ..cancelled_before_start() }),
+    }
 }
 
 /// Gives back the turn left in a download's slot when dropped.
@@ -717,7 +791,9 @@ impl Downloader {
             pacer: pacer.clone(),
             on_wait: None,
             on_browser_try: None,
+            on_words: None,
             fail_fast: true,
+            if_free: false,
             egress_allow: None,
         }
     }
@@ -747,6 +823,13 @@ impl Downloader {
         self
     }
 
+    /// Runs that must hold nothing back (the lookup of a name, P23.2): one
+    /// that would have to wait for its turn is not started and fails.
+    pub fn only_if_free(mut self) -> Self {
+        self.if_free = true;
+        self
+    }
+
     /// Tell `note` of a wait for a turn longer than two seconds (the job's history, P11.4).
     pub fn on_pace_wait(mut self, note: WaitNote) -> Self {
         self.on_wait = Some(note);
@@ -757,6 +840,18 @@ impl Downloader {
     pub fn on_browser_try(mut self, note: BrowserTryNote) -> Self {
         self.on_browser_try = Some(note);
         self
+    }
+
+    /// Tell `note` what a finished download says of itself (P23.2).
+    pub fn on_words(mut self, note: Option<WordsNote>) -> Self {
+        self.on_words = note;
+        self
+    }
+
+    fn note_words(&self, printed: &Printed) {
+        if let (Some(note), Some(info)) = (&self.on_words, printed.said()) {
+            note(info);
+        }
     }
 
     fn note_browser_try(&self) {
@@ -803,7 +898,7 @@ impl Downloader {
     ) -> Result<RunOutcome> {
         // yt-dlp's ffmpeg inherits this environment: no host list around the proxy.
         let opts = opts.without_env(omni_core::egress_proxy::BYPASS_ENV);
-        paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, || {
+        let start = || {
             // Resolved when the turn comes, as the run starts (P17.20c).
             let ytdl = self.ytdl();
             let allow = self.egress_allow.clone().unwrap_or_else(omni_core::egress_proxy::allow);
@@ -817,8 +912,11 @@ impl Downloader {
                 drop(proxy);
                 outcome
             }
-        })
-        .await
+        };
+        if self.if_free {
+            return paced_if_free(&self.pacer, url, start).await;
+        }
+        paced(&self.pacer, url, cancel, self.on_wait.as_ref(), early, self.fail_fast, start).await
     }
 
     /// Runs through this value admit `allow` as internal networks, not the
@@ -928,6 +1026,10 @@ impl Downloader {
             // directory for a name we hope matches (defect D-18).
             "--print".into(),
             "after_move:filepath".into(),
+            // What the video says of itself, for the desk (P23.2): the same moment, a
+            // line of its own ([`Printed`]).
+            "--print".into(),
+            SOURCE_WORDS.into(),
             "-o".into(),
             output_dir
                 .join("source.%(ext)s")
@@ -1008,13 +1110,13 @@ impl Downloader {
 
         // yt-dlp prints the final path on stdout as well as progress lines, so
         // both are collected from the same stream.
-        let printed_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let (opts_of, printed, progress) = (&opts, &printed_paths, &on_progress);
+        let printed_lines = std::sync::Arc::new(std::sync::Mutex::new(Printed::default()));
+        let (opts_of, printed, progress) = (&opts, &printed_lines, &on_progress);
         let one_run = |as_browser: bool| {
             let args = Self::build_args(url, output_dir, &DownloadOpts { as_browser, cancel: None, ..*opts_of });
             let (sink, on_progress) = (printed.clone(), progress.clone());
             async move {
-                sink.lock().unwrap().clear();
+                *sink.lock().unwrap() = Printed::default();
                 // The turn on the platform (P11.4), given back at the first progress
                 // line: extraction is over and the transfer has begun.
                 let turn: TurnSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1031,8 +1133,8 @@ impl Downloader {
                             if let Some(p) = progress_line(rest, &first_progress) {
                                 (on_progress.lock().unwrap_or_else(|p| p.into_inner()))(p);
                             }
-                        } else if !line.trim().is_empty() {
-                            sink.lock().unwrap().push(line.trim().to_string());
+                        } else {
+                            sink.lock().unwrap().take(line);
                         }
                     });
                 if let Some(token) = opts_of.cancel.clone() {
@@ -1081,12 +1183,14 @@ impl Downloader {
         // `--print after_move:filepath` gives the real path. Fall back to a
         // directory scan only if that produced nothing usable, because a wrong
         // guess here feeds the wrong file to the transcoder.
-        let candidates = printed_paths.lock().unwrap().clone();
-        if let Some(p) = printed_path_in_dir(&candidates, output_dir) {
+        let printed = std::mem::take(&mut *printed_lines.lock().unwrap());
+        if let Some(p) = printed_path_in_dir(&printed.lines, output_dir) {
+            self.note_words(&printed);
             return Ok(p);
         }
         warn!("Job #{job_id}: yt-dlp did not print a usable output path; scanning {output_dir:?}");
         if let Some(p) = find_downloaded_file(output_dir).await {
+            self.note_words(&printed);
             return Ok(p);
         }
         // With a size limit (a file-locker share, P11.15a2) exit 0 and nothing written is
@@ -1109,11 +1213,13 @@ impl Downloader {
             pacer: self.pacer.clone(),
             on_wait: self.on_wait.clone(),
             on_browser_try: None,
+            on_words: None,
             fail_fast: self.fail_fast,
+            if_free: self.if_free,
             egress_allow: self.egress_allow.clone(),
         };
         // Its wait for a turn ends with the job's token, like the download's.
-        let live = empty_download_is_live(&candidates, || async {
+        let live = empty_download_is_live(&printed.lines, || async {
             prober.probe_media_until(url, Duration::from_secs(15), opts.cancel.as_ref()).await.ok().map(|i| i.live)
         })
         .await;
@@ -1792,17 +1898,34 @@ impl Downloader {
     }
 }
 
-/// What yt-dlp says about a link, for the admin's Test URL (P10.15b).
-#[derive(Debug, Clone, PartialEq)]
+/// [`Downloader::probe_info`]'s two printed lines. The words are JSON, so no
+/// line break or `|` of a caption can pass for the first line.
+const INFO_LINE: &str = "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s";
+const INFO_WORDS: &str = "%(.{uploader,description})j";
+
+/// What yt-dlp says about a link, for the admin's Test URL (P10.15b) and for
+/// the name of a post's video (P23.2).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LinkInfo {
     pub extractor: String,
     pub title: Option<String>,
     pub duration_secs: Option<f64>,
     pub formats: usize,
+    /// The post's own text, at most 2000 characters. Never logged.
+    pub description: Option<String>,
+    /// The account or channel.
+    pub uploader: Option<String>,
 }
 
-/// `--print "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s"`: the first
-/// non-empty line. The title is last, so a `|` in it stays in it.
+/// The text under `key`, at most `max` characters; `None` when empty.
+fn said_in(words: &serde_json::Value, key: &str, max: usize) -> Option<String> {
+    let text: String = words.get(key)?.as_str()?.trim().chars().take(max).collect();
+    Some(text).filter(|t| !t.is_empty())
+}
+
+/// [`INFO_LINE`], then [`INFO_WORDS`] on a line of its own: the first
+/// non-empty line, whose title is last so a `|` in it stays in it, and the last
+/// JSON object. That one missing or unreadable is no description, not an error.
 pub fn parse_info_line(stdout: &str) -> Option<LinkInfo> {
     let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
     let f: Vec<&str> = line.splitn(4, '|').collect();
@@ -1810,11 +1933,16 @@ pub fn parse_info_line(stdout: &str) -> Option<LinkInfo> {
         return None;
     }
     let known = |s: &str| (s != "NA" && !s.is_empty()).then(|| s.to_string());
+    let words: Option<serde_json::Value> =
+        stdout.lines().rev().map(str::trim).find(|l| l.starts_with('{')).and_then(|l| serde_json::from_str(l).ok());
+    let said = |key: &str, max: usize| said_in(words.as_ref()?, key, max);
     Some(LinkInfo {
         extractor: f[0].to_string(),
         title: known(f[3].trim()).map(|t| t.chars().take(200).collect()),
         duration_secs: known(f[1].trim()).and_then(|s| s.parse::<f64>().ok()).filter(|d| d.is_finite() && *d >= 0.0),
         formats: serde_json::from_str::<Vec<serde_json::Value>>(f[2].trim()).map(|v| v.len()).unwrap_or(0),
+        description: said("description", 2000),
+        uploader: said("uploader", 200),
     })
 }
 
@@ -1845,7 +1973,9 @@ impl Downloader {
                 "--socket-timeout",
                 "15",
                 "--print",
-                "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s",
+                INFO_LINE,
+                "--print",
+                INFO_WORDS,
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -2444,6 +2574,20 @@ mod tests {
         assert_eq!(i.title.as_deref(), Some("Ena | dyo"));
         let n = parse_info_line("youtube|NA|null|NA").unwrap();
         assert_eq!((n.duration_secs, n.formats, n.title), (None, 0, None));
+        assert_eq!((n.description, n.uploader), (None, None));
+        // P23.2: the post's words on their own line, as yt-dlp writes them.
+        let post = parse_info_line(
+            "Instagram|12.5|[\"0\"]|Video by x\n{\"uploader\": \"\\u039a\\u03c1\\u03ae\\u03c4\\u03b7\", \"description\": \"Φωτιά\\n#a | b\"}\n",
+        )
+        .unwrap();
+        assert_eq!((post.title.as_deref(), post.duration_secs), (Some("Video by x"), Some(12.5)));
+        assert_eq!((post.uploader.as_deref(), post.description.as_deref()), (Some("Κρήτη"), Some("Φωτιά\n#a | b")));
+        for words in ["{}", "{\"uploader\": null, \"description\": \"  \"}", "{\"uploader\": 3}", "{broken", "null", ""] {
+            let i = parse_info_line(&format!("generic|1|[]|T\n{words}\n")).unwrap();
+            assert_eq!((i.title.as_deref(), i.uploader, i.description), (Some("T"), None, None), "{words}");
+        }
+        let long = parse_info_line(&format!("generic|1|[]|T\n{{\"description\": \"{}\"}}", "ά".repeat(9000))).unwrap();
+        assert_eq!(long.description.unwrap().chars().count(), 2000);
         assert!(parse_info_line("").is_none() && parse_info_line("NA|1|[]|x").is_none());
     }
 
@@ -2801,6 +2945,8 @@ mod tests {
             "download:OMNIPROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s",
             "--print",
             "after_move:filepath",
+            "--print",
+            "after_move:OMNIWORDS %(.{title,uploader,description})j",
             "-o",
         ]);
         download.push(out);
@@ -2833,7 +2979,9 @@ mod tests {
             "a platform's candidate takes no session"
         );
         assert_eq!(dl.probe_args(url), simulate("30", "%(extractor)s %(id)s"));
-        assert_eq!(dl.probe_info_args(url), simulate("15", "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s"));
+        let mut info = simulate("15", "%(extractor)s|%(duration)s|%(formats.:.format_id)j|%(title)s");
+        info.splice(info.len() - 1..info.len() - 1, s(&["--print", "%(.{uploader,description})j"]));
+        assert_eq!(dl.probe_info_args(url), info);
         assert_eq!(
             dl.page_videos_args(url, false),
             s(&["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--flat-playlist", "-J", "--no-warnings", "--socket-timeout", "30", url])
@@ -3202,12 +3350,17 @@ mod tests {
         assert!(out.success, "stderr: {}", out.stderr_tail);
         let lines = lines.lock().unwrap().clone();
         let (progress, other): (Vec<String>, Vec<String>) = lines.into_iter().partition(|l| l.starts_with("OMNIPROGRESS "));
+        let (words, other): (Vec<String>, Vec<String>) = other.into_iter().partition(|l| l.starts_with(WORDS_MARK));
+        let mut said = Printed::default();
+        words.iter().for_each(|l| said.take(l));
+        assert_eq!(words.len(), 1, "one line of words per file: {words:?}");
+        assert_eq!(said.said().and_then(|i| i.title).as_deref(), Some("clip"));
         assert!(!progress.is_empty(), "no progress line on stdout; other lines {other:?}, stderr {:?}", out.stderr_tail);
         for p in &progress {
             assert!(parse_progress(p.strip_prefix("OMNIPROGRESS ").unwrap()).is_some(), "unparsed: {p:?}");
         }
         let other: Vec<String> = other.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        assert_eq!(other.len(), 1, "only the --print path besides progress: {other:?}");
+        assert_eq!(other.len(), 1, "only the --print path besides progress and words: {other:?}");
         let printed = printed_path_in_dir(&other, &dir).expect("the --print path is read");
         assert_eq!(std::fs::metadata(&printed).unwrap().len(), body.len() as u64);
         assert!(!out.stderr_tail.contains("OMNIPROGRESS"), "progress went to stderr: {:?}", out.stderr_tail);
@@ -3678,6 +3831,46 @@ mod tests {
         assert!(find_downloaded_file(dir.path()).await.is_none());
     }
 
+    /// P23.2: the words' line is never a path, whatever a title holds, and a
+    /// line that is no use changes nothing. Negative control: `take` without
+    /// the marker → the line is among the paths.
+    #[test]
+    fn the_words_of_a_video_are_never_read_as_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, other) = (dir.path().join("source.mp4"), dir.path().join("other.mp4"));
+        std::fs::write(&real, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        let path = real.to_string_lossy().into_owned();
+        let line = |title: &str| format!("OMNIWORDS {}", serde_json::json!({ "title": title, "uploader": "Example", "description": null }));
+        for title in [
+            "Χαλάζι\nστη Μεσαρά".to_string(),
+            "a \"quoted\" title | OMNIWORDS {\"title\":\"x\"}\r\nOMNIWORDS {}".to_string(),
+            other.to_string_lossy().into_owned(),
+            format!("\n{}\n", other.display()),
+            "does not pass filter (!is_live & live_status!=?is_upcoming), skipping ..".to_string(),
+        ] {
+            let words = line(&title);
+            assert!(!words.contains('\n'), "JSON keeps it one line");
+            for lines in [[path.as_str(), words.as_str()], [words.as_str(), path.as_str()]] {
+                let mut p = Printed::default();
+                lines.iter().for_each(|l| p.take(l));
+                assert_eq!(p.lines, [path.as_str()], "{title}");
+                assert_eq!(printed_path_in_dir(&p.lines, dir.path()).as_deref(), Some(real.as_path()));
+                assert_eq!(p.said().unwrap().title.as_deref(), Some(title.trim()), "{title}");
+            }
+        }
+        // The last one counts; one missing, broken, empty or over the limit is nothing.
+        let mut p = Printed::default();
+        assert_eq!(p.said(), None);
+        p.take(&line("first"));
+        p.take(&line("last"));
+        assert_eq!(p.said().unwrap().title.as_deref(), Some("last"));
+        for bad in ["OMNIWORDS", "OMNIWORDS NA", "OMNIWORDS {\"title\":\"cut", "OMNIWORDS {}", "OMNIWORDS []", &line(&"x".repeat(70_000))] {
+            p.take(bad);
+            assert_eq!((p.said(), p.lines.len()), (None, 0), "{}", &bad[..bad.len().min(30)]);
+        }
+    }
+
     #[test]
     fn a_printed_path_outside_the_output_dir_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -4063,6 +4256,31 @@ mod platform_probe_tests {
         let t0 = tokio::time::Instant::now();
         drop(pacer.acquire("youtube", &CancellationToken::new()).await.unwrap());
         assert_eq!(tokio::time::Instant::now() - t0, Duration::from_secs(8));
+    }
+
+    /// P23.2: a lookup made only for a name is not started, nor put in line,
+    /// while the platform is taken; on a free one it runs (here it fails to
+    /// start, which still counts as a start) and a 429 cools the platform.
+    #[tokio::test(start_paused = true)]
+    async fn an_only_if_free_run_is_not_started_while_the_platform_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://www.instagram.com/reel/EXAMPLE1/";
+        let pacer = HostPacer::with_jitter(1, Duration::from_secs(8), || Duration::ZERO);
+        let dl = Downloader::new(dir.path().join("no-yt-dlp.exe"), None, &pacer).only_if_free();
+        let held = pacer.acquire("instagram", &CancellationToken::new()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let t0 = tokio::time::Instant::now();
+        let e = dl.probe_info(url, Duration::from_secs(5)).await.unwrap_err();
+        assert!(e.contains("no free turn on instagram"), "{e}");
+        assert_eq!(tokio::time::Instant::now(), t0, "it waited");
+        drop(held);
+        let e = dl.probe_info(url, Duration::from_secs(5)).await.unwrap_err();
+        assert!(e.contains("could not run yt-dlp"), "{e}");
+
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let limited = paced_if_free(&pacer, url, || async move { finished(false, "ERROR: HTTP Error 429: Too Many Requests") }).await.unwrap();
+        assert!(!limited.success);
+        assert_eq!(pacer.cooling_down("instagram"), Some(RATE_LIMIT_COOL_DOWN));
     }
 
     /// A download run on `pacer` started now: progress at `progress` (never

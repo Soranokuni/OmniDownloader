@@ -232,6 +232,30 @@ impl HostPacer {
         self.acquire_inner(key, cancel, true).await
     }
 
+    /// A turn on `key` now or not at all, for a run nothing depends on (the
+    /// lookup of a name, P23.2): `None` while another run holds or waits for
+    /// one, in the gap after the last start and during a cool-down. It never
+    /// joins the line, so it is never in front of a download.
+    pub fn try_acquire(&self, key: &'static str) -> Option<PacePermit> {
+        let mut st = self.state();
+        let ks = st.keys.entry(key).or_default();
+        let now = Instant::now();
+        if ks.running > 0 || !ks.queue.is_empty() || ks.not_before.max(ks.cool_until).is_some_and(|t| t > now) {
+            return None;
+        }
+        self.begin(ks);
+        Some(PacePermit { pacer: self.clone(), key, waited: Duration::ZERO })
+    }
+
+    /// Count a start on `ks` now: one more running, the next a gap away.
+    fn begin(&self, ks: &mut KeyState) {
+        ks.running += 1;
+        if !self.0.gap.is_zero() {
+            let next = Instant::now() + self.0.gap + (self.0.jitter)().min(MAX_JITTER);
+            ks.not_before = Some(ks.not_before.map_or(next, |t| t.max(next)));
+        }
+    }
+
     /// How long `key` still cools down after a rate limit; `None` when it does not.
     pub fn cooling_down(&self, key: &str) -> Option<Duration> {
         let now = Instant::now();
@@ -299,11 +323,7 @@ impl HostPacer {
             return Err(Some(t));
         }
         ks.queue.pop_front();
-        ks.running += 1;
-        if !self.0.gap.is_zero() {
-            let next = now + self.0.gap + (self.0.jitter)().min(MAX_JITTER);
-            ks.not_before = Some(ks.not_before.map_or(next, |t| t.max(next)));
-        }
+        self.begin(ks);
         drop(st);
         // The next in line may start now (concurrency above one) or learn its time.
         self.0.changed.notify_waiters();
@@ -455,6 +475,41 @@ mod tests {
         let _b = p.acquire("youtube", &never).await.unwrap();
         assert_eq!(Instant::now(), t0);
         assert_eq!(p.running("youtube"), 2);
+    }
+
+    /// P23.2: a run nothing depends on starts only on a free platform and
+    /// never joins the line; its own start still spaces the next one.
+    /// Negative control: `try_acquire` without the queue test → it goes in
+    /// front of the waiting download.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_never_waits_and_never_goes_before_a_waiter() {
+        let never = CancellationToken::new();
+        let free = no_jitter(1, Duration::ZERO);
+        let held = free.acquire("instagram", &never).await.unwrap();
+        assert!(free.try_acquire("instagram").is_none(), "another run holds the turn");
+        let p2 = free.clone();
+        let download = tokio::spawn(async move { p2.acquire("instagram", &CancellationToken::new()).await.is_ok() });
+        tokio::task::yield_now().await;
+        // Given back, and the waiting download has not run yet.
+        drop(held);
+        assert!(free.try_acquire("instagram").is_none(), "a download is waiting");
+        assert!(download.await.unwrap());
+
+        let p = no_jitter(2, GAP);
+        let quick = p.try_acquire("instagram").expect("the platform is free");
+        assert_eq!((p.running("instagram"), quick.waited()), (1, Duration::ZERO));
+        tokio::time::sleep(GAP).await;
+        assert!(p.try_acquire("instagram").is_none(), "one at a time, whatever the platform's limit");
+        drop(quick);
+        assert_eq!(p.running("instagram"), 0);
+        let t0 = Instant::now();
+        drop(p.try_acquire("instagram").expect("free again"));
+        assert!(p.try_acquire("instagram").is_none(), "in the gap");
+        drop(p.acquire("instagram", &never).await.unwrap());
+        assert_eq!(Instant::now() - t0, GAP, "a download after it is paced as ever");
+        tokio::time::sleep(GAP).await;
+        p.penalize("instagram", RATE_LIMIT_COOL_DOWN);
+        assert!(p.try_acquire("instagram").is_none(), "cooling down");
     }
 
     /// A cool-down holds the next start for its length, and a waiter already

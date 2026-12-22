@@ -18,10 +18,10 @@
  * on screen and where its search field is.
  */
 
-import { el } from '/static/app.js?v=9';
-import { t } from '/static/text.js?v=23';
-import { infoDialog, dialogOpen } from '/static/dialog.js?v=25';
-import { undoLast } from '/static/undo.js?v=26';
+import { el } from '/static/app.js?v=10';
+import { t } from '/static/text.js?v=24';
+import { infoDialog, dialogOpen } from '/static/dialog.js?v=26';
+import { undoLast } from '/static/undo.js?v=27';
 
 const actions = new WeakMap();
 let scope = () => null;
@@ -123,11 +123,25 @@ export const SHORTCUTS = [
   ['Esc', 'keys.escape'],
 ];
 
+/** The video window's own keys (player.js, P23.4): the second part of the sheet. */
+export const PLAYER_SHORTCUTS = [
+  ['keys.player.space', 'keys.player.play'],
+  ['I / O', 'keys.player.marks'],
+  ['← / →', 'keys.player.frame'],
+  ['Shift + ← / →', 'keys.player.second'],
+];
+
+/** The rows of the sheet: a key (a word's own name from the dictionary) and what it does. */
+const rowsOf = (list) => list.flatMap(([key, what]) => [el('dt', {}, el('kbd', {}, t(key))), el('dd', {}, t(what))]);
+
 /** The shortcut sheet in a window; also «Βοήθεια» → «Συντομεύσεις πληκτρολογίου» (P12.10). */
 export function showShortcuts() {
   infoDialog({
     title: t('keys.title'),
-    content: el('dl', { class: 'keys-sheet' },
-      SHORTCUTS.flatMap(([keyName, what]) => [el('dt', {}, el('kbd', {}, keyName)), el('dd', {}, t(what))])),
+    content: [
+      el('dl', { class: 'keys-sheet' }, rowsOf(SHORTCUTS)),
+      el('h3', { class: 'keys-part' }, t('keys.player')),
+      el('dl', { class: 'keys-sheet' }, rowsOf(PLAYER_SHORTCUTS)),
+    ],
   });
 }

@@ -312,6 +312,25 @@ pub struct Job {
     /// page. `None`: typed by a person, or queued before the column existed.
     #[serde(default)]
     pub keyword_source: Option<String>,
+    /// A long video and the desk's choice (P23.3): `wait`, `cut` or `whole`
+    /// ([`crate::clip`]). `None`: never asked about.
+    #[serde(default)]
+    pub clip_state: Option<String>,
+    /// The chosen piece, with `clip_state` `cut`.
+    #[serde(default)]
+    pub clip_in_ms: Option<i64>,
+    #[serde(default)]
+    pub clip_out_ms: Option<i64>,
+    /// The plain name of the source kept in `temp/clip/{id}`. Server only.
+    #[serde(default)]
+    pub clip_source: Option<String>,
+    /// How long the video is that the desk was asked about.
+    #[serde(default)]
+    pub source_secs: Option<f64>,
+    /// What the job's own link calls the video (P23.2): its title, tidied, at most
+    /// 200 characters. For the desk to recognise it; never a name, never logged.
+    #[serde(default)]
+    pub source_title: Option<String>,
 
     /// Stored timestamp, `None` when the row predates real timestamps or the
     /// value is unreadable. Never substituted with "now" (defect D-11): the MCR
@@ -372,6 +391,15 @@ pub const KEYWORD_SOURCE_PAGE_TITLE: &str = "page_title";
 pub const KEYWORD_SOURCE_PAGE_TITLE_NONE: &str = "page_title_none";
 
 impl Job {
+    /// How long the video behind the link is: the delivered file's length, or
+    /// the source's when only a piece of it was made (P23.3).
+    pub fn video_secs(&self) -> f64 {
+        match self.clip_state.as_deref() {
+            Some(crate::clip::CUT) => self.source_secs.unwrap_or(self.duration_secs),
+            _ => self.duration_secs,
+        }
+    }
+
     /// Whether only the link (or nothing) named this mail job (P21.4b).
     pub fn named_by_link_only(&self) -> bool {
         self.keyword_source.as_deref().is_some_and(|s| KEYWORD_SOURCES_FROM_LINK.contains(&s))
@@ -1123,6 +1151,8 @@ pub struct NewJob {
     /// Where the keyword came from (P21.4b): the parser's `KeywordSource` in
     /// snake_case for a mail job. `None` for every job a person made.
     pub keyword_source: Option<String>,
+    /// What the link itself calls the video (P23.2), when it was looked up.
+    pub source_title: Option<String>,
 }
 
 impl NewJob {
@@ -1148,6 +1178,7 @@ impl NewJob {
             mail_subject: None,
             mail_day: None,
             keyword_source: None,
+            source_title: None,
         }
     }
 }
@@ -1163,10 +1194,12 @@ pub const ASSIST_TRIGGERS: &[&str] = &[
     "keyword_polish",    // llm.keyword_polish asks about every section
     "desk",              // the row was made by an MCR rename; the model was not asked
     "named_phrase",      // a roster sender's (or forwarded) mail with a routing phrase the rules did not use (P21.3)
+    "link_names",        // llm.names_from_links: a sure name whose link says what it shows (P23.2)
 ];
 /// What the call did (P18.30).
 pub const ASSIST_CALLS: &[&str] =
-    &["ok", "timeout", "unreachable", "http_error", "malformed", "paused", "disabled", "not_called"];
+    // `capped` (P23.1): the day's calls were used up (`llm.max_calls_per_day`), nothing was asked.
+    &["ok", "timeout", "unreachable", "http_error", "malformed", "paused", "disabled", "not_called", "capped"];
 /// What became of the model's journalist answer, when the journalist was asked (P18.30).
 pub const ASSIST_JOURNALIST_OUTCOMES: &[&str] =
     &["accepted", "not_on_roster", "not_a_candidate", "sender", "empty", "malformed", "named_unrostered"];
@@ -1192,6 +1225,22 @@ pub struct AssistJournalEntry {
     pub latency_ms: Option<u64>,
     /// The unmatched «ΓΙΑ X» word, through [`journal_word`].
     pub for_word: Option<String>,
+    /// What the call used (P23.1); `None` when none was made. Not a column of
+    /// the journal: the watcher adds it to the day's total.
+    #[serde(skip)]
+    pub usage: Option<AssistUsage>,
+}
+
+/// The mail assist's calls and tokens (P23.1): of one call, a day or several days.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct AssistUsage {
+    /// Failed calls count too.
+    pub calls: u64,
+    /// Prompt tokens, without the two cache counts.
+    pub tokens_in: u64,
+    pub tokens_cached: u64,
+    pub tokens_cache_write: u64,
+    pub tokens_out: u64,
 }
 
 /// An assist journal row as read back (P18.30). Never the mail key.

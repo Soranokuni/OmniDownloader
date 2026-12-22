@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::time::Duration as StdDuration;
 
+use omni_core::clip::Cut;
 use omni_core::config::{GpuDecode, LivePerformance, PerformanceConfig};
 use omni_core::process::RunOpts;
 
@@ -25,6 +26,9 @@ pub struct Transcoder {
     /// Told how each encode ran (P22.6).
     notes: Option<EncodeNotes>,
     gpu_stall_limit: StdDuration,
+    /// Only this piece of the source is measured and made (P23.3). The caller gives
+    /// a probe whose length is the piece's ([`SourceProbe::of_piece`]).
+    cut: Option<Cut>,
 }
 
 
@@ -811,6 +815,50 @@ pub fn with_gpu_decode(args: &[String]) -> Vec<String> {
     args
 }
 
+/// The loudness pass's arguments for a piece of the source (P23.3): both are
+/// options of the source's input, the pass's first `-i`. As an output option
+/// `-t` would stop only what comes after `loudnorm`, which would go on
+/// measuring a few seconds past the piece.
+pub fn with_loudness_cut(args: &[String], cut: &Cut) -> Vec<String> {
+    before_the_source(args, &["-ss", &cut.in_arg(), "-t", &cut.len_arg()])
+}
+
+/// Containers ffmpeg seeks in by time alone, not to a key frame: a picture
+/// decoded from there starts at the next one, up to a few seconds late.
+pub(crate) const SEEKS_PAST_KEY_FRAMES: [&str; 2] = ["mpegts", "mpeg"];
+/// How much earlier such a source is opened; what comes before the piece is
+/// decoded and dropped. Longer than any broadcast or web key frame distance.
+pub(crate) const KEY_FRAME_LEAD_MS: i64 = 12_000;
+
+/// The plan's arguments for a piece of the source (P23.3): the seek is an
+/// option of the source's input, the plan's first `-i`, so decoding starts at
+/// the piece and its first frame is the output's. Its end is the plan's own
+/// `-t`, which a proven length always has. A transport or program stream
+/// (`container`, ffprobe's name) is opened earlier and the lead dropped by an
+/// output `-ss`. [`with_gpu_decode`] comes after it.
+pub fn with_cut(args: &[String], cut: &Cut, container: &str) -> Vec<String> {
+    let lead = match SEEKS_PAST_KEY_FRAMES.contains(&container) {
+        true => cut.in_ms().min(KEY_FRAME_LEAD_MS),
+        false => 0,
+    };
+    let secs = |ms: i64| format!("{:.2}", ms as f64 / 1000.0);
+    let mut args = before_the_source(args, &["-ss", &secs(cut.in_ms() - lead)]);
+    if lead > 0 {
+        if let Some(t) = args.iter().rposition(|a| a == "-t") {
+            args.splice(t..t, ["-ss".to_string(), secs(lead)]);
+        }
+    }
+    args
+}
+
+fn before_the_source(args: &[String], options: &[&str]) -> Vec<String> {
+    let mut args = args.to_vec();
+    if let Some(i) = args.iter().position(|a| a == "-i") {
+        args.splice(i..i, options.iter().map(|o| o.to_string()));
+    }
+    args
+}
+
 /// The first line of a GPU run's log that says a picture was not decoded well.
 /// ffmpeg exits 0 with such lines, and `fps` fills the gap with repeats, so
 /// neither the exit code nor the length shows it.
@@ -844,6 +892,7 @@ impl Transcoder {
             performance: LivePerformance::default(),
             notes: None,
             gpu_stall_limit: GPU_STALL_LIMIT,
+            cut: None,
         }
     }
 
@@ -862,6 +911,12 @@ impl Transcoder {
 
     pub fn with_notes(mut self, notes: EncodeNotes) -> Self {
         self.notes = Some(notes);
+        self
+    }
+
+    /// Measure and make only this piece of the source (P23.3); `None`: all of it.
+    pub fn with_piece(mut self, cut: Option<Cut>) -> Self {
+        self.cut = cut;
         self
     }
 
@@ -935,6 +990,10 @@ impl Transcoder {
         let Some(args) = build_loudness_measure_args(probe, target, source) else {
             return Ok(None);
         };
+        let args = match &self.cut {
+            Some(cut) => with_loudness_cut(&args, cut),
+            None => args,
+        };
 
         // Generous but bounded: the measurement pass decodes audio only, so it
         // is fast, but a pathological source must not stall the stage.
@@ -958,6 +1017,10 @@ impl Transcoder {
     /// cannot run, fails, times out or is cancelled leaves the length not
     /// proven, and the plan is the one before P18.21.
     pub async fn prove_length(&self, probe: &SourceProbe, source: &Path) -> LengthProof {
+        // A piece lies inside the source (checked before): its length is the choice itself (P23.3).
+        if let Some(cut) = &self.cut {
+            return LengthProof::Proven(cut.len_secs());
+        }
         if let Err(why) = crate::probe::length_claim(probe) {
             return LengthProof::NotProven(why);
         }
@@ -1097,7 +1160,11 @@ impl Transcoder {
         tokio::fs::create_dir_all(temp_dir).await?;
         let duration = probe.duration_secs;
         let intermediate_mxf = temp_dir.join(format!("{job_id}_transcode.mxf"));
-        let plan = build_plan_with_length(probe, loudness, measured.loudness.as_ref(), &measured.length, input_path, &intermediate_mxf);
+        let mut plan = build_plan_with_length(probe, loudness, measured.loudness.as_ref(), &measured.length, input_path, &intermediate_mxf);
+        if let Some(cut) = &self.cut {
+            plan.args = with_cut(&plan.args, cut, &probe.container);
+            plan.note.push_str(&format!("; the piece from {} s", cut.in_arg()));
+        }
         info!("Job #{job_id}: {}", plan.note);
 
         // Read once: a change made while this encode runs is for the next one.

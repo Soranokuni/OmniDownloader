@@ -5,6 +5,7 @@ pub mod graph;
 pub mod groups;
 pub mod ignore_rules;
 pub mod inbox;
+pub mod link_text;
 pub mod link_titles;
 pub mod llm;
 pub mod locker_notice;
@@ -14,6 +15,7 @@ pub mod novideo;
 pub mod parser;
 pub mod preview;
 pub mod source;
+pub mod timecodes;
 pub mod watcher;
 
 pub use decontaminate::decontaminate_email_body;

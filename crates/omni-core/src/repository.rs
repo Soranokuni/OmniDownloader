@@ -1256,6 +1256,19 @@ pub struct LoginWallJob {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+/// The one rule for whether the desk may choose what of a long video is made
+/// (P23.3), over a `queue` row: it waits for the choice, or it ended without a
+/// delivery after one. Never while a file of this run may be in Dalet, waits
+/// for the watchfolder, or is held for approval.
+const CAN_CHOOSE_PIECE: &str = "(
+    (clip_state = 'wait' AND status = 'REQUIRES_REVIEW')
+    OR (clip_state IN ('cut','whole') AND status IN ('REQUIRES_REVIEW','FAILED','CANCELLED')))
+  AND done_at IS NULL AND removed_at IS NULL AND lease_owner IS NULL
+  AND file_path IS NULL AND delivered_at IS NULL AND delivering_to IS NULL
+  AND COALESCE(delivery_wait, 0) = 0 AND COALESCE(error_code, '') <> 'DELIVERY_UNCONFIRMED'
+  AND NOT EXISTS (SELECT 1 FROM held_outputs h
+                  WHERE h.job_id = queue.id AND (h.decision IS NULL OR h.decision = 'approved'))";
+
 /// What the desk's cards need beyond the job rows, for one page (P14.6,
 /// [`Repository::desk_extras`]).
 #[derive(Debug, Default)]
@@ -1270,6 +1283,10 @@ pub struct DeskExtras {
     pub origins: HashMap<i64, String>,
     /// MCR approvals of a recipe on a site.
     pub approvals: HashMap<(i64, String), i64>,
+    /// The jobs whose choice of a piece is open (P23.3).
+    pub can_choose_piece: std::collections::HashSet<i64>,
+    /// Where the archive kept each job's source, as [`Repository::archived_source`] gives it (P23.4).
+    pub archived: HashMap<i64, String>,
 }
 
 impl DeskExtras {
@@ -1407,6 +1424,13 @@ pub struct WaitingForPerson {
     /// `REQUIRES_REVIEW`, `MANUAL_DOWNLOAD` or `AWAITING_APPROVAL`.
     pub status: String,
     pub since: DateTime<Utc>,
+}
+
+/// A link's title as it is kept in `queue.source_title` (P23.2): one line, at
+/// most 200 characters, never empty.
+fn kept_source_title(title: &str) -> Option<String> {
+    let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(line.chars().take(200).collect::<String>()).filter(|t| !t.is_empty())
 }
 
 #[derive(Clone)]
@@ -1699,6 +1723,7 @@ impl Repository {
             mail_subject: None,
             mail_day: None,
             keyword_source: None,
+            source_title: None,
         };
         Ok(self.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS)?.job_id())
     }
@@ -1905,8 +1930,8 @@ impl Repository {
                 status, stage, submitted_by_user_id, notes, email_source,
                 email_message_id, extraction_method, group_code, max_videos, parent_job_id,
                 created_at, updated_at, human_touched, touch_reason, same_video_as,
-                mail_folder, mail_day, keyword_source
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mail_folder, mail_day, keyword_source, source_title
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 job.url,
@@ -1933,7 +1958,8 @@ impl Repository {
                 same_video_as,
                 mail_folder,
                 mail_day,
-                job.keyword_source
+                job.keyword_source,
+                job.source_title.as_deref().and_then(kept_source_title)
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -2106,6 +2132,127 @@ impl Repository {
             }
         }
         Ok(changed == 1)
+    }
+
+    /// A long video waits for the desk's choice (P23.3): REQUIRES_REVIEW with
+    /// LONG_VIDEO, `clip_state` `wait` and the lease released, in one statement
+    /// of the lease holder; `false` (nothing written) when the lease is not
+    /// its any more. An earlier choice is dropped: it was for another file.
+    /// Not a failure: an INFO line, no first error, no failed-ending count.
+    /// `clip_source` is the kept file's name in `temp/clip/{id}`, if it is kept.
+    pub fn wait_for_clip(
+        &self,
+        job_id: i64,
+        owner: &str,
+        clip_source: Option<&str>,
+        source_secs: f64,
+        message: &str,
+    ) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let at = Utc::now();
+        let now = timestamps::format(at);
+        let close = stage_timings_for(&tx, "id = ? AND lease_owner = ?", params![job_id, owner], at)?;
+        let n = tx.execute(
+            r#"
+            UPDATE queue
+            SET status = 'REQUIRES_REVIEW', error_code = 'LONG_VIDEO', error_message = ?1,
+                clip_state = 'wait', clip_in_ms = NULL, clip_out_ms = NULL, clip_source = ?2, source_secs = ?3,
+                stage_timings_json = COALESCE(?4, stage_timings_json),
+                lease_owner = NULL, lease_expires_at = NULL, not_before = NULL,
+                completed_at = ?5, cleared_at = NULL, updated_at = ?5
+            WHERE id = ?6 AND lease_owner = ?7 AND status = 'RUNNING'
+            "#,
+            params![message, clip_source, source_secs, StageClose::json(&close), now, job_id, owner],
+        )?;
+        if n != 1 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'TRANSCODE', 'INFO', ?)",
+            params![job_id, now, message],
+        )?;
+        tx.commit()?;
+        StageClose::observe(&close);
+        if let Some(bus) = &self.events {
+            bus.job(job_id, "REQUIRES_REVIEW", None, None);
+        }
+        Ok(true)
+    }
+
+    /// The desk's choice for a long video (P23.3): the whole or a piece. The
+    /// job goes back to the queue as after «Δοκιμή ξανά» and keeps the source
+    /// it has. [`RunAgain::NotAllowed`] (nothing written) when the choice is
+    /// not open ([`CAN_CHOOSE_PIECE`]), so the second of two people is told. A
+    /// choice made again is a run started again: a twin of its link refuses it
+    /// as it refuses a retry; a job that waits exists legitimately.
+    pub fn decide_clip_outcome(&self, job_id: i64, decision: crate::clip::ClipDecision, actor: &str) -> Result<RunAgain> {
+        use crate::clip::{ClipDecision, CUT, WAIT, WHOLE};
+        let (state, piece, said) = match decision {
+            ClipDecision::Whole => (WHOLE, None, "the whole video".to_string()),
+            ClipDecision::Piece(c) => {
+                (CUT, Some(c), format!("the piece {:.2} s to {:.2} s", c.in_ms() as f64 / 1000.0, c.out_ms() as f64 / 1000.0))
+            }
+        };
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before: Option<String> = tx
+            .query_row(&format!("SELECT clip_state FROM queue WHERE id = ? AND {CAN_CHOOSE_PIECE}"), params![job_id], |r| r.get(0))
+            .optional()?;
+        let Some(before) = before else { return Ok(RunAgain::NotAllowed) };
+        tx.execute(
+            r#"
+            UPDATE queue
+            SET clip_state = ?1, clip_in_ms = ?2, clip_out_ms = ?3,
+                status = 'PENDING', stage = 'QUEUED', progress = 0.0, speed = '0 Mbps', eta = '--:--',
+                attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
+                lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
+                completed_at = NULL, cleared_at = NULL, url_normalized = omni_normalize(url),
+                human_touched = 1, touch_reason = COALESCE(touch_reason, 'clip'),
+                retry_from = ?4, updated_at = ?4
+            WHERE id = ?5
+            "#,
+            params![state, piece.map(|c| c.in_ms()), piece.map(|c| c.out_ms()), now, job_id],
+        )?;
+        if before != WAIT {
+            if let Some(twin) = Self::twin_of_rerun(&tx, job_id)? {
+                tx.rollback()?;
+                return Ok(RunAgain::Twin(twin));
+            }
+            // A «next candidate» run that never started is dropped, as a retry drops it (P10.13).
+            tx.execute(
+                "UPDATE repair_attempts SET outcome = 'superseded', finished_at = ?
+                 WHERE job_id = ? AND rung = 'next' AND outcome IS NULL",
+                params![now, job_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'INFO', ?)",
+            params![job_id, now, format!("The desk chose {said}")],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('INFO', 'QUEUE', ?, ?)",
+            params![format!("Job #{job_id}: {actor} chose {said}"), now],
+        )?;
+        tx.commit()?;
+        Ok(RunAgain::Queued)
+    }
+
+    /// [`Self::decide_clip_outcome`]: whether the choice was taken.
+    pub fn decide_clip(&self, job_id: i64, decision: crate::clip::ClipDecision, actor: &str) -> Result<bool> {
+        Ok(self.decide_clip_outcome(job_id, decision, actor)? == RunAgain::Queued)
+    }
+
+    /// The kept source of a decided job is no good (P23.3): the row stops
+    /// naming it. Once per choice, and only for the worker that holds the lease.
+    pub fn forget_kept_source(&self, job_id: i64, owner: &str) -> Result<bool> {
+        let n = self.pool.get()?.execute(
+            "UPDATE queue SET clip_source = NULL, updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING' AND clip_source IS NOT NULL",
+            params![timestamps::now_string(), job_id, owner],
+        )?;
+        Ok(n == 1)
     }
 
     /// Release a lease and requeue the job after a backoff (plan P1.9).
@@ -2865,6 +3012,22 @@ impl Repository {
         Ok(changed == 1)
     }
 
+    /// Remember what a job's link calls its video (P23.2), once: only while
+    /// nothing is known, and only while the job still has the link that was
+    /// asked (`url`), so a lookup that ends after an operator's new link writes
+    /// nothing. Not an act on the job: `updated_at` stays.
+    pub fn set_source_title(&self, job_id: i64, url: &str, title: &str) -> Result<bool> {
+        let Some(title) = kept_source_title(title) else {
+            return Ok(false);
+        };
+        let conn = self.pool.get()?;
+        let changed = conn.execute(
+            "UPDATE queue SET source_title = ? WHERE id = ? AND url = ? AND source_title IS NULL",
+            params![title, job_id, url],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// MCR gives a job a better keyword (P7.12): `{index}_{JOURNALIST}_{KEYWORD}`
     /// becomes its slug, the file name it is delivered under. Only while the
     /// file is not being made yet: waiting, needing review, or running up to
@@ -2929,6 +3092,16 @@ impl Repository {
             params![secs, job_id],
         )?;
         Ok(n == 1)
+    }
+
+    /// Where the archive kept the file job `job_id`'s last delivery was made
+    /// from (P22.4), if it did. The file may be gone since.
+    pub fn archived_source(&self, job_id: i64) -> Result<Option<String>> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .query_row("SELECT archived_source FROM queue WHERE id = ?", params![job_id], |r| r.get(0))
+            .optional()?
+            .flatten())
     }
 
     /// Where the archive keeps the file this run was made from (P22.4), written
@@ -3084,6 +3257,19 @@ impl Repository {
                 let h = h?;
                 extras.held.insert(h.job_id, h);
             }
+        }
+        if !jobs.is_empty() {
+            let marks = vec!["?"; jobs.len()].join(",");
+            let mut stmt = conn.prepare(&format!("SELECT id, archived_source FROM queue WHERE id IN ({marks}) AND archived_source IS NOT NULL"))?;
+            extras.archived = stmt
+                .query_map(rusqlite::params_from_iter(jobs.iter().map(|j| j.id)), |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        let long: Vec<i64> = jobs.iter().filter(|j| j.clip_state.is_some()).map(|j| j.id).collect();
+        if !long.is_empty() {
+            let marks = vec!["?"; long.len()].join(",");
+            let mut stmt = conn.prepare(&format!("SELECT id FROM queue WHERE id IN ({marks}) AND {CAN_CHOOSE_PIECE}"))?;
+            extras.can_choose_piece = stmt.query_map(rusqlite::params_from_iter(long.iter()), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         }
         extras.held_attempts = Self::latest_attempts_of(&conn, &waiting, true)?;
         extras.attempts = Self::latest_attempts_of(&conn, &completed, false)?;
@@ -4672,6 +4858,8 @@ impl Repository {
             r#"
             UPDATE queue
             SET status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), progress = 0.0, speed = '0 Mbps', eta = '--:--',
+                -- A choice made for a long video was for the file it was made of (P23.3).
+                clip_state = NULL, clip_in_ms = NULL, clip_out_ms = NULL, clip_source = NULL, source_secs = NULL,
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
                 file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
@@ -4730,7 +4918,10 @@ impl Repository {
             SET status = 'PENDING', stage = 'QUEUED', progress = 0.0, speed = '0 Mbps', eta = '--:--',
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
-                completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL, url = COALESCE(?, url),
+                completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
+                -- The title belongs to the link it was read from (P23.2).
+                source_title = CASE WHEN COALESCE(?, url) = url THEN source_title END,
+                url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
                 delivery_wait = 0, ready_path = NULL, ready_bytes = NULL, ready_sha256 = NULL, ready_at = NULL,
@@ -4741,6 +4932,7 @@ impl Repository {
               AND done_at IS NULL
             "#,
             params![
+                new_url,
                 new_url,
                 new_url.map(crate::urlnorm::normalize),
                 if new_url.is_some() { "override" } else { "retry" },
@@ -4756,6 +4948,13 @@ impl Repository {
             tx.rollback()?;
             return Ok(RunAgain::Twin(twin));
         }
+        // A choice made for a long video stays with its video (P23.3): a new link, or a
+        // job that still waits for the choice, is asked about anew.
+        tx.execute(
+            "UPDATE queue SET clip_state = NULL, clip_in_ms = NULL, clip_out_ms = NULL, clip_source = NULL, source_secs = NULL
+             WHERE id = ? AND (? OR clip_state = 'wait')",
+            params![id, new_url.is_some()],
+        )?;
         {
             // A new run, possibly of another link: a file held (or approved
             // but not yet delivered) for the old run must not be delivered
@@ -6327,6 +6526,12 @@ impl Repository {
                 .flatten()
                 .and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()),
             keyword_source: row.get("keyword_source").ok().flatten(),
+            clip_state: row.get("clip_state").ok().flatten(),
+            clip_in_ms: row.get("clip_in_ms").ok().flatten(),
+            clip_out_ms: row.get("clip_out_ms").ok().flatten(),
+            clip_source: row.get("clip_source").ok().flatten(),
+            source_secs: row.get("source_secs").ok().flatten(),
+            source_title: row.get("source_title").ok().flatten(),
 
             created_at: timestamps::parse_opt(row.get("created_at").ok()),
             updated_at: timestamps::parse_opt(row.get("updated_at").ok()),
@@ -8915,6 +9120,7 @@ impl Repository {
             r#"
             UPDATE queue
             SET status = 'REQUIRES_REVIEW', error_code = 'REJECTED_BY_MCR', error_message = ?,
+                clip_state = NULL, clip_in_ms = NULL, clip_out_ms = NULL, clip_source = NULL, source_secs = NULL,
                 first_error_code = COALESCE(first_error_code, 'REJECTED_BY_MCR'),
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'reject'),
                 lease_owner = NULL, lease_expires_at = NULL, not_before = NULL,
@@ -9016,6 +9222,8 @@ impl Repository {
             r#"
             UPDATE queue
             SET status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), progress = 0.0, speed = '0 Mbps', eta = '--:--',
+                -- A choice made for a long video was for the file it was made of (P23.3).
+                clip_state = NULL, clip_in_ms = NULL, clip_out_ms = NULL, clip_source = NULL, source_secs = NULL,
                 attempts = 0, error_message = NULL, error_code = NULL, not_before = NULL,
                 lease_owner = NULL, lease_expires_at = NULL, stage_started_at = NULL,
                 completed_at = NULL, cleared_at = NULL, file_path = NULL, delivered_at = NULL,
@@ -11661,6 +11869,7 @@ impl Repository {
                     rejected: r.get::<_, i64>(9)?.clamp(0, i64::from(u32::MAX)) as u32,
                     latency_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
                     for_word: r.get(11)?,
+                    usage: None,
                 },
                 mcr_renames: r.get::<_, i64>(12)?.clamp(0, i64::from(u32::MAX)) as u32,
                 mcr_keyword_from: r.get(13)?,
@@ -11669,6 +11878,44 @@ impl Repository {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add the assist's calls and tokens to local day `day` (`YYYY-MM-DD`, P23.1).
+    /// One statement, so two writers never lose a count.
+    pub fn add_assist_usage(&self, day: &str, u: &crate::models::AssistUsage) -> Result<()> {
+        let n = |v: u64| v.min(i64::MAX as u64) as i64;
+        let conn = self.pool.get()?;
+        conn.execute(
+            "INSERT INTO assist_usage (day, calls, tokens_in, tokens_cached, tokens_cache_write, tokens_out)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(day) DO UPDATE SET calls = calls + excluded.calls,
+               tokens_in = tokens_in + excluded.tokens_in, tokens_cached = tokens_cached + excluded.tokens_cached,
+               tokens_cache_write = tokens_cache_write + excluded.tokens_cache_write,
+               tokens_out = tokens_out + excluded.tokens_out",
+            params![day, n(u.calls), n(u.tokens_in), n(u.tokens_cached), n(u.tokens_cache_write), n(u.tokens_out)],
+        )?;
+        Ok(())
+    }
+
+    /// The assist's calls and tokens from local day `from` to day `to`, both included (P23.1).
+    pub fn assist_usage_between(&self, from: &str, to: &str) -> Result<crate::models::AssistUsage> {
+        let conn = self.pool.get()?;
+        let n = |v: i64| v.max(0) as u64;
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_cached), 0),
+                    COALESCE(SUM(tokens_cache_write), 0), COALESCE(SUM(tokens_out), 0)
+               FROM assist_usage WHERE day BETWEEN ? AND ?",
+            params![from, to],
+            |r| {
+                Ok(crate::models::AssistUsage {
+                    calls: n(r.get(0)?),
+                    tokens_in: n(r.get(1)?),
+                    tokens_cached: n(r.get(2)?),
+                    tokens_cache_write: n(r.get(3)?),
+                    tokens_out: n(r.get(4)?),
+                })
+            },
+        )?)
     }
 
     /// The nightly retention (P18.30): rows older than [`ASSIST_JOURNAL_KEEP_DAYS`].
@@ -12915,6 +13162,41 @@ mod tests {
         assert!(repo.get_job(recent)?.is_some());
         assert!(repo.get_job(old)?.is_none());
         assert!(repo.get_job(touched)?.is_none());
+        Ok(())
+    }
+
+    /// P23.2: a link's title belongs to that link. Kept over a retry, gone with
+    /// an operator's new link, and a lookup that ends late writes nothing over
+    /// either. Negative control: `AND url = ?` or `source_title IS NULL` dropped
+    /// from `set_source_title`, or the CASE dropped from `retry_job_outcome`.
+    #[test]
+    fn a_links_title_stays_with_its_link() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let (one, two) = ("https://a.example/1", "https://a.example/2");
+        let title = |id| -> Result<Option<String>> { Ok(repo.get_job(id)?.unwrap().source_title) };
+        let mut new = crate::models::NewJob::new(one, "1_ANNA_X", "ANNA");
+        new.source_title = Some(format!("  Σεισμός\n στη Σητεία {}", "ά".repeat(400)));
+        let id = repo.enqueue(&new, 24)?.job_id();
+        let stored = title(id)?.unwrap();
+        assert!(stored.starts_with("Σεισμός στη Σητεία ά") && stored.chars().count() == 200, "{stored}");
+        assert!(!repo.set_source_title(id, one, "Άλλος")?, "only while nothing is known");
+
+        repo.pool.get()?.execute("UPDATE queue SET status = 'REQUIRES_REVIEW' WHERE id = ?", params![id])?;
+        assert!(repo.retry_job(id, None)?);
+        assert_eq!(title(id)?.as_deref(), Some(stored.as_str()), "a retry keeps it");
+        assert!(repo.retry_job(id, Some(one))?);
+        assert_eq!(title(id)?.as_deref(), Some(stored.as_str()), "the same link again");
+        assert!(repo.retry_job(id, Some(two))?);
+        assert_eq!((repo.get_job(id)?.unwrap().url.as_str(), title(id)?), (two, None), "a new link");
+
+        assert!(!repo.set_source_title(id, one, "Παλιός")?, "the old link's lookup ended late");
+        assert!(!repo.set_source_title(id, two, " \n ")?);
+        assert_eq!(title(id)?, None);
+        let before = repo.get_job(id)?.unwrap().updated_at;
+        assert!(repo.set_source_title(id, two, "Φωτιά στα Χανιά")?);
+        let job = repo.get_job(id)?.unwrap();
+        assert_eq!((job.source_title.as_deref(), job.updated_at), (Some("Φωτιά στα Χανιά"), before));
         Ok(())
     }
 

@@ -110,6 +110,7 @@ export default {
   'admin.touch.remove': 'Removed from the lists (can be restored)',
   'admin.touch.marked_done': 'Marked done by MCR (no file from the system)',
   'admin.touch.archive': 'Archived from the lists',
+  'admin.touch.clip': 'Choice for a long video (whole or a piece)',
 
   // ---- Overview: repair in shadow ----
   'admin.shadow.title': 'Repair in shadow',
@@ -190,7 +191,7 @@ export default {
 
   // ---- Settings: LLM assist ----
   'admin.llm.title': 'LLM assist',
-  'admin.llm.about': 'The parser decides every job. The model is asked only where the parser is unsure (a journalist, a keyword, a group), and what it answers is checked before use. Any OpenAI-compatible server works, on this machine or online.',
+  'admin.llm.about': 'The parser decides every job. The model is asked where the parser is unsure (a journalist, a keyword, a group) and, if set below, for names from what the links say; what it answers is checked before use. Anthropic Claude and any OpenAI-compatible server work, on this machine or online.',
   'admin.llm.mode': 'Mode',
   'admin.llm.mode.assist': 'Assist (ask where the parser is unsure)',
   'admin.llm.mode.off': 'Off (parser only)',
@@ -209,7 +210,9 @@ export default {
   'admin.llm.tokens': 'Answer token limit (50–8000)',
   'admin.llm.no_thinking': 'Disable thinking (reasoning models answer in seconds instead of minutes)',
   'admin.llm.polish': 'Let the LLM write every keyword (otherwise only where the parser cannot make one); one model call per mail',
+  'admin.llm.names_from_links': 'Let the model name the videos also from the title or description of their link (otherwise only where the keyword is uncertain)',
   'admin.llm.save': 'Save and apply',
+  'admin.llm.max_calls': 'Most calls per day to an online provider (0 = no limit)',
   'admin.llm.preset.lmstudio': 'LM Studio (this machine)',
   'admin.llm.preset.ollama': 'Ollama (this machine)',
   'admin.llm.preset.llamacpp': 'llama.cpp / vLLM server',
@@ -254,6 +257,8 @@ export default {
   'admin.op.second': 'Second chance for jobs in review up to (minutes, 30–360)',
   'admin.op.late': 'Late on the desk after (minutes, 1–120)',
   'admin.op.late_urgent': 'Urgent job late after (minutes, 1–120)',
+  'admin.op.clip': 'Ask for videos longer than (minutes)',
+  'admin.op.clip.help': 'A longer video waits until MCR selects the whole video or a piece. 0 = never.',
   'admin.op.saved_restart': 'Saved. Repair mode, downloads at once, the mail interval, pacing and the retry age apply after “Restart the service” (Setup card); the late strip and the mailbox folders apply now.',
 
   // ---- Settings: performance (P22.6) ----
@@ -829,6 +834,10 @@ export default {
   'admin.assist.counts.renames': 'Name changes by MCR',
   'admin.assist.counts.median': 'Usual answer time (median)',
   'admin.assist.counts.none': '—',
+  'admin.assist.usage.today': 'Usage today',
+  'admin.assist.usage.month': 'Usage in the last 30 days',
+  'admin.assist.usage.line': 'calls: {calls} · input tokens: {input}, read from cache: {cached}, written to cache: {written}, output: {output}',
+  'admin.assist.usage.cost': 'estimated cost: ${usd}',
   'admin.assist.trigger.routed_unresolved': 'Says “GIA” or “STO ONOMA” (for, in the name of), but no journalist was found',
   'admin.assist.trigger.open_for': '“GIA” (for) with a name that is not on the roster',
   'admin.assist.trigger.group': 'No group was found',
@@ -837,6 +846,7 @@ export default {
   'admin.assist.trigger.keyword_polish': 'Keyword polish (setting)',
   'admin.assist.trigger.desk': 'MCR changed the name',
   'admin.assist.trigger.named_phrase': '“STO ONOMA” (in the name of), “GIA TON/TIN” (for), “ek merous” (on behalf of) or “gia logariasmo” (for) in an email from a known sender',
+  'admin.assist.trigger.link_names': 'A name from the title or description of the link (setting)',
   'admin.assist.call.ok': 'Answered',
   'admin.assist.call.timeout': 'No answer in time',
   'admin.assist.call.unreachable': 'Not reachable',
@@ -845,6 +855,7 @@ export default {
   'admin.assist.call.paused': 'Paused after an error',
   'admin.assist.call.disabled': 'The model is off',
   'admin.assist.call.not_called': 'Not asked',
+  'admin.assist.call.capped': 'Daily call limit reached',
   'admin.assist.j.accepted': 'Accepted',
   'admin.assist.j.not_on_roster': 'Not on the roster',
   'admin.assist.j.not_a_candidate': 'Does not agree with the “GIA” (for) name',
