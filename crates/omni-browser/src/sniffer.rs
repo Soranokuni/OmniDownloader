@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::network::{
-    EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams, RequestId, ResourceType, SetBlockedUrLsParams,
+    EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams, RequestId, ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::browser::{SetDownloadBehaviorBehavior, SetDownloadBehaviorParams};
 use chromiumoxide::cdp::browser_protocol::page::{AddScriptToEvaluateOnNewDocumentParams, NavigateParams};
@@ -739,6 +739,24 @@ impl chromiumoxide::Command for SendMessageToTarget {
     type Response = Value;
 }
 
+/// `Network.setBlockedURLs` with the `*` wildcards of the ad blocker. The CDP
+/// bindings only know `urlPatterns` since 0.9 (P24.3), another pattern
+/// language, which our patterns (`*/vpaid*`) are not written in.
+#[derive(Serialize)]
+struct SetBlockedUrls {
+    urls: Vec<String>,
+}
+
+impl chromiumoxide::Method for SetBlockedUrls {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        "Network.setBlockedURLs".into()
+    }
+}
+
+impl chromiumoxide::Command for SetBlockedUrls {
+    type Response = Value;
+}
+
 impl StreamSniffer {
     /// Determines whether a URL belongs to known ad networks, trackers, or non-media assets.
     pub fn is_ad_or_tracking(url: &str) -> bool {
@@ -960,9 +978,7 @@ impl StreamSniffer {
             Ok(p) => p,
             Err(e) => return warn!("StreamSniffer: diagnostic run could not open a page: {e}"),
         };
-        if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns_for(target_url)).build() {
-            let _ = page.execute(params).await;
-        }
+        let _ = page.execute(SetBlockedUrls { urls: blocked_patterns_for(target_url) }).await;
 
         if let Ok(mut events) = page.event_listener::<EventRequestWillBeSent>().await {
             let st = state.clone();
@@ -1294,9 +1310,7 @@ impl StreamSniffer {
         // Never a pattern that matches the page itself: a path with "vast" in it is an article.
         // A vendor pass (P18.20) lifts only that vendor's own pattern; every other one stays.
         let blocked_patterns = vendor::lift_patterns(blocked_patterns_for(target_url), pass);
-        if let Ok(params) = SetBlockedUrLsParams::builder().urls(blocked_patterns).build() {
-            let _ = page.execute(params).await;
-        }
+        let _ = page.execute(SetBlockedUrls { urls: blocked_patterns }).await;
 
         // Thread-safe list of discovered stream candidates: (score, url)
         let candidates = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));

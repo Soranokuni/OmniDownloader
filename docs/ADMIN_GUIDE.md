@@ -595,6 +595,10 @@ not have sufficient space, the service makes no backup. The log then shows a
 warning, and the migrations continue. The newest nightly backup (§7) is then
 your copy.
 
+A new version of the program can bring a new version of SQLite, the database
+engine. The service then makes the same backup at the first start, also when
+there are no migrations. `<N>` is then the current schema version.
+
 The result:
 
 | Last page | Exit code | Meaning |

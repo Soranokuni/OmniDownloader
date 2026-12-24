@@ -315,7 +315,7 @@ async fn e9_the_row_holds_nothing_of_the_mail_or_the_answer() {
 
     let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
     let mut stmt = conn.prepare("SELECT * FROM assist_journal").unwrap();
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let cells: Vec<(String, String)> = stmt
         .query_map([], |row| {
             let mut out = Vec::new();

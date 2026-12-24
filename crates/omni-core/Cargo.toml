@@ -12,9 +12,9 @@ workspace = true
 test-support = []
 
 [dependencies]
-rusqlite = { version = "0.32", features = ["bundled", "chrono", "backup", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "chrono", "backup", "functions"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.38"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_path_to_error = "0.1"

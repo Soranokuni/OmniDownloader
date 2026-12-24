@@ -1564,8 +1564,11 @@ impl Repository {
         let mut conn = self.pool.get()?;
 
         conn.execute_batch(migrations::DATABASE_PRAGMAS)?;
+        let before = migrations::current_version(&conn)?;
         migrations::apply(&mut conn, self.db_path.as_deref())
             .context("Schema migration failed; refusing to start against a half-migrated database")?;
+        // Before the first write to the stored rows by another SQLite version (P24.2).
+        migrations::back_up_for_new_sqlite(&conn, self.db_path.as_deref(), before);
         // The dedup keys of the rows a duplicate check can still meet, made again
         // when the normalization rules changed (P14.8b): a link sent before an
         // upgrade and again after it must still be one job.

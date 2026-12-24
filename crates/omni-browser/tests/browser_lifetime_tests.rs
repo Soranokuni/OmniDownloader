@@ -196,3 +196,40 @@ async fn a_dropped_session_kills_its_browser_and_then_its_profile_goes() {
     assert!(gone, "the dropped session's profile {profile:?} was still there after 10 s");
     eprintln!("the dropped session's profile was gone {} ms after the drop", took.as_millis());
 }
+
+/// P24.3: a launch dropped half way (its 30 s bound, a cancel) kills the
+/// browser it started: the bound relies on the library's `kill_on_drop`. The
+/// browser holds `lockfile` in its profile from its start to its end.
+#[tokio::test]
+async fn a_launch_dropped_half_way_kills_its_browser() {
+    if !browser_installed() {
+        eprintln!("WARNING: browser_lifetime_tests skipped: no Chrome/Edge installed");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("half-way");
+    let lock = profile.join("lockfile");
+    let slot_by = tokio::time::Instant::now() + Duration::from_secs(60);
+    let launch = HeadlessBrowserManager::launch_with(profile.clone(), Vec::new(), None, slot_by);
+    let started = async {
+        while !lock.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // The unfinished launch is dropped when `started` is first.
+    tokio::select! {
+        biased;
+        _ = started => {}
+        launched = launch => panic!("the launch ended before the browser held its profile: {:?}", launched.err()),
+        _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("the browser never started"),
+    }
+    let dropped = Instant::now();
+    while lock.exists() && dropped.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!lock.exists(), "the browser of a dropped launch was still running after 10 s");
+    // Its helpers let go of the profile a moment later.
+    while std::fs::remove_dir_all(&profile).is_err() && profile.exists() && dropped.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

@@ -95,3 +95,50 @@ async fn the_guarded_browser_sends_no_webrtc_udp_around_the_proxy() {
     let prefs: serde_json::Value = serde_json::from_str(&prefs).expect("the profile has its preferences");
     assert_eq!(prefs.pointer("/webrtc/ip_handling_policy").and_then(|v| v.as_str()), Some("disable_non_proxied_udp"), "{prefs}");
 }
+
+/// P24.3: the flags reach the browser as they were written. The browser reads
+/// an argument such as `----proxy-server=…` without an error and ignores it, so
+/// only its own report of its command line shows that the proxy, the WebRTC
+/// policy and the user agent are in force.
+#[tokio::test]
+async fn the_browser_gets_every_flag_as_it_was_written() {
+    use chromiumoxide::cdp::browser_protocol::browser::GetBrowserCommandLineParams;
+    use omni_browser::browser::{guarded_launch_args, user_agent_for, HeadlessBrowserManager};
+    if !browser_installed() {
+        eprintln!("WARNING: skipping the command line test -- no Chrome/Edge installed");
+        return;
+    }
+    let slot_by = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut session = HeadlessBrowserManager::launch_guarded_by(slot_by).await.expect("the guarded browser starts");
+    let user_agent = user_agent_for(session.in_use().exe.as_deref());
+    let line = session.browser.execute(GetBrowserCommandLineParams::default()).await.map(|r| r.result.arguments);
+    session.shutdown().await;
+    let line = line.expect("the browser reports its command line");
+
+    // The values of every `--name=value` of this name.
+    let values = |name: &str| -> Vec<&str> { line.iter().filter_map(|a| a.strip_prefix(name)?.strip_prefix('=')).collect() };
+    assert!(!line.iter().any(|a| a.starts_with("----")), "a flag the browser ignores: {line:?}");
+    assert!(!line.iter().any(|a| a.contains("no-sandbox")), "{line:?}");
+    assert!(!line.iter().any(|a| a.contains("remote-allow-origins") || a.contains("remote-debugging-address")), "{line:?}");
+    assert_eq!(line.iter().filter(|a| a.starts_with("--headless")).collect::<Vec<_>>(), ["--headless=new"], "{line:?}");
+    assert_eq!(values("--user-agent"), [user_agent.as_str()], "{line:?}");
+    assert_eq!(values("--proxy-bypass-list"), ["<-loopback>"], "{line:?}");
+    assert_eq!(values("--force-webrtc-ip-handling-policy"), ["disable_non_proxied_udp"], "{line:?}");
+    assert_eq!(values("--remote-debugging-port"), ["0"], "a random port: {line:?}");
+    let proxy = values("--proxy-server");
+    assert_eq!(proxy.len(), 1, "{line:?}");
+    let port = proxy[0].strip_prefix("http://127.0.0.1:").and_then(|p| p.parse::<u16>().ok());
+    assert!(port.is_some_and(|p| p != 0), "{line:?}");
+    for flag in ["--disable-gpu", "--mute-audio", "--disable-dev-shm-usage", "--dns-prefetch-disable"] {
+        assert!(line.iter().any(|a| a == flag), "{flag} missing: {line:?}");
+    }
+
+    // One `--disable-features` with every name of ours: with two, the browser keeps the last.
+    let ours = guarded_launch_args("127.0.0.1:5000".parse().unwrap());
+    let ours = ours.iter().find_map(|a| a.strip_prefix("--disable-features=")).expect("our own list");
+    let features = values("--disable-features");
+    assert_eq!(features.len(), 1, "{line:?}");
+    for name in ours.split(',') {
+        assert!(features[0].split(',').any(|f| f == name), "{name} missing: {line:?}");
+    }
+}
