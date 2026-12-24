@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::browser::{Browser, BrowserConfig, BrowserConfigBuilder};
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -309,8 +309,8 @@ pub fn current_user_agent() -> &'static str {
 /// ICE would otherwise reach any address, inside the network too. Used by the
 /// locker capture and the sniffer's guarded launch (P18.9).
 ///
-/// chromiumoxide puts its own `--disable-features=TranslateUI` before these;
-/// Chrome keeps the last one, so this one names TranslateUI as well.
+/// chromiumoxide joins its own `--disable-features=TranslateUI` with this one
+/// (P24.3). Chrome keeps only the last of two, so this one names TranslateUI as well.
 pub const QUIET_FLAGS: &[&str] = &[
     "--dns-prefetch-disable",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -348,6 +348,19 @@ pub fn headless_args(edge: bool, major: u32) -> Vec<String> {
         "--disable-dev-shm-usage".to_string(),
         format!("--user-agent={}", desktop_user_agent(edge, major)),
     ]
+}
+
+/// Adds a `--name=value` flag the way chromiumoxide takes it (P24.3): it writes
+/// the `--` itself, and given the whole string it would start the browser with
+/// `----name=value`, which the browser ignores without an error (the egress
+/// proxy and the WebRTC policy among them). Only the first `=` splits: a value
+/// may hold more, and commas and spaces, and arrives as it is.
+fn with_flag(builder: BrowserConfigBuilder, flag: &str) -> BrowserConfigBuilder {
+    let flag = flag.strip_prefix("--").unwrap_or(flag);
+    match flag.split_once('=') {
+        Some((name, value)) => builder.arg((name, value)),
+        None => builder.arg(flag),
+    }
 }
 
 /// Where Edge and Chrome are installed, in the order they are preferred.
@@ -565,8 +578,12 @@ impl HeadlessBrowserManager {
                 info!("System browser not in default path. Letting chromiumoxide auto-detect browser.");
             }
             let (edge, major) = identity(exe.as_deref());
-            let config = builder
-                .args(headless_args(edge, major).into_iter().chain(extra_args.iter().cloned()))
+            // chromiumoxide's own `--headless` has no value and joins ours into one
+            // `--headless=new`; its `new_headless_mode` would make that `new,new`.
+            let config = headless_args(edge, major)
+                .iter()
+                .chain(&extra_args)
+                .fold(builder, |b, flag| with_flag(b, flag))
                 .build()
                 .map_err(|e| anyhow::anyhow!("Failed building BrowserConfig: {}", e));
             async move {
@@ -691,6 +708,27 @@ mod tests {
                 "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0",
             ]
         );
+    }
+
+    /// P24.3: the library gets each flag as a name and one value, never the
+    /// whole string (read through the builder's `Debug`, the type is private).
+    #[test]
+    fn a_launch_flag_becomes_a_name_and_its_whole_value() {
+        let arg = |flag: &str| {
+            let builder = format!("{:?}", with_flag(BrowserConfig::builder(), flag));
+            let from = builder.find("args: [").expect("the arguments") + "args: [".len();
+            builder[from..builder.find("], disable_default_args").expect("the field after them")].to_string()
+        };
+        assert_eq!(arg("--proxy-server=http://127.0.0.1:5000"), r#"Arg { key: "proxy-server", values: ["http://127.0.0.1:5000"] }"#);
+        assert_eq!(arg("--proxy-bypass-list=<-loopback>"), r#"Arg { key: "proxy-bypass-list", values: ["<-loopback>"] }"#);
+        assert_eq!(arg("--disable-gpu"), r#"Arg { key: "disable-gpu", values: [] }"#);
+        assert_eq!(arg("--name=a=b, c=d"), r#"Arg { key: "name", values: ["a=b, c=d"] }"#);
+        assert_eq!(arg("--name=--x"), r#"Arg { key: "name", values: ["--x"] }"#);
+        assert_eq!(arg("--disable-features=One,Two"), r#"Arg { key: "disable-features", values: ["One,Two"] }"#);
+        let flags = headless_args(true, 141).into_iter().chain(guarded_launch_args("127.0.0.1:5000".parse().unwrap()));
+        for flag in flags {
+            assert!(!arg(&flag).contains(r#"key: "-"#) && flag.starts_with("--"), "{flag}");
+        }
     }
 
     /// P15.14: a browser that never finishes starting ends the launch at

@@ -503,3 +503,33 @@ async fn a_generic_accept_class_on_a_form_button_is_not_clicked() {
     assert!(r.is_err(), "nothing should be found, got {:?}", r.map(|m| m.all_streams));
     assert_eq!(hits.load(Ordering::SeqCst), 0, "a form was submitted by the consent pass");
 }
+
+/// P24.3: the browser itself drops a request the ad blocker names, by the `*`
+/// wildcards as they are written: a command in a form it does not take would
+/// only be refused, and every ad of the page would load.
+#[tokio::test]
+async fn an_ad_address_is_blocked_in_the_browser_and_a_plain_one_loads() {
+    if !browser_installed() {
+        eprintln!("WARNING: skipping ad request test -- no Chrome/Edge installed");
+        return;
+    }
+    let _adblock = init_adblock().await;
+    let (plain, ad) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counted = |hits: &Arc<AtomicUsize>| {
+        let hits = hits.clone();
+        get(move || async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            "ok"
+        })
+    };
+    let page = r#"<!doctype html><meta charset="utf-8"><h1>Invented story</h1><video src="/clip.mp4"></video>
+<script>fetch('/vpaid/tag.js').catch(() => {}).then(() => fetch('/plain/tag.js'));</script>"#;
+    let app = Router::new()
+        .route("/story", get(move || async move { Html(page) }))
+        .route("/plain/tag.js", counted(&plain))
+        .route("/vpaid/tag.js", counted(&ad));
+    let port = serve(app).await;
+    let _ = StreamSniffer::extract_media_bundle(&format!("http://127.0.0.1:{port}/story"), 12).await;
+    assert!(plain.load(Ordering::SeqCst) >= 1, "the page's own script never ran");
+    assert_eq!(ad.load(Ordering::SeqCst), 0, "the ad request reached its server");
+}
