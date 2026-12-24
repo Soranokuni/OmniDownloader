@@ -1285,6 +1285,48 @@ pub fn apply(conn: &mut Connection, db_path: Option<&std::path::Path>) -> Result
     Ok(to)
 }
 
+/// Back the database up when this program's SQLite is another version than the
+/// one that last opened it (P24.2), and record ours in `app_meta`
+/// (`sqlite_version`). Called after [`apply`]; `before` is the schema version
+/// from before it: 0 is a new database, and below the target `apply` has just
+/// made its own backup, so in both cases only the version is recorded.
+///
+/// Best effort, like the pre-migration backup: nothing here fails the start.
+/// The version is recorded after a failed backup too: a full disk must not
+/// cost one attempt at every start and every CLI call.
+///
+/// What can interleave: another process opening the database (the service and
+/// a CLI call). Both may back up, each under its own `.tmp` name or, in the
+/// same second, one of them with a warning. A stop between the backup and the
+/// record means one more backup at the next start.
+pub fn back_up_for_new_sqlite(conn: &Connection, db_path: Option<&std::path::Path>, before: u32) {
+    use rusqlite::OptionalExtension;
+    let ours = rusqlite::version();
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM app_meta WHERE key = 'sqlite_version'", [], |r| r.get(0))
+        .optional()
+        .unwrap_or_else(|e| {
+            warn!("Could not read which SQLite version last opened the database: {e}");
+            None
+        });
+    if stored.as_deref() == Some(ours) {
+        return;
+    }
+    info!("SQLite version of the database: {} -> {ours}", stored.as_deref().unwrap_or("unknown"));
+
+    if let Some(path) = db_path.filter(|_| before > 0 && before >= target_version()) {
+        backup_before_migration(conn, path, before);
+    }
+
+    if let Err(e) = conn.execute(
+        "INSERT INTO app_meta (key, value) VALUES ('sqlite_version', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![ours],
+    ) {
+        warn!("Could not record the SQLite version in the database: {e}");
+    }
+}
+
 /// Copy the database next to itself before migrating.
 ///
 /// Best effort: a failed backup logs a warning but does not stop the daemon —
@@ -1392,7 +1434,8 @@ fn backup_before_migration_with(
 
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let dest = dir.join(format!("{name}.v{from_version}.{stamp}"));
-    let tmp = dir.join(format!("{name}.v{from_version}.{stamp}.tmp"));
+    // The process id: two processes in the same second never share a copy (P24.2).
+    let tmp = dir.join(format!("{name}.v{from_version}.{stamp}.{}.tmp", std::process::id()));
 
     if let Err(e) = copy(conn, &tmp) {
         warn!("Pre-migration backup to {:?} failed: {e:#}", dest);
@@ -2350,12 +2393,165 @@ mod tests {
              INSERT INTO wal_bulk (b) SELECT zeroblob(200) FROM n;",
         )
         .unwrap();
-        let pages: u64 = w.a.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
-        let page_size: u64 = w.a.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let pages: i64 = w.a.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        let page_size: i64 = w.a.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
         let file_len = std::fs::metadata(&w.db).unwrap().len();
-        assert!(pages * page_size > file_len, "the set-up must put pages in the WAL only");
+        assert!((pages * page_size) as u64 > file_len, "the set-up must put pages in the WAL only");
         backup_before_migration_with(&w.a, &w.db, before, file_len, real);
         assert!(file_names(&w.dir.join("backups")).is_empty(), "a database above the cap was backed up");
+    }
+
+    /// A database at the target schema with one job, last opened by the SQLite
+    /// version `key` (`None`: by a program from before P24.2), and no backups.
+    fn db_last_opened_by(key: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("omni.db");
+        drop(crate::repository::Repository::new(&db).unwrap());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("INSERT INTO queue (url, slug, status) VALUES ('https://seed.example/1', '1_MCR_TEST', 'PENDING')", [])
+            .unwrap();
+        set_sqlite_version(&conn, key);
+        std::fs::remove_dir_all(tmp.path().join("backups")).unwrap();
+        (tmp, db)
+    }
+
+    fn set_sqlite_version(conn: &Connection, key: Option<&str>) {
+        conn.execute("DELETE FROM app_meta WHERE key = 'sqlite_version'", []).unwrap();
+        if let Some(v) = key {
+            conn.execute("INSERT INTO app_meta (key, value) VALUES ('sqlite_version', ?)", rusqlite::params![v]).unwrap();
+        }
+    }
+
+    fn stored_sqlite_version(db: &std::path::Path) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        Connection::open(db)
+            .unwrap()
+            .query_row("SELECT value FROM app_meta WHERE key = 'sqlite_version'", [], |r| r.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    /// Every file in `backups` is a finished backup of the target schema that
+    /// opens and holds the job; returns how many there are.
+    fn whole_backups(dir: &std::path::Path) -> usize {
+        let names = file_names(&dir.join("backups"));
+        for name in &names {
+            assert!(name.starts_with(&format!("omni.db.v{}.", target_version())), "{names:?}");
+            assert!(!name.contains(".tmp"), "{names:?}");
+            let path = dir.join("backups").join(name);
+            assert_eq!(crate::repository::Repository::quick_check_file(&path).unwrap(), vec!["ok".to_string()]);
+            let c = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let jobs: i64 = c.query_row("SELECT COUNT(*) FROM queue", [], |r| r.get(0)).unwrap();
+            assert_eq!(jobs, 1, "the backup must hold the rows");
+        }
+        names.len()
+    }
+
+    /// The upgrade from 1.5.0: no migration is pending, but the program brings
+    /// another SQLite (P24.2).
+    #[test]
+    fn a_database_last_opened_by_an_unknown_sqlite_is_backed_up_once() {
+        let (tmp, db) = db_last_opened_by(None);
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(whole_backups(tmp.path()), 1);
+        assert_eq!(stored_sqlite_version(&db).as_deref(), Some(rusqlite::version()));
+
+        std::fs::remove_dir_all(tmp.path().join("backups")).unwrap();
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(whole_backups(tmp.path()), 0, "the second start wrote another backup");
+    }
+
+    #[test]
+    fn only_another_sqlite_version_makes_a_backup() {
+        let (tmp, db) = db_last_opened_by(Some("3.46.0"));
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(whole_backups(tmp.path()), 1);
+        assert_eq!(stored_sqlite_version(&db).as_deref(), Some(rusqlite::version()));
+
+        let (tmp, db) = db_last_opened_by(Some(rusqlite::version()));
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(whole_backups(tmp.path()), 0);
+    }
+
+    /// A new database gets only the empty `v0` copy `apply` has always made.
+    #[test]
+    fn a_new_database_stores_the_sqlite_version_without_a_backup_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("omni.db");
+        drop(crate::repository::Repository::new(&db).unwrap());
+        let names = file_names(&tmp.path().join("backups"));
+        assert!(names.iter().all(|n| n.starts_with("omni.db.v0.")), "{names:?}");
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(stored_sqlite_version(&db).as_deref(), Some(rusqlite::version()));
+    }
+
+    #[test]
+    fn a_pending_migration_and_another_sqlite_make_one_backup() {
+        let w = wal_db();
+        set_sqlite_version(&w.a, Some("3.46.0"));
+        drop(crate::repository::Repository::new(&w.db).unwrap());
+        let names = file_names(&w.dir.join("backups"));
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with(&format!("omni.db.v{}.", target_version() - 1)), "{names:?}");
+        assert_eq!(current_version(&w.a).unwrap(), target_version());
+        assert_eq!(stored_sqlite_version(&w.db).as_deref(), Some(rusqlite::version()));
+    }
+
+    #[test]
+    fn a_failed_backup_for_another_sqlite_does_not_stop_the_start() {
+        let (tmp, db) = db_last_opened_by(None);
+        std::fs::write(tmp.path().join("backups"), b"a file, not a folder").unwrap();
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(stored_sqlite_version(&db).as_deref(), Some(rusqlite::version()), "not tried again at every start");
+    }
+
+    #[test]
+    fn a_sqlite_version_that_cannot_be_read_or_written_does_not_stop_the_start() {
+        // Not text: read as unknown, and replaced.
+        let (tmp, db) = db_last_opened_by(None);
+        Connection::open(&db)
+            .unwrap()
+            .execute("INSERT INTO app_meta (key, value) VALUES ('sqlite_version', x'00ff')", [])
+            .unwrap();
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(whole_backups(tmp.path()), 1);
+        assert_eq!(stored_sqlite_version(&db).as_deref(), Some(rusqlite::version()));
+
+        let (tmp, db) = db_last_opened_by(None);
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON app_meta WHEN NEW.key = 'sqlite_version'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        drop(crate::repository::Repository::new(&db).unwrap());
+        assert_eq!(whole_backups(tmp.path()), 1);
+        assert_eq!(stored_sqlite_version(&db), None);
+    }
+
+    /// The service and a CLI call open the database together after an upgrade.
+    #[test]
+    fn two_openings_at_once_both_start_and_leave_only_whole_backups() {
+        let (tmp, db) = db_last_opened_by(None);
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    gate.wait();
+                    drop(crate::repository::Repository::new(&db).unwrap());
+                });
+            }
+        });
+        let n = whole_backups(tmp.path());
+        assert!((1..=2).contains(&n), "{n} backups");
+        assert_eq!(stored_sqlite_version(&db).as_deref(), Some(rusqlite::version()));
+    }
+
+    /// RUSTSEC-2026-0459 is fixed in the bundled SQLite; a downgrade must be noticed.
+    #[test]
+    fn the_bundled_sqlite_is_at_least_3_54() {
+        assert!(rusqlite::version_number() >= 3_054_000, "{}", rusqlite::version());
     }
 
     /// Article siblings and queued offers from before migration 13 learn

@@ -34,7 +34,7 @@ hyper-util = { version = "0.1.20", features = ["server-auto", "tokio"] }
 [dev-dependencies]
 omni-core = { path = "../omni-core", features = ["test-support"] }
 tempfile = "3"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 metrics = "0.24"
