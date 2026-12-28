@@ -1217,6 +1217,22 @@ async fn a_single_video_post_still_sniffs_after_a_403() {
     assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
 }
 
+/// P25.1 KEY: an X post with a link and no video of its own (yt-dlp follows the
+/// link and cannot read it) ends as a post without a video. The browser never
+/// opens the post, whose replies hold other people's videos (job 569).
+#[tokio::test]
+async fn a_link_only_x_post_ends_without_a_video_and_never_sniffs() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_x_shim("4.2|720|NA|NA|NA|twitter|1900000000000000001", "ERROR: Unsupported URL: https://www.example.org/story");
+    let id = queue_post(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    let row = r.row(id);
+    assert_eq!((row.status, row.error_code.as_deref()), (JobStatus::RequiresReview, Some("NO_STREAM_FOUND")), "{:?}", row.error_message);
+    assert!(row.error_message.as_deref().unwrap_or_default().contains("Unsupported URL: https://www.example.org/story"), "yt-dlp's own line: {:?}", row.error_message);
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
+}
+
 /// P11.15b2: the nightly retention pass also sweeps `temp/captures`.
 #[test]
 fn the_retention_pass_sweeps_the_capture_folders() {

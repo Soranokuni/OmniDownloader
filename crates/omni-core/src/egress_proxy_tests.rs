@@ -123,11 +123,79 @@ async fn the_proxy_refuses_what_the_rule_refuses_and_connects_to_what_it_checked
     let internal = ask(proxy.addr, &format!("CONNECT 127.0.0.2:{port} HTTP/1.1\r\n{a}\r\n")).await;
     assert!(internal.starts_with("HTTP/1.1 403"), "{internal}");
     let unknown = ask(proxy.addr, &format!("GET http://nowhere.test/x HTTP/1.1\r\n{a}\r\n")).await;
-    assert!(unknown.starts_with("HTTP/1.1 403"), "fails closed: {unknown}");
+    assert!(unknown.starts_with("HTTP/1.1 502"), "fails closed: {unknown}");
     let origin = ask(proxy.addr, &format!("GET /x HTTP/1.1\r\n{a}\r\n")).await;
     assert!(origin.starts_with("HTTP/1.1 400"), "{origin}");
     assert_eq!(proxy.refused.recv().await.as_deref(), Some("127.0.0.2"));
     assert_eq!(proxy.refused.recv().await.as_deref(), Some("nowhere.test"));
+}
+
+/// A resolver that counts its lookups and gives answer `n` of `answers` to the
+/// n-th one (the last one from then on): `None` fails, else 127.0.0.x.
+fn counted_resolver(answers: &'static [Option<u8>]) -> (Hits, impl Fn(String, u16) -> std::future::Ready<std::io::Result<Vec<SocketAddr>>> + Clone + Send + Sync + 'static) {
+    let asked = Hits::default();
+    let counted = asked.clone();
+    (asked, move |_name: String, port: u16| {
+        let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(match answers[n.min(answers.len() - 1)] {
+            Some(last) => Ok(vec![SocketAddr::from(([127, 0, 0, last], port))]),
+            None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no lookups in tests")),
+        })
+    })
+}
+
+fn count(h: &Hits) -> usize {
+    h.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// P25.1: a name lookup that failed once is asked again, and the connection
+/// goes on; one that fails twice is a passing fault (502), not a verdict, and
+/// still opens nothing.
+#[tokio::test]
+async fn a_name_that_does_not_resolve_is_asked_twice_and_then_a_bad_gateway() {
+    let (host_addr, hits) = host().await;
+    let request = format!("GET http://slow.test:{}/x HTTP/1.1\r\nHost: slow.test\r\n\r\n", host_addr.port());
+
+    let (asked, once) = counted_resolver(&[None, Some(1)]);
+    let mut proxy = start(open_proxy(), once).await.unwrap();
+    let ok = ask(proxy.addr, &request).await;
+    assert!(ok.starts_with("HTTP/1.1 200") && ok.ends_with("ok"), "{ok}");
+    assert_eq!((count(&asked), count(&hits)), (2, 1));
+    assert!(proxy.refused.try_recv().is_err(), "nothing was refused");
+
+    let (asked, never) = counted_resolver(&[None]);
+    let mut proxy = start(open_proxy(), never).await.unwrap();
+    let gone = ask(proxy.addr, &request).await;
+    assert!(gone.starts_with("HTTP/1.1 502"), "{gone}");
+    assert_eq!((count(&asked), count(&hits)), (2, 1), "asked twice, nothing opened");
+    assert_eq!(proxy.refused.try_recv().ok().as_deref(), Some("slow.test"), "still told to the reader");
+}
+
+/// P25.1: a lookup that takes too long is the same passing fault.
+#[tokio::test]
+async fn a_lookup_that_takes_too_long_is_a_bad_gateway() {
+    let hang = |_: String, _: u16| std::future::pending::<std::io::Result<Vec<SocketAddr>>>();
+    let proxy = start(ProxyOptions { lookup: Duration::from_millis(50), ..open_proxy() }, hang).await.unwrap();
+    let slow = ask(proxy.addr, "CONNECT slow.test:443 HTTP/1.1\r\n\r\n").await;
+    assert!(slow.starts_with("HTTP/1.1 502"), "{slow}");
+}
+
+/// P25.1: an internal address is a verdict: 403 after one lookup. The second
+/// lookup of a name that failed first is held to the same rule.
+#[tokio::test]
+async fn an_internal_address_is_refused_at_once_and_on_the_second_lookup() {
+    let (inside, hits) = host().await;
+    let request = format!("GET http://inside.test:{}/x HTTP/1.1\r\n\r\n", inside.port());
+    let cases: [(&'static [Option<u8>], usize); 2] = [(&[Some(2)], 1), (&[None, Some(2)], 2)];
+    for (answers, lookups) in cases {
+        let (asked, resolver) = counted_resolver(answers);
+        let mut proxy = start(open_proxy(), resolver).await.unwrap();
+        let refused = ask(proxy.addr, &request).await;
+        assert!(refused.starts_with("HTTP/1.1 403"), "{answers:?}: {refused}");
+        assert_eq!(count(&asked), lookups, "{answers:?}");
+        assert_eq!(proxy.refused.try_recv().ok().as_deref(), Some("inside.test"));
+    }
+    assert_eq!(count(&hits), 0, "nothing was opened");
 }
 
 /// P11.15b3: another local process cannot use a capture's proxy: without this

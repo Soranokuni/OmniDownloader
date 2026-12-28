@@ -14,7 +14,7 @@ use omni_core::process::{run, RunOpts, RunOutcome};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::errors::{classify_download_error, ErrorCode};
+use crate::errors::{classify_download_error, classify_for_url, ErrorCode};
 use crate::pacing::{platform_key, HostPacer, PacePermit, Refused, RATE_LIMIT_COOL_DOWN};
 
 pub struct DownloadProgress {
@@ -1170,7 +1170,7 @@ impl Downloader {
             } else if outcome.cancelled {
                 ErrorCode::PipelineFailed
             } else {
-                classify_download_error(&outcome.stderr_tail)
+                classify_for_url(url, &outcome.stderr_tail)
             };
             let line = if outcome.timed_out {
                 timeout_message(outcome.stalled, opts.idle_timeout, opts.timeout, &outcome.stderr_tail)
@@ -1470,7 +1470,7 @@ impl Downloader {
             Ok(o) if o.success => Probe::from_length(parse_platform_line(&o.stdout)),
             Ok(o) if o.timed_out => Probe::Unknown,
             Ok(o) => {
-                let code = crate::errors::classify_download_error(&o.stderr_tail);
+                let code = classify_for_url(url, &o.stderr_tail);
                 if is_dead_candidate(code) { Probe::Dead(code) } else { Probe::Unknown }
             }
             Err(_) => Probe::Unknown,
@@ -1843,13 +1843,13 @@ impl Downloader {
     ) -> ProbeAnswer {
         let args = self.probe_facts_args(url, session, socket_timeout_secs);
         match self.capture(url, args, timeout, None).await {
-            Ok(o) => self.facts_answer(&o),
+            Ok(o) => self.facts_answer(url, &o),
             Err(_) => ProbeAnswer::not_run(),
         }
     }
 
-    /// What a merged probe's run said, read once for every caller.
-    fn facts_answer(&self, o: &RunOutcome) -> ProbeAnswer {
+    /// What a merged probe of `url` said, read once for every caller.
+    fn facts_answer(&self, url: &str, o: &RunOutcome) -> ProbeAnswer {
         let (platform, post, entries) = if o.success { parse_facts_line(&o.stdout) } else { (None, None, None) };
         ProbeAnswer {
             ran: true,
@@ -1860,8 +1860,8 @@ impl Downloader {
             post,
             entries,
             printed: o.stdout.lines().any(|l| !l.trim().is_empty()),
-            code_tail: classify_download_error(&o.stderr_tail),
-            code_first_line: classify_download_error(&self.scrubbed(first_error_line(&o.stderr_tail))),
+            code_tail: classify_for_url(url, &o.stderr_tail),
+            code_first_line: classify_for_url(url, &self.scrubbed(first_error_line(&o.stderr_tail))),
         }
     }
 
@@ -4554,7 +4554,11 @@ mod platform_probe_tests {
     }
 
     fn answer_of(o: RunOutcome) -> ProbeAnswer {
-        Downloader::new("yt-dlp", None, &HostPacer::default()).facts_answer(&o)
+        answer_for("https://www.example.gr/story", o)
+    }
+
+    fn answer_for(url: &str, o: RunOutcome) -> ProbeAnswer {
+        Downloader::new("yt-dlp", None, &HostPacer::default()).facts_answer(url, &o)
     }
 
     const FULL_LINE: &str = "154.5|720|False|not_live|NA|twitter|1234\n";
@@ -4673,6 +4677,19 @@ mod platform_probe_tests {
         }
         assert_eq!(fail("ERROR: [twitter] 1: This post is unavailable").code_tail, ErrorCode::LoginRequired);
         assert_eq!(answer_of(cooling_down("x.com", Duration::from_secs(30))).code_tail, ErrorCode::RateLimited);
+    }
+
+    /// P25.1: an embedded X post that holds only a link has no video, so it is no
+    /// candidate; the same failure on a news page still says nothing.
+    #[test]
+    fn a_link_only_x_post_probes_as_no_video() {
+        let run = || facts_run(false, false, "", "ERROR: Unsupported URL: https://www.example.org/story");
+        let post = answer_for("https://x.com/i/status/1900000000000000001", run());
+        assert_eq!(has_video(&post), Some(false));
+        assert_eq!(candidate(&post), Probe::Dead(ErrorCode::NoStreamFound));
+        assert_eq!(has_video(&answer_for("https://www.example.gr/story", run())), None);
+        let waits = facts_run(false, false, "", "ERROR: [generic] story: Unable to download webpage: The read operation timed out");
+        assert_eq!(has_video(&answer_for("https://x.com/i/status/1900000000000000001", waits)), None, "a passing failure proves nothing");
     }
 
     /// P21.5 KEY: a probe that succeeded and printed nothing (yt-dlp's Telegram

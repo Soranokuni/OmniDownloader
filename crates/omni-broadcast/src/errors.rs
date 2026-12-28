@@ -650,15 +650,36 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("age-restricted")
         || s.contains("you need to log in")
         || s.contains("you must log in")
+        // Instagram, a post its owner shows to some viewers only (P25.1).
+        || s.contains("this content isn't available to everyone")
+        || s.contains("this content isn’t available to everyone")
+        || s.contains("can't be seen by certain audiences")
+        || s.contains("can’t be seen by certain audiences")
     {
         return ErrorCode::LoginRequired;
+    }
+    // Our egress proxy could not open the connection (P25.1): a name that did not
+    // resolve or a host that did not answer, as urllib and curl word it. Before the
+    // 403 rule, whose "tunnel connection failed: 403" is the proxy's refusal.
+    if [502, 503, 504].iter().any(|n| {
+        s.contains(&format!("tunnel connection failed: {n}")) || s.contains(&format!("connect tunnel failed, response {n}"))
+    }) {
+        return ErrorCode::Network;
     }
     if s.contains("http error 403") || s.contains("403 forbidden") {
         return ErrorCode::Http403;
     }
     // A post with photos, or text only: yt-dlp's extractor read the post and
     // it has no video. Not unexpected, and not something to sniff for.
-    if s.contains("no video could be found in this tweet") || s.contains("there's no video in this post") {
+    if s.contains("no video could be found in this tweet")
+        || s.contains("there's no video in this post")
+        || s.contains("there is no video in this post")
+    {
+        return ErrorCode::NoStreamFound;
+    }
+    // The same of a photo on these three (P25.1). Any other extractor that finds no
+    // formats is often a broken one.
+    if s.lines().any(|l| l.contains("no video formats found") && ["[facebook", "[instagram", "[twitter"].iter().any(|t| l.contains(t))) {
         return ErrorCode::NoStreamFound;
     }
     // The page, not a media segment: "Unable to download webpage: HTTP Error
@@ -695,6 +716,45 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
     }
 
     ErrorCode::PipelineFailed
+}
+
+/// [`classify_download_error`] for a yt-dlp run on `url`, which says what its
+/// error means there (P25.1).
+///
+/// - An X post without a video of its own but with a link: yt-dlp hands the
+///   link to its generic reader, whose failure is then the post's. The post
+///   has no video, and the browser would take one out of its replies. A
+///   failure that passes, a full disk and a live stream keep their code, and
+///   so does an unsupported address of X itself.
+/// - A Facebook photo's page, which yt-dlp does not support, is a photo.
+pub fn classify_for_url(url: &str, stderr: &str) -> ErrorCode {
+    let code = classify_download_error(stderr);
+    if matches!(code, ErrorCode::Network | ErrorCode::RateLimited | ErrorCode::LowDisk | ErrorCode::LiveStream) {
+        return code;
+    }
+    let error = crate::downloader::first_error_line(stderr);
+    let unsupported = error.strip_prefix("ERROR: Unsupported URL:").map(str::trim);
+    let site = |u: &str| omni_core::urlnorm::registrable_domain(u);
+    let no_video = match site(url).as_deref() {
+        Some("x.com") => match unsupported {
+            Some(named) => site(named).as_deref() != Some("x.com"),
+            None => error.starts_with("ERROR: [generic]"),
+        },
+        Some("facebook.com") => unsupported.is_some() && is_photo_path(url),
+        _ => false,
+    };
+    if no_video {
+        ErrorCode::NoStreamFound
+    } else {
+        code
+    }
+}
+
+/// `…/photo`, `…/photo/` or `…/photo.php`: Facebook's page of one photo.
+fn is_photo_path(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    path.split_once('/').is_some_and(|(_, p)| matches!(p.trim_end_matches('/'), "photo" | "photo.php"))
 }
 
 #[cfg(test)]
@@ -1472,6 +1532,92 @@ mod tests {
             ("ERROR: [Instagram] abc: HTTP Error 429: Too Many Requests", ErrorCode::RateLimited),
         ] {
             assert_eq!(classify_download_error(msg), want, "{msg}");
+        }
+    }
+
+    /// P25.1: what yt-dlp says of a post without a video, a post for some
+    /// viewers only, and a connection our own proxy could not open.
+    #[test]
+    fn a_post_without_a_video_and_a_name_that_did_not_resolve_say_so() {
+        const REPORT: &str = "; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U";
+        let formats = |who: &str| format!("ERROR: {who}: No video formats found!{REPORT}");
+        let curl = |status: u16| {
+            format!("ERROR: [Instagram] AbCdEfGhIj1: Unable to download webpage: Failed to perform, curl: (7) CONNECT tunnel failed, response {status}. See https://curl.se/libcurl/c/libcurl-errors.html")
+        };
+        let urllib = |status: &str| format!("ERROR: [twitter] 1900000000000000001: Unable to download JSON metadata: Tunnel connection failed: {status}");
+        let cases: Vec<(String, ErrorCode)> = vec![
+            (formats("[facebook] 4700000000000001"), ErrorCode::NoStreamFound),
+            (formats("[Instagram] AbCdEfGhIj1"), ErrorCode::NoStreamFound),
+            (formats("[twitter] 1900000000000000001"), ErrorCode::NoStreamFound),
+            // Any other extractor: often a broken one, so today's code.
+            (formats("[megatvcom] 1"), ErrorCode::PipelineFailed),
+            ("ERROR: [Instagram] AbCdEfGhIj1: There is no video in this post".into(), ErrorCode::NoStreamFound),
+            ("ERROR: [Instagram] AbCdEfGhIj1: There's no video in this post".into(), ErrorCode::NoStreamFound),
+            (
+                "ERROR: [Instagram] AbCdEfGhIj1: This content isn't available to everyone: It can't be seen by certain audiences.".into(),
+                ErrorCode::LoginRequired,
+            ),
+            ("ERROR: [Instagram] AbCdEfGhIj1: This content isn’t available to everyone".into(), ErrorCode::LoginRequired),
+            ("ERROR: [Instagram] AbCdEfGhIj1: It can’t be seen by certain audiences.".into(), ErrorCode::LoginRequired),
+            ("ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later.".into(), ErrorCode::RateLimited),
+            (curl(502), ErrorCode::Network),
+            (curl(503), ErrorCode::Network),
+            (curl(504), ErrorCode::Network),
+            (urllib("502 Bad Gateway"), ErrorCode::Network),
+            (urllib("503 Service Unavailable"), ErrorCode::Network),
+            (urllib("504 Gateway Timeout"), ErrorCode::Network),
+            // It wins over a 403 of an earlier line; a refusal of the proxy's rule stays one.
+            (format!("ERROR: HTTP Error 403: Forbidden\n{}", urllib("502 Bad Gateway")), ErrorCode::Network),
+            (urllib("403 Forbidden"), ErrorCode::Http403),
+        ];
+        for (msg, want) in &cases {
+            assert_eq!(classify_download_error(msg), *want, "{msg}");
+        }
+        for post in ["https://www.facebook.com/reel/4700000000000001", "https://www.instagram.com/p/AbCdEfGhIj1/", "https://x.com/i/status/1"] {
+            assert!(!ErrorCode::NoStreamFound.should_sniff(post), "{post}");
+        }
+    }
+
+    /// P25.1: an X post without a video of its own, whose link yt-dlp followed,
+    /// and a Facebook photo, are posts without a video.
+    #[test]
+    fn a_link_only_x_post_and_a_facebook_photo_have_no_video() {
+        const POST: &str = "https://x.com/someone/status/1900000000000000001";
+        const GONE: &str = "ERROR: Unsupported URL: https://www.example.org/story";
+        for (url, stderr, want) in [
+            (POST, GONE, ErrorCode::NoStreamFound),
+            ("https://twitter.com/someone/status/1900000000000000001", GONE, ErrorCode::NoStreamFound),
+            ("https://mobile.twitter.com/someone/status/1900000000000000001?s=20", GONE, ErrorCode::NoStreamFound),
+            ("https://x.com/i/status/1900000000000000001#omni-item=2", GONE, ErrorCode::NoStreamFound),
+            (POST, "WARNING: something\nERROR: Unsupported URL: https://www.example.org/x.com/story", ErrorCode::NoStreamFound),
+            (POST, "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden", ErrorCode::NoStreamFound),
+            (POST, "ERROR: [generic] story: Unable to download webpage: HTTP Error 404: Not Found", ErrorCode::NoStreamFound),
+            // Waiting helps, or the code says more.
+            (POST, "ERROR: [generic] story: Unable to download webpage: The read operation timed out", ErrorCode::Network),
+            (POST, "ERROR: [generic] Unable to download webpage: Tunnel connection failed: 502 Bad Gateway", ErrorCode::Network),
+            (POST, "ERROR: [generic] story: HTTP Error 429: Too Many Requests", ErrorCode::RateLimited),
+            (POST, "ERROR: [generic] unable to write data: [Errno 28] No space left on device", ErrorCode::LowDisk),
+            (POST, "ERROR: [generic] story: This live event will begin in 3 hours", ErrorCode::LiveStream),
+            // X's own address: as before.
+            (POST, "ERROR: Unsupported URL: https://x.com/i/status/1900000000000000001", ErrorCode::UnsupportedUrl),
+            (POST, "ERROR: Unsupported URL: https://twitter.com/i/broadcasts/1abc", ErrorCode::UnsupportedUrl),
+            // Not the followed link's reader: as before.
+            (POST, "ERROR: unable to download video data: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            (POST, "ERROR: [twitter] 1900000000000000001: This post is unavailable", ErrorCode::LoginRequired),
+            (POST, "WARNING: [generic] Falling back\nERROR: unable to download video data: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            // Any other site: as before.
+            ("https://www.example.org/story", GONE, ErrorCode::UnsupportedUrl),
+            ("https://notx.com/i/status/1", GONE, ErrorCode::UnsupportedUrl),
+            ("https://www.example.org/story", "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            // A Facebook photo.
+            ("https://www.facebook.com/photo/?fbid=4700000000000001&set=a.1", "ERROR: Unsupported URL: https://www.facebook.com/photo/?fbid=4700000000000001&set=a.1", ErrorCode::NoStreamFound),
+            ("https://www.facebook.com/photo?fbid=4700000000000001", "ERROR: Unsupported URL: https://www.facebook.com/photo?fbid=4700000000000001", ErrorCode::NoStreamFound),
+            ("https://m.facebook.com/photo.php?fbid=4700000000000001", "ERROR: Unsupported URL: https://m.facebook.com/photo.php?fbid=4700000000000001", ErrorCode::NoStreamFound),
+            ("https://www.facebook.com/photo/?fbid=4700000000000001", "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            ("https://www.facebook.com/photography.page/about", "ERROR: Unsupported URL: https://www.facebook.com/photography.page/about", ErrorCode::UnsupportedUrl),
+            ("https://www.example.org/photo/1", "ERROR: Unsupported URL: https://www.example.org/photo/1", ErrorCode::UnsupportedUrl),
+        ] {
+            assert_eq!(classify_for_url(url, stderr), want, "{url}: {stderr}");
         }
     }
 
