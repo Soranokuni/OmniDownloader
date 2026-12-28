@@ -671,3 +671,232 @@ fn a_stale_file_path_from_an_earlier_run_does_not_make_a_delivering_job_complete
     assert_eq!(repo.reap_expired_leases().unwrap(), (1, 0));
     assert_eq!(repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
 }
+
+// ------------------------------- a cut run is bounded by attempts and age (P25.7) --
+
+const P257_OWNER: &str = "mcr-pc:1:0";
+const P257_SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+/// What takes a cut run back: start-up recovery, or the reaper once the lease expired.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cut {
+    Restart,
+    Reaper,
+}
+
+const P257_CUTS: [Cut; 2] = [Cut::Restart, Cut::Reaper];
+
+fn p257_set(dir: &tempfile::TempDir, id: i64, column: &str, value: Option<String>) {
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    let sql = format!("UPDATE queue SET {column} = ? WHERE id = ?");
+    assert_eq!(conn.execute(&sql, rusqlite::params![value, id]).unwrap(), 1);
+}
+
+fn p257_mins_ago(mins: i64) -> Option<String> {
+    Some(omni_core::timestamps::format(chrono::Utc::now() - Duration::minutes(mins)))
+}
+
+/// A job leased by [`P257_OWNER`] that was queued `mins` ago.
+fn p257_leased(dir: &tempfile::TempDir, repo: &Repository, mins: i64) -> i64 {
+    let id = queue(repo, "https://example.gr/p257", "1_MCR_P257", "MCR").job_id();
+    p257_set(dir, id, "created_at", p257_mins_ago(mins));
+    assert_eq!(repo.lease_job(P257_OWNER, 3600).unwrap().map(|j| j.id), Some(id));
+    id
+}
+
+/// Cut the run of `id`; `(requeued, sent to review, finished)`.
+fn p257_cut(dir: &tempfile::TempDir, repo: &Repository, id: i64, cut: Cut) -> (usize, usize, usize) {
+    match cut {
+        Cut::Restart => {
+            let r = repo.recover_on_startup_report("mcr-pc").unwrap();
+            assert!(r.failed.is_empty() && r.skipped == 0, "{r:?}");
+            (r.requeued, r.reviewed, r.finished)
+        }
+        Cut::Reaper => {
+            p257_set(dir, id, "lease_expires_at", p257_mins_ago(1));
+            let (requeued, review) = repo.reap_expired_leases().unwrap();
+            let done = repo.get_job(id).unwrap().unwrap().status == JobStatus::Completed;
+            (requeued, review, done as usize)
+        }
+    }
+}
+
+fn p257_events(repo: &Repository, id: i64) -> Vec<String> {
+    repo.get_job_events(id, 100).unwrap().into_iter().map(|e| e.message).collect()
+}
+
+/// `id` is in review as LEASE_EXPIRED, holds no lease and is never leased again.
+fn p257_in_review(repo: &Repository, id: i64, what: &str) -> omni_core::models::Job {
+    let job = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")), "{what}");
+    assert_eq!(job.first_error_code.as_deref(), Some("LEASE_EXPIRED"), "{what}");
+    assert_eq!((job.lease_owner.clone(), job.lease_expires_at), (None, None), "{what}");
+    assert!(repo.lease_job("mcr-pc:9:9", 60).unwrap().is_none(), "{what}: leased again");
+    job
+}
+
+/// P25.7 KEY: a job that crashes the program ran for ever: crash, start,
+/// recover, lease, crash. It stops after its attempts.
+#[test]
+fn a_job_that_crashes_the_program_every_time_ends_in_review() {
+    let (_d, repo) = repo();
+    let id = queue(&repo, "https://example.gr/crash", "1_MCR_CRASH", "MCR").job_id();
+    let mut leases = 0;
+    for start in 1..=10 {
+        if repo.lease_job(&format!("mcr-pc:{start}:0"), 3600).unwrap().is_none() {
+            break;
+        }
+        leases += 1;
+        repo.recover_on_startup("mcr-pc").unwrap();
+    }
+    assert_eq!(leases, 3, "leases before the job stopped (10: it never stops)");
+    let job = p257_in_review(&repo, id, "crash loop");
+    assert_eq!(job.attempts, 3);
+    assert_eq!(job.error_message.as_deref(), Some("Interrupted by a daemon restart after 3 attempts without completing"));
+    let events = repo.get_job_events(id, 100).unwrap();
+    assert!(
+        events.iter().any(|e| e.level == "ERROR" && e.message == "Interrupted by a daemon restart; attempts exhausted, sent to review"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_cut_job_older_than_the_age_limit_goes_to_review_and_a_younger_one_runs_again() {
+    for cut in P257_CUTS {
+        let (d, repo) = repo();
+        let id = p257_leased(&d, &repo, 121);
+        assert_eq!(p257_cut(&d, &repo, id, cut), (0, 1, 0), "{cut:?}: an old job");
+        let job = p257_in_review(&repo, id, "old");
+        assert_eq!(job.attempts, 1);
+        let what = if cut == Cut::Restart { "Interrupted by a daemon restart" } else { "Lease expired" };
+        let line = format!("{what}; the job is older than 120 minutes, so it is not retried automatically");
+        assert_eq!(job.error_message.as_deref(), Some(line.as_str()));
+        assert!(p257_events(&repo, id).contains(&format!("{line}; sent to review")), "{:?}", p257_events(&repo, id));
+
+        let (d, repo) = self::repo();
+        let id = p257_leased(&d, &repo, 118);
+        assert_eq!(p257_cut(&d, &repo, id, cut), (1, 0, 0), "{cut:?}: a job under the limit");
+        assert_eq!(repo.get_job(id).unwrap().unwrap().status, JobStatus::Pending);
+        assert!(repo.lease_job("mcr-pc:2:0", 60).unwrap().is_some(), "{cut:?}");
+
+        // A person's «Δοκιμή ξανά» restarts the clock.
+        let (d, repo) = self::repo();
+        let id = p257_leased(&d, &repo, 600);
+        p257_set(&d, id, "retry_from", p257_mins_ago(5));
+        assert_eq!(p257_cut(&d, &repo, id, cut), (1, 0, 0), "{cut:?}: retried by a person 5 minutes ago");
+
+        // An unreadable time is no reason to stop.
+        for value in [None, Some("not a time".to_string())] {
+            let (d, repo) = self::repo();
+            let id = p257_leased(&d, &repo, 600);
+            p257_set(&d, id, "created_at", value.clone());
+            assert_eq!(p257_cut(&d, &repo, id, cut), (1, 0, 0), "{cut:?}: created_at {value:?}");
+        }
+    }
+}
+
+/// The owner's rule: when the share is back, everything that waited is delivered, at any age.
+#[test]
+fn an_old_video_that_waits_for_the_watchfolder_goes_back_to_waiting() {
+    for cut in P257_CUTS {
+        let (d, repo) = repo();
+        let id = p257_leased(&d, &repo, 600);
+        assert!(repo.set_stage(id, P257_OWNER, JobStage::Deliver).unwrap());
+        assert!(repo.park_for_delivery(id, P257_OWNER, "temp/jobs/1/ready.mxf", 4096, P257_SHA, 9.0).unwrap());
+        assert_eq!(p257_cut(&d, &repo, id, cut), (1, 0, 0), "{cut:?}");
+        let job = repo.get_job(id).unwrap().unwrap();
+        assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, true), "{cut:?}");
+        assert_eq!(job.ready_path.as_deref(), Some("temp/jobs/1/ready.mxf"), "{cut:?}: the finished video was forgotten");
+    }
+}
+
+/// A person approved this finished video: its run only delivers it, at any age. Its attempts still bound it.
+#[test]
+fn an_old_job_with_an_approved_video_runs_again_until_its_attempts_end() {
+    for cut in P257_CUTS {
+        let (d, repo) = repo();
+        let id = p257_leased(&d, &repo, 600);
+        let until = chrono::Utc::now() + Duration::hours(24);
+        assert!(repo.hold_output(id, P257_OWNER, "temp/held/1/clip.mxf", 1000, P257_SHA, Some(9.0), until).unwrap());
+        assert!(repo.finish(id, P257_OWNER, JobStatus::AwaitingApproval, None, None, None).unwrap());
+        assert!(repo.approve_held(id, P257_SHA, "desk 1").unwrap());
+        p257_set(&d, id, "retry_from", p257_mins_ago(500));
+        for attempt in 1..=3 {
+            assert!(repo.lease_job(P257_OWNER, 3600).unwrap().is_some());
+            let want = if attempt < 3 { (1, 0, 0) } else { (0, 1, 0) };
+            assert_eq!(p257_cut(&d, &repo, id, cut), want, "{cut:?}, attempt {attempt}");
+            assert_eq!(repo.get_held(id).unwrap().unwrap().decision.as_deref(), Some("approved"), "{cut:?}, attempt {attempt}");
+        }
+        p257_in_review(&repo, id, "approved, attempts spent");
+    }
+}
+
+/// The delivery is judged first: the bound never sends a delivered video to
+/// review, nor changes what a marker without proof means.
+#[test]
+fn an_old_job_is_judged_by_its_delivery_marker_before_its_age() {
+    for cut in P257_CUTS {
+        for attempts in [1, 3] {
+            let marked = |file: Option<usize>, folder: bool| {
+                let (d, repo) = repo();
+                let id = p257_leased(&d, &repo, 600);
+                p257_set(&d, id, "attempts", Some(attempts.to_string()));
+                assert!(repo.set_stage(id, P257_OWNER, JobStage::Deliver).unwrap());
+                let watch = d.path().join("watch");
+                if folder {
+                    std::fs::create_dir_all(&watch).unwrap();
+                }
+                let path = watch.join("1_MCR_P257.mxf");
+                assert!(repo.mark_delivering(id, P257_OWNER, &path.to_string_lossy(), 4096).unwrap());
+                if let Some(len) = file {
+                    std::fs::write(&path, vec![0u8; len]).unwrap();
+                }
+                let counts = p257_cut(&d, &repo, id, cut);
+                (repo.get_job(id).unwrap().unwrap(), counts, repo.delivery_marker(id).unwrap(), p257_events(&repo, id), d)
+            };
+            let what = format!("{cut:?}, {attempts} attempt(s)");
+
+            // Whole in the watchfolder: finished.
+            let (job, counts, ..) = marked(Some(4096), true);
+            assert_eq!((job.status, counts), (JobStatus::Completed, (0, 0, 1)), "{what}: a delivered video");
+
+            // Not there: MCR checks Dalet.
+            let (job, counts, ..) = marked(None, true);
+            assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")), "{what}");
+            assert_eq!(counts, (0, 1, 0), "{what}");
+
+            // The share does not answer: waits.
+            let (job, counts, ..) = marked(None, false);
+            assert_eq!((job.status, job.delivery_wait, counts), (JobStatus::Pending, true, (1, 0, 0)), "{what}: an unreachable share");
+
+            // Another file is there: bounded like any cut run, the marker kept, no word of a requeue.
+            let (job, counts, marker, events, _d) = marked(Some(7), true);
+            assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")), "{what}");
+            assert_eq!(counts, (0, 1, 0), "{what}");
+            assert!(marker.is_some_and(|m| m.1 == 4096), "{what}: the marker was cleared");
+            assert!(events.iter().all(|m| !m.contains("requeued")), "{what}: {events:?}");
+            if cut == Cut::Restart {
+                assert!(
+                    events.iter().any(|m| m.contains("in the watchfolder with 7 bytes, not the 4096") && m.ends_with("Check Dalet for a duplicate")),
+                    "{what}: {events:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `retry.max_age_mins` is honoured, and read as 30..=360 like the engine reads it.
+#[test]
+fn the_age_limit_of_a_cut_run_comes_from_the_config_and_is_clamped() {
+    let retry = |mins: i64| omni_core::config::RetryConfig { max_age_mins: mins, ..Default::default() };
+    // (setting, age of the job, whether it runs again)
+    for (mins, age, again) in [(30, 40, false), (30, 20, true), (1, 20, true), (1, 31, false), (9999, 350, true), (9999, 361, false)] {
+        for cut in P257_CUTS {
+            let (d, repo) = repo();
+            let repo = repo.with_retry_max_age(&retry(mins));
+            let id = p257_leased(&d, &repo, age);
+            let want = if again { (1, 0, 0) } else { (0, 1, 0) };
+            assert_eq!(p257_cut(&d, &repo, id, cut), want, "{cut:?}: max_age_mins {mins}, job {age} minutes old");
+        }
+    }
+}

@@ -1533,7 +1533,8 @@ async fn run_daemon(
     let events = omni_core::events::EventBus::new();
     let mut repo = Repository::new(&db_path)?
         .with_events(events.clone())
-        .with_second_chance_window(&config.retry);
+        .with_second_chance_window(&config.retry)
+        .with_retry_max_age(&config.retry);
     // Cookie jars are logins (P3.5): their values join the log redactor before anything uses them,
     // and every later read of a jar registers its values again (a jar the sign-in command stored).
     if let Some(r) = &log_redactions {
@@ -2319,7 +2320,7 @@ async fn run_daemon(
                 }
                 if r.requeued + r.finished + r.reviewed > 0 {
                     warn!(
-                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered, {} sent to review to check Dalet.",
+                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered, {} sent to review.",
                         r.requeued + r.finished + r.reviewed,
                         r.requeued,
                         r.finished,
@@ -5093,6 +5094,17 @@ mod tests {
         assert_eq!(daemon.matches(shared).count(), 1, "the worker loop does not take the engine's download slots");
         assert_eq!(daemon.matches(sized).count(), 1, "the engine's download slots are not sized from the config");
         assert_eq!(daemon.matches(own).count(), 0, "the worker loop counts downloads on a semaphore of its own");
+    }
+
+    /// P25.7: the daemon's repository (reaper, start-up recovery) has the configured
+    /// age limit, from the moment it is opened.
+    #[test]
+    fn the_daemons_repository_has_the_configured_retry_age_limit() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let opened = daemon.split(concat!("let mut repo = Repository::", "new(&db_path)?")).nth(1).expect("run_daemon opens the repository");
+        let chain = opened.split(';').next().unwrap();
+        assert!(chain.contains(concat!(".with_retry_max_age(", "&config.retry)")), "{chain}");
     }
 
     /// The source without its test module and without whole-line `//` comments.

@@ -300,8 +300,9 @@ async fn after_panic(ctx: &JobRunCtx, job_id: i64, owner: &str, payload: Box<dyn
 /// gets nothing; a row at DELIVER or later, or one that cannot be read, is
 /// settled by the delivery marker and the watchfolder (completed, or review
 /// to check Dalet), never requeued; any other is requeued after
-/// [`PANIC_RETRY_SECS`] with `requeue_message` on its first attempt, else
-/// sent to review with `review_message`. One ERROR event ending in `text`
+/// [`PANIC_RETRY_SECS`] with `requeue_message` on its first attempt while it is
+/// younger than the engine's `retry_max_age`, or its video is approved (P25.7),
+/// else sent to review with `review_message`. One ERROR event ending in `text`
 /// follows, only after the row was written.
 async fn settle_after_internal_error(
     ctx: &JobRunCtx,
@@ -313,16 +314,21 @@ async fn settle_after_internal_error(
 ) {
     let repo = &ctx.repo;
     // A row that cannot be read is treated as delivering: never a requeue on a guess.
-    let (delivering, attempts) = match repo.get_job(job_id) {
+    let (delivering, once_more) = match repo.get_job(job_id) {
         Ok(Some(j)) if j.lease_owner.as_deref() != Some(owner) || j.status != JobStatus::Running => {
             info!("Job #{job_id}: no longer ours after the internal error; nothing written");
             return;
         }
-        Ok(Some(j)) => (is_delivering(j.status, j.stage), Some(j.attempts)),
+        Ok(Some(j)) => {
+            // A video MCR approved has only to be delivered: no age limit, as for the reaper and
+            // start-up. In review the held sweep would delete its file, so an unreadable row counts as one.
+            let young = || retry_age(&j) < ctx.engine.retry_max_age() || !matches!(repo.approved_held(job_id), Ok(None));
+            (is_delivering(j.status, j.stage), j.attempts <= 1 && young())
+        }
         Ok(None) => return,
         Err(e) => {
             warn!("Job #{job_id}: the job could not be read after the internal error: {e:#}");
-            (true, None)
+            (true, false)
         }
     };
 
@@ -353,7 +359,7 @@ async fn settle_after_internal_error(
         }
     } else {
         let code = ErrorCode::PipelineFailed.as_str();
-        let written = if attempts.is_some_and(|a| a <= 1) {
+        let written = if once_more {
             repo.requeue_after(job_id, owner, chrono::Duration::seconds(PANIC_RETRY_SECS), code, requeue_message)
         } else {
             repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code), Some(review_message), None)
@@ -436,6 +442,15 @@ pub(crate) fn wait_for_watchfolder(
     Ok(true)
 }
 
+/// The age an automatic retry of `job` is judged by: since MCR last started it
+/// afresh (`retry_from`), else since it was queued. An unreadable or legacy
+/// timestamp is no reason to stop, so it reads as 0: the attempts still bound the job.
+fn retry_age(job: &omni_core::models::Job) -> chrono::Duration {
+    job.retry_from
+        .or(job.created_at)
+        .map_or_else(chrono::Duration::zero, |from| chrono::Utc::now() - from)
+}
+
 /// The retry policy for a run that failed with `code` (P11.3a), as every
 /// failed run's lease holder applies it: `true` when the job goes back to the
 /// queue for the code's next wait (whatever the requeue could write: a job
@@ -457,11 +472,7 @@ pub(crate) fn retry_by_policy(
 ) -> Result<bool> {
     let row = repo.get_job(job_id)?;
     let attempts = row.as_ref().map(|j| j.attempts).unwrap_or(1);
-    // An unreadable or legacy timestamp is no reason to stop: the waits still bound the job.
-    let age = row
-        .as_ref()
-        .and_then(|j| j.retry_from.or(j.created_at))
-        .map_or_else(chrono::Duration::zero, |from| chrono::Utc::now() - from);
+    let age = row.as_ref().map_or_else(chrono::Duration::zero, retry_age);
     let (Some(delay), Some(max)) =
         (omni_broadcast::errors::retry_after(code, attempts, age, engine.retry_max_age()), code.retry_max_attempts())
     else {
@@ -4350,6 +4361,61 @@ mod tests {
         assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
         assert_eq!(job.error_message.as_deref(), Some("internal error (panic): index 7 out of range in the second run"));
         assert!(r.heartbeats_stopped().await);
+    }
+
+    /// P25.7: the one retry after an internal error has the age limit of every automatic retry.
+    #[tokio::test]
+    async fn a_first_panic_of_a_job_older_than_the_age_limit_goes_to_review() {
+        let ago = |mins: i64| omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::minutes(mins));
+        // (minutes since it was queued, since a person's retry, whether it runs again); the limit is 120.
+        for (n, (queued, retried, again)) in [(121, None, false), (118, None, true), (600, Some(5), true)].into_iter().enumerate() {
+            let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+            let id = r.queue_and_lease(n as u32 + 1, "w1", LEASE_SECS);
+            rusqlite::Connection::open(r.db.0.join("omni.db"))
+                .unwrap()
+                .execute("UPDATE queue SET created_at = ?1, retry_from = ?2 WHERE id = ?3", rusqlite::params![ago(queued), retried.map(ago), id])
+                .unwrap();
+            let (leased, _) = r.leased(id, "w1");
+            run_leased_job(&r.ctx, leased, |_| async { panic!("first run") }).await;
+
+            let job = r.job(id);
+            let want = if again { JobStatus::Pending } else { JobStatus::RequiresReview };
+            assert_eq!(job.status, want, "queued {queued} minutes ago, retried {retried:?}");
+            assert_eq!((job.attempts, job.lease_owner.as_deref()), (1, None));
+            assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
+            assert_eq!(r.internal_error_lines(id).len(), 1);
+            if !again {
+                assert_eq!(job.error_message.as_deref(), Some("internal error (panic): first run"));
+                assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "leased again");
+            }
+        }
+    }
+
+    /// P25.7: an approved video whose run fails before DELIVER keeps its one retry at any
+    /// age: in review the held sweep would delete the file MCR approved.
+    #[tokio::test]
+    async fn a_first_panic_of_an_old_job_with_an_approved_video_is_still_requeued() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (sha, until) = ("a".repeat(64), chrono::Utc::now() + chrono::Duration::hours(24));
+        assert!(r.repo().hold_output(id, "w1", "temp/held/1/clip.mxf", 1000, &sha, Some(9.0), until).unwrap());
+        assert!(r.repo().finish(id, "w1", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        assert!(r.repo().approve_held(id, &sha, "desk 1").unwrap());
+        rusqlite::Connection::open(r.db.0.join("omni.db"))
+            .unwrap()
+            .execute(
+                "UPDATE queue SET created_at = ?1, retry_from = ?1 WHERE id = ?2",
+                rusqlite::params![omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::minutes(600)), id],
+            )
+            .unwrap();
+        for want in [JobStatus::Pending, JobStatus::RequiresReview] {
+            r.end_backoff(id);
+            assert_eq!(r.repo().lease_job("w2", LEASE_SECS).unwrap().map(|j| j.id), Some(id));
+            let (leased, _) = r.leased(id, "w2");
+            run_leased_job(&r.ctx, leased, |_| async { panic!("before DELIVER") }).await;
+            assert_eq!(r.job(id).status, want, "one retry, then review");
+            assert!(r.repo().approved_held(id).unwrap().is_some());
+        }
     }
 
     #[tokio::test]

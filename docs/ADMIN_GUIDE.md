@@ -1038,7 +1038,9 @@ same rules:
   watchfolder (§11.1) with that record. When the share answers, the two rules
   above apply.
 - If the job has no record (it stopped before the final rename), the job runs
-  again from its link.
+  again from its link. It does this only while it has tries left and is not
+  older than `retry.max_age_mins`. If not, it goes to review
+  (`LEASE_EXPIRED`).
 
 ---
 
@@ -2333,7 +2335,7 @@ not change. Look at job #N first.
 | `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | The encode failed, or took longer than six times the length of the clip (minimum 10 minutes, maximum 3 hours). If the service cannot read the length, it calculates the length from the size at 1 MB for each second. A loudness measurement (EBU R128) that fails, stops at its time limit or gives no result is also `TRANSCODE_FAILED`. Its time limit is two times the length of the clip (minimum 60 seconds, maximum 6 hours). The service never delivers such a clip without loudness correction. Only a clip with silent sound, or sound too short to measure, continues without correction. `TRANSCODE_FAILED` uses the second route (above) one time, then goes to review. Report it if it occurs again. |
 | `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | The MXF wrap failed, or took longer than the file size allows (2 minutes plus 1 second for each 20 MB, minimum 10 minutes). Report it if it occurs again. |
 | `COMPLIANCE_FAILED` | no | The result is not to broadcast specification. The service did **not deliver** it. |
-| `LEASE_EXPIRED` | no | Interrupted again and again (crash or restart). |
+| `LEASE_EXPIRED` | no | A crash or a restart interrupted the job. The job has no tries left, or it is older than `retry.max_age_mins`. The service does not run it again automatically. |
 | `REJECTED_BY_MCR` | no | MCR rejected a repaired video. |
 | `APPROVAL_EXPIRED` | no | Not approved in 24 h of open MCR desk time. The service deleted the held file. |
 | `HELD_FILE_CHANGED` | no | The held file changed. The service did not deliver it. |
