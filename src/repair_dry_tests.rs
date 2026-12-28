@@ -299,14 +299,14 @@ async fn a_closed_request_does_not_free_the_lock_until_the_browser_work_has_ende
 }
 
 #[tokio::test]
-async fn a_platform_post_yt_dlp_cannot_read_is_sniffed_but_never_reaches_the_ladder() {
+async fn a_platform_post_yt_dlp_cannot_read_is_neither_sniffed_nor_repaired() {
     let r = rig(RepairMode::Hold);
     *r.fake.diagnose_snap.lock().unwrap() = Some(page(&next_data(A)));
     let report = dry_run(&r.ctx, "https://www.instagram.com/reel/abc/", false, in_a_minute()).await.unwrap();
     assert_eq!(report.normal.kind, "platform post");
-    assert_eq!(r.fake.sniff_calls.load(Ordering::SeqCst), 1, "after Unsupported URL the real job sniffs a platform post");
-    assert!(report.normal.sniff.is_some() && report.ladder.is_none());
-    assert!(report.verdict.contains("never runs for this kind of link"), "{}", report.verdict);
+    assert_eq!(r.fake.sniff_calls.load(Ordering::SeqCst), 0, "the real job never opens a platform post (P25.5)");
+    assert!(report.normal.sniff.is_none() && report.ladder.is_none());
+    assert!(report.verdict.contains("does not sniff it"), "{}", report.verdict);
     assert_eq!(r.fake.diagnose_calls.load(Ordering::SeqCst), 0);
 }
 

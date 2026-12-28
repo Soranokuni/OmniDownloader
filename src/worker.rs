@@ -1494,8 +1494,8 @@ async fn run_job_steps(
     // yt-dlp could not resolve the page. For a news portal that is expected:
     // the video is behind an embedded player, so sniff the actual stream and
     // retry with the session context (referer/UA/cookies) it needs to avoid 403.
-    // A platform post is sniffed only where that can help (`should_sniff`):
-    // its page also plays other posts' videos.
+    // A platform's own page is never sniffed (`should_sniff`, P25.5):
+    // it also plays other people's videos.
     // What the browser saw, kept for a job that ends without a video (P10.1).
     let mut snapshot: Option<omni_browser::PageSnapshot> = None;
     let mut sniffed_streams: Vec<String> = Vec::new();
@@ -1522,8 +1522,13 @@ async fn run_job_steps(
     // The browser opened the page and found no video in it (P21.6b), not a timeout
     // or a browser that never started.
     let mut sniff_saw_nothing = false;
+    // It found none, and yt-dlp's own failure, which may pass, was kept for its retries (P25.5).
+    let mut kept_passing = false;
     // The browser ended on the site's robot check, not on the page (P23.5).
     let mut robot_check = false;
+    // yt-dlp was asked first and the browser ended on a video platform's page (P25.5): that
+    // page is not opened again, and no repair looks for a video in it.
+    let mut left_to_ytdlp = false;
     // The article's text by the site's WordPress interface (P23.5): whether it may be asked, and
     // the videos it named, once it was.
     let mut may_ask_text = false;
@@ -1564,6 +1569,10 @@ async fn run_job_steps(
         };
         let vendor = sniffed.vendor;
         snapshot = Some(sniffed.snapshot);
+        #[cfg(test)]
+        if let (Some(s), Ok(url)) = (&mut snapshot, LANDED_ON.try_with(String::clone)) {
+            s.final_url = Some(url);
+        }
         // The article's own player was needed and could not be read (P18.20c):
         // review before anything is probed, downloaded or handed to yt-dlp,
         // which could take the same promo link.
@@ -1590,14 +1599,22 @@ async fn run_job_steps(
             snapshot.as_ref().and_then(|s| s.final_url.as_deref()),
         );
         match sniffed.media {
-            Ok(_) if early_end == Some(SniffEnd::LandedOnPlatform) => {
+            _ if early_end == Some(SniffEnd::LandedOnPlatform) => {
                 sniff_end = SniffEnd::LandedOnPlatform;
+                if !sniff_first {
+                    // yt-dlp's own failure stands (P25.5), and what the browser saw is the
+                    // platform's page: no evidence of the link's.
+                    left_to_ytdlp = true;
+                    robot_check = false;
+                    snapshot = None;
+                    own_try = own_before_sniff.take();
+                }
                 note_event(
                     repo,
                     job_id,
                     "INFO",
                     Some(JobStage::Extract),
-                    "The browser ended on a video platform's page; leaving the choice to yt-dlp",
+                    if sniff_first { "The browser ended on a video platform's page; leaving the choice to yt-dlp" } else { LANDED_NOT_TAKEN },
                 );
             }
             Ok(mut bundle) => {
@@ -1950,6 +1967,7 @@ async fn run_job_steps(
                     );
                 }
                 sniff_saw_nothing = sniff_saw_nothing_in(&sniff_err);
+                kept_passing = !sniff_first && sniff_saw_nothing && process_result.as_ref().is_err_and(|e| may_pass(classify_pipeline_error(e)));
                 let previous = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered));
                 let (end, result) = after_sniff_error(previous, sniff_err);
                 sniff_end = end;
@@ -2105,7 +2123,7 @@ async fn run_job_steps(
         match wordpress_try::take_articles_video(&take, &job, named, &mut furniture_urls).await? {
             Taken::Stop => return Ok(()),
             Taken::Nothing => {}
-            Taken::Done(result) => process_result = result,
+            Taken::Done(result) => (process_result, kept_passing) = (result, false),
             Taken::Failed(failure) => {
                 text_failure = Some(failure);
                 own_try = wordpress_try::leave_siblings_alone(repo, job_id, &orig_url, own_try, &mut furniture_urls)?;
@@ -2123,7 +2141,8 @@ async fn run_job_steps(
         && text_failure.is_none()
         && process_result.as_ref().is_err_and(|e| {
             use ErrorCode::*;
-            matches!(classify_pipeline_error(e), NoStreamFound | UnsupportedUrl | Http403 | PipelineFailed)
+            // A failure kept for its retries (P25.5) too: nobody saw the page, so nobody may say it has no video.
+            kept_passing || matches!(classify_pipeline_error(e), NoStreamFound | UnsupportedUrl | Http403 | PipelineFailed)
         })
     {
         // A refusal (403) may pass, as everywhere: its retries come first.
@@ -2189,12 +2208,16 @@ async fn run_job_steps(
             }
 
             // The page's failure is final, but the article's video by its text may still come (P23.5).
-            if let Some((passing, why)) = text_failure.as_ref().filter(|(c, _)| c.is_retryable() && !code.is_retryable()) {
+            if let Some((passing, why)) = text_failure.as_ref().filter(|(c, _)| waits_for_text(*c, code, kept_passing)) {
                 if retry_by_policy(repo, engine, job_id, owner, *passing, why)? {
                     return Ok(());
                 }
             }
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
+                // Its retries are over, and the browser saw no video: that is the answer (P25.5).
+                if kept_passing {
+                    (code, message) = (ErrorCode::NoStreamFound, readable_cause(&no_video_in_page()));
+                }
                 // yt-dlp could not read the job's own link: one try with its
                 // nightly build (P18.8), before the page's second look and the
                 // repair ladder. A video it made ends the job here.
@@ -2234,6 +2257,7 @@ async fn run_job_steps(
                     && matches!(code, ErrorCode::NoStreamFound | ErrorCode::UnsupportedUrl | ErrorCode::Http403)
                     && !omni_broadcast::downloader::is_video_platform(&orig_url)
                     && !siblings_hold_the_rest
+                    && !left_to_ytdlp
                     && !robot_check
                 {
                     // An unnamed player page that failed says nothing of the page's own video (P21.6a).
@@ -2269,7 +2293,7 @@ async fn run_job_steps(
                 // only with repair on; a held video waits for MCR.
                 let tried = repair::Tried::of(&job, &orig_url, page_referer.as_deref(), &sniffed_streams, sniff_referer.as_deref());
                 // Never for a file-locker share: its link is not a page (P11.15a2).
-                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {
+                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items || left_to_ytdlp {
                     None
                 } else if !robot_check {
                     repair::after_failure_with(repair, &job, owner, &orig_url, code, &snapshot, tried, furniture_urls.clone(), &cancel).await
@@ -2617,7 +2641,7 @@ enum SniffEnd {
     Cancelled,
     LeaseLost,
     /// The browser ended on a video platform's page (a meta refresh or script redirect): yt-dlp
-    /// follows it and takes the post itself, as before.
+    /// follows it and takes the post itself; when yt-dlp went first, its failure stands (P25.5).
     LandedOnPlatform,
     /// No browser was free in time (P17.18): the page was never read. Neither yt-dlp's pick
     /// nor the page's second look; the job is retried as NETWORK.
@@ -2647,14 +2671,26 @@ fn after_sniff_error(
     (SniffEnd::Error, previous.map_err(|p| after_failed_sniff(p, sniff_err)))
 }
 
-/// How a sniff ends before its streams are looked at: it failed, or (for a page the browser was
-/// asked about first) it ended on a video platform's page, which yt-dlp follows instead.
-/// `None`: the streams it found are looked at.
+/// The history line of a link, first tried by yt-dlp, that led the browser to a video
+/// platform's page (P25.5).
+const LANDED_NOT_TAKEN: &str = "The browser ended on a video platform's page; nothing is taken from it, yt-dlp's answer stands";
+
+#[cfg(test)]
+tokio::task_local! {
+    /// For tests: where the job's browser says it ended. No test reaches a real platform.
+    static LANDED_ON: String;
+}
+
+/// How a sniff ends before its streams are looked at: it failed, or it ended on a video
+/// platform's page, which also plays other people's videos. Asked first, the browser leaves that
+/// page to yt-dlp, which follows it; asked after yt-dlp, it leaves yt-dlp's own answer, with or
+/// without a stream seen there (P25.5). `None`: the streams it found are looked at.
 fn sniff_result_end(sniff_first: bool, media_ok: bool, final_url: Option<&str>) -> Option<SniffEnd> {
-    if !media_ok {
+    let landed = omni_broadcast::downloader::landed_on_platform(final_url);
+    if !media_ok && (sniff_first || !landed) {
         return Some(SniffEnd::Error);
     }
-    (sniff_first && omni_broadcast::downloader::landed_on_platform(final_url)).then_some(SniffEnd::LandedOnPlatform)
+    landed.then_some(SniffEnd::LandedOnPlatform)
 }
 
 /// Whether yt-dlp's own pick is tried after the sniffer, asked first, ended as `end`: only when
@@ -2844,7 +2880,8 @@ async fn ytdlp_attempt(
                     let others = omni_broadcast::article::x_post_others(&post, n);
                     scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &others, queued));
                 }
-                Ok(_) => {}
+                // No video in the post: its download says so.
+                Ok(_) | Err(ErrorCode::NoStreamFound) => {}
                 Err(code) => note_event(
                     repo,
                     job_id,
@@ -3805,6 +3842,22 @@ async fn without_videoless_posts(
     kept
 }
 
+/// Whether the video named by the article's text, which failed with `text`, sets the job's waits
+/// (P23.5): not when the page's own failure `page` may pass, unless the browser saw that the page
+/// holds no video (`kept`, P25.5). A stream that is still live is then waited for as one.
+fn waits_for_text(text: ErrorCode, page: ErrorCode, kept: bool) -> bool {
+    text.is_retryable() && (kept || !page.is_retryable())
+}
+
+/// Whether yt-dlp's failure on a page is kept when the browser then saw no video in it.
+fn may_pass(code: ErrorCode) -> bool {
+    code.is_retryable() && code != ErrorCode::Http403
+}
+
+fn no_video_in_page() -> anyhow::Error {
+    anyhow::anyhow!("{}: no video found in the page", ErrorCode::NoStreamFound.as_str()).context(ErrorCode::NoStreamFound.as_str())
+}
+
 /// The job's failure once the sniffer has also come back empty-handed.
 ///
 /// A page the browser opened and found no video on is reported as that
@@ -3812,12 +3865,12 @@ async fn without_videoless_posts(
 /// means it has no extractor for the portal, which is why the sniffer ran,
 /// and told MCR to "try a direct video link" for an article that has none.
 /// A browser that never got that far leaves yt-dlp's failure standing.
+/// So does a failure that may pass (P25.5), a dropped connection or a timeout: it
+/// is not "no video", and its retries come first. Not a refusal (HTTP 403): many
+/// sites refuse yt-dlp and show the browser the whole page.
 fn after_failed_sniff(previous: anyhow::Error, sniff_err: anyhow::Error) -> anyhow::Error {
     match sniff_err.downcast_ref::<omni_browser::BrowserError>() {
-        Some(omni_browser::BrowserError::NoStreamFound(_)) => {
-            anyhow::anyhow!("{}: no video found in the page", ErrorCode::NoStreamFound.as_str())
-                .context(ErrorCode::NoStreamFound.as_str())
-        }
+        Some(omni_browser::BrowserError::NoStreamFound(_)) if !may_pass(classify_pipeline_error(&previous)) => no_video_in_page(),
         // The link opened as an image (P15.5): a photo, not a page.
         Some(omni_browser::BrowserError::IsPhoto(_)) => {
             anyhow::anyhow!("{}: the link is a photo, not a video", ErrorCode::IsPhoto.as_str())
@@ -5573,13 +5626,22 @@ mod sniff_fallback_tests {
 
 
     #[test]
-    fn a_sniff_that_ended_on_a_platform_page_is_not_taken_but_only_when_the_browser_was_first() {
+    fn a_sniff_that_ended_on_a_platform_page_is_never_taken() {
         let post = Some("https://www.youtube.com/watch?v=abcdefghijk");
         let page = Some("https://www.example-news.gr/article");
         assert_eq!(sniff_result_end(true, true, post), Some(SniffEnd::LandedOnPlatform));
         assert_eq!(sniff_result_end(true, true, page), None);
         assert_eq!(sniff_result_end(true, true, None), None);
-        assert_eq!(sniff_result_end(false, true, post), None, "yt-dlp went first for this page");
+        // yt-dlp went first (P25.5): its answer stands, whether the post showed a stream or none.
+        assert_eq!(sniff_result_end(false, true, post), Some(SniffEnd::LandedOnPlatform));
+        assert_eq!(sniff_result_end(false, false, post), Some(SniffEnd::LandedOnPlatform));
+        assert!(!falls_back_to_ytdlp(false, SniffEnd::LandedOnPlatform), "yt-dlp is not asked twice");
+        for page in [page, None] {
+            assert_eq!(sniff_result_end(false, true, page), None);
+            assert_eq!(sniff_result_end(false, false, page), Some(SniffEnd::Error));
+        }
+        // Asked first, a browser that failed there is a failed browser, as before.
+        assert_eq!(sniff_result_end(true, false, post), Some(SniffEnd::Error));
         assert_eq!(sniff_result_end(true, false, page), Some(SniffEnd::Error));
         assert!(falls_back_to_ytdlp(true, sniff_result_end(true, true, post).unwrap()));
     }

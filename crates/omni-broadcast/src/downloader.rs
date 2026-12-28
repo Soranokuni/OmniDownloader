@@ -149,7 +149,7 @@ impl Default for DownloadOpts<'_> {
 
 /// Hosts yt-dlp has a native extractor for, which want to be fetched as
 /// themselves, never with another site's page context.
-const VIDEO_PLATFORMS: &[&str] = &[
+pub(crate) const VIDEO_PLATFORMS: &[&str] = &[
     "youtube.com",
     "youtu.be",
     "youtube-nocookie.com",
@@ -984,10 +984,9 @@ impl Downloader {
             item,
             // A live or upcoming video is skipped, not recorded: yt-dlp
             // downloads a live YouTube stream without error and the job sat in
-            // DOWNLOAD until the timeout (protothema, 2026-10-17). `?` lets a
-            // video whose live status is unknown (a plain mp4) through. A raw
-            // HLS/mp4 is never marked live by the generic extractor, so this
-            // does not guard those.
+            // DOWNLOAD until the timeout (protothema, 2026-10-17). A raw HLS list
+            // without an end is live to yt-dlp too, and is skipped. `?` lets a video
+            // whose live status is unknown (a plain mp4) through: not guarded here.
             "--match-filters".into(),
             LIVE_FILTER.into(),
             "--retries".into(),

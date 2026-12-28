@@ -292,54 +292,41 @@ impl ErrorCode {
         }
     }
 
-    /// Whether the sniffer should be tried after this failure.
-    pub fn should_try_sniffer(&self) -> bool {
-        matches!(self, Self::UnsupportedUrl | Self::Http403 | Self::NoStreamFound)
-    }
-
     /// Whether to open `url` in the browser after yt-dlp failed on it with
     /// this code (plan P3.1, rule 5).
     ///
-    /// A news article: yes — yt-dlp failing there is the normal route to the
-    /// embedded player. A platform post: only where the sniffer can help.
-    /// yt-dlp's extractor knows which video belongs to the post; the page does
-    /// not. An X reply without a video of its own plays the thread parent's,
-    /// and sniffing it delivered someone else's video under the reply's name.
+    /// A page on a video platform: never (P25.5). yt-dlp's extractor knows
+    /// which video belongs to the post; the page does not, and plays the
+    /// thread's, a reply's or a recommended one. Those were delivered under the
+    /// post's name; no platform link the browser opened ever gave its own video.
+    /// The code's waits and retries are what helps there.
     ///
-    /// YouTube: never. Its page holds sign-in and recommendation links, not
-    /// a stream the browser can see, and sniffing it after a 403 on
-    /// 2026-10-06 "found" a video id read out of a `/ServiceLogin` link,
-    /// which then failed under a misleading error.
+    /// Any other page: yes, yt-dlp failing on an article is the normal route to
+    /// its embedded player, except where there is nothing to look for:
+    ///
+    /// - a live video is live in the browser too: it would only find the same
+    ///   stream, or a sibling that is already its own job (P1.18);
+    /// - a site that refuses us for now (P11.4) refuses the browser as well;
+    /// - a page that does not exist has no player;
+    /// - the video was found or downloaded already: too long (P17.66, P23.3),
+    ///   no room for it, or its delivery failed. The browser would fetch it
+    ///   again, or take another one from the page. A file that could not be
+    ///   read, encoded or passed is not among these: yt-dlp's generic reader may
+    ///   have taken another one than the article's.
     pub fn should_sniff(&self, url: &str) -> bool {
-        // A live video is live in the browser too: the sniffer would only find
-        // the same stream, or a sibling that is already its own job (P1.18).
-        if *self == Self::LiveStream {
-            return false;
-        }
-        // A platform refusing us for now (P11.4) refuses the browser's
-        // requests too; the retry is what helps.
-        if *self == Self::RateLimited {
-            return false;
-        }
-        // A source over 3 hours (P17.66) is the page's video: sniffing would
-        // fetch the same video again, or deliver another one from the page.
-        if *self == Self::SourceTooLong {
-            return false;
-        }
-        // A long video (P23.3) was found: there is nothing to look for.
-        if *self == Self::LongVideo {
-            return false;
-        }
-        // A page that does not exist has no player to find.
-        if *self == Self::PageNotFound || crate::downloader::is_youtube(url) {
-            return false;
-        }
-        // yt-dlp's extractor read the post and found no video in it; the
-        // post's page would only offer the browser someone else's.
-        if *self == Self::NoStreamFound && crate::downloader::is_video_platform(url) {
-            return false;
-        }
-        !crate::downloader::is_video_platform(url) || self.should_try_sniffer()
+        !crate::downloader::is_video_platform(url)
+            && !matches!(
+                self,
+                Self::LiveStream
+                    | Self::RateLimited
+                    | Self::PageNotFound
+                    | Self::SourceTooLong
+                    | Self::LongVideo
+                    | Self::LowDisk
+                    | Self::DeliveryFailed
+                    | Self::DeliverTimeout
+                    | Self::DeliveryUnconfirmed
+            )
     }
 }
 
@@ -1033,7 +1020,6 @@ mod tests {
         for url in ["https://www.portal.example/story/1", "https://x.com/i/status/1", "https://www.youtube.com/watch?v=abc"] {
             assert!(!c.should_sniff(url), "{url}");
         }
-        assert!(!c.should_try_sniffer());
         assert!(ErrorCode::PipelineFailed.should_sniff("https://www.portal.example/story/1"), "an article is still sniffed for others");
     }
 
@@ -1209,39 +1195,37 @@ mod tests {
         assert!(uses.iter().all(|c| c.is_retryable()));
     }
 
+    /// P25.5: a platform's own page is never opened, whatever the code (job 569: an X post
+    /// without a video gave the GIF of a reply). An article keeps the browser, except where
+    /// there is nothing to look for.
     #[test]
-    fn the_sniffer_is_tried_exactly_where_it_can_help() {
-        assert!(ErrorCode::UnsupportedUrl.should_try_sniffer());
-        assert!(ErrorCode::Http403.should_try_sniffer());
-        // No point opening a browser for a video that no longer exists.
-        assert!(!ErrorCode::PrivateOrRemoved.should_try_sniffer());
-        assert!(!ErrorCode::GeoBlocked.should_try_sniffer());
-        assert!(!ErrorCode::LiveStream.should_try_sniffer());
-    }
-
-    #[test]
-    fn a_platform_post_is_sniffed_only_where_the_sniffer_can_help() {
-        let reply = "https://x.com/SomeReader/status/1900000000000000011";
-        let article = "https://www.portal.gr/article/1";
-        // yt-dlp said the reply has no video. Its page plays the thread
-        // parent's video, and that must not be delivered under this job.
-        assert!(!ErrorCode::PipelineFailed.should_sniff(reply));
-        // Now classified as such ("No video could be found in this tweet").
-        assert!(!ErrorCode::NoStreamFound.should_sniff(reply));
-        // A page that does not exist has no player either (P3.10).
-        assert!(!ErrorCode::PageNotFound.should_sniff(article));
-        // Transient: retried, not sniffed.
-        assert!(!ErrorCode::Network.should_sniff(reply));
-        assert!(ErrorCode::Http403.should_sniff(reply));
-        // YouTube's own extractor is the only way to its video.
-        for yt in ["https://www.youtube.com/watch?v=Eksg5qHdZho&t=89s", "https://youtu.be/l0lr6MGpMu4"] {
-            for code in [ErrorCode::Http403, ErrorCode::UnsupportedUrl, ErrorCode::PipelineFailed] {
-                assert!(!code.should_sniff(yt), "{code} sniffed {yt}");
+    fn a_platform_page_is_never_sniffed_and_an_article_is_where_it_can_help() {
+        for host in crate::downloader::VIDEO_PLATFORMS {
+            for url in [format!("https://{host}/post/1"), format!("https://www.{host}/post/1?s=20"), format!("https://M.{host}/1")] {
+                for code in ErrorCode::ALL {
+                    assert!(!code.should_sniff(&url), "{code} opened {url}");
+                }
             }
         }
-        // An article is sniffed whatever yt-dlp said.
-        assert!(ErrorCode::PipelineFailed.should_sniff(article));
-        assert!(ErrorCode::UnsupportedUrl.should_sniff(article));
+        const NOTHING_TO_FIND: [ErrorCode; 9] = [
+            ErrorCode::PageNotFound,
+            ErrorCode::LiveStream,
+            ErrorCode::DeliveryFailed,
+            ErrorCode::LowDisk,
+            ErrorCode::SourceTooLong,
+            ErrorCode::DeliverTimeout,
+            ErrorCode::DeliveryUnconfirmed,
+            ErrorCode::RateLimited,
+            ErrorCode::LongVideo,
+        ];
+        // An article, a short link, and a site whose name only ends like a platform's.
+        for url in ["https://www.portal.example/story/1", "https://bit.ly/abc", "https://notx.com/story/1"] {
+            for code in ErrorCode::ALL {
+                assert_eq!(code.should_sniff(url), !NOTHING_TO_FIND.contains(&code), "{code} {url}");
+            }
+        }
+        assert!(ErrorCode::Http403.should_sniff("https://www.portal.example/story/1"));
+        assert!(ErrorCode::UnsupportedUrl.should_sniff("https://www.portal.example/story/1"));
     }
 
     #[test]
@@ -1305,7 +1289,6 @@ mod tests {
     fn the_page_evidence_codes_are_terminal_and_listed_once() {
         for c in [ErrorCode::DrmProtected, ErrorCode::NoVideoOnPage, ErrorCode::VideoUnresolved] {
             assert!(!c.is_retryable(), "{c} must not be retried");
-            assert!(!c.should_try_sniffer());
             assert_eq!(ErrorCode::ALL.iter().filter(|x| **x == c).count(), 1);
         }
         assert_eq!(ErrorCode::ALL.len(), 37);
@@ -1325,7 +1308,6 @@ mod tests {
         assert_eq!(c.as_str(), "DELIVERY_UNCONFIRMED");
         assert_eq!(ErrorCode::from_code("DELIVERY_UNCONFIRMED"), Some(c));
         assert!(!c.is_retryable(), "a delivery that may be on air must not be retried on its own");
-        assert!(!c.should_try_sniffer());
         assert!(!CLASSIFIED.contains(&c));
         assert_eq!(NOT_CLASSIFIED.iter().filter(|(x, _)| *x == c).count(), 1);
         assert_eq!(
@@ -1354,7 +1336,6 @@ mod tests {
         assert!(!c.is_retryable(), "a photo never becomes a video by waiting");
         assert_eq!(c.retry_max_attempts(), None);
         assert_eq!(retry_after(c, 1, Duration::zero(), Duration::minutes(120)), None);
-        assert!(!c.should_try_sniffer());
         assert!(!c.uses_exhausted_hint());
         assert!(CLASSIFIED.contains(&c));
         assert_eq!(code_in_text("IS_PHOTO: IS_PHOTO: the link is a photo, not a video"), Some(c));
@@ -1377,7 +1358,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"LONG_VIDEO\"");
         assert!(!c.is_retryable());
         assert_eq!(retry_after(c, 1, Duration::zero(), Duration::minutes(120)), None);
-        assert!(!c.should_try_sniffer() && !c.should_sniff("https://www.portal.example/story/1"));
+        assert!(!c.should_sniff("https://www.portal.example/story/1"));
         assert_eq!(code_in_text("LONG_VIDEO: x"), None);
         assert!(!omni_core::site_health::counts_against_site(c.as_str()));
         assert!(!crate::downloader::is_dead_candidate(c));
@@ -1391,7 +1372,7 @@ mod tests {
         assert_eq!(ErrorCode::ALL.last(), Some(&c));
         assert_eq!((c.as_str(), ErrorCode::from_code("SITE_CHECK")), ("SITE_CHECK", Some(c)));
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"SITE_CHECK\"");
-        assert!(!c.is_retryable() && !c.should_try_sniffer() && !c.uses_exhausted_hint());
+        assert!(!c.is_retryable() && !c.uses_exhausted_hint());
         assert_eq!(code_in_text("SITE_CHECK: x"), None);
         assert!(!omni_core::site_health::counts_against_site(c.as_str()));
         assert_ne!(c.hint_el(), ErrorCode::NoVideoOnPage.hint_el());
@@ -1425,7 +1406,6 @@ mod tests {
         assert!(c.uses_exhausted_hint());
         assert_eq!(c.hint_el(), "Ο ιστότοπος περιορίζει προσωρινά τις λήψεις. Γίνεται αυτόματη επανάληψη.");
 
-        assert!(!c.should_try_sniffer());
         for url in ["https://www.youtube.com/watch?v=abc", "https://x.com/a/status/1", "https://www.news.example/story/1"] {
             assert!(!c.should_sniff(url), "{url}");
         }
@@ -1715,7 +1695,6 @@ mod tests {
             assert_eq!(c.as_str(), text);
             assert_eq!(ErrorCode::from_code(text), Some(c));
             assert!(!c.is_retryable(), "{c} must not be retried");
-            assert!(!c.should_try_sniffer());
             assert_eq!(ErrorCode::ALL.iter().filter(|x| **x == c).count(), 1);
             assert!(c.hint_el().chars().any(|ch| ('\u{0370}'..='\u{03FF}').contains(&ch)), "{c}");
         }

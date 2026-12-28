@@ -609,7 +609,7 @@ fn run_job_turns_a_direct_share_into_its_address_after_the_egress_check() {
     for gate in [
         "\n    let route = if locker_direct {\n        omni_broadcast::downloader::FirstAttempt::YtDlp",
         "\n            Err(e) => !locker_direct && !post_item && !has_post_items && classify_pipeline_error(e).should_sniff(&orig_url),",
-        "\n                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {",
+        "\n                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items || left_to_ytdlp {",
         "\n        process_result = process_result.map_err(|e| scrub_locker_error(e, &locker_label));",
         "\n                let done_for_site = done && !locker_direct;",
         "\n            _size_guard = Some(engine.set_max_filesize(job_id, engine.locker_max_file_bytes()));",
@@ -1109,14 +1109,14 @@ async fn a_post_with_three_videos_queues_the_other_two_once() {
 }
 
 /// P18.29 (T16): an item job whose download fails as UNSUPPORTED_URL (which
-/// `should_sniff` lets a post's job sniff) neither opens the post in the
+/// sends an article's job to the browser) neither opens the post in the
 /// browser nor reaches the repair ladder: either could deliver video 1 under
 /// item K's name. Lookups are refused, so even a broken guard reaches no host.
 #[tokio::test]
 async fn an_item_job_is_a_download_only() {
     omni_core::net::refuse_lookups_for_tests();
     let r = rig_x_shim("4.2|720|NA|NA|3|twitter|1", "ERROR: Unsupported URL: https://x.com/i/status/1900000000000000001");
-    assert!(ErrorCode::UnsupportedUrl.should_sniff("https://x.com/i/status/1900000000000000001"), "the failure a post's job would sniff");
+    assert!(!ErrorCode::UnsupportedUrl.should_sniff("https://x.com/i/status/1900000000000000001"));
     let mut new = NewJob::new("https://x.com/i/status/1900000000000000001#omni-item=2", "1B_ANNA_TEST", "ANNA");
     new.index_str = "1B".into();
     let id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
@@ -1146,7 +1146,7 @@ fn run_job_keeps_an_item_job_a_download_only() {
         "\n    let post_item = omni_core::urlnorm::post_item(&orig_url).is_some();",
         "\n    let orig_url = if (orig_url.starts_with(\"http://\") || orig_url.starts_with(\"https://\")) && !post_item {",
         "\n            Err(e) => !locker_direct && !post_item && !has_post_items && classify_pipeline_error(e).should_sniff(&orig_url),",
-        "\n                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {",
+        "\n                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items || left_to_ytdlp {",
     ] {
         assert!(run.contains(gate), "{gate} missing");
     }
@@ -1183,13 +1183,13 @@ fn run_again(r: &Rig, id: i64) {
 }
 
 /// P18.29 review: the parent of a post's items whose own download fails with
-/// HTTP 403 (which a post's job would sniff) does not open the post in the
+/// HTTP 403 does not open the post in the
 /// browser, which could take video 2 as video 1, on its first attempt nor on a
 /// retry whose count probe says nothing (the children alone tell).
 #[tokio::test]
 async fn the_parent_of_post_items_never_sniffs_the_post() {
     omni_core::net::refuse_lookups_for_tests();
-    assert!(ErrorCode::Http403.should_sniff("https://x.com/i/status/1900000000000000001"));
+    assert!(!ErrorCode::Http403.should_sniff("https://x.com/i/status/1900000000000000001"));
     let r = rig_x_shim("4.2|720|NA|NA|3|twitter|1900000000000000001", FORBIDDEN);
     let id = queue_post(&r);
     let texts = run_catching_a_sniff(&r, id).await;
@@ -1206,14 +1206,16 @@ async fn the_parent_of_post_items_never_sniffs_the_post() {
     assert_eq!(shim_runs(&r), ["probe", "download", "probe", "download"]);
 }
 
-/// P18.29 review, pin: a post with one video keeps today's fallback after HTTP 403.
+/// P25.5: a post with one video, refused with HTTP 403, waits for its retry; the browser
+/// never opens it.
 #[tokio::test]
-async fn a_single_video_post_still_sniffs_after_a_403() {
+async fn a_single_video_post_never_sniffs_after_a_403() {
     omni_core::net::refuse_lookups_for_tests();
     let r = rig_x_shim("4.2|720|NA|NA|NA|twitter|1900000000000000001", FORBIDDEN);
     let id = queue_post(&r);
     let texts = run_catching_a_sniff(&r, id).await;
-    assert!(texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert_eq!((r.row(id).status, r.row(id).error_code.as_deref()), (JobStatus::Pending, Some("HTTP_403")));
     assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
 }
 
@@ -1277,7 +1279,7 @@ fn queue_album(r: &Rig) -> i64 {
 
 /// P25.2 KEY: video, photo, video is two jobs, items 1 and 3; a retry of the
 /// first queues nothing twice, and neither ever opens the post in the browser
-/// (its download fails with a 403, which a post's job would sniff).
+/// (its download fails with a 403).
 #[tokio::test]
 async fn an_album_with_a_photo_between_two_videos_is_two_jobs() {
     omni_core::net::refuse_lookups_for_tests();
@@ -1339,10 +1341,10 @@ async fn an_album_that_starts_with_photos_downloads_its_first_video() {
     assert_eq!((r.row(id).index_str.as_str(), r.repo.get_all_jobs().unwrap().len()), ("1", 1));
 }
 
-/// P25.2 review KEY: the video of an album whose download is refused (403, which
-/// a post's job would sniff) never opens the post in the browser, though nothing
+/// P25.2 review KEY: the video of an album whose download is refused (403)
+/// never opens the post in the browser, though nothing
 /// else of it was queued: one video after a photo; the journalist asked for one;
-/// an article's sibling. A post that is one video keeps its fallback.
+/// an article's sibling. Nor does a post that is one video (P25.5).
 #[tokio::test]
 async fn the_video_of_an_album_never_opens_the_post_in_the_browser() {
     omni_core::net::refuse_lookups_for_tests();
@@ -1352,7 +1354,7 @@ async fn the_video_of_an_album_never_opens_the_post_in_the_browser() {
         ("1|vp09.00.21.08|F\r\n2|avc1.64001f|F", Some(1), false, false),
         (two, Some(1), false, false),
         (two, None, true, false),
-        ("NA|avc1.64001f|F", None, false, true),
+        ("NA|avc1.64001f|F", None, false, false),
     ] {
         let r = rig_album_shim(album, FORBIDDEN);
         let mut new = NewJob::new(ALBUM_SENT, "1_ANNA_TEST", "ANNA");
@@ -1802,7 +1804,7 @@ fn other_jobs(r: &Rig, id: i64) -> Vec<(String, String)> {
 #[tokio::test]
 async fn a_facebook_album_is_one_job_for_each_video() {
     omni_core::net::refuse_lookups_for_tests();
-    assert!(ErrorCode::Http403.should_sniff(FB_POST));
+    assert!(!ErrorCode::Http403.should_sniff(FB_POST));
     let r = rig_facebook(FORBIDDEN);
     let id = queue_link(&r, FB_POST, None);
     let quiet = |texts: &[String]| {
@@ -2167,4 +2169,162 @@ fn the_retention_pass_sweeps_the_capture_folders() {
         retention.contains("sweep_orphan_job_dirs(&repo, &temp_path.join(omni_core::locker::CAPTURES_DIR), retention_days)"),
         "the retention pass sweeps temp/captures"
     );
+}
+
+/// Runs job `id`, a link to a page on the local site, whose browser then says it ended on
+/// `landed`. The repair ladder is on, and panics if it is asked for anything.
+async fn run_landing(r: &Rig, id: i64, landed: &str) -> Vec<String> {
+    omni_browser::adblock::UnifiedAdBlocker::init(r.root.join("adblock"));
+    let mut ctx = r.ctx();
+    ctx.cfg.egress_allow = super::article_videos_tests::loopback();
+    ctx.cfg.mode = RepairMode::Hold;
+    ctx.env = Arc::new(FacebookEnv { says: vec![omni_browser::facebook::PostRead::Other], reads: Default::default(), meanwhile: Box::new(|| ()) });
+    let health = HealthState::new();
+    let canary = Arc::new(canary::CanaryEnv::new(r.repo.clone(), health.clone(), r.root.join("bin"), "stable".into()));
+    let evidence = r.root.join("evidence");
+    let run = run_job(&r.repo, &r.engine, OWNER, r.lease(id), CancellationToken::new(), &evidence, &ctx, &health, &canary);
+    LANDED_ON.scope(landed.to_string(), run).await.unwrap();
+    r.all_events(id)
+}
+
+/// P25.5 KEY: a short link that leads the browser to a post. The video seen there is somebody
+/// else's: it is not taken, yt-dlp's own answer stands with its code and words, whether the
+/// browser saw a video or none, the platform's page is not opened again and no repair starts.
+#[tokio::test]
+async fn a_short_link_that_lands_on_a_post_keeps_yt_dlps_answer() {
+    if super::article_videos_tests::tools(true).is_none() {
+        return;
+    }
+    omni_core::net::refuse_lookups_for_tests();
+    const UNSUPPORTED: &str = "ERROR: Unsupported URL: https://short.example/abc";
+    let player = "<video width=\"640\" height=\"360\" controls src=\"{{BASE}}/media/reply.mp4\"></video>";
+    for (post, seen, error, status, code) in [
+        ("https://www.instagram.com/p/AbCdEfGhIj1/", player, "ERROR: [Instagram] AbCdEfGhIj1: Requested content is not available, login required", JobStatus::RequiresReview, "LOGIN_REQUIRED"),
+        ("https://x.com/someone/status/1900000000000000001", "", UNSUPPORTED, JobStatus::RequiresReview, "UNSUPPORTED_URL"),
+        ("https://x.com/someone/status/1900000000000000001", player, FORBIDDEN, JobStatus::Pending, "HTTP_403"),
+    ] {
+        let page = format!("<!doctype html><html><head><title>Post</title></head><body><main><p>Reply</p>{seen}</main></body></html>");
+        let port = super::article_videos_tests::site(vec![("/abc", page.into_bytes()), ("/media/reply.mp4", vec![0; 32])]).await;
+        let r = rig_facebook(error);
+        let id = queue_link(&r, &format!("http://127.0.0.1:{port}/abc"), None);
+        let texts = run_landing(&r, id, post).await;
+        let case = format!("{post} {error}: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("sniffing the page")), "{case}");
+        assert!(texts.iter().any(|t| t == LANDED_NOT_TAKEN), "{case}");
+        assert!(!texts.iter().any(|t| t.starts_with("Sniffed stream:") || t.starts_with("Evidence:")), "{case}");
+        let row = r.row(id);
+        assert_eq!((row.status, row.error_code.as_deref()), (status, Some(code)), "{case}");
+        // The card words an unsupported link in its own way.
+        let words = if error == UNSUPPORTED { "yt-dlp has no extractor for the page" } else { error.trim_start_matches("ERROR: ") };
+        assert!(row.error_message.as_deref().unwrap_or_default().contains(words), "{:?}", row.error_message);
+        assert!(!texts.iter().any(|t| t.contains("trying yt-dlp's own pick")), "yt-dlp was asked twice: {case}");
+        assert!(r.repo.latest_attempt(id).unwrap().is_none(), "a repair was opened: {case}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1, "{case}");
+    }
+}
+
+/// P25.5 KEY: a full disk or a dropped connection on an article whose page shows no
+/// video: the failure that may pass keeps its code and its retry.
+#[tokio::test]
+async fn a_passing_failure_on_an_article_is_retried_not_called_no_video() {
+    let empty = || anyhow::Error::from(omni_browser::BrowserError::NoStreamFound("https://news.example/a".into()));
+    for code in ErrorCode::ALL.into_iter().filter(|c| omni_broadcast::errors::CLASSIFIED.contains(c)) {
+        let left = after_failed_sniff(anyhow::anyhow!("ERROR: its own words").context(code.as_str()), empty());
+        let kept = code.is_retryable() && code != ErrorCode::Http403;
+        let want = if kept { code } else { ErrorCode::NoStreamFound };
+        assert_eq!(classify_pipeline_error(&left), want, "{code}");
+        assert_eq!(format!("{left:#}").contains("its own words"), kept, "{code}");
+    }
+    // The browser never read the page: a refusal stands, with its retries.
+    let unread = anyhow::Error::from(omni_browser::BrowserError::Timeout("https://news.example/a".into()));
+    assert_eq!(classify_pipeline_error(&after_failed_sniff(download_failure(FORBIDDEN), unread)), ErrorCode::Http403);
+    // A photo is a photo whatever yt-dlp said.
+    let photo = anyhow::Error::from(omni_browser::BrowserError::IsPhoto("https://images.example/a".into()));
+    assert_eq!(classify_pipeline_error(&after_failed_sniff(anyhow::anyhow!("x").context("NETWORK"), photo)), ErrorCode::IsPhoto);
+
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook("ERROR: unable to write data: [Errno 28] No space left on device");
+    let id = r.queue(1);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    let row = r.row(id);
+    assert_eq!((row.status, row.error_code.as_deref()), (JobStatus::Pending, Some("LOW_DISK")), "{texts:?}");
+    assert!(row.not_before.is_some(), "no wait before the retry");
+}
+
+/// P25.5: one post on each platform, refused with a 403: the browser never opens it. An
+/// album that could not be read and a Facebook post whose page could not be read are no
+/// different.
+#[tokio::test]
+async fn a_refused_post_never_opens_the_browser() {
+    omni_core::net::refuse_lookups_for_tests();
+    use omni_browser::facebook::PostRead;
+    let quiet = |r: &Rig, id: i64, texts: &[String]| {
+        assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+        assert_eq!((r.row(id).status, r.row(id).error_code.as_deref()), (JobStatus::Pending, Some("HTTP_403")), "{texts:?}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
+    };
+    // A single video, and an album nobody could read.
+    for album in ["NA|avc1.64001f|F", "x"] {
+        let r = rig_album_shim(album, FORBIDDEN);
+        let id = queue_album(&r);
+        let texts = run_catching_a_sniff(&r, id).await;
+        assert_eq!(texts.iter().any(|t| t.contains("Could not count the videos of the post")), album == "x", "{texts:?}");
+        quiet(&r, id, &texts);
+    }
+    for says in [PostRead::Unknown, PostRead::Other] {
+        let r = rig_facebook(FORBIDDEN);
+        let id = queue_link(&r, FB_POST, None);
+        let (_, texts) = run_facebook(&r, id, std::slice::from_ref(&says)).await;
+        quiet(&r, id, &texts);
+    }
+}
+
+#[test]
+fn a_live_video_of_the_text_is_waited_for_though_yt_dlp_cannot_reach_the_page() {
+    use ErrorCode::*;
+    for (text, page, kept, want) in [
+        (LiveStream, NoStreamFound, false, true),
+        (LiveStream, Network, true, true),
+        (LiveStream, Network, false, false),
+        (PrivateOrRemoved, Network, true, false),
+    ] {
+        assert_eq!(super::waits_for_text(text, page, kept), want, "{text} {page} {kept}");
+    }
+}
+
+/// P25.5 KEY: the browser reads an article and sees no video. A site that refused yt-dlp
+/// (403) has no video, at once. A dropped connection is tried again, and its last attempt
+/// ends as a page without a video too. Both with the page's assessment.
+#[tokio::test]
+async fn an_article_without_a_video_says_so_at_once_or_after_the_retries() {
+    if super::article_videos_tests::tools(true).is_none() {
+        return;
+    }
+    omni_core::net::refuse_lookups_for_tests();
+    const DROPPED: &str = "ERROR: unable to download video data: <urlopen error [Errno 110] Connection timed out>";
+    let text = "Εφευρεμένο κείμενο για μια εφευρεμένη γιορτή σε ένα εφευρεμένο χωριό. ".repeat(5);
+    for (error, last, check, status, code) in [
+        (FORBIDDEN, false, false, JobStatus::RequiresReview, "NO_STREAM_FOUND"),
+        (DROPPED, false, false, JobStatus::Pending, "NETWORK"),
+        (DROPPED, true, false, JobStatus::RequiresReview, "NO_STREAM_FOUND"),
+        // The site's robot check stood in the page's place: nobody saw the page.
+        (DROPPED, false, true, JobStatus::RequiresReview, "SITE_CHECK"),
+        (DROPPED, true, true, JobStatus::RequiresReview, "SITE_CHECK"),
+    ] {
+        let page = format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>Δοκιμή</title></head><body><main><article><h1>Τίτλος</h1><p>{text}</p></article></main></body></html>");
+        let page = if check { super::wordpress_job_tests::CHECK.to_string() } else { page };
+        let port = super::article_videos_tests::site(vec![("/nea/giorti/", page.into_bytes())]).await;
+        let r = rig_facebook(error);
+        omni_browser::adblock::UnifiedAdBlocker::init(r.root.join("adblock"));
+        let id = queue_link(&r, &format!("http://127.0.0.1:{port}/nea/giorti/"), None);
+        if last {
+            // As the fifth run of the job.
+            r.sql("UPDATE queue SET attempts = 4 WHERE id = ?1", rusqlite::params![id]);
+        }
+        run_article(&r, id, RepairMode::Off).await;
+        let (row, texts) = (r.row(id), r.all_events(id));
+        assert_eq!((row.status, row.error_code.as_deref()), (status, Some(code)), "{error} {last} {check}: {texts:?}");
+        assert_eq!(texts.iter().any(|t| t.starts_with("Evidence:")), code == "NO_STREAM_FOUND", "the page's assessment: {texts:?}");
+    }
 }

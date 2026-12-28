@@ -551,7 +551,7 @@ pub async fn dry_run(ctx: &RepairCtx, url: &str, use_llm: bool, deadline: Instan
         return Ok(finish(started, host, use_llm, mode, steps, normal, None, verdict));
     }
     // The real job sniffs only where that can help: not a page that does not exist, not YouTube,
-    // not a platform post unless yt-dlp's failure leaves the sniffer a chance.
+    // not a page of a video platform.
     if seen.is_none() && !sniff_code.should_sniff(url) {
         let verdict = format!(
             "yt-dlp cannot read the link ({}), and the real job does not sniff it: a sniff cannot help here. The repair ladder runs only after a sniff that finds nothing, so it does not run either.",
