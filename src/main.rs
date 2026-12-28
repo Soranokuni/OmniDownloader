@@ -4224,8 +4224,8 @@ async fn run_one_task(
                 }
                 // Email attachments (plan P4.6) live outside temp/jobs so the
                 // start-up sweep cannot take a queued job's only source; this is
-                // where they go once their job is long finished.
-                let removed = sweep_orphan_job_dirs(&repo, &temp_path.join("attachments"), retention_days);
+                // where they go once nobody needs their job any more (P25.10).
+                let removed = sweep_finished_attachments(&repo, &temp_path.join("attachments"), retention_days);
                 if removed > 0 {
                     info!("Retention: removed {removed} saved email attachment(s)");
                 }
@@ -4400,14 +4400,36 @@ async fn startup_sweep(repo: &Repository, jobs_root: &std::path::Path) -> anyhow
     Ok(omni_broadcast::delivery::WatchfolderDelivery::sweep_orphan_job_dirs(jobs_root, &keep).await)
 }
 
-/// Remove `{dir}/{id}` directories (`temp/jobs`, `temp/attachments`) whose
-/// job is gone or long finished.
+/// Remove `{dir}/{id}` directories (`temp/jobs`, the locker captures) whose
+/// job is gone or ended long enough ago.
+fn sweep_orphan_job_dirs(repo: &Repository, jobs_dir: &std::path::Path, keep_days: i64) -> usize {
+    sweep_job_dirs(repo, jobs_dir, keep_days, |job, cutoff| job.status.is_terminal() && job.updated_at.is_some_and(|t| t < cutoff))
+}
+
+/// Remove `temp/attachments/{id}` directories whose job is gone, or finished
+/// ([`omni_core::models::Job::is_finished`]) and last changed or cleared long
+/// enough ago (P25.10). An attachment cannot be downloaded again as a link can:
+/// its file stays while the job waits for a person. The upper bound is the
+/// job's row, purged 90 days after it ended (`PURGE_JOB_IDS_SQL`).
+fn sweep_finished_attachments(repo: &Repository, dir: &std::path::Path, keep_days: i64) -> usize {
+    sweep_job_dirs(repo, dir, keep_days, |job, cutoff| {
+        job.is_finished() && job.updated_at.is_some_and(|t| job.cleared_at.map_or(t, |c| c.max(t)) < cutoff)
+    })
+}
+
+/// Remove `{dir}/{id}` directories whose job is gone or `stale` at the cutoff,
+/// `keep_days` ago.
 ///
 /// Deliberately keyed on the directory name being a job id, never on a
 /// filename prefix: job 1's prefix also matches jobs 10-19 and 100-199, which
 /// is defect D-04 and is exactly why per-job directories exist.
-fn sweep_orphan_job_dirs(repo: &Repository, jobs_dir: &std::path::Path, keep_days: i64) -> usize {
-    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
+fn sweep_job_dirs(
+    repo: &Repository,
+    dir: &std::path::Path,
+    keep_days: i64,
+    stale: impl Fn(&omni_core::models::Job, chrono::DateTime<chrono::Utc>) -> bool,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
 
@@ -4431,10 +4453,7 @@ fn sweep_orphan_job_dirs(repo: &Repository, jobs_dir: &std::path::Path, keep_day
             // No such job: nothing will ever come back for these files.
             Ok(None) => true,
             // Finished long enough ago that a retry is not coming.
-            Ok(Some(job)) => {
-                job.status.is_terminal()
-                    && job.updated_at.map(|t| t < cutoff).unwrap_or(false)
-            }
+            Ok(Some(job)) => stale(&job, cutoff),
             Err(_) => false,
         };
 
@@ -4585,6 +4604,10 @@ fn sweep_evidence_with(
     }
     (removed, stray)
 }
+
+#[cfg(test)]
+#[path = "attachment_sweep_tests.rs"]
+mod attachment_sweep_tests;
 
 #[cfg(test)]
 #[path = "staging_sweep_tests.rs"]
@@ -5503,11 +5526,14 @@ mod tests {
         let arm = &rest[..end];
         let blocking: Vec<String> = call_args(arm, "spawn_blocking", 1).into_iter().filter_map(|a| a.into_iter().next()).collect();
         let sweeps = blocking.iter().find(|b| b.contains("sweep_orphan_job_dirs(")).expect("no spawn_blocking holds the sweeps");
-        for (callee, n) in [("sweep_orphan_job_dirs(", 3), ("sweep_evidence(", 1), ("sweep_idle_scratch(", 1), ("trim_logs(", 1)] {
+        for (callee, n) in [("sweep_orphan_job_dirs(", 2), ("sweep_finished_attachments(", 1), ("sweep_evidence(", 1), ("sweep_idle_scratch(", 1), ("trim_logs(", 1)] {
             assert_eq!(arm.matches(callee).count(), n, "`{callee}` calls in the retention arm");
             assert_eq!(sweeps.matches(callee).count(), n, "`{callee}` runs outside the blocking closure");
         }
-        assert!(!main.contains("async fn sweep_orphan_job_dirs("), "sweep_orphan_job_dirs is async again");
+        assert!(arm.contains("sweep_finished_attachments(&repo, &temp_path.join(\"attachments\"), retention_days)"), "the attachments are swept by another rule");
+        for f in ["sweep_orphan_job_dirs(", "sweep_finished_attachments(", "sweep_job_dirs("] {
+            assert!(!main.contains(&format!("async fn {f}")), "{f} is async again");
+        }
     }
 
     use super::*;

@@ -521,8 +521,26 @@ pub fn login_hint_el(domain: &str, jar_exists: bool) -> String {
     }
 }
 
+/// The card's text for a mail attachment that did not download (P25.10): the
+/// MANUAL_DOWNLOAD code's own hint speaks of a file-locker link.
+pub const ATTACHMENT_HINT_EL: &str = "Το βίντεο είναι συνημμένο στο email και δεν κατέβηκε από μόνο του. Ανοίξτε το email, αποθηκεύστε το συνημμένο, βάλτε το στο Dalet και πατήστε «Ολοκληρώθηκε».";
+
+/// The card's text for a mail attachment that is tried again by itself (P25.10),
+/// at `at` (`HH:MM`); `None` when that time has come.
+pub fn attachment_retry_hint_el(at: Option<&str>) -> String {
+    let when = at.map_or_else(|| "σε λίγο".to_string(), |at| format!("στις {at}"));
+    format!("Το συνημμένο του email δεν κατέβηκε ακόμα. Το σύστημα δοκιμάζει ξανά μόνο του {when}. Δεν χρειάζεται να κάνετε κάτι.")
+}
+
+/// The card's text for a mail attachment that job `other` of the same mail has
+/// (P25.10): nobody puts the file into Dalet for this one, or it airs twice.
+pub fn attachment_taken_hint_el(other: i64) -> String {
+    format!("Το ίδιο συνημμένο το έχει η εργασία #{other}. Εδώ δεν χρειάζεται να κάνετε κάτι· πατήστε «Αφαίρεση».")
+}
+
 /// What the card tells the operator for a job that failed with `code`: the
-/// code's own hint, except a login wall on a video platform (or a site that has
+/// code's own hint, except for a mail attachment that did not download (P25.10)
+/// and for a login wall on a video platform (or a site that has
 /// a jar), which names the site and says whether a jar is already there. A
 /// login wall on a news article does not name the article's site: the wall was
 /// the embedded player's, which this link does not tell, so the generic hint stands.
@@ -531,6 +549,10 @@ pub fn hint_for_job(code: ErrorCode, url: &str, repo: &omni_core::repository::Re
         if let Some((domain, jar)) = login_wall_site(url, |d| repo.has_cookie_jar(d).unwrap_or(false)) {
             return login_hint_el(&domain, jar);
         }
+    }
+    // A locker link's own file, once the browser has it, runs under `CAPTURE_URL`: not a mail's.
+    if code == ErrorCode::ManualDownload && url.starts_with("attachment://") && url != omni_core::locker::CAPTURE_URL {
+        return ATTACHMENT_HINT_EL.to_string();
     }
     code.hint_el().to_string()
 }
@@ -977,6 +999,11 @@ mod tests {
         assert_eq!(hint_for_job(ErrorCode::LoginRequired, article, &repo), login_hint_el("news.example", true));
         // Another code keeps its own hint.
         assert_eq!(hint_for_job(ErrorCode::GeoBlocked, url, &repo), ErrorCode::GeoBlocked.hint_el());
+        // P25.10: a mail attachment is not a file-locker link; a locker's is.
+        assert_eq!(hint_for_job(ErrorCode::ManualDownload, "attachment://m1@example.gr/a1", &repo), ATTACHMENT_HINT_EL);
+        for locker in ["https://we.tl/t-abc123", omni_core::locker::CAPTURE_URL] {
+            assert_eq!(hint_for_job(ErrorCode::ManualDownload, locker, &repo), ErrorCode::ManualDownload.hint_el(), "{locker}");
+        }
     }
 
     #[test]

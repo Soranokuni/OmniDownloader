@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use omni_core::migrations;
 use omni_core::models::{Enqueued, JobStatus, NewJob};
 use omni_core::repository::{
-    late_count_sql, Repository, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_COUNTS_SQL,
+    late_count_sql, Repository, ATTACHMENTS_WAITING_SQL, ATTACHMENT_TAKEN_BY_SQL, AUDIT_KEEP_DAYS, AUTONOMY_ROWS_SQL, INBOX_JOB_SQL, INBOX_MAIL_SQL, JOB_COUNTS_SQL,
     JOB_KEEP_DAYS, MAIL_KEEP_DAYS, PURGE_AUDIT_SQL, PURGE_JOB_IDS_SQL, PURGE_MAIL_SQL, PURGE_ORPHAN_HELD_SQL,
     PURGE_OUTCOMES_SQL, RETENTION_BATCH, USER_JOBS_SQL, WAITING_SPLIT_SQL,
 };
@@ -452,7 +452,28 @@ fn polled() -> Vec<(&'static str, &'static str, usize, &'static [&'static str], 
         ("job counts", JOB_COUNTS_SQL, 1, &["queue"], "idx_queue_counts"),
         // P19.7a: any status index will do; never the whole table.
         ("waiting split", WAITING_SPLIT_SQL, 1, &["queue"], "idx_queue_"),
+        // P25.10: the plan names the aliases, not the table. A status index for the
+        // waiting jobs (`w`), the mail's index for the other job (`o`).
+        ("waiting attachments", ATTACHMENTS_WAITING_SQL, 0, &["SCAN w", "SCAN o"], "SEARCH w USING INDEX idx_queue_"),
+        ("the other job of each", ATTACHMENTS_WAITING_SQL, 0, &["SCAN w", "SCAN o"], "SEARCH o USING INDEX idx_queue_email_message"),
+        ("attachment taken by", ATTACHMENT_TAKEN_BY_SQL, 1, &["SCAN w", "SCAN o"], "SEARCH o USING INDEX idx_queue_email_message"),
+        ("attachment taken by, its job", ATTACHMENT_TAKEN_BY_SQL, 1, &["SCAN w", "SCAN o"], "SEARCH w USING INTEGER PRIMARY KEY"),
     ]
+}
+
+/// P25.10: the waiting attachments are found by their status. Negative control:
+/// with the index hidden from the planner (`+w.status`) the check must fail.
+#[test]
+fn the_waiting_attachments_are_found_by_a_status_index() {
+    let f = fixture();
+    let found = |sql: &str| {
+        let (bad, lines) = bare_scans(&f.conn, sql, 0, &["SCAN w"]);
+        bad.is_empty() && lines.iter().any(|l| l.starts_with("SEARCH w USING") && l.contains("(status="))
+    };
+    assert!(found(ATTACHMENTS_WAITING_SQL));
+    let hidden = ATTACHMENTS_WAITING_SQL.replace("WHERE w.status =", "WHERE +w.status =");
+    assert_ne!(hidden, ATTACHMENTS_WAITING_SQL);
+    assert!(!found(&hidden), "the check cannot fail");
 }
 
 fn plan_problems(conn: &Connection) -> Vec<String> {

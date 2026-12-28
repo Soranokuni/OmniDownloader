@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,14 +11,14 @@ use tracing::{debug, error, info, warn};
 use omni_core::config::AppConfig;
 use omni_core::health::{Check, HealthState};
 use omni_core::models::{Enqueued, JobStatus, MailIgnoreRule, NewJob, ProcessedMail};
-use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS, MAIL_KEEP_DAYS};
+use omni_core::repository::{Repository, WaitingAttachment, DEFAULT_DEDUP_WINDOW_HOURS, MAIL_KEEP_DAYS};
 use omni_core::task_faults::{caught, guarded, TaskFaults};
 
 use crate::assist::{Assist, LiveAssist};
 use crate::graph::{GraphMailSource, RetryAfter};
-use crate::mail::InboundMail;
+use crate::mail::{AttachmentMeta, InboundMail};
 use crate::parser::{ParsedEmail, Tier};
-use crate::source::{temporary_fetch_error, MailGone, MailHeader, MailOutcome, MailSource, Temporary};
+use crate::source::{attachment_failure_passes, temporary_fetch_error, MailGone, MailHeader, MailOutcome, MailSource, Temporary};
 
 /// New messages processed per poll. The rest wait for the next poll, oldest
 /// change first; the checkpoint does not pass them.
@@ -569,6 +569,7 @@ impl EmailWatcher {
                     idle = true;
                 }
                 poll.report_health(Check::disabled("Mailbox"));
+                poll.end_overdue_attachments();
                 continue;
             }
             idle = false;
@@ -654,7 +655,12 @@ impl EmailWatcher {
     /// (defect E-02 marked everything `\Seen`, success or not, so a failed
     /// parse silently lost the links). The mailbox may be read-only: nothing
     /// here depends on a message being marked.
+    ///
+    /// The attachments waiting for another try (P25.10): those past the limit are
+    /// ended first, so also while the mailbox does not answer; the due ones are
+    /// downloaded last, so new mail never waits for them.
     pub async fn poll_once(&self) -> Result<PollReport> {
+        self.end_overdue_attachments();
         let mut reprocessed = 0;
         self.reprocess_requested(&mut reprocessed).await?;
         if self.stop_asked() {
@@ -662,6 +668,7 @@ impl EmailWatcher {
         }
         let mut report = self.poll_changed().await?;
         report.reprocessed = reprocessed;
+        self.retry_attachments().await;
         Ok(report)
     }
 
@@ -1381,7 +1388,8 @@ impl EmailWatcher {
     ///
     /// Never fails the message: the jobs already exist, and retrying the mail
     /// would only find them again. A failed download leaves its job as
-    /// MANUAL_DOWNLOAD with an event saying why, which is where a human looks.
+    /// MANUAL_DOWNLOAD with an event saying why, which is where a human looks;
+    /// one that may pass is tried again by [`Self::retry_attachments`] (P25.10).
     /// An attachment job an interrupted reading of this mail left without its
     /// file gets it now (P17.7); a download is written over whatever that
     /// reading left at the same path.
@@ -1399,37 +1407,190 @@ impl EmailWatcher {
                 .find(|a| a.id == att_id)
                 .map(|a| a.name.clone())
                 .unwrap_or_default();
-            let dest = self
-                .attachments_dir
-                .join(id.to_string())
-                .join(format!("source.{}", attachment_extension(&name)));
-            let outcome = match self.source.download_attachment(&mail.id, &att_id, &dest).await {
-                Ok(path) => self.repo.attach_source(id, &path.to_string_lossy()),
-                Err(e) => Err(e),
-            };
-            match outcome {
-                Ok(true) => {
-                    info!("EmailWatcher: attachment '{name}' saved for job #{id}");
-                    rec.status = JobStatus::Pending.as_str().into();
-                }
-                Ok(false) => info!("EmailWatcher: job #{id} was changed by MCR before its attachment arrived"),
+            match self.save_attachment(&mail.id, &att_id, &name, id).await {
+                Ok(true) => rec.status = JobStatus::Pending.as_str().into(),
+                Ok(false) => {}
                 Err(e) => {
-                    warn!("EmailWatcher: attachment '{name}' for job #{id} not saved: {e:#}");
-                    let _ = self.repo.record_event(
-                        id,
-                        "WARN",
-                        None,
-                        &format!("Could not save the attachment '{name}' from the email ({}); download it from the mail by hand", short_reason(&e)),
-                    );
+                    let passes = self.source.tries_attachments_again() && attachment_failure_passes(&e);
+                    let next = passes.then(|| (self.clock)() + pacing_wait(1, asked_wait(&e)));
+                    self.attachment_not_saved(id, &name, &e, next);
                 }
             }
         }
     }
 
+    /// Download one attachment and release its job `id`. `Ok(false)`: MCR
+    /// changed the job meanwhile, and it is left as it is.
+    async fn save_attachment(&self, mail_id: &str, att_id: &str, name: &str, id: i64) -> Result<bool> {
+        let path = self.download_for_job(mail_id, att_id, name, id).await?;
+        self.release_attachment(name, id, &path)
+    }
+
+    /// [`Self::save_attachment`] for a try after the first (P25.10). A person may
+    /// have put the same video into Dalet for the other job while this one
+    /// downloaded: then this one is final and is not released.
+    async fn save_attachment_again(&self, mail_id: &str, att_id: &str, name: &str, id: i64) -> Result<bool> {
+        let path = self.download_for_job(mail_id, att_id, name, id).await?;
+        if let Some(other) = self.repo.attachment_taken_by(id)? {
+            info!("EmailWatcher: the attachment of job #{id} is with job #{other}; not released");
+            self.repo.attachment_try_failed(id, &attachment_taken_message(other), None)?;
+            return Ok(false);
+        }
+        self.release_attachment(name, id, &path)
+    }
+
+    async fn download_for_job(&self, mail_id: &str, att_id: &str, name: &str, id: i64) -> Result<PathBuf> {
+        let dest = self
+            .attachments_dir
+            .join(id.to_string())
+            .join(format!("source.{}", attachment_extension(name)));
+        self.source.download_attachment(mail_id, att_id, &dest).await
+    }
+
+    fn release_attachment(&self, name: &str, id: i64, path: &std::path::Path) -> Result<bool> {
+        let released = self.repo.attach_source(id, &path.to_string_lossy())?;
+        if released {
+            info!("EmailWatcher: attachment '{name}' saved for job #{id}");
+        } else {
+            info!("EmailWatcher: job #{id} was changed by MCR before its attachment arrived");
+        }
+        Ok(released)
+    }
+
+    /// Record on the job that its attachment was not saved: tried again at
+    /// `next`, or left to a person (P25.10).
+    fn attachment_not_saved(&self, id: i64, name: &str, e: &anyhow::Error, next: Option<DateTime<Utc>>) {
+        warn!("EmailWatcher: attachment '{name}' for job #{id} not saved: {e:#}");
+        let reason = short_reason(e);
+        let message = match next {
+            Some(_) => format!("Could not save the attachment '{name}' from the email yet ({reason}); it is tried again by itself"),
+            None => format!("Could not save the attachment '{name}' from the email ({reason}); download it from the mail by hand"),
+        };
+        if let Err(e) = self.repo.attachment_try_failed(id, &message, next) {
+            warn!("EmailWatcher: the failed attachment of job #{id} was not recorded: {e:#}");
+        }
+    }
+
+    /// Since when an attachment is being tried: its job's age, or the time of
+    /// its next try when that is unknown.
+    fn attachment_age(w: &WaitingAttachment, now: DateTime<Utc>) -> chrono::Duration {
+        w.created_at.or(w.not_before).map_or(chrono::Duration::zero(), |t| now - t)
+    }
+
+    /// Give the attachments that wait past the retry limit, or whose mail has an
+    /// other job that has them, to a person (P25.10). Database only: it never fails a poll.
+    fn end_overdue_attachments(&self) {
+        let waiting = match self.repo.attachments_waiting() {
+            Ok(w) => w,
+            Err(e) => {
+                warn!("EmailWatcher: the attachments waiting for another try could not be read: {e:#}");
+                return;
+            }
+        };
+        let (now, limit) = ((self.clock)(), self.retry_limit());
+        for w in waiting {
+            let message = if let Some(other) = w.other {
+                attachment_taken_message(other)
+            } else if Self::attachment_age(&w, now) > limit {
+                format!("The attachment could not be saved from the email for over {} min; download it from the mail by hand", limit.num_minutes())
+            } else {
+                continue;
+            };
+            match self.repo.attachment_try_failed(w.job_id, &message, None) {
+                Ok(true) => warn!("EmailWatcher: the attachment of job #{} is not tried again", w.job_id),
+                Ok(false) => {}
+                Err(e) => warn!("EmailWatcher: the wait of job #{} for its attachment could not be ended: {e:#}", w.job_id),
+            }
+        }
+    }
+
+    /// Download the attachments whose next try is due (P25.10), oldest first,
+    /// for at most [`ATTACHMENT_RETRY_BUDGET`] a poll. The list is read again
+    /// before each one: MCR, or a reading of this poll, may have changed it. A
+    /// job whose attachment another has is never tried, or one video would air twice.
+    async fn retry_attachments(&self) {
+        let started = Instant::now();
+        let mut tried = HashSet::new();
+        while !self.stop_asked() && started.elapsed() < ATTACHMENT_RETRY_BUDGET {
+            let waiting = match self.repo.attachments_waiting() {
+                Ok(w) => w,
+                Err(e) => {
+                    warn!("EmailWatcher: the attachments waiting for another try could not be read: {e:#}");
+                    return;
+                }
+            };
+            let (now, limit) = ((self.clock)(), self.retry_limit());
+            let due = |w: &WaitingAttachment| {
+                w.other.is_none() && w.not_before.is_some_and(|t| t <= now) && Self::attachment_age(w, now) <= limit
+            };
+            let Some(w) = waiting.into_iter().find(|w| due(w) && !tried.contains(&w.job_id)) else {
+                return;
+            };
+            tried.insert(w.job_id);
+            if !self.retry_attachment(&w).await {
+                return;
+            }
+        }
+    }
+
+    /// One more try of a waiting attachment. `false`: no further one in this
+    /// poll, the mailbox (or the database) has trouble.
+    async fn retry_attachment(&self, w: &WaitingAttachment) -> bool {
+        let id = w.job_id;
+        let Some(key) = w.email_message_id.as_deref() else {
+            return true;
+        };
+        let mail = match self.repo.get_processed_mail(key) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("EmailWatcher: the mail of job #{id} could not be read to save its attachment: {e:#}");
+                return false;
+            }
+        };
+        // Not recorded: the mail is being read again, and that reading fills the job.
+        let Some((mail_id, attachments)) = mail.and_then(|m| Some((m.source_id?, m.attachments_json))) else {
+            return true;
+        };
+        // A mail without a Message-ID has a key of its own but no id in the link.
+        let att_id = [key, ""].iter().find_map(|mid| w.url.strip_prefix(&crate::parser::attachment_url(mid, "")));
+        let Some(att_id) = att_id else {
+            return true;
+        };
+        let name = attachments
+            .and_then(|j| serde_json::from_str::<Vec<AttachmentMeta>>(&j).ok())
+            .and_then(|list| list.into_iter().find(|a| a.id == att_id))
+            .map(|a| a.name)
+            .unwrap_or_default();
+        let e = match caught(self.save_attachment_again(&mail_id, att_id, &name, id)).await {
+            Ok(Ok(_)) => return true,
+            Ok(Err(e)) => e,
+            // A panic is this job's own failure and never ends the poll (P17.3).
+            Err(text) => {
+                self.attachment_not_saved(id, &name, &anyhow::anyhow!("internal error: {text}"), None);
+                return true;
+            }
+        };
+        if !attachment_failure_passes(&e) {
+            self.attachment_not_saved(id, &name, &e, None);
+            return true;
+        }
+        // As long again as it has been tried so far: the wait doubles with no counter.
+        let now = (self.clock)();
+        let so_far = Self::attachment_age(w, now).to_std().unwrap_or_default().clamp(PACING_FIRST, PACING_MAX);
+        let asked = match asked_wait(&e) {
+            Temporary::RetryAfter(d) => d,
+            Temporary::Other => Duration::ZERO,
+        };
+        let wait = chrono::Duration::from_std(so_far.max(asked)).unwrap_or(chrono::Duration::seconds(600));
+        self.attachment_not_saved(id, &name, &e, Some(now + wait));
+        false
+    }
+
     /// The attachment job whose file is to be downloaded now: one just queued,
     /// or (P17.7) one of this mail still parked as MANUAL_DOWNLOAD with no
     /// source. One that has its source, that MCR moved on, or that another mail
-    /// made is left as it is.
+    /// made is left as it is; so is one whose attachment another job of the
+    /// mail has (P25.10): the job found is the mail's oldest, not the only one.
     fn attachment_job_to_fill(&self, mail: &InboundMail, result: &Enqueued) -> Option<i64> {
         match result {
             Enqueued::Created { id } => Some(*id),
@@ -1439,7 +1600,17 @@ impl EmailWatcher {
                         && j.source_path.is_none()
                         && j.email_message_id.as_deref() == Some(mail_key(mail).as_str()) =>
                 {
-                    Some(j.id)
+                    match self.repo.attachment_taken_by(j.id) {
+                        Ok(None) => Some(j.id),
+                        Ok(Some(other)) => {
+                            info!("EmailWatcher: the attachment of job #{} is with job #{other}; not downloaded", j.id);
+                            None
+                        }
+                        Err(e) => {
+                            warn!("EmailWatcher: could not check who has the attachment of job #{}; not downloaded: {e:#}", j.id);
+                            None
+                        }
+                    }
                 }
                 Ok(_) => None,
                 Err(e) => {
@@ -1669,6 +1840,20 @@ fn pacing_wait(tries: u32, t: Temporary) -> chrono::Duration {
         Temporary::Other => Duration::ZERO,
     };
     chrono::Duration::from_std(doubled.max(asked)).unwrap_or(chrono::Duration::seconds(600))
+}
+
+/// What a job is told when `other` of the same mail has its attachment (P25.10).
+fn attachment_taken_message(other: i64) -> String {
+    format!("The attachment of this email is with job #{other}; this one is not tried again")
+}
+
+/// The time one poll may spend on attachments tried again (P25.10): new mail is
+/// polled between them. A download under way is finished.
+const ATTACHMENT_RETRY_BUDGET: Duration = Duration::from_secs(60);
+
+/// How long the server asked to wait, if it did, for [`pacing_wait`].
+fn asked_wait(e: &anyhow::Error) -> Temporary {
+    e.chain().find_map(|c| c.downcast_ref::<RetryAfter>()).map_or(Temporary::Other, |r| Temporary::RetryAfter(r.0))
 }
 
 /// What a failed fetch of a message is (P17.8).

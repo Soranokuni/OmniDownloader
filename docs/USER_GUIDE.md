@@ -1155,6 +1155,7 @@ The card always gives the reason in Greek. The usual reasons:
 | «Διάρκεια … Διαλέξτε ολόκληρο ή κομμάτι.» | it is a long video, not an error. Push «Ολόκληρο ή κομμάτι…» and send the whole video or a piece (§4.4). |
 | «Το βίντεο διαρκεί πάνω από 3 ώρες…» | the system does not send a video longer than 3 hours, and the administrator set the question for long videos off. «Δοκιμή ξανά» does not help. Ask the journalist for the video in parts that are shorter than 3 hours. |
 | File locker (WeTransfer, MyAirBridge, TransferNow, SwissTransfer, Filemail, FEX, MEGA, kDrive, or a shared folder) | download the file manually, then push «Ολοκληρώθηκε». See the notes below this table. |
+| An attached video that did not download | if the card gives the time of the next try, wait: the system tries again by itself. If the card names another job, do nothing here and push «Αφαίρεση». If not, open the mail, save the attachment, put it into Dalet and push «Ολοκληρώθηκε». |
 | «Σύνδεσμος σε άγνωστο site από αποστολέα εκτός σύνταξης» (on the «Εισερχόμενα» tab, no card) | a mail from a sender outside the newsroom (not the address or domain of a colleague) does not open links to sites that the system does not know. Newsletters and spam have many tracking links. YouTube, social video, known news sites and file lockers from such senders work as usual. If you need the link, push «Λήψη και αυτού» next to it. This does not apply to the mail of a colleague. |
 
 **File lockers, notes:**

@@ -223,6 +223,49 @@ pub const WAITING_SPLIT_SQL: &str =
        AND cleared_at IS NULL AND removed_at IS NULL
      GROUP BY 1, 2";
 
+/// The other job that has the attachment of the job `w` (P25.10), lowest id: one
+/// of the same mail for the same attachment that was delivered or done by hand
+/// (hidden or not: archiving a delivered job sets `removed_at`), or that is
+/// neither removed nor cancelled and has the file or is newer (an operator had
+/// the mail read again). `w` must not get the file too, or one video airs
+/// twice. `+o.id`: found by the mail's index, never by walking the rows by id.
+macro_rules! attachment_holder_sql {
+    () => {
+        "(SELECT MIN(+o.id) FROM queue o
+           WHERE o.email_message_id = w.email_message_id AND o.url = w.url AND +o.id <> w.id
+             AND (o.status IN ('COMPLETED', 'COMPLETED_MANUAL') OR o.done_at IS NOT NULL
+                  OR (o.removed_at IS NULL AND o.status <> 'CANCELLED'
+                      AND (o.id > w.id OR o.source_path IS NOT NULL))))"
+    };
+}
+
+/// The attachment jobs waiting for another download try (P25.10), read at every mail poll.
+pub const ATTACHMENTS_WAITING_SQL: &str = concat!(
+    "SELECT w.id, w.url, w.email_message_id, w.created_at, w.not_before, ",
+    attachment_holder_sql!(),
+    " FROM queue w
+     WHERE w.status = 'MANUAL_DOWNLOAD' AND w.source_path IS NULL AND w.not_before IS NOT NULL
+       AND w.removed_at IS NULL AND w.url LIKE 'attachment://%'
+     ORDER BY w.not_before, w.id"
+);
+
+/// The other job that has the attachment of job ?1 (P25.10), read for its card at every desk poll.
+pub const ATTACHMENT_TAKEN_BY_SQL: &str =
+    concat!("SELECT ", attachment_holder_sql!(), " FROM queue w WHERE w.id = ?1 AND w.url LIKE 'attachment://%'");
+
+/// A mail attachment's job that waits for another download try (P25.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingAttachment {
+    pub job_id: i64,
+    pub url: String,
+    pub email_message_id: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub not_before: Option<DateTime<Utc>>,
+    /// The other job of the same mail that has this attachment
+    /// ([`Repository::attachment_taken_by`]): this one must not get it too.
+    pub other: Option<i64>,
+}
+
 /// One group of `WAITING_SPLIT_SQL`.
 struct WaitingGroup {
     approval: bool,
@@ -8125,11 +8168,14 @@ impl Repository {
     /// one before its source exists. If MCR has already acted on the job,
     /// this changes nothing and returns `false`; so does a job MCR removed
     /// (P18.12), which would otherwise come back to life and be delivered.
+    /// The time of the next try (P25.10) goes too: a worker does not lease a
+    /// queued job before its `not_before`.
     pub fn attach_source(&self, id: i64, source_path: &str) -> Result<bool> {
         let conn = self.pool.get()?;
         let now = timestamps::now_string();
         let n = conn.execute(
-            "UPDATE queue SET source_path = ?, status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), updated_at = ?, cleared_at = NULL
+            "UPDATE queue SET source_path = ?, status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), updated_at = ?, cleared_at = NULL,
+                    not_before = NULL, error_code = NULL, error_message = NULL
              WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NULL",
             params![source_path, now, id],
         )?;
@@ -8143,11 +8189,82 @@ impl Repository {
             // «Επαναφορά» and «Δοκιμή ξανά» runs from it. Nothing else changes: it
             // stays parked, removed and unqueued.
             conn.execute(
-                "UPDATE queue SET source_path = ? WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NOT NULL",
+                "UPDATE queue SET source_path = ?, not_before = NULL WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NOT NULL",
                 params![source_path, id],
             )?;
         }
         Ok(n == 1)
+    }
+
+    /// An attachment could not be saved for its parked job (P25.10). With
+    /// `next_try` the job waits for another try at that time (`not_before`, no
+    /// error code), also across a restart; without, it is final: a person takes
+    /// the file from the mail. `message` goes to the history, and to the job
+    /// when final. `false` (nothing written) when the job is no longer parked
+    /// without its file, or MCR removed it.
+    pub fn attachment_try_failed(&self, id: i64, message: &str, next_try: Option<DateTime<Utc>>) -> Result<bool> {
+        const PARKED: &str = "id = ? AND status = 'MANUAL_DOWNLOAD' AND source_path IS NULL AND removed_at IS NULL";
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = timestamps::now_string();
+        let waited: Option<bool> = tx
+            .query_row(&format!("SELECT not_before IS NOT NULL FROM queue WHERE {PARKED}"), params![id], |r| r.get(0))
+            .optional()?;
+        let Some(waited) = waited else {
+            return Ok(false);
+        };
+        match next_try {
+            Some(at) => tx.execute(
+                &format!("UPDATE queue SET not_before = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE {PARKED}"),
+                params![timestamps::format(at), now, id],
+            )?,
+            None => tx.execute(
+                &format!(
+                    "UPDATE queue SET not_before = NULL, error_code = 'MANUAL_DOWNLOAD',
+                            first_error_code = COALESCE(first_error_code, 'MANUAL_DOWNLOAD'),
+                            error_message = ?, cleared_at = NULL, updated_at = ?
+                     WHERE {PARKED}"
+                ),
+                params![message, now, id],
+            )?,
+        };
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
+            params![id, now, message],
+        )?;
+        tx.commit()?;
+        // The desk's card changes when the wait starts and when it ends, not at each try.
+        if next_try.is_none() || !waited {
+            if let Some(bus) = &self.events {
+                bus.job(id, "MANUAL_DOWNLOAD", None, None);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The attachment jobs that wait for another try (P25.10), due first.
+    pub fn attachments_waiting(&self) -> Result<Vec<WaitingAttachment>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(ATTACHMENTS_WAITING_SQL)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WaitingAttachment {
+                job_id: r.get(0)?,
+                url: r.get(1)?,
+                email_message_id: r.get(2)?,
+                created_at: timestamps::parse_opt(r.get(3)?),
+                not_before: timestamps::parse_opt(r.get(4)?),
+                other: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The other job of the same mail that has the attachment of job `id`
+    /// (P25.10): delivered, done by hand, or in line to be. `None`: there is
+    /// none, or the job is not a mail attachment's.
+    pub fn attachment_taken_by(&self, id: i64) -> Result<Option<i64>> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(ATTACHMENT_TAKEN_BY_SQL, params![id], |r| r.get(0)).optional()?.flatten())
     }
 
     // ==========================================
