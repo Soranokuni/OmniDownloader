@@ -567,6 +567,7 @@ pub fn login_wall_site(url: &str, has_jar: impl Fn(&str) -> bool) -> Option<(Str
 /// run whatever else the tail says.
 pub fn classify_download_error(stderr: &str) -> ErrorCode {
     let s = stderr.to_lowercase();
+    let on_one_line = |a: &str, b: &str| s.lines().any(|l| l.contains(a) && l.contains(b));
 
     // A full disk (P17.15): yt-dlp's "[Errno 28] No space left on device", or
     // ffmpeg's under it. First, because the job's own cleanup has just freed its
@@ -585,6 +586,9 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("in your location")
         || s.contains("geo restricted")
         || s.contains("geo-restricted")
+        || s.contains("not available in your region")
+        // TikTok.
+        || s.contains("your ip address is blocked from accessing this post")
     {
         return ErrorCode::GeoBlocked;
     }
@@ -608,6 +612,7 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("rate limit exceeded")
         || s.contains("http error 429")
         || s.contains("too many requests")
+        || s.contains("your ip is likely being blocked by youtube")
     {
         return ErrorCode::RateLimited;
     }
@@ -627,6 +632,13 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("account associated with this video has been terminated")
         || s.contains("this video is no longer available")
         || s.contains("removed by the uploader")
+        // X (P25.4).
+        || s.contains("requested tweet is unavailable")
+        || s.contains("this broadcast is no longer available")
+        // TikTok: a stream it keeps no recording of, and its code for a gone post.
+        || s.contains("this livestream has ended")
+        // A deleted recording, before the live rule its words would match.
+        || s.contains("live stream recording is not available")
     {
         return ErrorCode::PrivateOrRemoved;
     }
@@ -655,6 +667,10 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("this content isn’t available to everyone")
         || s.contains("can't be seen by certain audiences")
         || s.contains("can’t be seen by certain audiences")
+        // Vimeo, X and Instagram (P25.4). X's "NSFW tweet requires authentication" is above.
+        || s.contains("protected by a password")
+        || s.contains("you are not authorized to view this protected tweet")
+        || s.contains("this content is unreachable")
     {
         return ErrorCode::LoginRequired;
     }
@@ -711,6 +727,13 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("remote end closed connection")
         || s.contains("http error 5")
         || s.contains("incomplete read")
+        // A file or a stream that did not arrive whole (P25.4). A 403 or a 429 in
+        // the same line has its own code above.
+        || on_one_line("[download] got error", "giving up after")
+        || on_one_line("bytes read", "more expected")
+        || s.contains("not found, unable to continue")
+        || s.contains("unexpected_eof_while_reading")
+        || s.contains("eof occurred in violation of protocol")
     {
         return ErrorCode::Network;
     }
@@ -1575,6 +1598,64 @@ mod tests {
         }
         for post in ["https://www.facebook.com/reel/4700000000000001", "https://www.instagram.com/p/AbCdEfGhIj1/", "https://x.com/i/status/1"] {
             assert!(!ErrorCode::NoStreamFound.should_sniff(post), "{post}");
+        }
+    }
+
+    /// P25.4: a download that is not whole, and what the sites say when they
+    /// refuse for now, for good, or for a visitor without a login.
+    #[test]
+    fn a_broken_download_and_the_sites_own_words_are_named() {
+        const GONE: &str = "ERROR: [download] Got error: HTTP Error 404: File not found. Giving up after 2 retries\nERROR: write to closed file";
+        let cases: &[(&str, ErrorCode)] = &[
+            // Verbatim from the installed yt-dlp, two segments of a stream missing.
+            (GONE, ErrorCode::Network),
+            ("ERROR: [download] Got error: 1024 bytes read, 2048 more expected. Giving up after 10 retries", ErrorCode::Network),
+            ("ERROR: 1024 bytes read, 2048 more expected", ErrorCode::Network),
+            ("ERROR: fragment 3 not found, unable to continue", ErrorCode::Network),
+            ("ERROR: [download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries\nERROR: write to closed file", ErrorCode::Http403),
+            ("ERROR: [download] Got error: HTTP Error 429: Too Many Requests. Giving up after 10 retries", ErrorCode::RateLimited),
+            ("ERROR: [download] Got error: [Errno 28] No space left on device. Giving up after 10 retries", ErrorCode::LowDisk),
+            ("ERROR: [generic] Unable to download webpage: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)", ErrorCode::Network),
+            ("ERROR: [generic] Unable to download webpage: [SSL: UNEXPECTED_EOF_WHILE_READING]", ErrorCode::Network),
+            ("ERROR: [generic] Unable to download webpage: EOF occurred in violation of protocol (_ssl.c:1000)", ErrorCode::Network),
+            // A broken extractor says these too: as before, so the nightly yt-dlp is tried (P18.8).
+            ("ERROR: [youtube] abc: Failed to extract any player response", ErrorCode::PipelineFailed),
+            ("ERROR: [TikTok] 1: Unexpected response from webpage request", ErrorCode::PipelineFailed),
+            ("ERROR: [twitter] 1: Could not retrieve guest token", ErrorCode::PipelineFailed),
+            ("ERROR: [twitter] 1: Syndication endpoint returned empty JSON response", ErrorCode::PipelineFailed),
+            ("ERROR: [youtube] abc: Video unavailable. Your IP is likely being blocked by Youtube", ErrorCode::RateLimited),
+            ("ERROR: [vimeo] 1: This video is protected by a password, use the --video-password option", ErrorCode::LoginRequired),
+            ("ERROR: [twitter] 1: NSFW tweet requires authentication", ErrorCode::LoginRequired),
+            ("ERROR: [twitter] 1: You are not authorized to view this protected tweet", ErrorCode::LoginRequired),
+            ("ERROR: [Instagram] abc: This content is unreachable", ErrorCode::LoginRequired),
+            ("ERROR: [twitter] 1: Requested tweet is unavailable", ErrorCode::PrivateOrRemoved),
+            ("ERROR: [twitter:broadcast] 1abc: This broadcast is no longer available", ErrorCode::PrivateOrRemoved),
+            ("ERROR: [tiktok:live] 1: This livestream has ended", ErrorCode::PrivateOrRemoved),
+            // yt-dlp's words for every status it does not know, not for a removed video.
+            ("ERROR: [TikTok] 1: Video not available, status code 0", ErrorCode::PipelineFailed),
+            // The recording was deleted: not a stream to wait two hours for.
+            ("ERROR: [youtube] abc: This live stream recording is not available.", ErrorCode::PrivateOrRemoved),
+            ("ERROR: [generic] 1: This video is not available in your region", ErrorCode::GeoBlocked),
+            ("ERROR: [TikTok] 1: Your IP address is blocked from accessing this post", ErrorCode::GeoBlocked),
+            // Half of a pair, another site's words, or an address that says them: as before.
+            ("ERROR: giving up after 3 tries", ErrorCode::PipelineFailed),
+            ("ERROR: [download] Got error: something odd", ErrorCode::PipelineFailed),
+            ("ERROR: 3 more expected", ErrorCode::PipelineFailed),
+            ("ERROR: [portal] 1: Video not available, status code 7", ErrorCode::PipelineFailed),
+            ("ERROR: [youtube] abc: This live stream is offline", ErrorCode::LiveStream),
+            ("ERROR: Unsupported URL: https://news.example/giving-up-after-10-retries-protected-by-a-password", ErrorCode::UnsupportedUrl),
+            ("ERROR: Unsupported URL: https://news.example/this-livestream-has-ended-not-available-in-your-region", ErrorCode::UnsupportedUrl),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_download_error(text), *want, "{text}");
+            assert_eq!(classify_for_url("https://www.portal.example/story/1", text), *want, "{text}");
+        }
+        for (text, want) in [
+            (GONE, ErrorCode::Network),
+            ("ERROR: [download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries", ErrorCode::Http403),
+            ("ERROR: [twitter] 1: Requested tweet is unavailable", ErrorCode::PrivateOrRemoved),
+        ] {
+            assert_eq!(classify_for_url("https://x.com/someone/status/1900000000000000001", text), want, "{text}");
         }
     }
 

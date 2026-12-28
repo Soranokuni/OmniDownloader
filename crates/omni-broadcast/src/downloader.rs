@@ -996,6 +996,14 @@ impl Downloader {
             "10".into(),
             "--retry-sleep".into(),
             "exp=1:30".into(),
+            // The untyped sleep above is for http only.
+            "--retry-sleep".into(),
+            "fragment:exp=1:20".into(),
+            // A segment that never arrives ends the run (P25.4). By default
+            // yt-dlp leaves it out and exits 0 without a word: a file of the
+            // full length with a hole in it, on its way to air. No live
+            // recording is lost: LIVE_FILTER lets none start.
+            "--abort-on-unavailable-fragments".into(),
             "--socket-timeout".into(),
             "30".into(),
             "--concurrent-fragments".into(),
@@ -1143,9 +1151,9 @@ impl Downloader {
 
                 // The workspace is this job's own; a `source.*` left by an earlier
                 // owner must not be mistaken for this run's file by the fallback scan.
-                if let Err(e) = clear_stale_sources(output_dir).await {
+                if let Err(e) = clear_stale_sources_when_free(output_dir).await {
                     return Err(DownloadError {
-                        code: ErrorCode::PipelineFailed,
+                        code: stale_source_code(&e),
                         message: format!("could not clear a leftover source file in {output_dir:?}: {e}"),
                     }
                     .into());
@@ -2369,6 +2377,24 @@ fn lexically_directly_inside(p: &Path, output_dir: &Path) -> bool {
     p.is_absolute() && p.parent() == Some(output_dir)
 }
 
+/// How long a leftover source that another program has open is waited for (P25.4).
+const STALE_IN_USE_WAIT: Duration = Duration::from_secs(5);
+
+/// Windows' ERROR_SHARING_VIOLATION: another program has the file open.
+fn in_use(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(32)
+}
+
+/// The code of a leftover source that could not be cleared: one in use, by
+/// another run of the same job that has not ended yet, is free a little later.
+fn stale_source_code(e: &std::io::Error) -> ErrorCode {
+    if in_use(e) {
+        ErrorCode::Network
+    } else {
+        ErrorCode::PipelineFailed
+    }
+}
+
 /// Remove every `source.*` file left in `dir` by an earlier owner of the job,
 /// so the fallback scan can only ever see this run's output. A file that
 /// cannot be removed is an error: running on with it present is the bug.
@@ -2383,6 +2409,19 @@ async fn clear_stale_sources(dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// [`clear_stale_sources`], waiting up to [`STALE_IN_USE_WAIT`] for a file that is in use.
+async fn clear_stale_sources_when_free(dir: &Path) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + STALE_IN_USE_WAIT;
+    loop {
+        match clear_stale_sources(dir).await {
+            Err(e) if in_use(&e) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            done => return done,
+        }
+    }
 }
 
 /// The largest complete `source.*` file in the job's workspace.
@@ -3011,6 +3050,9 @@ mod tests {
             "10",
             "--retry-sleep",
             "exp=1:30",
+            "--retry-sleep",
+            "fragment:exp=1:20",
+            "--abort-on-unavailable-fragments",
             "--socket-timeout",
             "30",
             "--concurrent-fragments",
@@ -3588,6 +3630,130 @@ mod tests {
         assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
         assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
         assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
+    }
+
+    /// P25.4: a stream with a segment missing is a failure, never a file with a
+    /// hole that says its full length. Our own arguments (one retry instead of
+    /// ten, or the test waits two minutes) against a loopback HLS, whole and
+    /// with its third segment gone, and a live window (no end in its list).
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_fails_a_stream_with_a_missing_segment() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("whole.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=12",
+                "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        let whole = std::fs::read_to_string(&list).unwrap();
+        assert!(whole.contains("seg02.ts") && whole.contains("#EXT-X-ENDLIST"), "{whole}");
+        std::fs::write(site.join("hole.m3u8"), whole.replace("seg02.ts", "gone.ts")).unwrap();
+        let live = whole.replace("#EXT-X-ENDLIST", "").replace("#EXT-X-PLAYLIST-TYPE:VOD", "");
+        std::fs::write(site.join("live.m3u8"), live).unwrap();
+
+        let (port, server) = serve_dir(site, Duration::ZERO).await;
+        let url = |name: &str| format!("http://127.0.0.1:{port}/{name}");
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let fetch = |name: &'static str| {
+            let (dl, url, dir) = (&dl, url(&format!("{name}.m3u8")), tmp.path().join(name));
+            async move { dl.download(1, &url, &dir, DownloadOpts::default(), |_| {}).await }
+        };
+        let file = fetch("whole").await.expect("the whole stream downloads");
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        // A live list is skipped, never recorded: the flag can end no recording.
+        let e = fetch("live").await.unwrap_err();
+        assert_eq!(e.downcast_ref::<DownloadError>().map(|d| d.code), Some(ErrorCode::LiveStream), "{e:#}");
+
+        let dir = tmp.path().join("hole");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hole = url("hole.m3u8");
+        let mut args = Downloader::build_args(&hole, &dir, &dl.own_tools(DownloadOpts::default()));
+        let last = args.pop().unwrap();
+        args.extend(["--fragment-retries".to_string(), "1".to_string(), last]);
+        let out = run(&ytdl, args, RunOpts::new(Duration::from_secs(120))).await.unwrap();
+        server.abort();
+        assert!(!out.success, "a file with a hole passed as a download; stderr {:?}", out.stderr_tail);
+        assert!(!out.timed_out, "{out:?}");
+        assert_eq!(classify_for_url(&hole, &out.stderr_tail), ErrorCode::Network, "{}", out.stderr_tail);
+        assert!(!dir.join("source.mp4").exists(), "the broken file was left as a source");
+    }
+
+    /// `path` held open by another program that does not let it be deleted.
+    #[cfg(windows)]
+    fn hold_open(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
+        std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(path).unwrap()
+    }
+
+    /// P25.4: another run of the job still has its source for a moment.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stale_source_in_use_for_a_second_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("source.mp4");
+        std::fs::write(&stale, b"old").unwrap();
+        let held = hold_open(&stale);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        clear_stale_sources_when_free(dir.path()).await.unwrap();
+        assert!(!stale.exists());
+        holder.join().unwrap();
+    }
+
+    /// P25.4 (job 201): in use for longer, the job waits and tries again; it
+    /// was lost as an unexpected error. The clock is the test's, so the wait
+    /// costs nothing; yt-dlp is never started with the old file there.
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_source_that_stays_in_use_is_a_retried_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("source.mp4");
+        std::fs::write(&stale, b"old").unwrap();
+        let _held = hold_open(&stale);
+        let dl = Downloader::new(dir.path().join("no-such-yt-dlp.exe"), None, &HostPacer::default());
+        let started = tokio::time::Instant::now();
+        let e = dl
+            .download(201, "https://video.example/v", dir.path(), DownloadOpts::default(), |_| {})
+            .await
+            .unwrap_err();
+        let waited = started.elapsed();
+        let d = e.downcast_ref::<DownloadError>().expect("a download error");
+        assert_eq!(d.code, ErrorCode::Network, "{}", d.message);
+        assert!(d.code.is_retryable());
+        assert!(waited >= STALE_IN_USE_WAIT && waited < STALE_IN_USE_WAIT * 2, "{waited:?}");
+        assert!(stale.exists());
+    }
+
+    #[test]
+    fn only_a_file_in_use_makes_a_failed_clearing_retryable() {
+        for (os, want) in [(32, ErrorCode::Network), (5, ErrorCode::PipelineFailed), (3, ErrorCode::PipelineFailed)] {
+            assert_eq!(stale_source_code(&std::io::Error::from_raw_os_error(os)), want, "{os}");
+        }
+        assert_eq!(stale_source_code(&std::io::Error::other("x")), ErrorCode::PipelineFailed);
     }
 
     #[test]
