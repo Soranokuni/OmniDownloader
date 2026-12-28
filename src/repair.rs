@@ -327,6 +327,10 @@ pub trait Env: Send + Sync {
     async fn article_videos(&self, _url: &str) -> Result<Option<omni_browser::wordpress::Article>> {
         Ok(None)
     }
+    /// What the page of a Facebook post says of its album (P25.3). The default cannot read it.
+    async fn facebook_post(&self, _url: &str) -> omni_browser::facebook::PostRead {
+        omni_browser::facebook::PostRead::Unknown
+    }
     /// What yt-dlp says about a link without downloading it (Test URL, P10.15b).
     /// The default has no yt-dlp.
     async fn ytdl_probe(&self, _url: &str, _timeout: Duration) -> std::result::Result<LinkInfo, String> {
@@ -518,6 +522,9 @@ impl Env for RealEnv {
     }
     async fn article_videos(&self, url: &str) -> Result<Option<omni_browser::wordpress::Article>> {
         omni_browser::wordpress::article_videos(url).await
+    }
+    async fn facebook_post(&self, url: &str) -> omni_browser::facebook::PostRead {
+        omni_browser::facebook::read_post(url).await
     }
     async fn ytdl_probe(&self, url: &str, timeout: Duration) -> std::result::Result<LinkInfo, String> {
         self.downloader().probe_info(url, timeout).await

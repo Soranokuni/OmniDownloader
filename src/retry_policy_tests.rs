@@ -1683,6 +1683,480 @@ async fn an_album_of_a_cancelled_or_lost_job_queues_nothing() {
     }
 }
 
+/// The world of a Facebook post's job (P25.3): what its page says, one answer per
+/// read (the last again); anything else the repair ladder would ask for panics.
+struct FacebookEnv {
+    says: Vec<omni_browser::facebook::PostRead>,
+    reads: std::sync::atomic::AtomicUsize,
+    /// Runs while the page is read.
+    meanwhile: Box<dyn Fn() + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl repair::Env for FacebookEnv {
+    async fn facebook_post(&self, _: &str) -> omni_browser::facebook::PostRead {
+        let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (self.meanwhile)();
+        self.says[n.min(self.says.len() - 1)].clone()
+    }
+    async fn diagnose(&self, _: &str, _: u64) -> Option<omni_browser::PageSnapshot> {
+        panic!("the page was opened again")
+    }
+    fn fetcher(&self) -> &dyn omni_browser::recipe::Fetcher {
+        panic!("the ladder asked for the fetcher")
+    }
+    fn prober(&self) -> &dyn omni_broadcast::repair_gate::Prober {
+        panic!("the ladder asked for the prober")
+    }
+    fn resolver(&self) -> &dyn omni_broadcast::repair_gate::Resolver {
+        panic!("the ladder asked for the resolver")
+    }
+    fn is_ad(&self, _: &str) -> bool {
+        panic!("the ladder checked an ad")
+    }
+    async fn host_is_public(&self, _: &str, _: u16) -> bool {
+        true
+    }
+    async fn download(
+        &self,
+        _: Job,
+        _: &str,
+        _: Option<String>,
+        _: &CancellationToken,
+        _: omni_broadcast::pipeline::DeliveryMode,
+    ) -> Result<omni_broadcast::pipeline::RunOutcome> {
+        panic!("the ladder downloaded")
+    }
+}
+
+const FB_POST: &str = "https://www.facebook.com/groups/100200300/permalink/400500600/";
+
+fn fb_watch(n: u32) -> String {
+    format!("https://www.facebook.com/watch?v={n}")
+}
+
+fn fb_album(videos: &[u32], items: u32, unseen: u32) -> omni_browser::facebook::PostRead {
+    omni_browser::facebook::PostRead::Album { videos: videos.iter().map(|n| fb_watch(*n)).collect(), items, unseen }
+}
+
+/// A rig whose yt-dlp fails every download with `error` and writes what it was asked for.
+fn rig_facebook(error: &str) -> Rig {
+    let r = rig_x_shim("", error);
+    let path = |name: &str| r.root.join(name).display().to_string();
+    let shim = format!(
+        "@echo off\r\nset \"kind=download\"\r\n:next\r\nif \"%~1\"==\"\" goto go\r\nif \"%~1\"==\"--simulate\" set \"kind=probe\"\r\n\
+         if \"%~1\"==\"--flat-playlist\" set \"kind=page\"\r\nset \"last=%~1\"\r\nshift\r\ngoto next\r\n\
+         :go\r\n>>\"{runs}\" echo %kind% %last%\r\ntype \"{err}\" 1>&2\r\nexit /b 1\r\n",
+        runs = path("runs.txt"),
+        err = path("stderr.txt"),
+    );
+    std::fs::write(r.root.join("fake-yt-dlp.cmd"), shim).unwrap();
+    r
+}
+
+fn queue_link(r: &Rig, url: &str, parent: Option<i64>) -> i64 {
+    let mut new = NewJob::new(url, "1_ANNA_TEST", "ANNA");
+    new.keyword = "TEST".into();
+    new.parent_job_id = parent;
+    r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id()
+}
+
+/// Runs job `id` with repair on, on a task of its own ([`run_catching_a_sniff`]);
+/// how often the post was read, and the job's history.
+async fn run_facebook_with(
+    r: &Rig,
+    id: i64,
+    says: &[omni_browser::facebook::PostRead],
+    cancel: CancellationToken,
+    meanwhile: Box<dyn Fn() + Send + Sync>,
+) -> (usize, Vec<String>) {
+    let env = Arc::new(FacebookEnv { says: says.to_vec(), reads: Default::default(), meanwhile });
+    let mut ctx = r.ctx();
+    ctx.cfg.mode = RepairMode::Hold;
+    ctx.env = env.clone();
+    let (job, repo, engine, root) = (r.lease(id), r.repo.clone(), r.engine.clone(), r.root.clone());
+    let run = tokio::spawn(async move {
+        let health = HealthState::new();
+        let canary = Arc::new(canary::CanaryEnv::new(repo.clone(), health.clone(), root.join("bin"), "stable".into()));
+        let _ = run_job(&repo, &engine, OWNER, job, cancel, &root.join("evidence"), &ctx, &health, &canary).await;
+    });
+    let _ = run.await;
+    (env.reads.load(std::sync::atomic::Ordering::SeqCst), r.all_events(id))
+}
+
+async fn run_facebook(r: &Rig, id: i64, says: &[omni_browser::facebook::PostRead]) -> (usize, Vec<String>) {
+    run_facebook_with(r, id, says, CancellationToken::new(), Box::new(|| ())).await
+}
+
+/// The jobs that are not `id`: index and link.
+fn other_jobs(r: &Rig, id: i64) -> Vec<(String, String)> {
+    let mut jobs: Vec<Job> = r.repo.get_all_jobs().unwrap().into_iter().filter(|j| j.id != id).collect();
+    jobs.sort_by_key(|j| j.id);
+    jobs.into_iter().map(|j| (j.index_str, j.url)).collect()
+}
+
+/// P25.3 KEY: photo, video, photo, video is two jobs; the first downloads the first
+/// video from its watch address, though its row keeps the sent link. A retry makes
+/// no second copy of the other, whatever became of it, and takes none of the
+/// children as its own video. Its refused download (403) opens no browser and no ladder.
+#[tokio::test]
+async fn a_facebook_album_is_one_job_for_each_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    assert!(ErrorCode::Http403.should_sniff(FB_POST));
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    let quiet = |texts: &[String]| {
+        assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+        assert!(r.repo.latest_attempt(id).unwrap().is_none(), "a repair was opened");
+    };
+    let (reads, texts) = run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+    assert_eq!(reads, 1);
+    assert!(texts.iter().any(|t| t == "The post holds 2 photos and 2 videos; this job downloads the first video"), "{texts:?}");
+    assert_eq!(shim_runs(&r), [format!("download {}", fb_watch(11))]);
+    let row = r.row(id);
+    assert_eq!((row.url.as_str(), row.index_str.as_str(), row.error_code.as_deref()), (FB_POST, "1A", Some("HTTP_403")), "{texts:?}");
+    assert_eq!(other_jobs(&r, id), [("1B".to_string(), fb_watch(22))]);
+    quiet(&texts);
+
+    let child = r.repo.get_all_jobs().unwrap().into_iter().find(|j| j.id != id).unwrap();
+    assert_eq!(child.parent_job_id, Some(id));
+    // In review and older than the dedup window: only the job's own children tell.
+    for (state, queued_at) in [("PENDING", None), ("REQUIRES_REVIEW", Some("2020-01-01T00:00:00Z"))] {
+        r.sql("UPDATE queue SET status = ?1, created_at = COALESCE(?2, created_at) WHERE id = ?3", rusqlite::params![state, queued_at, child.id]);
+        run_again(&r, id);
+        let (_, texts) = run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+        assert_eq!(shim_runs(&r).last(), Some(&format!("download {}", fb_watch(11))), "{state}");
+        assert_eq!(other_jobs(&r, id).len(), 1, "{state}: a second copy");
+        quiet(&texts);
+    }
+    // The first video is gone from the post: what is left is the child's.
+    let runs = shim_runs(&r).len();
+    run_again(&r, id);
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[22], 3, 0)]).await;
+    assert_eq!((shim_runs(&r).len(), other_jobs(&r, id).len()), (runs, 1), "the child's video was taken: {texts:?}");
+    assert_eq!(r.row(id).error_code.as_deref(), Some("NO_STREAM_FOUND"));
+    quiet(&texts);
+}
+
+/// P25.3 KEY: with a child queued the post is known to be an album: while its page
+/// cannot be read the job is tried again, and yt-dlp is never asked for the post. The
+/// same when the page shows the child's video and something that could not be looked at.
+#[tokio::test]
+async fn an_unreadable_facebook_album_with_children_is_tried_again() {
+    omni_core::net::refuse_lookups_for_tests();
+    use omni_browser::facebook::PostRead;
+    for (says, reads) in [(PostRead::Unknown, 2), (fb_album(&[22], 4, 1), 1), (fb_album(&[], 4, 1), 1)] {
+        let r = rig_facebook(FORBIDDEN);
+        let id = queue_link(&r, FB_POST, None);
+        queue_link(&r, &fb_watch(22), Some(id));
+        let (n, texts) = run_facebook(&r, id, std::slice::from_ref(&says)).await;
+        assert_eq!((n, shim_runs(&r)), (reads, Vec::new()), "{texts:?}");
+        let row = r.row(id);
+        assert_eq!((row.status, row.error_code.as_deref()), (JobStatus::Pending, Some("NETWORK")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 2);
+    }
+}
+
+/// P25.3 KEY: photos only: the job ends without a video, and neither yt-dlp nor the browser is started.
+#[tokio::test]
+async fn a_facebook_album_of_photos_ends_without_a_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[], 5, 0)]).await;
+    assert!(texts.iter().any(|t| t == "The post holds 5 photos and no video"), "{texts:?}");
+    assert!(shim_runs(&r).is_empty(), "{:?}", shim_runs(&r));
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    let row = r.row(id);
+    assert_eq!((row.status, row.error_code.as_deref()), (JobStatus::RequiresReview, Some("NO_STREAM_FOUND")));
+}
+
+/// P25.3: a post that is no album, that could not be read twice, or whose album shows
+/// no video but an item nobody could look at, is yt-dlp's, as sent. One that could be
+/// read the second time is an album.
+#[tokio::test]
+async fn a_facebook_post_that_is_no_known_album_goes_to_yt_dlp() {
+    omni_core::net::refuse_lookups_for_tests();
+    use omni_browser::facebook::PostRead::{Other, Unknown};
+    for (says, reads, asked, said) in [
+        (vec![Other], 1, FB_POST.to_string(), None),
+        (vec![Unknown], 2, FB_POST.to_string(), Some("The page of the post could not be read; trying yt-dlp")),
+        (vec![fb_album(&[], 6, 2)], 1, FB_POST.to_string(), Some("2 of the 6 items of the post could not be looked at, and may hold a video")),
+        (vec![Unknown, fb_album(&[11], 3, 1)], 2, fb_watch(11), Some("1 of the 3 items of the post could not be looked at, and may hold a video")),
+    ] {
+        let r = rig_facebook("ERROR: [facebook] 400500600: No video formats found!");
+        let id = queue_link(&r, FB_POST, None);
+        let (n, texts) = run_facebook(&r, id, &says).await;
+        assert_eq!((n, shim_runs(&r)), (reads, vec![format!("download {asked}")]), "{says:?}: {texts:?}");
+        assert!(said.is_none_or(|s| texts.iter().any(|t| t == s)), "{says:?}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("and no video")), "{says:?}: {texts:?}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
+    }
+}
+
+/// P25.3: cancelled, or no longer ours, while the page is read: nothing is queued,
+/// written or downloaded.
+#[tokio::test]
+async fn a_facebook_album_of_a_cancelled_or_lost_job_queues_nothing() {
+    omni_core::net::refuse_lookups_for_tests();
+    for lost in [false, true] {
+        let r = rig_facebook(FORBIDDEN);
+        let id = queue_link(&r, FB_POST, None);
+        let cancel = CancellationToken::new();
+        let (token, db) = (cancel.clone(), r.root.join("omni.db"));
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, repo) = (written.clone(), r.repo.clone());
+        let meanwhile = Box::new(move || {
+            if lost {
+                rusqlite::Connection::open(&db).unwrap().execute("UPDATE queue SET lease_owner = 'host:2:2' WHERE id = ?1", [id]).unwrap();
+            } else {
+                token.cancel();
+            }
+            count.store(repo.get_job_events(id, 500).unwrap().len(), std::sync::atomic::Ordering::SeqCst);
+        });
+        let (reads, texts) = run_facebook_with(&r, id, &[fb_album(&[11, 22], 4, 0)], cancel, meanwhile).await;
+        assert_eq!(reads, 1);
+        assert_eq!(texts.len(), written.load(std::sync::atomic::Ordering::SeqCst), "written after the job was gone: {texts:?}");
+        assert_eq!((r.repo.get_all_jobs().unwrap().len(), shim_runs(&r).len()), (1, 0));
+        assert_eq!((r.row(id).index_str.as_str(), r.row(id).error_code), ("1", None));
+    }
+}
+
+/// P25.3 KEY: a link to one video, and an article's child (a post, or a video of an
+/// album), are never read as a post.
+#[tokio::test]
+async fn only_a_facebook_post_that_was_sent_is_read_for_its_album() {
+    omni_core::net::refuse_lookups_for_tests();
+    for (url, child) in [
+        ("https://www.facebook.com/watch?v=11", false),
+        ("https://www.facebook.com/reel/11", false),
+        ("https://www.facebook.com/share/v/AbC12/", false),
+        ("https://www.facebook.com/watch?v=11", true),
+        (FB_POST, true),
+    ] {
+        let r = rig_facebook("ERROR: [facebook] 11: No video formats found!");
+        let parent = child.then(|| r.queue(1));
+        if parent.is_some() {
+            r.sql("UPDATE queue SET status = 'COMPLETED' WHERE id = ?1", rusqlite::params![parent]);
+        }
+        let id = queue_link(&r, url, parent);
+        let (reads, texts) = run_facebook(&r, id, &[fb_album(&[33, 44], 4, 0)]).await;
+        assert_eq!((reads, shim_runs(&r)), (0, vec![format!("download {url}")]), "{url} {child}: {texts:?}");
+    }
+}
+
+/// Only job `id` can be leased now.
+fn only(r: &Rig, id: i64) {
+    r.sql("UPDATE queue SET not_before = '2099-01-01T00:00:00.000Z' WHERE id <> ?1", [id]);
+}
+
+/// Job `id` ended with `status`, now.
+fn ended(r: &Rig, id: i64, status: &str) {
+    let now = omni_core::timestamps::now_string();
+    r.sql("UPDATE queue SET status = ?1, completed_at = ?2, updated_at = ?2, lease_owner = NULL WHERE id = ?3", rusqlite::params![status, now, id]);
+}
+
+/// P25.3 KEY: the journalist sent the first video by its own link too. The post's job
+/// takes the next one, whether the other job waits, runs or has delivered; and
+/// when the post came first, the link gets no job.
+#[tokio::test]
+async fn a_video_sent_by_its_own_link_is_not_made_again_by_the_post() {
+    omni_core::net::refuse_lookups_for_tests();
+    for state in ["PENDING", "RUNNING", "COMPLETED"] {
+        let r = rig_facebook(FORBIDDEN);
+        let direct = queue_link(&r, &fb_watch(11), None);
+        ended(&r, direct, state);
+        let id = queue_link(&r, FB_POST, None);
+        only(&r, id);
+        let (_, texts) = run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+        assert_eq!(shim_runs(&r), [format!("download {}", fb_watch(22))], "{state}: {texts:?}");
+        assert_eq!(other_jobs(&r, id), [("1".to_string(), fb_watch(11))], "{state}: {texts:?}");
+        assert!(texts.contains(&format!("Video 1 of the post is already job #{direct}")), "{state}: {texts:?}");
+        assert_eq!(r.row(id).url, FB_POST);
+    }
+
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+    assert_eq!(queue_link(&r, &fb_watch(11), None), id, "a second job for the post's own video");
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 2);
+}
+
+/// P25.3 KEY: one post sent in two forms of its link: each video is made once, and the
+/// second job says whose they are.
+#[tokio::test]
+async fn one_post_in_two_link_forms_makes_each_video_once() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let first = queue_link(&r, FB_POST, None);
+    let second = queue_link(&r, "https://www.facebook.com/groups/100200300/posts/400500600/", None);
+    assert_ne!(first, second);
+    run_facebook(&r, first, &[fb_album(&[11, 22], 4, 0)]).await;
+    let child = r.repo.get_all_jobs().unwrap().into_iter().find(|j| j.parent_job_id == Some(first)).unwrap().id;
+    only(&r, second);
+    let (_, texts) = run_facebook(&r, second, &[fb_album(&[11, 22], 4, 0)]).await;
+    assert_eq!(shim_runs(&r), [format!("download {}", fb_watch(11))], "{texts:?}");
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 3);
+    let row = r.row(second);
+    assert_eq!((row.status, row.error_code.as_deref()), (JobStatus::RequiresReview, Some("NO_STREAM_FOUND")), "{texts:?}");
+    let line = format!("No video of the post is left for this job: video 1 is job #{first}, video 2 is job #{child}");
+    assert!(texts.contains(&line), "{texts:?}");
+}
+
+/// P25.3 KEY: the post's job ended in review, somebody had its video made by hand, and
+/// MCR tries the post again: the video is not made a second time.
+#[tokio::test]
+async fn a_retried_post_does_not_make_the_video_delivered_by_hand() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+    ended(&r, id, "REQUIRES_REVIEW");
+    let by_hand = queue_link(&r, &fb_watch(11), None);
+    assert_ne!(by_hand, id, "a job in review keeps nobody from the video");
+    ended(&r, by_hand, "COMPLETED");
+    assert!(r.repo.retry_job(id, None).unwrap());
+    let runs = shim_runs(&r).len();
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+    assert_eq!((shim_runs(&r).len(), r.repo.get_all_jobs().unwrap().len()), (runs, 3), "made again: {texts:?}");
+    assert_eq!(r.row(id).error_code.as_deref(), Some("NO_STREAM_FOUND"), "{texts:?}");
+    assert!(texts.contains(&format!("Video 1 of the post is already job #{by_hand}")), "{texts:?}");
+}
+
+/// P25.3: a retry keeps the video it had, though the post now names another first that
+/// nobody has any more; that one becomes its child.
+#[tokio::test]
+async fn a_retried_post_keeps_its_own_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let direct = queue_link(&r, &fb_watch(22), None);
+    let id = queue_link(&r, FB_POST, None);
+    only(&r, id);
+    run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+    ended(&r, direct, "REQUIRES_REVIEW");
+    run_again(&r, id);
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[22, 11], 4, 0)]).await;
+    assert_eq!(shim_runs(&r), vec![format!("download {}", fb_watch(11)); 2], "{texts:?}");
+    assert_eq!(other_jobs(&r, id), [("1".to_string(), fb_watch(22)), ("1B".to_string(), fb_watch(22))], "{texts:?}");
+}
+
+/// P25.3: a video the first attempt could not see does not get the name of a child.
+#[tokio::test]
+async fn a_video_seen_later_gets_a_name_of_its_own() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    run_facebook(&r, id, &[fb_album(&[11, 33], 4, 1)]).await;
+    run_again(&r, id);
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[11, 22, 33, 44], 5, 0)]).await;
+    let want = [("1B", 33), ("1C", 22), ("1D", 44)].map(|(i, n)| (i.to_string(), fb_watch(n)));
+    assert_eq!(other_jobs(&r, id), want, "{texts:?}");
+}
+
+/// P25.3 KEY: the daemon stopped after the job took its video and before the others were
+/// queued: the next run takes the same one, not the post's first, and queues the rest.
+#[tokio::test]
+async fn a_stop_between_the_claim_and_the_queueing_loses_and_doubles_nothing() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    r.lease(id);
+    let hours = omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS;
+    assert_eq!(r.repo.claim_own_video(id, OWNER, &fb_watch(22), hours).unwrap(), omni_core::repository::Claim::Taken);
+    r.sql("UPDATE queue SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1", [id]);
+    r.repo.reap_expired_leases().unwrap();
+    assert_eq!(r.row(id).status, JobStatus::Pending);
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[11, 22, 33], 3, 0)]).await;
+    assert_eq!(shim_runs(&r), [format!("download {}", fb_watch(22))], "{texts:?}");
+    assert_eq!(other_jobs(&r, id), [("1B".to_string(), fb_watch(11)), ("1C".to_string(), fb_watch(33))], "{texts:?}");
+    assert_eq!(r.repo.own_video(id).unwrap(), Some(fb_watch(22)));
+}
+
+/// P25.3: the journalist asked for the first video only, and another job has it: the
+/// second is not made instead.
+#[tokio::test]
+async fn a_post_asked_for_one_video_gives_no_other() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let direct = queue_link(&r, &fb_watch(11), None);
+    let id = queue_link(&r, FB_POST, None);
+    r.sql("UPDATE queue SET max_videos = 1 WHERE id = ?1", [id]);
+    only(&r, id);
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&[11, 22], 4, 0)]).await;
+    assert_eq!((shim_runs(&r).len(), r.repo.get_all_jobs().unwrap().len()), (0, 2), "{texts:?}");
+    let line = format!("No video of the post is left for this job: video 1 is job #{direct}; its videos after number 1 are not taken");
+    assert!(texts.contains(&line), "{texts:?}");
+}
+
+/// P25.3 KEY: a post known to be an album is never handed to yt-dlp as sent: not when it
+/// no longer reads as one, and not when others have the videos it shows and an item could not be looked at.
+#[tokio::test]
+async fn a_known_album_is_never_guessed_at() {
+    omni_core::net::refuse_lookups_for_tests();
+    use omni_browser::facebook::PostRead;
+    for (says, child, code) in [
+        (PostRead::Other, true, "NO_STREAM_FOUND"),
+        (fb_album(&[22], 4, 1), false, "NETWORK"),
+    ] {
+        let r = rig_facebook(FORBIDDEN);
+        let id = queue_link(&r, FB_POST, None);
+        queue_link(&r, &fb_watch(22), child.then_some(id));
+        let (_, texts) = run_facebook(&r, id, std::slice::from_ref(&says)).await;
+        assert!(shim_runs(&r).is_empty(), "{says:?}: {:?}", shim_runs(&r));
+        assert_eq!(r.row(id).error_code.as_deref(), Some(code), "{says:?}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    }
+    // Nobody is its child, but it took a video of the album before.
+    for (says, code) in [(PostRead::Other, "NO_STREAM_FOUND"), (PostRead::Unknown, "NETWORK"), (fb_album(&[], 4, 1), "NETWORK")] {
+        let r = rig_facebook(FORBIDDEN);
+        let id = queue_link(&r, FB_POST, None);
+        r.sql("UPDATE queue SET own_video = ?1 WHERE id = ?2", rusqlite::params![fb_watch(11), id]);
+        let (_, texts) = run_facebook(&r, id, std::slice::from_ref(&says)).await;
+        assert!(shim_runs(&r).is_empty(), "{says:?}: {:?}", shim_runs(&r));
+        assert_eq!(r.row(id).error_code.as_deref(), Some(code), "{says:?}: {texts:?}");
+    }
+}
+
+/// P25.3: a post with more videos than one post may queue says so.
+#[tokio::test]
+async fn a_facebook_album_over_the_cap_queues_the_first_ten_videos() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    let videos: Vec<u32> = (11..=22).collect();
+    let (_, texts) = run_facebook(&r, id, &[fb_album(&videos, 12, 0)]).await;
+    let queued: Vec<String> = other_jobs(&r, id).into_iter().map(|(_, u)| u).collect();
+    assert_eq!(queued, (12..=20).map(fb_watch).collect::<Vec<_>>());
+    assert!(texts.iter().any(|t| t == "The post holds 12 videos; only the first 10 are queued"), "{texts:?}");
+}
+
+/// P25.3: the post is read in the job's turn on Facebook, which it waits for, and
+/// gives back before its own download; a cancel ends the wait.
+#[tokio::test]
+async fn a_facebook_post_is_read_in_its_turn() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_facebook(FORBIDDEN);
+    let id = queue_link(&r, FB_POST, None);
+    let (pacer, held) = (r.engine.pacer(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let seen = held.clone();
+    let meanwhile = Box::new(move || seen.store(pacer.running("facebook"), std::sync::atomic::Ordering::SeqCst));
+    run_facebook_with(&r, id, &[fb_album(&[11], 2, 0)], CancellationToken::new(), meanwhile).await;
+    assert_eq!((held.load(std::sync::atomic::Ordering::SeqCst), r.engine.pacer().running("facebook")), (1, 0));
+    assert_eq!(shim_runs(&r), [format!("download {}", fb_watch(11))]);
+
+    run_again(&r, id);
+    let _other = r.engine.pacer().acquire("facebook", &CancellationToken::new()).await.unwrap();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        token.cancel();
+    });
+    let (reads, _) = run_facebook_with(&r, id, &[fb_album(&[11], 2, 0)], cancel, Box::new(|| ())).await;
+    assert_eq!((reads, shim_runs(&r).len()), (0, 1), "read out of turn");
+}
+
 /// P11.15b2: the nightly retention pass also sweeps `temp/captures`.
 #[test]
 fn the_retention_pass_sweeps_the_capture_folders() {

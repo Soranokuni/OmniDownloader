@@ -152,8 +152,12 @@ https://x.com/.../status/...
   videos under that colleague. Use the surname, or the first name and the
   surname together. A first name alone is not sufficient: the mail then
   stays with you (§4.3).
-- A direct link to an X (Twitter) post with 2 to 10 videos gives all the
-  videos of the post: `1A`, `1B`, and so on.
+- A direct link to an X (Twitter), Instagram or Facebook post with 2 to 10
+  videos gives all the videos of the post: `1A`, `1B`, and so on. The system
+  ignores the photos of the post. For Facebook, the post must be public: a
+  person without an account must be able to see it.
+- If a post contains only photos or a link, the system tells you that the post
+  has no video. It does not take a video from the replies or from other posts.
 - If you forward the same mail again, the system does not queue its videos
   again for the same journalist. It queues only the new links.
 

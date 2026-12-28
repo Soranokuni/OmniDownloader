@@ -1336,6 +1336,19 @@ async fn run_job_steps(
         warn!("Job #{job_id}: cancelled; not scanning the page");
         return Ok(());
     }
+    // A Facebook post may hold an album, which yt-dlp does not read (P25.3): its page names
+    // the videos. An article's child, and a link to one video, are not asked about.
+    let mut facebook_album = false;
+    let mut facebook_end: Option<anyhow::Error> = None;
+    let facebook_post = is_web && job.parent_job_id.is_none() && page_referer.is_none() && omni_browser::facebook::post(&orig_url).is_some();
+    if facebook_post {
+        let Some(taken) = take_facebook_album(repo, engine, &*repair.env, owner, &mut job, &orig_url, egress_allow, &cancel).await? else {
+            return Ok(());
+        };
+        scan_siblings.extend(taken.items);
+        facebook_album = taken.album;
+        facebook_end = taken.end;
+    }
     // The page scan, for a page neither the site's API nor a video platform named.
     let is_platform = omni_broadcast::downloader::is_video_platform(&orig_url);
     let mut scan = omni_broadcast::downloader::PageScan::default();
@@ -1389,6 +1402,8 @@ async fn run_job_steps(
     let mut album_read = false;
     let mut process_result = if let Some(made) = reused {
         made
+    } else if let Some(end) = facebook_end {
+        Err(end)
     } else if sniff_first {
         note_event(
             repo,
@@ -1457,7 +1472,8 @@ async fn run_job_steps(
     // ends with its own download's failure, as an item job does. The same when the
     // job's own link is an album, whatever was queued (P25.2): its page plays other
     // posts' videos too. Not for an article that embeds one: its own player may be there.
-    let mut has_post_items = album_read || scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
+    // The same for a Facebook album, whose children are watch addresses (P25.3).
+    let mut has_post_items = album_read || facebook_album || scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
 
     // A direct share's error text says the link that was sent, never the direct address (P11.15a2).
     if locker_direct {
@@ -2993,6 +3009,164 @@ async fn take_album_videos(
         job.url = with_post_item(post, first);
     }
     Some(AlbumTake { items, read, unread: None })
+}
+
+/// The wait before a Facebook post that could not be read is asked for once more (P25.3).
+const FACEBOOK_READ_AGAIN: Duration = Duration::from_secs(3);
+
+/// What [`take_facebook_album`] made of a post.
+#[derive(Debug, Default)]
+struct FacebookTake {
+    /// The post holds an album, by its page or by what an earlier attempt queued of it:
+    /// never opened for this job's video, neither by the sniffer nor by the repair ladder.
+    album: bool,
+    /// The addresses of its other videos, queued now or before.
+    items: Vec<String>,
+    /// The job ends with this failure, and nothing is downloaded.
+    end: Option<anyhow::Error>,
+}
+
+/// The videos of the Facebook post `sent` that `job` was sent as (P25.3), by the post's own
+/// page: this job takes the first that no other job has (`job.url` in memory only; the row
+/// keeps what was sent, and the video is claimed, [`Repository::claim_own_video`], so the
+/// duplicate rules see it) and the others are queued now as its children, as an Instagram
+/// album's are ([`take_album_videos`]). None left: the job ends without a video. A post that
+/// is no album, or that could not be read, is yt-dlp's as before, unless an earlier attempt
+/// found an album in it. `Ok(None)`: cancelled, no longer ours, or ended; nothing more to do.
+async fn take_facebook_album(
+    repo: &Repository,
+    engine: &BroadcastEngine,
+    env: &dyn repair::Env,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    sent: &str,
+    egress_allow: &omni_core::net::CidrSet,
+    cancel: &CancellationToken,
+) -> Result<Option<FacebookTake>> {
+    use omni_browser::facebook::PostRead;
+    use omni_core::repository::Claim;
+    use omni_core::urlnorm::normalize;
+    let job_id = job.id;
+    let read = {
+        // In line with the yt-dlp runs on Facebook; the turn is given back before this job's own.
+        let _turn = match omni_broadcast::pacing::platform_key(sent) {
+            Some(key) => match engine.pacer().acquire(key, cancel).await {
+                Ok(turn) => Some(turn),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        let twice = async {
+            match env.facebook_post(sent).await {
+                PostRead::Unknown => {
+                    tokio::time::sleep(FACEBOOK_READ_AGAIN).await;
+                    env.facebook_post(sent).await
+                }
+                read => read,
+            }
+        };
+        until_cancelled(cancel, twice).await
+    };
+    let Some(read) = read.filter(|_| !cancel.is_cancelled() && still_ours(repo, job_id, owner)) else {
+        warn!("Job #{job_id}: no longer ours; not taking the post's videos");
+        return Ok(None);
+    };
+    let say = |level: &str, line: String| note_event(repo, job_id, level, Some(JobStage::Extract), &line);
+    // This job's children as they are now: a video of theirs, whatever became of it, is not this job's.
+    let children: Vec<omni_core::models::Job> =
+        repo.jobs_with_children(job_id)?.into_iter().filter(|j| j.parent_job_id == Some(job_id)).collect();
+    let queued = omni_broadcast::article::queued_children(&children, job_id);
+    let child_with = |key: &str| children.iter().find(|j| normalize(&j.url) == key).map(|j| j.id);
+    // An earlier attempt read the album: it queued one of its videos, or took one.
+    let own_before = repo.own_video(job_id)?;
+    let known = own_before.is_some() || queued.iter().any(|u| normalize(u).starts_with("https://www.facebook.com/watch?v="));
+    let ends = |code: ErrorCode, why: &str| {
+        let end = Some(anyhow::anyhow!("{}: {why}", code.as_str()).context(code.as_str()));
+        Ok(Some(FacebookTake { album: true, end, ..Default::default() }))
+    };
+    let unread = "the post is an album by an earlier attempt, and its videos could not be read now";
+    let (mut videos, items, unseen) = match read {
+        PostRead::Album { videos, items, unseen } => (videos, items, unseen),
+        PostRead::Unknown if known => return ends(ErrorCode::Network, unread),
+        PostRead::Unknown => {
+            say("INFO", "The page of the post could not be read; trying yt-dlp".to_string());
+            return Ok(Some(FacebookTake::default()));
+        }
+        // The one video left in it may be another job's.
+        PostRead::Other if known => {
+            say("WARN", "The post no longer reads as the album an earlier attempt found; nothing is downloaded from it".to_string());
+            return ends(ErrorCode::NoStreamFound, "the post no longer reads as the album an earlier attempt found");
+        }
+        PostRead::Other => return Ok(Some(FacebookTake::default())),
+    };
+    if unseen > 0 {
+        say("WARN", format!("{unseen} of the {items} items of the post could not be looked at, and may hold a video"));
+    }
+    if videos.is_empty() {
+        return match (unseen, known) {
+            (0, _) => {
+                say("INFO", format!("The post holds {items} photos and no video"));
+                ends(ErrorCode::NoStreamFound, "the post holds photos and no video")
+            }
+            (_, true) => ends(ErrorCode::Network, unread),
+            // Only items that could not be looked at: yt-dlp's own answer.
+            (_, false) => Ok(Some(FacebookTake { album: true, ..Default::default() })),
+        };
+    }
+    // The page's addresses are judged like the job's own; those over the cap are never requested.
+    for video in videos.iter_mut().take(omni_core::urlnorm::MAX_POST_ITEMS as usize) {
+        match until_cancelled(cancel, egress::vet_url(video, egress_allow)).await {
+            Some(Ok(normal)) => *video = normal,
+            Some(Err(why)) => {
+                egress::end_job_internal_address(repo, job_id, owner, &why)?;
+                return Ok(None);
+            }
+            None => return Ok(None),
+        }
+    }
+    // The video this row took before, then the others in the post's order, as many as the
+    // journalist asked for. Claimed before the others are queued: after a stop in between,
+    // the next run takes the same one and queues the rest.
+    let keys: Vec<String> = videos.iter().take(omni_core::urlnorm::MAX_POST_ITEMS as usize).map(|v| normalize(v)).collect();
+    let before = keys.iter().position(|k| Some(k) == own_before.as_ref());
+    let asked = job.max_videos.filter(|n| *n > 0).map_or(keys.len(), |n| keys.len().min(n as usize));
+    let mut own = None;
+    let mut whose = Vec::new();
+    for i in before.into_iter().chain((0..asked).filter(|i| Some(*i) != before)) {
+        if let Some(child) = child_with(&keys[i]) {
+            whose.push((i, child));
+            continue;
+        }
+        match repo.claim_own_video(job_id, owner, &keys[i], omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)? {
+            Claim::Taken => {
+                own = Some(i);
+                break;
+            }
+            Claim::Held { by } => {
+                say("INFO", format!("Video {} of the post is already job #{by}", i + 1));
+                whose.push((i, by));
+            }
+            Claim::NotOurs => {
+                warn!("Job #{job_id}: no longer ours; not taking the post's videos");
+                return Ok(None);
+            }
+        }
+    }
+    let Some(own) = own else {
+        whose.sort_unstable();
+        let whose: Vec<String> = whose.iter().map(|(i, by)| format!("video {} is job #{by}", i + 1)).collect();
+        let rest = if videos.len() > asked { format!("; its videos after number {asked} are not taken") } else { String::new() };
+        say("WARN", format!("No video of the post is left for this job: {}{rest}", whose.join(", ")));
+        return if unseen > 0 { ends(ErrorCode::Network, unread) } else { ends(ErrorCode::NoStreamFound, "the post's videos are other jobs' already") };
+    };
+    let photos = items.saturating_sub(unseen).saturating_sub(videos.len() as u32);
+    let mine = if own == 0 { "the first video".to_string() } else { format!("video {}", own + 1) };
+    say("INFO", format!("The post holds {photos} photos and {} videos; this job downloads {mine}", videos.len()));
+    let first = videos[own].clone();
+    let others: Vec<(u32, String)> = (1..).zip(videos).filter(|(k, _)| *k as usize != own + 1).collect();
+    let items = omni_broadcast::article::queue_post_items(repo, owner, job, &others, &queued);
+    job.url = first;
+    Ok(Some(FacebookTake { album: true, items, end: None }))
 }
 
 /// What [`take_album_videos`] made of a post.

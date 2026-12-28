@@ -806,6 +806,9 @@ pub struct PublicGet<'a> {
     /// The name lookup of the address rule, per hop.
     pub lookup: std::time::Duration,
     pub user_agent: &'a str,
+    /// Sent on every hop besides the user agent, whatever host it leads to: never a cookie
+    /// or a token.
+    pub headers: &'a [(&'static str, &'static str)],
 }
 
 /// A GET under the strict rule (nothing allowlisted). The address is checked
@@ -847,7 +850,11 @@ where
                     builder = builder.resolve_to_addrs(host, &checked.addrs);
                 }
             }
-            let resp = builder.build().ok()?.get(current.clone()).send().await.ok()?;
+            let mut request = builder.build().ok()?.get(current.clone());
+            for (name, value) in how.headers {
+                request = request.header(*name, *value);
+            }
+            let resp = request.send().await.ok()?;
             if !resp.status().is_redirection() {
                 return Some(resp);
             }
@@ -866,6 +873,19 @@ where
 /// [`get_public_with`] using the system resolver.
 pub async fn get_public(url: &str, how: PublicGet<'_>) -> Option<reqwest::Response> {
     get_public_with(url, how, system_lookup).await
+}
+
+/// The body of `resp`, at most `max` bytes. A larger one is not read to its end, and like a
+/// body that was cut it is `None`: never the start of a page as if it were the page.
+pub async fn read_body(mut resp: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > max {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 #[cfg(test)]
@@ -1337,7 +1357,7 @@ mod tests {
         // Accepts nothing: the request hangs.
         let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let how = PublicGet { timeout: Duration::from_millis(300), lookup: T, user_agent: "test" };
+        let how = PublicGet { timeout: Duration::from_millis(300), lookup: T, user_agent: "test", headers: &[] };
         let started = std::time::Instant::now();
         let got = get_checked_with(&format!("http://h.example:{port}/"), &allow, how, answers(&["127.0.0.2"])).await;
         assert!(got.is_none());
@@ -1345,7 +1365,7 @@ mod tests {
         drop(l);
     }
 
-    const HOW: PublicGet<'static> = PublicGet { timeout: Duration::from_secs(5), lookup: T, user_agent: "test" };
+    const HOW: PublicGet<'static> = PublicGet { timeout: Duration::from_secs(5), lookup: T, user_agent: "test", headers: &[] };
 
     /// One reply, then the listener is done; returns what the request line said.
     fn serve_once(l: tokio::net::TcpListener, reply: String) -> tokio::task::JoinHandle<String> {
@@ -1400,5 +1420,48 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
         assert!(get_public(&url, HOW).await.is_none());
         assert_eq!(l.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// P25.3: the extra headers go with every hop; a caller that asks for none sends what
+    /// it always sent.
+    #[tokio::test]
+    async fn the_extra_headers_are_sent_on_every_hop_and_only_when_asked_for() {
+        let allow = CidrSet::parse_lossy(&["127.0.0.2/32".to_string()]);
+        for headers in [&[("Sec-Fetch-Mode", "navigate"), ("Accept", "text/html")][..], &[]] {
+            let first = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let second = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let (from, to) = (first.local_addr().unwrap().port(), second.local_addr().unwrap().port());
+            let first = serve_once(
+                first,
+                format!("HTTP/1.1 302 Found\r\nLocation: http://second.example:{to}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            );
+            let second = serve_once(second, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string());
+            let how = PublicGet { headers, ..HOW };
+            let got = get_checked_with(&format!("http://first.example:{from}/a"), &allow, how, answers(&["127.0.0.2"])).await;
+            assert_eq!(got.expect("the second hop answers").status().as_u16(), 200);
+            for request in [first.await.unwrap(), second.await.unwrap()] {
+                let mut lines: Vec<String> = request.lines().skip(1).map(str::to_ascii_lowercase).collect();
+                lines.retain(|l| !l.is_empty() && !l.starts_with("host:"));
+                lines.sort();
+                if headers.is_empty() {
+                    assert_eq!(lines, ["accept: */*", "user-agent: test"]);
+                } else {
+                    assert_eq!(lines, ["accept: text/html", "sec-fetch-mode: navigate", "user-agent: test"]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_or_cut_short_is_not_read_as_if_whole() {
+        let allow = CidrSet::parse_lossy(&["127.0.0.2/32".to_string()]);
+        for (promised, max, want) in [(10, 10, Some(10)), (10, 9, None), (11, 100, None)] {
+            let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let served = serve_once(l, format!("HTTP/1.1 200 OK\r\nContent-Length: {promised}\r\nConnection: close\r\n\r\n0123456789"));
+            let got = get_checked_with(&format!("http://h.example:{port}/"), &allow, HOW, answers(&["127.0.0.2"])).await;
+            assert_eq!(read_body(got.expect("an answer"), max).await.map(|b| b.len()), want, "{promised} bytes, limit {max}");
+            served.await.unwrap();
+        }
     }
 }

@@ -1181,6 +1181,39 @@ pub enum OwnCancelOutcome {
     NotCancellable,
 }
 
+// The jobs that have the video `?1` (a normalised address), other than `?2`: by their link, or as
+// the video they took from a post (`own_video`, P25.3). For `Repository::duplicate_of`, which says
+// what they mean, and `Repository::twin_of_rerun`. `+status` keeps SQLite on the two address
+// indexes: by the status index it would read every delivered job.
+const ACTIVE_TWIN_SQL: &str = "SELECT id FROM queue
+     WHERE (url_normalized = ?1 OR own_video = ?1) AND id <> ?2
+       AND ((status IN ('PENDING','RUNNING')
+             AND (?4 OR journalist = ?3 OR journalist = 'MCR' OR ?3 = 'MCR'))
+            OR (status = 'AWAITING_APPROVAL' AND journalist = ?3))
+     ORDER BY id ASC LIMIT 1";
+const RECENT_TWIN_SQL: &str = "SELECT id FROM queue
+     WHERE (url_normalized = ?1 OR own_video = ?1) AND id <> ?2
+       AND (?5 OR journalist = ?3)
+       AND +status IN ('COMPLETED','COMPLETED_MANUAL')
+       AND COALESCE(completed_at, updated_at) >= ?4
+     ORDER BY id DESC LIMIT 1";
+const REVIEW_TWIN_SQL: &str = "SELECT id FROM queue
+     WHERE (url_normalized = ?1 OR own_video = ?1) AND id <> ?2 AND +status = 'REQUIRES_REVIEW'
+       AND (error_code = 'DELIVERY_UNCONFIRMED' OR delivering_to IS NOT NULL
+            OR file_path IS NOT NULL OR delivered_at IS NOT NULL)
+     ORDER BY id ASC LIMIT 1";
+
+/// What [`Repository::claim_own_video`] answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// The video is this job's.
+    Taken,
+    /// Another job already has it, by `enqueue`'s duplicate rules. Its id.
+    Held { by: i64 },
+    /// The job is no longer this worker's: nothing was looked at or written.
+    NotOurs,
+}
+
 /// Which of `enqueue`'s duplicate rules another job matched, with its id.
 enum Duplicate {
     Active(i64),
@@ -1526,19 +1559,27 @@ impl Repository {
         let mut after: i64 = i64::MIN;
         loop {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let batch: Vec<(i64, String, Option<String>)> = {
-                let mut stmt = tx.prepare("SELECT id, url, url_normalized FROM queue WHERE id > ? ORDER BY id LIMIT ?")?;
-                let rows = stmt.query_map(params![after, RENORMALIZE_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            type Keys = (i64, String, Option<String>, Option<String>);
+            let batch: Vec<Keys> = {
+                let mut stmt = tx.prepare("SELECT id, url, url_normalized, own_video FROM queue WHERE id > ? ORDER BY id LIMIT ?")?;
+                let rows = stmt.query_map(params![after, RENORMALIZE_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let Some(last) = batch.last().map(|(id, _, _)| *id) else {
+            let Some(last) = batch.last().map(|(id, ..)| *id) else {
                 tx.commit()?;
                 break;
             };
-            for (id, url, old) in &batch {
+            for (id, url, old, own) in &batch {
                 let key = crate::urlnorm::normalize(url);
                 if old.as_deref() != Some(key.as_str()) {
                     changed += tx.execute("UPDATE queue SET url_normalized = ? WHERE id = ? AND url = ?", params![key, id, url])?;
+                }
+                // The video taken from a post (P25.3) is compared with these keys.
+                if let Some(own) = own {
+                    let key = crate::urlnorm::normalize(own);
+                    if *own != key {
+                        changed += tx.execute("UPDATE queue SET own_video = ? WHERE id = ? AND own_video = ?", params![key, id, own])?;
+                    }
                 }
             }
             tx.commit()?;
@@ -1733,9 +1774,9 @@ impl Repository {
 
     /// The duplicate rules of [`Self::enqueue`] (plan P1.1), shared with
     /// [`Self::second_chance`] (P11.5) so the two cannot drift: another job with
-    /// the link `normalized` that is queued or running, or waits for MCR's
-    /// approval, for this same journalist (`Active`); or one delivered for this
-    /// journalist inside `dedup_window_hours` (`Recent`; a zero window has none).
+    /// the link `normalized`, or that took it from a post (P25.3), that is queued or
+    /// running, or waits for MCR's approval, for this same journalist (`Active`); or one
+    /// delivered for this journalist inside `dedup_window_hours` (`Recent`; a zero window has none).
     /// `except` is left out of both (the job being re-queued). With
     /// `any_journalist_for_completed`, a delivery for any journalist counts as
     /// `Recent` and a job queued or running for any journalist as `Active` (a
@@ -1761,12 +1802,7 @@ impl Repository {
         // completed-job rule below)?
         let active: Option<i64> = conn
             .query_row(
-                "SELECT id FROM queue
-                 WHERE url_normalized = ?1 AND id <> ?2
-                   AND ((status IN ('PENDING','RUNNING')
-                         AND (?4 OR journalist = ?3 OR journalist = 'MCR' OR ?3 = 'MCR'))
-                        OR (status = 'AWAITING_APPROVAL' AND journalist = ?3))
-                 ORDER BY id ASC LIMIT 1",
+                ACTIVE_TWIN_SQL,
                 params![normalized, except, journalist, any_journalist_for_completed],
                 |r| r.get(0),
             )
@@ -1783,12 +1819,7 @@ impl Repository {
         let cutoff = timestamps::format(Utc::now() - Duration::hours(dedup_window_hours));
         let recent: Option<i64> = conn
             .query_row(
-                "SELECT id FROM queue
-                 WHERE url_normalized = ?1 AND id <> ?2
-                   AND (?5 OR journalist = ?3)
-                   AND status IN ('COMPLETED','COMPLETED_MANUAL')
-                   AND COALESCE(completed_at, updated_at) >= ?4
-                 ORDER BY id DESC LIMIT 1",
+                RECENT_TWIN_SQL,
                 params![normalized, except, journalist, cutoff, any_journalist_for_completed],
                 |r| r.get(0),
             )
@@ -1809,26 +1840,66 @@ impl Repository {
         let Some((Some(normalized), journalist)) = row else {
             return Ok(None);
         };
-        if let Some(twin) = Self::duplicate_of(conn, &normalized, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)? {
-            return Ok(Some(twin.job_id()));
+        for key in std::iter::once(normalized).chain(Self::decided_own_video(conn, id)?) {
+            if let Some(twin) = Self::duplicate_of(conn, &key, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)? {
+                return Ok(Some(twin.job_id()));
+            }
+            // Also a review row whose file may already be in Dalet: a delivery cut and sent to
+            // "check Dalet" (P17.68), a marker kept, or a delivered file or time recorded (the
+            // columns `second_chance` reads as "may be on air already"). Ordinary review rows
+            // are not twins. MCR-only: `enqueue` and `second_chance` keep their rules.
+            let review: Option<i64> = conn.query_row(REVIEW_TWIN_SQL, params![key, id], |r| r.get(0)).optional()?;
+            if review.is_some() {
+                return Ok(review);
+            }
         }
-        // Also a review row whose file may already be in Dalet: a delivery cut and sent to
-        // "check Dalet" (P17.68), a marker kept, or a delivered file or time recorded (the
-        // columns `second_chance` reads as "may be on air already"). Ordinary review rows
-        // are not twins. MCR-only: `enqueue` and `second_chance` keep their rules.
-        Ok(conn
-            .query_row(
-                "SELECT id FROM queue
-                 WHERE url_normalized = ? AND id <> ? AND status = 'REQUIRES_REVIEW'
-                   AND (error_code = 'DELIVERY_UNCONFIRMED' OR delivering_to IS NOT NULL
-                        OR file_path IS NOT NULL OR delivered_at IS NOT NULL)
-                 ORDER BY id ASC LIMIT 1",
-                params![normalized, id],
-                |r| r.get(0),
-            )
-            .optional()?)
+        Ok(None)
     }
 
+    /// The video job `id` took from a post, when the desk has chosen what of it goes to
+    /// Dalet (P23.3): the next run may make it from the file kept for that, without
+    /// asking for it again ([`Self::claim_own_video`]). Any other run asks.
+    fn decided_own_video(conn: &rusqlite::Connection, id: i64) -> Result<Option<String>> {
+        Ok(conn
+            .query_row("SELECT own_video FROM queue WHERE id = ? AND clip_state IN ('cut','whole')", params![id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Job `job_id`, sent as a post that holds several videos, takes the video `key` (its
+    /// normalised address) as its own (P25.3), unless another job already has it by the
+    /// rules of [`Self::enqueue`], which from now on counts the video as this job's. One
+    /// immediate transaction, so of two jobs that ask at once one gets it. Asked again for
+    /// the same video it answers the same; for another one, the job then has that one.
+    pub fn claim_own_video(&self, job_id: i64, owner: &str, key: &str, dedup_window_hours: i64) -> Result<Claim> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let journalist: Option<String> = tx
+            .query_row(
+                "SELECT journalist FROM queue WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+                params![job_id, owner],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(journalist) = journalist else {
+            return Ok(Claim::NotOurs);
+        };
+        if let Some(twin) = Self::duplicate_of(&tx, key, &journalist, dedup_window_hours, Some(job_id), false)? {
+            return Ok(Claim::Held { by: twin.job_id() });
+        }
+        let n = tx.execute(
+            "UPDATE queue SET own_video = ?, updated_at = ? WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![key, timestamps::now_string(), job_id, owner],
+        )?;
+        tx.commit()?;
+        Ok(if n == 1 { Claim::Taken } else { Claim::NotOurs })
+    }
+
+    /// The video job `job_id` took from the post it was sent as ([`Self::claim_own_video`]).
+    pub fn own_video(&self, job_id: i64) -> Result<Option<String>> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row("SELECT own_video FROM queue WHERE id = ?", params![job_id], |r| r.get(0)).optional()?.flatten())
+    }
 
     /// Queue a job, deduplicating by normalized URL (plan P1.1, defect D-10).
     ///
@@ -3077,7 +3148,7 @@ impl Repository {
     pub fn set_leased_job_url(&self, job_id: i64, owner: &str, url: &str) -> Result<bool> {
         let conn = self.pool.get()?;
         let changed = conn.execute(
-            "UPDATE queue SET url = ?, url_normalized = ?, updated_at = ?
+            "UPDATE queue SET url = ?, url_normalized = ?, own_video = NULL, updated_at = ?
              WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
             params![url, crate::urlnorm::normalize(url), timestamps::now_string(), job_id, owner],
         )?;
@@ -3126,7 +3197,7 @@ impl Repository {
     /// `(that job, the file)`. `None` whenever that is not plainly the same
     /// one video: the first job is not delivered, was removed, now has another
     /// link, was given a file by hand, took its video from an unnamed player
-    /// or a repair, or stands for an article of several videos, which this
+    /// or a repair, or stands for an article or a post of several videos, which this
     /// job must find itself. And only in the job's first run: a retry, by MCR
     /// or by itself, downloads. Whether the file is still there is the caller's.
     pub fn reusable_source(&self, job_id: i64) -> Result<Option<(i64, String)>> {
@@ -3137,6 +3208,8 @@ impl Repository {
                  WHERE j.id = ? AND j.attempts <= 1 AND j.retry_from IS NULL AND j.max_videos IS NULL AND j.source_path IS NULL
                    AND f.status = 'COMPLETED' AND f.removed_at IS NULL AND f.archived_source IS NOT NULL
                    AND f.url_normalized = j.url_normalized AND f.max_videos IS NULL AND f.source_path IS NULL
+                   -- One video of a post that may hold more (P25.3): this job reads the post itself.
+                   AND f.own_video IS NULL
                    AND COALESCE(f.extraction_method, '') <> 'player'
                    AND f.candidates_json IS NULL
                    -- `1A`: the first of an article's videos, also when the others were other jobs already.
@@ -4924,6 +4997,8 @@ impl Repository {
                 completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
                 -- The title belongs to the link it was read from (P23.2).
                 source_title = CASE WHEN COALESCE(?, url) = url THEN source_title END,
+                -- So does the video taken from a post (P25.3).
+                own_video = CASE WHEN COALESCE(?, url) = url THEN own_video END,
                 url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
@@ -4935,6 +5010,7 @@ impl Repository {
               AND done_at IS NULL
             "#,
             params![
+                new_url,
                 new_url,
                 new_url,
                 new_url.map(crate::urlnorm::normalize),
@@ -5090,8 +5166,11 @@ impl Repository {
             // delivered keeps this job in review, and one batch moves one job per link.
             // Stricter than `enqueue` on deliveries: one for any journalist blocks
             // (MCR may have settled the job with «Νέα λήψη» under its own name).
-            let normalized = crate::urlnorm::normalize(&url);
-            if Self::duplicate_of(&tx, &normalized, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)?.is_some() {
+            let mut twin = false;
+            for key in std::iter::once(crate::urlnorm::normalize(&url)).chain(Self::decided_own_video(&tx, id)?) {
+                twin |= Self::duplicate_of(&tx, &key, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)?.is_some();
+            }
+            if twin {
                 continue;
             }
             let n = tx.execute(
@@ -8652,7 +8731,8 @@ impl Repository {
     /// An `attachment://` link is compared exactly (the column's default BINARY
     /// collation): a provider's attachment id may differ only in letter case,
     /// and [`crate::urlnorm::normalize`] lower-cases it. Any other link is
-    /// compared by its normalised form, as `enqueue` stores it.
+    /// compared by its normalised form, as `enqueue` stores it, also with the video
+    /// a job took from the post it was sent as (P25.3).
     pub fn job_of_mail(&self, email_message_id: &str, url: &str) -> Result<Option<(i64, JobStatus)>> {
         let conn = self.pool.get()?;
         let map = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
@@ -8664,7 +8744,7 @@ impl Repository {
             )
         } else {
             conn.query_row(
-                "SELECT id, status FROM queue WHERE email_message_id = ? AND url_normalized = ? ORDER BY id ASC LIMIT 1",
+                "SELECT id, status FROM queue WHERE email_message_id = ?1 AND (url_normalized = ?2 OR own_video = ?2) ORDER BY id ASC LIMIT 1",
                 params![email_message_id, crate::urlnorm::normalize(url)],
                 map,
             )
@@ -13200,6 +13280,25 @@ mod tests {
         assert!(repo.set_source_title(id, two, "Φωτιά στα Χανιά")?);
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.source_title.as_deref(), job.updated_at), (Some("Φωτιά στα Χανιά"), before));
+        Ok(())
+    }
+
+    /// P25.3: the duplicate rules find a video by its link and by the post it was taken from
+    /// through the two indexes: every `enqueue` asks them, on the whole history.
+    #[test]
+    fn the_duplicate_rules_use_both_indexes() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let conn = repo.pool.get()?;
+        for (sql, n) in [(ACTIVE_TWIN_SQL, 4), (RECENT_TWIN_SQL, 5), (REVIEW_TWIN_SQL, 2)] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let plan: Vec<String> =
+                stmt.query_map(rusqlite::params_from_iter(vec!["1"; n]), |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+            for index in ["idx_queue_url_norm", "idx_queue_own_video"] {
+                assert!(plan.iter().any(|l| l.contains(index)), "{index}: {plan:?}");
+            }
+            assert!(!plan.iter().any(|l| l.starts_with("SCAN")), "{plan:?}");
+        }
         Ok(())
     }
 

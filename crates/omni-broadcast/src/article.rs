@@ -765,10 +765,7 @@ pub fn plan_post_items(index: &str, others: &[(u32, String)], max_videos: Option
     if taken.is_empty() {
         return PostItemsPlan { primary_index: index.to_string(), items: Vec::new(), over_cap };
     }
-    // `1A` is this job renamed by an earlier attempt: its items stay `1B`, `1C`.
-    let renamed = index.len() > 1 && index.ends_with('A') && index[..index.len() - 1].bytes().all(|b| b.is_ascii_digit());
-    let base = if renamed { &index[..index.len() - 1] } else { index };
-    let (numeric, name) = suffixer(base);
+    let (numeric, name) = suffixer(post_base_index(index));
     let primary_index = if numeric { name(0) } else { index.to_string() };
     let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
     let items = taken
@@ -778,6 +775,42 @@ pub fn plan_post_items(index: &str, others: &[(u32, String)], max_videos: Option
         .filter(|(_, url, _)| !keys.contains(&facts_key(url)))
         .collect();
     PostItemsPlan { primary_index, items, over_cap }
+}
+
+/// The index a post's items are named after: `1A` is the post's job renamed by an
+/// earlier attempt, and its items stay `1B`, `1C`.
+fn post_base_index(index: &str) -> &str {
+    match index.strip_suffix('A') {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => index,
+    }
+}
+
+/// No planned item gets the name of a child the job has already (P25.3): a later
+/// attempt may see a video the first one did not, and the names follow the videos.
+/// `children` are the job's, address and index: an item that is one of them is called
+/// what it is, one whose name is taken gets the next free one, and the others keep
+/// theirs. Pure.
+fn keep_names_apart(items: &mut [(u32, String, String)], index: &str, children: &[(String, String)]) {
+    let (_, name) = suffixer(post_base_index(index));
+    let mut used: Vec<String> = children.iter().map(|(_, i)| i.clone()).collect();
+    let mut nameless = Vec::new();
+    for (n, (_, url, label)) in items.iter_mut().enumerate() {
+        let key = facts_key(url);
+        if let Some((_, own)) = children.iter().find(|(u, _)| facts_key(u) == key) {
+            label.clone_from(own);
+        } else if used.contains(label) {
+            nameless.push(n);
+        } else {
+            used.push(label.clone());
+        }
+    }
+    for n in nameless {
+        if let Some(free) = (1..1000).map(&name).find(|i| !used.contains(i)) {
+            used.push(free.clone());
+            items[n].2 = free;
+        }
+    }
 }
 
 /// The timeline line for one item of a post.
@@ -821,10 +854,18 @@ pub fn queue_post_items(
     }
     let max = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
     let count = others.len() as u32 + 1;
-    let plan = plan_post_items(&job.index_str, others, max, &[]);
+    let mut plan = plan_post_items(&job.index_str, others, max, &[]);
     let planned: Vec<String> = plan.items.iter().map(|(_, u, _)| u.clone()).collect();
     if planned.is_empty() {
         return Vec::new();
+    }
+    match repo.jobs_with_children(job_id) {
+        Ok(jobs) => {
+            let children: Vec<(String, String)> =
+                jobs.into_iter().filter(|j| j.parent_job_id == Some(job_id)).map(|j| (j.url, j.index_str)).collect();
+            keep_names_apart(&mut plan.items, &job.index_str, &children);
+        }
+        Err(e) => tracing::warn!("Job #{job_id}: could not read the names of the videos already queued: {e:#}"),
     }
     let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
 
@@ -842,10 +883,9 @@ pub fn queue_post_items(
     }
 
     let names: Vec<&str> = plan.items.iter().map(|(_, _, i)| i.as_str()).collect();
-    let line = format!(
-        "The post holds {count} videos; this job downloads the first, the others are queued as {}",
-        names.join(", ")
-    );
+    // The first may be another job's (P25.3).
+    let mine = if others.first().is_some_and(|(k, _)| *k == 1) { "one of them" } else { "the first" };
+    let line = format!("The post holds {count} videos; this job downloads {mine}, the others are queued as {}", names.join(", "));
     tracing::info!("Job #{job_id}: {line}");
     let _ = repo.record_event(job_id, "INFO", Some(omni_core::models::JobStage::Extract), &line);
     if plan.over_cap > 0 {
@@ -1076,6 +1116,27 @@ mod tests {
         assert_eq!((many.items.len(), many.over_cap), (9, 10));
         let far = plan_post_items("1", &others(&[18, 19, 20]), None, &[]);
         assert_eq!(far.items.iter().map(|(k, _, i)| (*k, i.as_str())).collect::<Vec<_>>(), [(18, "1B"), (19, "1C"), (20, "1D")]);
+    }
+
+    /// P25.3: a retry that sees a video the first attempt did not: the children keep their
+    /// names, the new video gets a free one, and with nothing in the way nothing changes.
+    #[test]
+    fn a_posts_item_never_gets_the_name_of_a_child() {
+        let url = |k: u32| format!("https://www.facebook.com/watch?v={k}");
+        let names = |index: &str, children: &[(u32, &str)]| -> Vec<String> {
+            let others: Vec<(u32, String)> = (2..=4).map(|k| (k, url(k))).collect();
+            let children: Vec<(String, String)> = children.iter().map(|(k, i)| (url(*k), i.to_string())).collect();
+            let mut items = plan_post_items(index, &others, None, &[]).items;
+            keep_names_apart(&mut items, index, &children);
+            items.into_iter().map(|(_, _, i)| i).collect()
+        };
+        assert_eq!(names("1", &[]), ["1B", "1C", "1D"]);
+        assert_eq!(names("1A", &[(2, "1B"), (4, "1D")]), ["1B", "1C", "1D"]);
+        assert_eq!(names("1A", &[(3, "1B")]), ["1C", "1B", "1D"]);
+        assert_eq!(names("1A", &[(4, "1B")]), ["1D", "1C", "1B"]);
+        assert_eq!(names("3B", &[(3, "3B2")]), ["3B3", "3B2", "3B4"]);
+        // A child given another link since keeps its name too.
+        assert_eq!(names("1A", &[(9, "1C")]), ["1B", "1E", "1D"]);
     }
 
     fn s(v: &[&str]) -> Vec<String> {

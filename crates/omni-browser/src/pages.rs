@@ -131,7 +131,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 fn how(timeout: Duration) -> omni_core::net::PublicGet<'static> {
     // A desktop browser's identity: some portals answer a bare HTTP client
     // with 403 whatever the address.
-    omni_core::net::PublicGet { timeout, lookup: CHECK_TIMEOUT, user_agent: crate::browser::current_user_agent() }
+    omni_core::net::PublicGet { timeout, lookup: CHECK_TIMEOUT, user_agent: crate::browser::current_user_agent(), headers: &[] }
 }
 
 #[cfg(test)]
