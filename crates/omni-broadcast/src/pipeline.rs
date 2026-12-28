@@ -1310,7 +1310,15 @@ impl BroadcastEngine {
     /// so ("No video could be found in this tweet"); a failure that proves
     /// nothing (network, login, timeout) is `None`.
     /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
+    /// An Instagram post is asked about all its items (P25.2): its first may be a photo.
     pub async fn post_has_video(&self, cache: &ProbeCache, job_id: i64, url: &str) -> Option<bool> {
+        if omni_core::urlnorm::instagram_post(url).is_some() {
+            return match self.album_videos(cache, job_id, url).await {
+                Ok(album) => Some(!album.positions.is_empty()),
+                Err(ErrorCode::NoStreamFound) => Some(false),
+                Err(_) => None,
+            };
+        }
         let key = ProbeCache::key(url, false);
         let answer = cache.answer(key, || self.probe_facts(job_id, url, None, 30, std::time::Duration::from_secs(60))).await;
         crate::downloader::has_video(&answer)
@@ -1357,6 +1365,23 @@ impl BroadcastEngine {
         crate::downloader::post_count(&answer)
     }
 
+    /// Which items of the Instagram post at `url` are videos (P25.2), as
+    /// yt-dlp's extractor lists them without downloading. `Err` when the probe
+    /// could not tell. A known answer is kept in the attempt's `ProbeCache`,
+    /// apart from the merged probe's, which is about the first item only.
+    pub async fn album_videos(&self, cache: &ProbeCache, job_id: i64, url: &str) -> std::result::Result<crate::downloader::AlbumVideos, ErrorCode> {
+        cache
+            .album(&omni_core::urlnorm::normalize(url), || async {
+                // The site's cookie jar, for the length of the call (P3.5).
+                let jar = crate::cookie_file::for_url(&self.repo, url, &self.temp_dir, true);
+                self.downloader_for(job_id, JobStage::Extract)
+                    .with_cookie_jar(jar.as_ref())
+                    .album_videos(url, std::time::Duration::from_secs(30))
+                    .await
+            })
+            .await
+    }
+
     /// What yt-dlp says about one of the sniffer's candidates without downloading it (P3.15):
     /// live, gone, readable or unknown, asked with the sniffer's referer, user agent and cookies.
     /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
@@ -1373,7 +1398,15 @@ impl BroadcastEngine {
             .then_some(ProbeSession { referer, user_agent, cookie_header: cookies });
         let key = ProbeCache::key(url, session.is_some());
         let answer = cache.answer(key, || self.probe_facts(job_id, url, session, 15, std::time::Duration::from_secs(15))).await;
-        crate::downloader::candidate(&answer)
+        let state = crate::downloader::candidate(&answer);
+        // Its first item is a photo: an album that may hold a video further on is not gone (P25.2).
+        if state == crate::downloader::Probe::Dead(ErrorCode::NoStreamFound)
+            && omni_core::urlnorm::instagram_post(url).is_some()
+            && self.post_has_video(cache, job_id, url).await != Some(false)
+        {
+            return crate::downloader::Probe::Unknown;
+        }
+        state
     }
 
     /// One merged yt-dlp probe of `url` for job `job_id` (P18.23), with the

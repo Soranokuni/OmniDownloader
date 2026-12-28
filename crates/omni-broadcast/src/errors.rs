@@ -471,12 +471,12 @@ pub const CLASSIFIED: &[ErrorCode] = &[
     ErrorCode::RateLimited,
     ErrorCode::IsPhoto,
     ErrorCode::SourceTooLong,
+    ErrorCode::ExtractTimeout,
 ];
 
 /// Every other code, and why the text classifier does not look for it. A new
 /// code goes in one of the two lists, or a test fails.
 pub const NOT_CLASSIFIED: &[(ErrorCode, &str)] = &[
-    (ErrorCode::ExtractTimeout, "set by the benchmark only; no job path raises it"),
     (ErrorCode::DeliverTimeout, "nothing raises it; a failed delivery is DELIVERY_FAILED"),
     (ErrorCode::LeaseExpired, "set by the reaper in SQL; the engine's lost lease is recognised by type, not text"),
     (ErrorCode::PipelineFailed, "the fallback"),

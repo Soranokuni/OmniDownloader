@@ -1233,6 +1233,456 @@ async fn a_link_only_x_post_ends_without_a_video_and_never_sniffs() {
     assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
 }
 
+/// A rig whose yt-dlp is a shim for Instagram albums (P25.2): the album probe
+/// prints `album` (`stdout.txt`), a merged probe says the first item is a photo,
+/// and a download fails with `download_error`. `runs.txt` gets `album`, `facts`,
+/// or `download K` with the K of its `--playlist-items`. With an `album-error.txt`
+/// the album probe fails with it; with a `clip.mp4` the download of job 1 succeeds;
+/// with a `page.json` the scan of a page prints it.
+fn rig_album_shim(album: &str, download_error: &str) -> Rig {
+    let r = rig_x_shim(album, download_error);
+    let path = |name: &str| r.root.join(name).display().to_string();
+    std::fs::write(r.root.join("photo.txt"), "ERROR: [Instagram] AbCdEfGhIj1: No video formats found!\r\n").unwrap();
+    std::fs::write(
+        r.root.join("fake-yt-dlp.cmd"),
+        format!(
+            "@echo off\r\n:next\r\nif \"%~1\"==\"--simulate\" goto probe\r\nif \"%~1\"==\"-f\" goto download\r\nif \"%~1\"==\"--flat-playlist\" goto page\r\nif \"%~1\"==\"\" exit /b 3\r\nshift\r\ngoto next\r\n\
+             :page\r\nif exist \"{page}\" type \"{page}\"\r\nif exist \"{page}\" exit /b 0\r\necho ERROR: Unsupported URL: the page 1>&2\r\nexit /b 1\r\n\
+             :probe\r\nif \"%~2\"==\"--ignore-no-formats-error\" goto album\r\n>>\"{runs}\" echo facts\r\ntype \"{photo}\" 1>&2\r\nexit /b 1\r\n\
+             :album\r\n>>\"{runs}\" echo album\r\nif exist \"{fail}\" type \"{fail}\" 1>&2\r\nif exist \"{fail}\" exit /b 1\r\ntype \"{out}\"\r\nexit /b 0\r\n\
+             :download\r\nif not \"%~6\"==\"--playlist-items\" exit /b 4\r\n>>\"{runs}\" echo download %~7\r\nif exist \"{clip}\" goto make\r\ntype \"{err}\" 1>&2\r\nexit /b 1\r\n\
+             :make\r\ncopy /y \"{clip}\" \"{made}\" >nul\r\necho {made}\r\nexit /b 0\r\n",
+            fail = path("album-error.txt"),
+            page = path("page.json"),
+            clip = path("clip.mp4"),
+            made = omni_core::paths::job_temp_in(&r.root.join("temp"), 1).join("source.mp4").display(),
+            runs = path("runs.txt"),
+            photo = path("photo.txt"),
+            out = path("stdout.txt"),
+            err = path("stderr.txt"),
+        ),
+    )
+    .unwrap();
+    r
+}
+
+const ALBUM: &str = "https://www.instagram.com/p/AbCdEfGhIj1";
+const ALBUM_SENT: &str = "https://www.instagram.com/newsdesk/p/AbCdEfGhIj1/?igsh=abc";
+
+fn queue_album(r: &Rig) -> i64 {
+    let mut new = NewJob::new(ALBUM_SENT, "1_ANNA_TEST", "ANNA");
+    new.keyword = "TEST".into();
+    r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id()
+}
+
+/// P25.2 KEY: video, photo, video is two jobs, items 1 and 3; a retry of the
+/// first queues nothing twice, and neither ever opens the post in the browser
+/// (its download fails with a 403, which a post's job would sniff).
+#[tokio::test]
+async fn an_album_with_a_photo_between_two_videos_is_two_jobs() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_album_shim("1|vp09.00.21.08|F\r\n2|NA|-\r\n3|vp09.00.30.08|F", FORBIDDEN);
+    let id = queue_album(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert_eq!(shim_runs(&r), ["album", "download 1"]);
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("The post holds 2 videos") && t.contains("1B")), "{texts:?}");
+    let row = r.row(id);
+    assert_eq!((row.index_str.as_str(), row.error_code.as_deref()), ("1A", Some("HTTP_403")));
+    let all = r.repo.get_all_jobs().unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+    let kid = all.iter().find(|j| j.parent_job_id == Some(id)).expect("the other video's job");
+    assert_eq!((kid.url.as_str(), kid.slug.as_str()), (format!("{ALBUM}#omni-item=3").as_str(), "01B_ANNA_TEST"));
+
+    // The retry, its album known or not. The other video ended in review, where
+    // dedup alone would not stop a second one.
+    r.sql("UPDATE queue SET status = 'REQUIRES_REVIEW' WHERE id = ?1", rusqlite::params![kid.id]);
+    for (album, said) in [("1|vp09.00.21.08|F\r\n2|NA|-\r\n3|vp09.00.30.08|F\r\n", "The post holds 2 videos"), ("x\r\n", "Could not count the videos of the post")] {
+        std::fs::write(r.root.join("stdout.txt"), album).unwrap();
+        run_again(&r, id);
+        let texts = run_catching_a_sniff(&r, id).await;
+        assert!(texts.iter().any(|t| t.contains(said)), "{said}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 2, "a retry queued an item again");
+        assert_eq!(r.row(id).index_str, "1A");
+    }
+
+    // The other video's job takes item 3 and asks nothing of the album.
+    std::fs::remove_file(r.root.join("runs.txt")).unwrap();
+    r.sql("UPDATE queue SET not_before = '2999-01-01T00:00:00Z' WHERE id = ?1", rusqlite::params![id]);
+    run_again(&r, kid.id);
+    let texts = run_catching_a_sniff(&r, kid.id).await;
+    assert_eq!(shim_runs(&r), ["download 3"]);
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+}
+
+/// P25.2 KEY: photos first: the job downloads the album's first video, item 3,
+/// and item 7 is `1B`. The row keeps the link that was sent.
+#[tokio::test]
+async fn an_album_that_starts_with_photos_downloads_its_first_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_album_shim("1|NA|-\r\n2|NA|-\r\n3|vp09.00.21.08|F\r\n4|NA|-\r\n5|NA|-\r\n6|NA|-\r\n7|avc1.64001f|F", FORBIDDEN);
+    let id = queue_album(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert_eq!(shim_runs(&r), ["album", "download 3"]);
+    assert!(texts.iter().any(|t| t.contains("The first video of the post is item 3 of 7")), "{texts:?}");
+    assert_eq!(r.row(id).url, ALBUM_SENT, "the row keeps what was sent");
+    let kids: Vec<(String, String)> =
+        r.repo.get_all_jobs().unwrap().into_iter().filter(|j| j.parent_job_id == Some(id)).map(|j| (j.url, j.index_str)).collect();
+    assert_eq!(kids, [(format!("{ALBUM}#omni-item=7"), "1B".to_string())]);
+
+    // One video after a photo: one job, its name unchanged.
+    let r = rig_album_shim("1|NA|-\r\n2|vp09.00.21.08|F", "ERROR: [Instagram] AbCdEfGhIj1: Requested format is not available");
+    let id = queue_album(&r);
+    r.run_job(r.lease(id)).await;
+    assert_eq!(shim_runs(&r), ["album", "download 2"]);
+    assert_eq!((r.row(id).index_str.as_str(), r.repo.get_all_jobs().unwrap().len()), ("1", 1));
+}
+
+/// P25.2 review KEY: the video of an album whose download is refused (403, which
+/// a post's job would sniff) never opens the post in the browser, though nothing
+/// else of it was queued: one video after a photo; the journalist asked for one;
+/// an article's sibling. A post that is one video keeps its fallback.
+#[tokio::test]
+async fn the_video_of_an_album_never_opens_the_post_in_the_browser() {
+    omni_core::net::refuse_lookups_for_tests();
+    let two = "1|NA|-\r\n2|vp09.00.21.08|F\r\n3|avc1.64001f|F";
+    for (album, max_videos, sibling, sniffs) in [
+        ("1|NA|-\r\n2|vp09.00.21.08|F", None, false, false),
+        ("1|vp09.00.21.08|F\r\n2|avc1.64001f|F", Some(1), false, false),
+        (two, Some(1), false, false),
+        (two, None, true, false),
+        ("NA|avc1.64001f|F", None, false, true),
+    ] {
+        let r = rig_album_shim(album, FORBIDDEN);
+        let mut new = NewJob::new(ALBUM_SENT, "1_ANNA_TEST", "ANNA");
+        new.max_videos = max_videos;
+        if sibling {
+            let article = r.queue(1);
+            r.sql("UPDATE queue SET status = 'COMPLETED' WHERE id = ?1", rusqlite::params![article]);
+            new.parent_job_id = Some(article);
+        }
+        let id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+        let before = r.repo.get_all_jobs().unwrap().len();
+        let texts = run_catching_a_sniff(&r, id).await;
+        let case = format!("{album:?} {max_videos:?} {sibling}");
+        assert_eq!(texts.iter().any(|t| t.contains("sniffing the page")), sniffs, "{case}: {texts:?}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), before, "{case}");
+        if !sniffs {
+            assert_eq!(r.row(id).error_code.as_deref(), Some("HTTP_403"), "{case}");
+        }
+    }
+}
+
+const PHOTO: &str = "ERROR: [Instagram] AbCdEfGhIj1: No video formats found!";
+
+/// P25.2 review KEY: the album could not be read for a passing reason and its
+/// first item is a photo: the job is tried again, not ended as a post without a
+/// video. Any other reason leaves the download's own verdict.
+#[tokio::test]
+async fn a_photo_first_after_an_unread_album_is_tried_again() {
+    omni_core::net::refuse_lookups_for_tests();
+    for (why, code, status, level) in [
+        ("ERROR: [Instagram] AbCdEfGhIj1: Unable to download webpage: The read operation timed out", "NETWORK", JobStatus::Pending, "WARN"),
+        ("ERROR: [Instagram] AbCdEfGhIj1: HTTP Error 429: Too Many Requests", "RATE_LIMITED", JobStatus::Pending, "WARN"),
+        ("ERROR: [Instagram] AbCdEfGhIj1: An extractor error has occurred", "NO_STREAM_FOUND", JobStatus::RequiresReview, "INFO"),
+    ] {
+        // The rate limit's cool-down would hold the download for two minutes: its probe is the only run then.
+        let r = rig_album_shim("", PHOTO);
+        std::fs::write(r.root.join("album-error.txt"), format!("{why}\r\n")).unwrap();
+        let id = queue_album(&r);
+        if code == "RATE_LIMITED" {
+            let photo = || Err(download_failure(PHOTO));
+            assert_eq!(classify_pipeline_error(&or_albums_failure(photo(), Some(ErrorCode::RateLimited)).unwrap_err()), ErrorCode::RateLimited);
+            assert_eq!(classify_pipeline_error(&or_albums_failure(photo(), Some(ErrorCode::ExtractTimeout)).unwrap_err()), ErrorCode::ExtractTimeout);
+            assert_eq!(classify_pipeline_error(&or_albums_failure(photo(), None).unwrap_err()), ErrorCode::NoStreamFound);
+            let refused = or_albums_failure(Err(download_failure(FORBIDDEN)), Some(ErrorCode::Network)).unwrap_err();
+            assert_eq!(classify_pipeline_error(&refused), ErrorCode::Http403, "only \"no video\" is replaced");
+            continue;
+        }
+        r.run_job(r.lease(id)).await;
+        assert_eq!(shim_runs(&r), ["album", "download 1"]);
+        let row = r.row(id);
+        assert_eq!((row.status, row.error_code.as_deref()), (status, Some(code)), "{:?}", row.error_message);
+        assert!(r.events(id, level).iter().any(|t| t.contains("Could not count the videos of the post")), "{:?}", r.all_events(id));
+        assert_eq!(r.events(id, "WARN").iter().any(|t| t.contains("may be missing")), level == "WARN");
+    }
+}
+
+/// P25.2 review: the album could not be read, and its first item is a video: it
+/// is delivered, and a warning says that others may be missing.
+#[tokio::test]
+async fn a_video_first_after_an_unread_album_is_delivered_with_a_warning() {
+    let Some(bin) = super::article_videos_tests::tools(false).filter(|b| b.join("bmxtranswrap.exe").is_file()) else {
+        eprintln!("WARNING: skipping the unread album delivery test -- no tools in bin/");
+        return;
+    };
+    omni_core::net::refuse_lookups_for_tests();
+    let mut r = rig_album_shim("", FORBIDDEN);
+    std::fs::write(r.root.join("album-error.txt"), "ERROR: [Instagram] AbCdEfGhIj1: Unable to download webpage: The read operation timed out\r\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(r.root.join("clip.mp4"), super::article_videos_tests::clip(&bin, scratch.path(), 2).await).unwrap();
+    std::fs::create_dir_all(r.root.join("watch")).unwrap();
+    let tool = |t: &str| bin.join(t);
+    let engine = BroadcastEngine::new(
+        r.repo.clone(),
+        r.root.join("fake-yt-dlp.cmd"),
+        tool("ffmpeg.exe"),
+        tool("ffprobe.exe"),
+        tool("bmxtranswrap.exe"),
+        r.root.join("temp"),
+        r.root.join("watch"),
+    );
+    r.engine = Arc::new(engine.with_pacing(1, 0));
+    let id = queue_album(&r);
+    assert_eq!(id, 1, "the shim writes job 1's file");
+    r.run_job(r.lease(id)).await;
+    assert_eq!(shim_runs(&r), ["album", "download 1"]);
+    assert_eq!(r.row(id).status, JobStatus::Completed, "{:?}", r.all_events(id));
+    assert_eq!(std::fs::read_dir(r.root.join("watch")).unwrap().count(), 1);
+    assert!(r.events(id, "WARN").iter().any(|t| t.contains("(NETWORK)") && t.contains("may be missing")), "{:?}", r.all_events(id));
+}
+
+/// P25.2 review: yt-dlp's page scan names an article's album, alone or as the
+/// first of several: the job downloads the album's first video and queues none
+/// of the album's others.
+#[tokio::test]
+async fn an_album_the_page_scan_names_gives_its_first_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    let other = "https://www.instagram.com/reel/ZyXwVuTsRq1/";
+    for videos in [vec![ALBUM.to_string()], vec![ALBUM.to_string(), other.to_string()]] {
+        let r = rig_album_shim("1|NA|-\r\n2|vp09.00.21.08|F\r\n3|avc1.64001f|F", FORBIDDEN);
+        let id = r.queue(1);
+        let mut job = r.lease(id);
+        let page = job.url.clone();
+        let scan = omni_broadcast::downloader::PageScan { videos: videos.clone(), ..Default::default() };
+        let cancel = CancellationToken::new();
+        let a = ytdlp_attempt(&r.repo, &r.engine, OWNER, &mut job, &cancel, &page, &[], scan, None, None, &[], &Default::default()).await.unwrap().unwrap();
+        assert_eq!(shim_runs(&r).last().map(String::as_str), Some("download 2"), "{videos:?}");
+        assert!(a.album_read);
+        assert_eq!((job.url.as_str(), a.page_referer.as_deref()), (format!("{ALBUM}#omni-item=2").as_str(), Some(page.as_str())));
+        assert!(!r.repo.get_all_jobs().unwrap().iter().any(|j| j.url.contains("omni-item")), "an item of the album was queued");
+        assert!(r.events(id, "INFO").iter().any(|t| t.contains("the other 1 are not queued")), "{:?}", r.all_events(id));
+    }
+}
+
+/// Queues an article whose page scan names one video, the post `ALBUM`.
+fn queue_article_of_album(r: &Rig) -> i64 {
+    let id = r.queue(1);
+    let page = r.row(id).url;
+    let scan = serde_json::json!({ "_type": "playlist", "extractor": "example", "webpage_url": page, "entries": [{ "url": ALBUM }] });
+    std::fs::write(r.root.join("page.json"), scan.to_string()).unwrap();
+    id
+}
+
+/// P25.2 review KEY: an article that only embeds an album is no post: when the
+/// album gives no video (photos only, or its download is refused), the article
+/// is still opened in the browser, whose own player may be there.
+#[tokio::test]
+async fn an_article_whose_album_gives_no_video_is_still_opened_in_the_browser() {
+    omni_core::net::refuse_lookups_for_tests();
+    let mut wrong = Vec::new();
+    for (album, error, said) in [
+        ("1|NA|-\r\n2|NA|-", PHOTO, "The post holds 2 items and no video"),
+        ("1|NA|-\r\n2|vp09.00.21.08|F\r\n3|avc1.64001f|F", FORBIDDEN, "The first video of the post is item 2 of 3"),
+    ] {
+        let r = rig_album_shim(album, error);
+        let id = queue_article_of_album(&r);
+        let texts = run_catching_a_sniff(&r, id).await;
+        assert!(texts.iter().any(|t| t.contains(said)), "the album was not read: {texts:?}");
+        assert_eq!(shim_runs(&r).len(), 2, "the album, then one download: {:?}", shim_runs(&r));
+        if !texts.iter().any(|t| t.contains("sniffing the page")) {
+            wrong.push(said);
+        }
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
+    }
+    assert!(wrong.is_empty(), "never opened in the browser: {wrong:?}");
+}
+
+/// P25.2 review KEY: an article's album that is rate limited, its first item a
+/// photo: the article is opened in the browser now, not left waiting for the post.
+#[tokio::test]
+async fn an_article_whose_album_is_rate_limited_is_still_opened_in_the_browser() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_album_shim("", PHOTO);
+    std::fs::write(r.root.join("album-error.txt"), "ERROR: [Instagram] AbCdEfGhIj1: HTTP Error 429: Too Many Requests\r\n").unwrap();
+    let id = queue_article_of_album(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert!(texts.iter().any(|t| t.contains("Could not count the videos of the post (RATE_LIMITED)")), "{texts:?}");
+    assert_eq!(shim_runs(&r), ["album", "download 1"]);
+    assert_ne!(r.row(id).error_code.as_deref(), Some("RATE_LIMITED"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+}
+
+/// An article on a local site whose main video is the post `ALBUM`, photo first,
+/// then two videos; a download fails with `download_error`.
+async fn rig_article_with_album(download_error: &str) -> (Rig, i64) {
+    let text = "Εφευρεμένο κείμενο για μια εφευρεμένη γιορτή σε ένα εφευρεμένο χωριό. ".repeat(5);
+    let page = format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>Δοκιμή</title></head><body><main><article><h1>Τίτλος</h1><p>{text}</p><blockquote class=\"instagram-media\" data-instgrm-permalink=\"{ALBUM}/\"><p>Post</p></blockquote></article></main></body></html>");
+    let port = super::article_videos_tests::site(vec![("/nea/giorti/", page.into_bytes())]).await;
+    let r = rig_album_shim("1|NA|-\r\n2|vp09.00.21.08|F\r\n3|avc1.64001f|F", download_error);
+    omni_browser::adblock::UnifiedAdBlocker::init(r.root.join("adblock"));
+    let id = r
+        .repo
+        .enqueue(&NewJob::new(format!("http://127.0.0.1:{port}/nea/giorti/"), "1_ANNA_TEST", "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+        .unwrap()
+        .job_id();
+    (r, id)
+}
+
+/// `run_job` on such an article, with the local site allowed.
+async fn run_article(r: &Rig, id: i64, mode: RepairMode) {
+    let mut ctx = r.ctx();
+    ctx.cfg.egress_allow = super::article_videos_tests::loopback();
+    ctx.cfg.mode = mode;
+    let health = HealthState::new();
+    let canary = Arc::new(canary::CanaryEnv::new(r.repo.clone(), health.clone(), r.root.join("bin"), "stable".into()));
+    run_job(&r.repo, &r.engine, OWNER, r.lease(id), CancellationToken::new(), &r.root.join("evidence"), &ctx, &health, &canary).await.unwrap();
+}
+
+/// P25.2 review KEY: an article whose main video, found by the browser, is an
+/// album that starts with a photo: the job downloads the album's first video.
+#[tokio::test]
+async fn an_articles_main_album_gives_its_first_video() {
+    if super::article_videos_tests::tools(true).is_none() {
+        return;
+    }
+    omni_core::net::refuse_lookups_for_tests();
+    let (r, id) = rig_article_with_album(FORBIDDEN).await;
+    run_article(&r, id, RepairMode::Off).await;
+    assert_eq!(shim_runs(&r), ["album", "download 2"], "{:?}", r.all_events(id));
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
+    assert!(r.events(id, "INFO").iter().any(|t| t.contains("the other 1 are not queued")), "{:?}", r.all_events(id));
+}
+
+/// P25.2 review KEY: the browser found the article's album and its download gave
+/// no video: the article still reaches the repair ladder.
+#[tokio::test]
+async fn an_article_whose_album_failed_still_reaches_the_repair_ladder() {
+    if super::article_videos_tests::tools(true).is_none() {
+        return;
+    }
+    omni_core::net::refuse_lookups_for_tests();
+    let (r, id) = rig_article_with_album(PHOTO).await;
+    run_article(&r, id, RepairMode::Hold).await;
+    assert_eq!(shim_runs(&r)[..2], ["album", "download 2"], "{:?}", r.all_events(id));
+    assert!(r.repo.latest_attempt(id).unwrap().is_some(), "no repair was tried: {:?}", r.all_events(id));
+}
+
+/// P25.2 review: the title of a photo-first album goes to the row's own link; a
+/// row that holds another link keeps none.
+#[test]
+fn an_albums_title_is_kept_though_its_first_video_has_a_place() {
+    for (row, kept) in [(ALBUM_SENT, true), ("https://news.example/story-1", false)] {
+        let r = rig();
+        let id = r.repo.enqueue(&NewJob::new(row, "1_ANNA_TEST", "ANNA"), 24).unwrap().job_id();
+        let said = omni_broadcast::downloader::LinkInfo { uploader: Some("Example Desk".into()), description: Some("Μια εφευρεμένη γιορτή".into()), ..Default::default() };
+        source_words_note(r.repo.clone())(id, &format!("{ALBUM}#omni-item=3"), said);
+        assert_eq!(r.row(id).source_title.is_some(), kept, "{row}");
+    }
+}
+
+/// P25.2: photos only: one job, which ends as a post without a video and never
+/// opens the post in the browser.
+#[tokio::test]
+async fn an_album_of_photos_ends_without_a_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_album_shim("1|NA|-\r\n2|NA|-\r\n3|NA|-", "ERROR: [Instagram] AbCdEfGhIj1: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q=");
+    let id = queue_album(&r);
+    let texts = run_catching_a_sniff(&r, id).await;
+    assert_eq!(shim_runs(&r), ["album", "download 1"]);
+    assert!(texts.iter().any(|t| t == "The post holds 3 items and no video"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("sniffing the page")), "{texts:?}");
+    let row = r.row(id);
+    assert_eq!((row.status, row.error_code.as_deref()), (JobStatus::RequiresReview, Some("NO_STREAM_FOUND")));
+    assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1);
+}
+
+/// P25.2: a link sent as a reel is one video: no extra request for it.
+#[tokio::test]
+async fn a_reel_is_not_asked_for_an_album() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_album_shim("1|NA|-\r\n2|vp09.00.21.08|F", "ERROR: [Instagram] AbCdEfGhIj1: Requested format is not available");
+    let id = r
+        .repo
+        .enqueue(&NewJob::new("https://www.instagram.com/reel/AbCdEfGhIj1/", "1_ANNA_TEST", "ANNA"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)
+        .unwrap()
+        .job_id();
+    r.run_job(r.lease(id)).await;
+    assert_eq!(shim_runs(&r), ["download 1"]);
+}
+
+/// P25.2: an article's album as a sibling job downloads the album's first video,
+/// queues nothing more and says how many it left.
+#[tokio::test]
+async fn an_articles_album_takes_its_first_video_and_queues_nothing() {
+    omni_core::net::refuse_lookups_for_tests();
+    let r = rig_album_shim("1|NA|-\r\n2|vp09.00.21.08|F\r\n3|NA|-\r\n4|avc1.64001f|F\r\n5|avc1.64001f|F", "ERROR: [Instagram] AbCdEfGhIj1: Requested format is not available");
+    let article = r.queue(1);
+    r.sql("UPDATE queue SET status = 'COMPLETED' WHERE id = ?1", rusqlite::params![article]);
+    let mut new = NewJob::new(ALBUM, "1B_ANNA_TEST", "ANNA");
+    new.index_str = "1B".into();
+    new.parent_job_id = Some(article);
+    let id = r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    r.run_job(r.lease(id)).await;
+    assert_eq!(shim_runs(&r), ["album", "download 2"]);
+    assert_eq!((r.repo.get_all_jobs().unwrap().len(), r.row(id).index_str.as_str()), (2, "1B"));
+    let texts = r.events(id, "INFO");
+    assert!(texts.iter().any(|t| t.contains("The post holds 3 videos") && t.contains("the other 2 are not queued")), "{texts:?}");
+}
+
+/// P25.2: an album in an article is a candidate when any of its items is a
+/// video, though its first is a photo; one of photos only is not. Its answer is
+/// asked for once in an attempt.
+#[tokio::test]
+async fn an_embedded_album_counts_when_any_item_is_a_video() {
+    omni_core::net::refuse_lookups_for_tests();
+    use omni_broadcast::downloader::{Probe, ProbeCache};
+    for (album, kept, state) in [
+        ("1|NA|-\r\n2|vp09.00.21.08|F", true, Probe::Unknown),
+        ("1|NA|-\r\n2|NA|-", false, Probe::Dead(ErrorCode::NoStreamFound)),
+        // Not known: nothing is proven.
+        ("x", true, Probe::Unknown),
+        // yt-dlp says it itself of a post that is one photo.
+        ("no video", false, Probe::Dead(ErrorCode::NoStreamFound)),
+    ] {
+        let r = rig_album_shim(album, FORBIDDEN);
+        if album == "no video" {
+            std::fs::write(r.root.join("album-error.txt"), "ERROR: [Instagram] AbCdEfGhIj1: There is no video in this post\r\n").unwrap();
+        }
+        let id = r.queue(1);
+        let probes = ProbeCache::new();
+        let left = without_videoless_posts(&r.repo, &r.engine, &probes, id, &[ALBUM.to_string()], &CancellationToken::new()).await;
+        assert_eq!(!left.is_empty(), kept, "{album:?}");
+        assert_eq!(r.engine.probe_candidate(&probes, id, ALBUM, None, None, None).await, state, "{album:?}");
+        let albums = shim_runs(&r).iter().filter(|l| *l == "album").count();
+        assert_eq!(albums, if matches!(album, "x" | "no video") { 2 } else { 1 }, "{album:?}");
+    }
+}
+
+/// P25.2: a cancel while the album is asked about stops there; a job that is no
+/// longer ours queues nothing. Neither writes to the job.
+#[tokio::test]
+async fn an_album_of_a_cancelled_or_lost_job_queues_nothing() {
+    omni_core::net::refuse_lookups_for_tests();
+    for (owner, cancelled) in [(OWNER, true), ("host:9:9", false)] {
+        let r = rig_album_shim("1|NA|-\r\n2|vp09.00.21.08|F\r\n3|vp09.00.21.08|F", FORBIDDEN);
+        let id = queue_album(&r);
+        let mut job = r.lease(id);
+        let before = r.events(id, "INFO");
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let probes = omni_broadcast::downloader::ProbeCache::new();
+        let got = take_album_videos(&r.repo, &r.engine, &probes, owner, &mut job, ALBUM, Some(&[]), &cancel).await;
+        assert_eq!((got, job.url.as_str()), (None, ALBUM_SENT), "{owner}");
+        assert_eq!(r.repo.get_all_jobs().unwrap().len(), 1, "{owner}");
+        assert_eq!((r.row(id).index_str.as_str(), r.events(id, "INFO")), ("1", before), "{owner}");
+        assert!(r.events(id, "WARN").is_empty(), "{owner}");
+    }
+}
+
 /// P11.15b2: the nightly retention pass also sweeps `temp/captures`.
 #[test]
 fn the_retention_pass_sweeps_the_capture_folders() {

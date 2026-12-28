@@ -75,7 +75,8 @@ pub fn normalize(raw: &str) -> String {
     }
 
     // Split host[:port] / path ? query # fragment. The fragment is dropped (it
-    // never reaches the server), except our own video number on an X post (P18.29).
+    // never reaches the server), except our own video number on an X post (P18.29)
+    // or an Instagram album (P25.2).
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (authority, path_and_query) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -96,6 +97,7 @@ pub fn normalize(raw: &str) -> String {
     }
 
     let mut path = path.to_string();
+    let sent_path = path.clone();
     let mut params = parse_query(query);
 
     apply_host_rules(&mut host, &mut path, &mut params);
@@ -137,7 +139,8 @@ pub fn normalize(raw: &str) -> String {
     // Video K of a post with several is its own asset (P18.29); the number is
     // kept on a bare post only, so every other key is what it was.
     if let Some(k) = item_of_fragment(fragment) {
-        if params.is_empty() && is_post_path(&host, &path) {
+        let post = (is_post_path(&host, &path) && k <= MAX_POST_ITEMS) || (is_album_path(&host, &path) && sent_as_post(&sent_path));
+        if params.is_empty() && post {
             out.push('#');
             out.push_str(POST_ITEM_FRAGMENT);
             out.push_str(&k.to_string());
@@ -147,26 +150,65 @@ pub fn normalize(raw: &str) -> String {
 }
 
 /// The fragment that names video K of an X post with several (P18.29):
-/// `https://x.com/i/status/{id}#omni-item=K`, K in 2..=[`MAX_POST_ITEMS`]. It is
-/// ours: it never reaches yt-dlp, a browser or a log line.
+/// `https://x.com/i/status/{id}#omni-item=K`, K in 2..=[`MAX_POST_ITEMS`], and
+/// item K of an Instagram album (P25.2), whose photos count too:
+/// `https://www.instagram.com/p/{shortcode}#omni-item=K`, K in
+/// 2..=[`MAX_ALBUM_ITEMS`]. It is ours: it never reaches yt-dlp, a browser or a
+/// log line.
 pub const POST_ITEM_FRAGMENT: &str = "omni-item=";
 
 /// At most this many videos of one post are downloaded (the job and its items).
 pub const MAX_POST_ITEMS: u32 = 10;
 
-/// `omni-item=K` with K in 2..=[`MAX_POST_ITEMS`], digits only, no leading zero.
+/// The photos and videos one Instagram album may hold (P25.2).
+pub const MAX_ALBUM_ITEMS: u32 = 20;
+
+/// `omni-item=K` with K in 2..=[`MAX_ALBUM_ITEMS`], digits only, no leading zero.
+/// An X post's K ends at [`MAX_POST_ITEMS`]: the caller's check.
 fn item_of_fragment(f: &str) -> Option<u32> {
     let digits = f.strip_prefix(POST_ITEM_FRAGMENT)?;
     if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() > 2 {
         return None;
     }
     let k: u32 = digits.parse().ok()?;
-    (2..=MAX_POST_ITEMS).contains(&k).then_some(k)
+    (2..=MAX_ALBUM_ITEMS).contains(&k).then_some(k)
 }
 
 /// `host` and `path` (as [`normalize`] leaves them) are one bare X post.
 fn is_post_path(host: &str, path: &str) -> bool {
     host == "x.com" && path.strip_prefix("/i/status/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `host` and `path` (as [`normalize`] leaves them) are one Instagram post.
+fn is_album_path(host: &str, path: &str) -> bool {
+    host == "www.instagram.com" && path.strip_prefix("/p/").is_some_and(is_shortcode)
+}
+
+/// A code that looks like an Instagram shortcode: `/reels/audio/{id}` is an
+/// audio page, not a reel called «audio» (P14.8b).
+fn is_shortcode(c: &str) -> bool {
+    c.len() >= 5
+        && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !INSTAGRAM_PATH_WORDS.contains(&c.to_ascii_lowercase().as_str())
+}
+
+/// An Instagram path as it was sent names a post (`/p/`, with or without the
+/// account in front), not a reel or an IGTV video.
+fn sent_as_post(path: &str) -> bool {
+    path.split('/').filter(|s| !s.is_empty()).take(2).find(|s| matches!(*s, "p" | "reel" | "reels" | "tv")) == Some("p")
+}
+
+/// A direct link to one Instagram post sent as `/p/{shortcode}` (P25.2), which
+/// may be an album of photos and videos: its key,
+/// `https://www.instagram.com/p/{shortcode}`. `None` for a link sent as a reel
+/// or an IGTV video (one video), an item URL, a profile, or another site.
+pub fn instagram_post(url: &str) -> Option<String> {
+    let key = normalize(url);
+    let rest = key.strip_prefix("https://").or_else(|| key.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let sent = url.split_once("://").map_or(url, |(_, r)| r);
+    let sent = sent.split(['?', '#']).next()?.split_once('/')?.1;
+    (is_album_path(host, &format!("/{path}")) && sent_as_post(sent)).then_some(key)
 }
 
 /// A direct link to one whole X post (P18.29): its key,
@@ -185,10 +227,10 @@ pub fn x_post(url: &str) -> Option<String> {
 pub fn post_item(url: &str) -> Option<(&str, u32)> {
     let (base, fragment) = url.split_once('#')?;
     let k = item_of_fragment(fragment)?;
-    x_post(base).is_some().then_some((base, k))
+    ((k <= MAX_POST_ITEMS && x_post(base).is_some()) || instagram_post(base).is_some()).then_some((base, k))
 }
 
-/// The URL of video `k` of `post` (an [`x_post`] key).
+/// The URL of video `k` of `post` (an [`x_post`] or [`instagram_post`] key).
 pub fn with_post_item(post: &str, k: u32) -> String {
     format!("{post}#{POST_ITEM_FRAGMENT}{k}")
 }
@@ -301,17 +343,11 @@ fn apply_host_rules(host: &mut String, path: &mut String, params: &mut BTreeMap<
         "www.instagram.com" => {
             // A post, a reel or an IGTV video by its shortcode, with or without
             // the account's name in front, is /p/{shortcode}. Only a code that
-            // looks like a shortcode counts: `/reels/audio/{id}` is an audio page,
-            // not a reel called «audio» (P14.8b).
-            let shortcode = |c: &str| {
-                c.len() >= 5
-                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                    && !INSTAGRAM_PATH_WORDS.contains(&c.to_ascii_lowercase().as_str())
-            };
+            // looks like a shortcode counts ([`is_shortcode`]).
             let kind = |k: &str| matches!(k, "p" | "reel" | "reels" | "tv");
             let at = match segs.as_slice() {
-                [k, code, ..] if kind(k) && shortcode(code) => Some(code.clone()),
-                [_, k, code, ..] if kind(k) && shortcode(code) => Some(code.clone()),
+                [k, code, ..] if kind(k) && is_shortcode(code) => Some(code.clone()),
+                [_, k, code, ..] if kind(k) && is_shortcode(code) => Some(code.clone()),
                 _ => None,
             };
             if let Some(code) = at {
@@ -866,6 +902,84 @@ mod tests {
             ("https://x.com/NewsDeskOne#omni-item=2", "https://x.com/NewsDeskOne"),
         ] {
             assert_eq!(normalize(with), normalize(without), "{with}");
+        }
+    }
+
+    /// P25.2: item K of an Instagram album is its own key; the fragment counts on
+    /// a link sent as a post only, and no key without it changed.
+    #[test]
+    fn each_item_of_an_album_is_its_own_key_and_no_other_key_changed() {
+        let post = "https://www.instagram.com/p/AbCdEfGhIj1";
+        for (sent, key) in [
+            ("https://instagram.com/p/AbCdEfGhIj1/?igsh=abc#omni-item=3", "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=3"),
+            ("https://www.instagram.com/newsdesk/p/AbCdEfGhIj1#omni-item=20", "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=20"),
+            // What the keys were before, fragment or not.
+            ("https://www.instagram.com/p/AbCdEfGhIj1/?img_index=3", post),
+            ("https://www.instagram.com/p/AbCdEfGhIj1#omni-item=1", post),
+            ("https://www.instagram.com/p/AbCdEfGhIj1#omni-item=21", post),
+            ("https://www.instagram.com/p/AbCdEfGhIj1#omni-item=03", post),
+            ("https://www.instagram.com/p/AbCdEfGhIj1#comments", post),
+            ("https://www.instagram.com/reel/AbCdEfGhIj1/#omni-item=3", post),
+            ("https://www.instagram.com/newsdesk/reel/AbCdEfGhIj1/", post),
+            ("https://www.instagram.com/tv/AbCdEfGhIj1/#omni-item=3", post),
+            ("https://www.instagram.com/newsdesk/#omni-item=3", "https://www.instagram.com/newsdesk"),
+            ("https://www.instagram.com/reels/audio/123456789/#omni-item=3", "https://www.instagram.com/reels/audio/123456789"),
+            ("https://www.instagram.com/p/AbC#omni-item=3", "https://www.instagram.com/p/AbC"),
+            ("https://www.facebook.com/watch?v=1#omni-item=3", "https://www.facebook.com/watch?v=1"),
+            ("https://x.com/i/status/123#omni-item=11", "https://x.com/i/status/123"),
+        ] {
+            assert_eq!(normalize(sent), key, "{sent}");
+            assert_eq!(normalize(key), key, "idempotent: {key}");
+        }
+    }
+
+    #[test]
+    fn instagram_post_is_a_link_sent_as_a_post_only() {
+        for url in [
+            "https://www.instagram.com/p/AbCdEfGhIj1/",
+            "https://instagram.com/p/AbCdEfGhIj1?igsh=abc&img_index=2",
+            "https://m.instagram.com/newsdesk/p/AbCdEfGhIj1/",
+            "www.instagram.com/p/AbCdEfGhIj1",
+        ] {
+            assert_eq!(instagram_post(url).as_deref(), Some("https://www.instagram.com/p/AbCdEfGhIj1"), "{url}");
+            assert_eq!(x_post(url), None, "{url}");
+        }
+        for url in [
+            "https://www.instagram.com/reel/AbCdEfGhIj1/",
+            "https://www.instagram.com/reels/AbCdEfGhIj1/",
+            "https://www.instagram.com/newsdesk/reel/AbCdEfGhIj1/",
+            "https://www.instagram.com/tv/AbCdEfGhIj1/",
+            "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=2",
+            "https://www.instagram.com/newsdesk/",
+            "https://www.instagram.com/p/",
+            "https://www.instagram.com/stories/newsdesk/123456789",
+            "https://www.example.org/p/AbCdEfGhIj1",
+            "https://x.com/i/status/123",
+            "attachment://p/AbCdEfGhIj1",
+        ] {
+            assert_eq!(instagram_post(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_album_item_url_round_trips_and_nothing_else_is_one() {
+        let post = instagram_post("https://instagram.com/newsdesk/p/AbCdEfGhIj1/?igsh=abc").unwrap();
+        for k in 2..=MAX_ALBUM_ITEMS {
+            let item = with_post_item(&post, k);
+            assert_eq!(post_item(&item), Some((post.as_str(), k)), "{item}");
+            assert_eq!(normalize(&item), item, "the item URL is its own key");
+        }
+        for url in [
+            "https://www.instagram.com/p/AbCdEfGhIj1",
+            "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=0",
+            "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=1",
+            "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=21",
+            "https://www.instagram.com/p/AbCdEfGhIj1#omni-item=02",
+            "https://www.instagram.com/reel/AbCdEfGhIj1#omni-item=2",
+            "https://www.instagram.com/newsdesk#omni-item=2",
+            "https://x.com/i/status/123#omni-item=11",
+        ] {
+            assert_eq!(post_item(url), None, "{url}");
         }
     }
 

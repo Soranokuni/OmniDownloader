@@ -857,6 +857,12 @@ pub(crate) fn source_words_note(repo: Repository) -> omni_broadcast::pipeline::S
         if omni_core::locker::is_locker(url) || (info.uploader.is_none() && info.description.is_none()) {
             return;
         }
+        // The first video of an album is downloaded by its place (P25.2): the row's link is the post.
+        let sent = omni_core::urlnorm::post_item(url).and_then(|(post, _)| {
+            let row = repo.get_job(job_id).ok().flatten()?;
+            (omni_core::urlnorm::instagram_post(&row.url).as_deref() == Some(post)).then_some(row.url)
+        });
+        let url = sent.as_deref().unwrap_or(url);
         let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
         if let Some(title) = omni_email::link_titles::info_from_post(&post, url).and_then(|i| i.title) {
             keep_source_title(&repo, job_id, url, &title);
@@ -1379,6 +1385,8 @@ async fn run_job_steps(
     let mut deferred_scan: Option<omni_broadcast::downloader::PageScan> = None;
     // yt-dlp's failed download of the job's own link, for the nightly build's try (P18.8).
     let mut own_try: Option<nightly_rung::OwnAttempt> = None;
+    // The job's own link is an Instagram post whose items were read (P25.2).
+    let mut album_read = false;
     let mut process_result = if let Some(made) = reused {
         made
     } else if sniff_first {
@@ -1408,6 +1416,7 @@ async fn run_job_steps(
                 page_referer = a.page_referer;
                 scan_siblings.extend(a.scan_siblings);
                 siblings_hold_the_rest = a.siblings_hold_the_rest;
+                album_read = is_platform && a.album_read;
                 pick_refused = a.only_furniture;
                 furniture_urls.extend(a.furniture_urls);
                 login_site = a.login_site;
@@ -1445,8 +1454,10 @@ async fn run_job_steps(
     // The post's other videos are this job's children, queued now or by an earlier
     // attempt (P18.29): the browser, or the repair ladder, could take one of them
     // as this job's video (the sniffed streams are not their addresses). The job
-    // ends with its own download's failure, as an item job does.
-    let has_post_items = scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
+    // ends with its own download's failure, as an item job does. The same when the
+    // job's own link is an album, whatever was queued (P25.2): its page plays other
+    // posts' videos too. Not for an article that embeds one: its own player may be there.
+    let mut has_post_items = album_read || scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
 
     // A direct share's error text says the link that was sent, never the direct address (P11.15a2).
     if locker_direct {
@@ -1785,6 +1796,15 @@ async fn run_job_steps(
                             mark_from_player(repo, job_id, owner);
                         }
                         retry_job.url = primary;
+                        // The article's own video may be an album whose first item is a photo (P25.2).
+                        let mut album_unread = None;
+                        if let Some(post) = omni_core::urlnorm::instagram_post(&retry_job.url) {
+                            let Some(album) = take_album_videos(repo, engine, &probes, owner, &mut retry_job, &post, None, &cancel).await else {
+                                return Ok(());
+                            };
+                            has_post_items |= is_platform && album.read;
+                            album_unread = album.unread;
+                        }
                         sniff_referer = Some(referer.clone());
                         if !repo.set_stage(job_id, owner, JobStage::Download)? {
                             warn!("Job #{job_id}: no longer ours; not downloading the sniffed stream");
@@ -1801,6 +1821,7 @@ async fn run_job_steps(
                                 delivery,
                             )
                             .await;
+                        process_result = or_albums_failure(process_result, album_unread);
                     }
                     None if all_dead.is_some() => {
                         // Every video the browser found is gone: the job ends as a failed
@@ -2642,6 +2663,8 @@ struct YtdlpAttempt {
     furniture_urls: Vec<String>,
     login_site: Option<String>,
     login_guard: Option<omni_broadcast::pipeline::LoginSiteGuard>,
+    /// See [`AlbumTake::read`].
+    album_read: bool,
     /// The job as yt-dlp downloaded it, when it did (not a verdict on the page scan).
     downloaded: Option<omni_core::models::Job>,
 }
@@ -2801,17 +2824,37 @@ async fn ytdlp_attempt(
                 n = engine.post_video_count(&probes, job_id, &job.url) => n,
             };
             match counted {
-                Ok(n) if n >= 2 => scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &post, n, queued)),
+                Ok(n) if n >= 2 => {
+                    let others = omni_broadcast::article::x_post_others(&post, n);
+                    scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &others, queued));
+                }
                 Ok(_) => {}
                 Err(code) => note_event(
                     repo,
                     job_id,
-                    "INFO",
+                    "WARN",
                     Some(JobStage::Extract),
                     &format!("Could not count the videos of the post ({}); this job takes its first video", code.as_str()),
                 ),
             }
         }
+    }
+    // An Instagram post may be an album, its first item a photo (P25.2). Only one the
+    // journalist sent has its other videos queued: not an article's, whether it is
+    // this sibling job, the page scan's pick, or the one video yt-dlp reads there.
+    let own = omni_core::urlnorm::instagram_post(&job.url);
+    let sent = own.is_some() && job.parent_job_id.is_none() && page_referer.is_none();
+    let only_scanned = videos.first().filter(|_| scan_count == 1).and_then(|u| omni_core::urlnorm::instagram_post(u));
+    let mut album = AlbumTake::default();
+    if let Some(post) = own.or(only_scanned) {
+        let Some(taken) = take_album_videos(repo, engine, &probes, owner, job, &post, sent.then_some(queued), cancel).await else {
+            return Ok(None);
+        };
+        if !sent && omni_core::urlnorm::post_item(&job.url).is_some() {
+            page_referer.get_or_insert_with(|| orig_url.to_string());
+        }
+        scan_siblings.extend(taken.items.iter().cloned());
+        album = taken;
     }
     if !still_ours(repo, job_id, owner) {
         warn!("Job #{job_id}: no longer ours; not downloading");
@@ -2870,7 +2913,11 @@ async fn ytdlp_attempt(
             )
             .await
     };
+    // Only for the post's own job: an article is opened in the browser now, not later (P25.2).
+    let unread = album.unread.filter(|_| omni_core::urlnorm::instagram_post(orig_url).is_some());
+    let result = or_albums_failure(result, unread);
     Ok(Some(YtdlpAttempt {
+        album_read: album.read,
         downloaded,
         result,
         page_referer,
@@ -2882,6 +2929,98 @@ async fn ytdlp_attempt(
         login_site,
         login_guard,
     }))
+}
+
+/// The videos of the Instagram post `post` behind `job` (P25.2), whatever their
+/// places among its photos: this job takes the first (`job.url` in memory only;
+/// the row keeps what was sent) and the others are queued now as its children, as
+/// an X post's are, unless `queued` (its children so far) is `None`: an article's
+/// post, of which the job only takes the first video. A post with no video, or one
+/// that could not be read, is downloaded as it was sent, and yt-dlp says what is
+/// wrong with it. `None`: cancelled, or no longer ours; nothing was written.
+async fn take_album_videos(
+    repo: &Repository,
+    engine: &BroadcastEngine,
+    probes: &omni_broadcast::downloader::ProbeCache,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    post: &str,
+    queued: Option<&[String]>,
+    cancel: &CancellationToken,
+) -> Option<AlbumTake> {
+    use omni_core::urlnorm::with_post_item;
+    let job_id = job.id;
+    let album = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        a = engine.album_videos(probes, job_id, post) => a,
+    };
+    if cancel.is_cancelled() || !still_ours(repo, job_id, owner) {
+        warn!("Job #{job_id}: no longer ours; not taking the post's videos");
+        return None;
+    }
+    let say = |line: String| note_event(repo, job_id, "INFO", Some(JobStage::Extract), &line);
+    let album = match album {
+        Ok(a) => a,
+        Err(code) if matches!(code, ErrorCode::Network | ErrorCode::RateLimited | ErrorCode::ExtractTimeout) => {
+            let line = format!(
+                "Could not count the videos of the post ({}); this job takes its first item, and other videos of the post may be missing",
+                code.as_str()
+            );
+            note_event(repo, job_id, "WARN", Some(JobStage::Extract), &line);
+            return Some(AlbumTake { unread: Some(code), ..Default::default() });
+        }
+        Err(code) => {
+            say(format!("Could not count the videos of the post ({}); this job takes its first video", code.as_str()));
+            return Some(AlbumTake::default());
+        }
+    };
+    // A post that is one video keeps the fallback of a single post.
+    let read = album.items > 1 || album.positions.is_empty();
+    let Some((&first, rest)) = album.positions.split_first() else {
+        say(format!("The post holds {} items and no video", album.items));
+        return Some(AlbumTake { read, ..Default::default() });
+    };
+    let mut items = Vec::new();
+    if let Some(queued) = queued {
+        let others: Vec<(u32, String)> = rest.iter().map(|k| (*k, with_post_item(post, *k))).collect();
+        items = omni_broadcast::article::queue_post_items(repo, owner, job, &others, queued);
+    } else if !rest.is_empty() {
+        say(format!("The post holds {} videos; this job downloads the first, the other {} are not queued", rest.len() + 1, rest.len()));
+    }
+    if first > 1 {
+        say(format!("The first video of the post is item {first} of {}; this job downloads it", album.items));
+        job.url = with_post_item(post, first);
+    }
+    Some(AlbumTake { items, read, unread: None })
+}
+
+/// What [`take_album_videos`] made of a post.
+#[derive(Debug, Default, PartialEq)]
+struct AlbumTake {
+    /// The item URLs of the post's other videos, queued now or before.
+    items: Vec<String>,
+    /// The post is an album, or has no video. When it is the job's own link, its page
+    /// must not be opened for this job's video, neither by the sniffer nor by the repair ladder.
+    read: bool,
+    /// The passing reason its items could not be read.
+    unread: Option<ErrorCode>,
+}
+
+/// The download of a post whose items could not be read for a passing reason
+/// (P25.2) says "no video" of its first item only: that is the probe's failure,
+/// which is tried again, not a verdict on the post.
+fn or_albums_failure(
+    result: Result<omni_broadcast::pipeline::RunOutcome>,
+    unread: Option<ErrorCode>,
+) -> Result<omni_broadcast::pipeline::RunOutcome> {
+    match (result, unread) {
+        (Err(e), Some(code)) if classify_pipeline_error(&e) == ErrorCode::NoStreamFound => {
+            Err(anyhow::anyhow!("the first item of the post has no video, and its other items could not be read: {}", readable_cause(&e))
+                .context(code.as_str()))
+        }
+        (result, _) => result,
+    }
 }
 
 /// The site or yt-dlp's page scan named a video for this job: the API

@@ -1,7 +1,7 @@
 //! P18.29: an X post with several videos, against a real queue: every video is
 //! its own job, a retry or the same post sent again queues nothing twice.
 
-use omni_broadcast::article::{queue_post_items, queued_children};
+use omni_broadcast::article::{queue_post_items, queued_children, x_post_others};
 use omni_core::models::{Enqueued, Job, JobStatus, NewJob};
 use omni_core::repository::{Repository, DEFAULT_DEDUP_WINDOW_HOURS};
 
@@ -43,7 +43,7 @@ fn end_children(repo: &Repository, status: JobStatus) {
 #[test]
 fn a_post_with_three_videos_is_three_jobs() {
     let (_dir, repo, mut job) = leased_post_job();
-    let planned = queue_post_items(&repo, OWNER, &mut job, POST, 3, &[]);
+    let planned = queue_post_items(&repo, OWNER, &mut job, &x_post_others(POST, 3), &[]);
     assert_eq!(planned, vec![item(2), item(3)]);
 
     assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1A", "01A_MCR_SEISMOS"));
@@ -75,14 +75,14 @@ fn a_post_with_three_videos_is_three_jobs() {
 fn a_retry_never_queues_the_items_again() {
     for pass_children in [true, false] {
         let (_dir, repo, mut job) = leased_post_job();
-        queue_post_items(&repo, OWNER, &mut job, POST, 3, &[]);
+        queue_post_items(&repo, OWNER, &mut job, &x_post_others(POST, 3), &[]);
         end_children(&repo, JobStatus::RequiresReview);
         let before = repo.get_all_jobs().unwrap().len();
         assert_eq!(before, 3);
 
         let mut again = repo.get_job(job.id).unwrap().unwrap();
         let queued = if pass_children { queued_children(&repo.jobs_with_children(job.id).unwrap(), job.id) } else { Vec::new() };
-        let planned = queue_post_items(&repo, OWNER, &mut again, POST, 3, &queued);
+        let planned = queue_post_items(&repo, OWNER, &mut again, &x_post_others(POST, 3), &queued);
         assert_eq!(planned, vec![item(2), item(3)], "the items stay out of job 1's own extraction");
         assert_eq!(again.index_str, "1A");
         let after = repo.get_all_jobs().unwrap().len();
@@ -98,7 +98,7 @@ fn a_retry_never_queues_the_items_again() {
 #[test]
 fn the_same_post_sent_again_is_deduplicated_item_by_item() {
     let (_dir, repo, mut job) = leased_post_job();
-    queue_post_items(&repo, OWNER, &mut job, POST, 3, &[]);
+    queue_post_items(&repo, OWNER, &mut job, &x_post_others(POST, 3), &[]);
     let second = children(&repo, job.id)[0].clone();
 
     let again = repo.enqueue(&NewJob::new("https://twitter.com/NewsDeskOne/status/1900000000000000001", "1_MCR_SEISMOS", "MCR"), DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
@@ -117,7 +117,7 @@ fn the_same_post_sent_again_is_deduplicated_item_by_item() {
 #[test]
 fn a_lost_lease_queues_nothing() {
     let (_dir, repo, mut job) = leased_post_job();
-    assert!(queue_post_items(&repo, "host:9:9", &mut job, POST, 3, &[]).is_empty());
+    assert!(queue_post_items(&repo, "host:9:9", &mut job, &x_post_others(POST, 3), &[]).is_empty());
     assert_eq!(repo.get_all_jobs().unwrap().len(), 1);
     assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1", "1_MCR_SEISMOS"));
     assert_eq!(repo.get_job(job.id).unwrap().unwrap().slug, "1_MCR_SEISMOS");
@@ -127,7 +127,7 @@ fn a_lost_lease_queues_nothing() {
 #[test]
 fn a_single_video_post_is_left_exactly_as_it_was() {
     let (_dir, repo, mut job) = leased_post_job();
-    assert!(queue_post_items(&repo, OWNER, &mut job, POST, 1, &[]).is_empty());
+    assert!(queue_post_items(&repo, OWNER, &mut job, &x_post_others(POST, 1), &[]).is_empty());
     assert_eq!(repo.get_all_jobs().unwrap().len(), 1);
     assert_eq!((job.index_str.as_str(), job.slug.as_str()), ("1", "1_MCR_SEISMOS"));
     let row = repo.get_job(job.id).unwrap().unwrap();

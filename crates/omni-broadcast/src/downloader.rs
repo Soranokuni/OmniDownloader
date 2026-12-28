@@ -1787,12 +1787,52 @@ pub fn cacheable(a: &ProbeAnswer) -> bool {
             ))
 }
 
+/// Which items of an Instagram post are videos (P25.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumVideos {
+    /// The places of its videos, 1 first; empty for photos only.
+    pub positions: Vec<u32>,
+    /// How many photos and videos it holds.
+    pub items: u32,
+}
+
+/// The album probe's `--print`: one line per item of the post, its last field `F`
+/// for an item with a format to download, else `-`.
+const ALBUM_TEMPLATE: &str = "%(playlist_index)s|%(vcodec)s|%(format_id&F|-)s";
+
+/// [`ALBUM_TEMPLATE`] output. A video has a format whose codec is not `none`
+/// (sound only); a codec yt-dlp does not know is `NA`, as a photo's is, which has
+/// no format. A post that is one video or one photo is a single line whose place
+/// is `NA`. `None` (not known) when any line cannot be read, or the places do not
+/// rise.
+pub fn parse_album_lines(stdout: &str) -> Option<AlbumVideos> {
+    let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut album = AlbumVideos { positions: Vec::new(), items: 0 };
+    let mut last = 0;
+    for line in &lines {
+        let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+        let [place, codec, format] = fields[..] else { return None };
+        let place = if place == "NA" && lines.len() == 1 { 1 } else { place.parse::<u32>().ok()? };
+        if place <= last || place > omni_core::urlnorm::MAX_ALBUM_ITEMS || codec.is_empty() || !matches!(format, "F" | "-") {
+            return None;
+        }
+        last = place;
+        album.items += 1;
+        if format == "F" && codec != "none" {
+            album.positions.push(place);
+        }
+    }
+    (album.items > 0).then_some(album)
+}
+
 /// The merged probes of one extraction attempt (P18.23), so a link is asked of
 /// yt-dlp once however many of the attempt's steps want to know about it. One
 /// per attempt, made with [`ProbeCache::new`] and dropped with it: never shared
 /// across attempts or jobs, never persisted.
 pub struct ProbeCache {
     answers: std::sync::Mutex<std::collections::HashMap<(String, bool), ProbeAnswer>>,
+    /// The album probe's answers (P25.2), by post: another question than the merged probe's.
+    albums: std::sync::Mutex<std::collections::HashMap<String, AlbumVideos>>,
 }
 
 impl Default for ProbeCache {
@@ -1803,7 +1843,21 @@ impl Default for ProbeCache {
 
 impl ProbeCache {
     pub fn new() -> Self {
-        ProbeCache { answers: std::sync::Mutex::new(std::collections::HashMap::new()) }
+        ProbeCache { answers: Default::default(), albums: Default::default() }
+    }
+
+    /// The album kept for `post`, else `run`'s, kept when it is known.
+    pub async fn album<F, Fut>(&self, post: &str, run: F) -> Result<AlbumVideos, ErrorCode>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<AlbumVideos, ErrorCode>>,
+    {
+        if let Some(hit) = self.albums.lock().unwrap_or_else(|p| p.into_inner()).get(post) {
+            return Ok(hit.clone());
+        }
+        let album = run().await?;
+        self.albums.lock().unwrap_or_else(|p| p.into_inner()).insert(post.to_string(), album.clone());
+        Ok(album)
     }
 
     /// The key of `url` asked with or without the sniffer's session: the session
@@ -1892,6 +1946,33 @@ impl Downloader {
                 args.push(format!("Cookie: {c}"));
             }
         }
+        args.extend(cookie_args(self.cookie_jar.as_deref()));
+        args.push(url.to_string());
+        args
+    }
+}
+
+impl Downloader {
+    /// Which items of the Instagram post at `url` are videos (P25.2), without
+    /// downloading any. `Err`: not known, and why.
+    pub async fn album_videos(&self, url: &str, timeout: Duration) -> Result<AlbumVideos, ErrorCode> {
+        match self.capture(url, self.album_videos_args(url), timeout, None).await {
+            Ok(o) if o.success => parse_album_lines(&o.stdout).ok_or(ErrorCode::PipelineFailed),
+            Ok(o) if o.timed_out => Err(ErrorCode::ExtractTimeout),
+            Ok(o) => Err(classify_for_url(url, &o.stderr_tail)),
+            Err(_) => Err(ErrorCode::PipelineFailed),
+        }
+    }
+
+    /// [`Self::album_videos`]'s arguments. A photo is an item without formats,
+    /// which must not end the run. No `--no-playlist`: the whole album is asked for.
+    fn album_videos_args(&self, url: &str) -> Vec<String> {
+        let (url, _) = target(url);
+        let mut args = hardening_args(self.ffmpeg.as_deref());
+        args.extend(["--simulate", "--ignore-no-formats-error", "--no-warnings", "--playlist-items"].map(String::from));
+        args.push(format!("1:{}", omni_core::urlnorm::MAX_ALBUM_ITEMS));
+        args.extend(["--socket-timeout", "15", "--print", ALBUM_TEMPLATE].map(String::from));
+        args.extend(js_runtime_args(self.deno.as_deref()));
         args.extend(cookie_args(self.cookie_jar.as_deref()));
         args.push(url.to_string());
         args
@@ -4638,6 +4719,96 @@ mod platform_probe_tests {
         let plain = Downloader::build_args(base, Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
         let i = plain.iter().position(|a| a == "--playlist-items").unwrap();
         assert_eq!(plain[i + 1], "1");
+    }
+
+    /// P25.2: the places of an album's videos; anything else is not known, never a guess.
+    #[test]
+    fn an_albums_lines_name_the_places_of_its_videos() {
+        let album = |positions: &[u32], items: u32| Some(AlbumVideos { positions: positions.to_vec(), items });
+        for (stdout, want) in [
+            ("1|vp09.00.21.08|F\r\n2|NA|-\r\n3|vp09.00.30.08|F\r\n4|NA|-\r\n", album(&[1, 3], 4)),
+            ("01|NA|-\n02|NA|-\n03|avc1.64001f|F\n", album(&[3], 3)),
+            // A video whose codec yt-dlp does not know; sound only; a photo.
+            ("1|NA|F\n2|NA|-\n", album(&[1], 2)),
+            ("1|none|F\n2|avc1.64001f|F\n", album(&[2], 2)),
+            ("NA|avc1.64001f|F\n", album(&[1], 1)),
+            ("NA|NA|F\n", album(&[1], 1)),
+            ("1|NA|-\n2|NA|-\n", album(&[], 2)),
+            ("NA|NA|-\n", album(&[], 1)),
+            ("\n 1 | avc1.64001f | F \n\n", album(&[1], 1)),
+            ("20|avc1.64001f|F", album(&[20], 1)),
+            // Not known.
+            ("", None),
+            ("\n \n", None),
+            ("garbage", None),
+            ("1|avc1.64001f", None),
+            ("1|avc1.64001f|F\ngarbage", None),
+            ("NA|avc1.64001f|F\nNA|NA|-", None),
+            ("0|avc1.64001f|F", None),
+            ("21|avc1.64001f|F", None),
+            ("-1|avc1.64001f|F", None),
+            ("2|avc1.64001f|F\n1|avc1.64001f|F", None),
+            ("1|avc1.64001f|F\n1|avc1.64001f|F", None),
+            ("1||F", None),
+            ("1|avc1|x", None),
+            ("1|avc1|F|F", None),
+        ] {
+            assert_eq!(parse_album_lines(stdout), want, "{stdout:?}");
+        }
+    }
+
+    /// P25.2: the album probe asks for every item, photos too, with the jar and the
+    /// hardening every other probe has, and never with our fragment.
+    #[test]
+    fn the_album_probe_asks_for_every_item_of_the_post() {
+        let mut dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        dl.deno = Some(PathBuf::from("C:/bin/deno.exe"));
+        dl.cookie_jar = Some(PathBuf::from("C:/temp/jar.txt"));
+        let post = "https://www.instagram.com/p/AbCdEfGhIj1";
+        let want: Vec<String> = [
+            "--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--simulate", "--ignore-no-formats-error", "--no-warnings",
+            "--playlist-items", "1:20", "--socket-timeout", "15", "--print", "%(playlist_index)s|%(vcodec)s|%(format_id&F|-)s", "--js-runtimes",
+            "deno:C:/bin/deno.exe", "--cookies", "C:/temp/jar.txt", post,
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(dl.album_videos_args(post), want);
+        assert_eq!(dl.album_videos_args(&format!("{post}#omni-item=3")), want);
+        // An album's item is asked of yt-dlp as an X post's is.
+        let item = Downloader::build_args(&format!("{post}#omni-item=13"), Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
+        let at = item.iter().position(|a| a == "--playlist-items").unwrap();
+        assert_eq!((item[at + 1].as_str(), item.last().unwrap().as_str()), ("13", post));
+    }
+
+    /// P25.2: an album probe that does not end in time is a passing failure.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_album_probe_that_takes_too_long_is_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("fake-yt-dlp.cmd");
+        std::fs::write(&shim, "@echo off\r\n:again\r\ngoto again\r\n").unwrap();
+        let dl = Downloader::new(&shim, None, &HostPacer::default());
+        let got = dl.album_videos("https://www.instagram.com/p/AbCdEfGhIj1", Duration::from_millis(300)).await;
+        assert_eq!(got, Err(ErrorCode::ExtractTimeout));
+        assert!(ErrorCode::ExtractTimeout.is_retryable());
+    }
+
+    /// P25.2: a known album is asked once in an attempt; an unknown one again.
+    #[tokio::test]
+    async fn a_known_album_is_asked_once_and_an_unknown_one_again() {
+        let cache = ProbeCache::new();
+        let runs = &std::sync::atomic::AtomicUsize::new(0);
+        let ask = |answer: Result<AlbumVideos, ErrorCode>| {
+            cache.album("https://www.instagram.com/p/AbCdEfGhIj1", move || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(answer)
+            })
+        };
+        let album = AlbumVideos { positions: vec![3], items: 4 };
+        assert_eq!(ask(Err(ErrorCode::Network)).await, Err(ErrorCode::Network));
+        assert_eq!(ask(Ok(album.clone())).await, Ok(album.clone()));
+        assert_eq!(ask(Err(ErrorCode::Network)).await, Ok(album));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// P18.23: each of the three old probes' answers comes out of the one merged run
