@@ -9,13 +9,13 @@
  */
 
 import { api, el, render, safeHref, icon } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=26';
-import { STATUS, isPhoto } from '/static/status.js?v=26';
-import { undoToast } from '/static/undo.js?v=27';
-import { confirmDialog } from '/static/dialog.js?v=26';
-import { openPlayer } from '/static/player.js?v=1';
+import { toast } from '/static/toast.js?v=27';
+import { STATUS, isPhoto } from '/static/status.js?v=27';
+import { undoToast } from '/static/undo.js?v=28';
+import { confirmDialog } from '/static/dialog.js?v=27';
+import { openPlayer } from '/static/player.js?v=2';
 import { rangeText, toFrames } from '/static/timecode.js?v=1';
-import { t, tn } from '/static/text.js?v=24';
+import { t, tn } from '/static/text.js?v=25';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -1313,6 +1313,7 @@ export function eventText(ev) {
   if (/^Direct download failed; sniffing/.test(m)) return t('event.sniffing');
   if (/^Sniffed stream:/.test(m)) return t('event.sniffed');
   if (/^Sniffer found no stream/.test(m)) return t('event.sniff_none');
+  if ((x = /^The source has a hole: no picture and no sound for (\d+\.\d) s at (\d+(?::\d\d){1,2})(?: \(and \d+ more\))?$/.exec(m))) return t('event.source_hole', { secs: x[1], at: x[2] });
   if (ev.level === 'ERROR' && [...m].some((c) => c.charCodeAt(0) >= 0x370 && c.charCodeAt(0) <= 0x3ff)) return m;
   return null;
 }

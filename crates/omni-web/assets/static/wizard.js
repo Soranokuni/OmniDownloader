@@ -9,7 +9,7 @@
  */
 
 import { api, el, render, toast } from '/static/app.js?v=10';
-import { t, onLanguageChange } from '/static/admin-text.js?v=27';
+import { t, onLanguageChange } from '/static/admin-text.js?v=28';
 
 // Each mode's name and summary are `wizard.mode.<id>` and `wizard.mode.<id>.about`.
 const MODES = ['beginner', 'intermediate', 'it'];

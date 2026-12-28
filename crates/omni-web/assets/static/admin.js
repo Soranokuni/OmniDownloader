@@ -10,8 +10,8 @@
  */
 
 import { api, el, render, toast, logout } from '/static/app.js?v=10';
-import { runWizard } from '/static/wizard.js?v=38';
-import { t, mountLanguageSwitch } from '/static/admin-text.js?v=27';
+import { runWizard } from '/static/wizard.js?v=39';
+import { t, mountLanguageSwitch } from '/static/admin-text.js?v=28';
 
 // P13.6: the page's words in the chosen language (Greek by default) before
 // anything reads them, the search index included.
@@ -89,11 +89,11 @@ document.getElementById('logout-btn').addEventListener('click', logout);
 
 // One URL per module; each is imported once, when its section is first opened.
 const MODULES = {
-  overview: () => import('/static/admin-overview.js?v=30'),
-  settings: () => import('/static/admin-settings.js?v=31'),
-  people: () => import('/static/admin-people.js?v=29'),
-  sites: () => import('/static/admin-sites.js?v=30'),
-  maintenance: () => import('/static/admin-maintenance.js?v=29'),
+  overview: () => import('/static/admin-overview.js?v=31'),
+  settings: () => import('/static/admin-settings.js?v=32'),
+  people: () => import('/static/admin-people.js?v=30'),
+  sites: () => import('/static/admin-sites.js?v=31'),
+  maintenance: () => import('/static/admin-maintenance.js?v=30'),
 };
 const SECTIONS = Object.keys(MODULES);
 const loaded = new Map();

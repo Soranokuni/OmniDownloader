@@ -378,24 +378,24 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 43),
-        ("inbox.js", 52),
-        ("approval.js", 38),
-        ("notify.js", 38),
-        ("mcr.js", 82),
-        ("status.js", 26),
+        ("desk.js", 44),
+        ("inbox.js", 53),
+        ("approval.js", 39),
+        ("notify.js", 39),
+        ("mcr.js", 83),
+        ("status.js", 27),
         ("status.css", 15),
-        ("worklist.js", 25),
-        ("undo.js", 27),
-        ("dialog.js", 26),
-        ("keys.js", 24),
-        ("sound.js", 23),
-        ("board.js", 21),
-        ("user.js", 38),
-        ("toast.js", 26),
-        ("text.js", 24),
-        ("text.el.js", 24),
-        ("player.js", 1),
+        ("worklist.js", 26),
+        ("undo.js", 28),
+        ("dialog.js", 27),
+        ("keys.js", 25),
+        ("sound.js", 24),
+        ("board.js", 22),
+        ("user.js", 39),
+        ("toast.js", 27),
+        ("text.js", 25),
+        ("text.el.js", 25),
+        ("player.js", 2),
         ("timecode.js", 1),
     ] {
         let needle = format!("/static/{module}?v=");
@@ -1870,7 +1870,7 @@ fn the_desk_works_from_the_keyboard() {
     assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
     // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
     let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
-    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=27';"), "keys.js does not reach undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=28';"), "keys.js does not reach undoLast");
     assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
     // E: only on the focused card itself (not a button in its row), through the card's declared act.
     let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
@@ -3058,8 +3058,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=38"), "user.html does not import user.js?v=38");
-    assert!(!page.contains("/static/user.js?v=37"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=39"), "user.html does not import user.js?v=39");
+    assert!(!page.contains("/static/user.js?v=38"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -3136,8 +3136,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=69"), "admin.html does not import admin.js?v=69");
-    assert!(!admin.contains("/static/admin.js?v=68"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=70"), "admin.html does not import admin.js?v=70");
+    assert!(!admin.contains("/static/admin.js?v=69"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=11"), "login.html does not import login.js?v=11");
     assert!(!login.contains("/static/login.js?v=10\""), "login.html still imports the old login.js");
@@ -3262,7 +3262,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["38".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["39".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");

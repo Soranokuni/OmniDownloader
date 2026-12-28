@@ -2,7 +2,9 @@
 //! in `bin/` and synthetic broken sources made with ffmpeg: a transport stream
 //! whose timestamps jump, an MP4 cut part way, a variable-frame-rate clip, and
 //! a link whose first download is cut and whose second is whole (yt-dlp on a
-//! loopback server; no network). Every name and address is invented.
+//! loopback server; no network). Also the sources that are not broken for us but
+//! came with a hole in them (P25.9): told, and delivered. Every name and address
+//! is invented.
 //!
 //! Skipped with a visible warning when `bin/` lacks a tool.
 
@@ -537,4 +539,77 @@ async fn a_taken_second_route_does_not_wait_for_a_slot() {
     assert!(made >= 1, "the first download was not made");
     drop(held);
     assert_eq!(permits.available_permits(), 1);
+}
+
+const HOLE: &str = "The source has a hole";
+
+/// Runs `source` as an attachment job and gives its warnings about a hole; it
+/// must be delivered, by the first route.
+async fn delivered_with_hole_lines(t: &Tools, make: impl AsyncFnOnce(&Tools, &Path)) -> Vec<String> {
+    let r = rig(t, PathBuf::from("no-such-yt-dlp.exe"), true);
+    let source = r.root.join("attachments").join("1").join("clip.mp4");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    make(t, &source).await;
+    let job = r.attachment(&source);
+    let id = job.id;
+    let out = r.engine.process_job(job, OWNER).await;
+    let events = r.repo.get_job_events(id, 500).unwrap();
+    let said: Vec<_> = events.iter().map(|e| (&e.level, &e.message)).collect();
+    assert!(out.is_ok(), "{out:?}: {said:?}");
+    assert_eq!(r.delivered(), [format!("{SLUG}.mxf")]);
+    assert!(r.lines(id, ROUTE_LINE).is_empty(), "{said:?}");
+    let holes: Vec<_> = events.iter().filter(|e| e.message.contains(HOLE)).collect();
+    assert!(holes.iter().all(|e| e.level == "WARN" && e.stage.as_deref() == Some("TRANSCODE")), "{said:?}");
+    holes.iter().map(|e| e.message.clone()).collect()
+}
+
+/// P25.9: an 18 s clip without its seconds 6 to 12, picture and sound, as a
+/// site's own recording has it: an HLS list whose middle segment is gone, put
+/// in an MP4. It is delivered, and its history says so, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_with_a_hole_is_delivered_and_the_history_says_so() {
+    let Some(t) = tools("the source-hole test") else { return };
+    let told = delivered_with_hole_lines(&t, async |t, source| {
+        let dir = source.parent().unwrap();
+        let (list, seg) = (dir.join("list.m3u8"), dir.join("seg%d.ts"));
+        let (list_arg, seg_arg, out) = (list.to_string_lossy(), seg.to_string_lossy(), source.to_string_lossy());
+        ffmpeg(t, &[
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=18",
+            "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=18",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-c:a", "aac",
+            "-f", "hls", "-hls_time", "6", "-hls_list_size", "0", "-hls_playlist_type", "vod", "-hls_segment_filename", &seg_arg, &list_arg,
+        ])
+        .await;
+        let whole = std::fs::read_to_string(&list).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let gone = lines.iter().position(|l| *l == "seg1.ts").expect("three segments of 6 s");
+        let kept: Vec<&str> = lines.iter().enumerate().filter(|(i, _)| *i != gone && *i != gone - 1).map(|(_, l)| *l).collect();
+        std::fs::write(&list, kept.join("\n") + "\n").unwrap();
+        ffmpeg(t, &["-y", "-v", "error", "-i", &list_arg, "-c", "copy", &out]).await;
+    })
+    .await;
+    assert_eq!(told, ["The source has a hole: no picture and no sound for 6.0 s at 0:06"]);
+}
+
+/// P25.9: a slideshow, one picture every 5 s (and one at the very end, where the
+/// MP4 would otherwise stop) and sound throughout, has gaps in
+/// its picture and no hole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slideshow_is_delivered_without_a_word_about_a_hole() {
+    let Some(t) = tools("the slideshow test") else { return };
+    let told = delivered_with_hole_lines(&t, async |t, source| {
+        ffmpeg(t, &[
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=20",
+            "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=20",
+            "-vf", "select='not(mod(n,125))+eq(n,499)'", "-fps_mode", "vfr",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", &source.to_string_lossy(),
+        ])
+        .await;
+        let probed = omni_broadcast::probe::probe(&t.ffprobe, source).await.unwrap();
+        let args = omni_broadcast::probe::packet_scan_args(source, probed.video.index);
+        let scan = omni_core::process::run_capture(&t.ffprobe, args, Duration::from_secs(60)).await.unwrap().stdout;
+        assert!(!omni_broadcast::probe::packet_gaps(&scan).is_empty(), "no picture gap, so the test proves nothing: {scan}");
+    })
+    .await;
+    assert_eq!(told, [] as [String; 0]);
 }

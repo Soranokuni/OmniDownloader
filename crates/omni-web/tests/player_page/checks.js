@@ -4,9 +4,10 @@
  * is ours. Each check is `[name, async () => …]`; a throw is a failure. */
 
 import * as tc from '/static/timecode.js?v=1';
-import { openPlayer } from '/static/player.js?v=1';
-import { dialogOpen } from '/static/dialog.js?v=26';
-import { t } from '/static/text.js?v=24';
+import { openPlayer } from '/static/player.js?v=2';
+import { eventText, eventClass } from '/static/desk.js?v=44';
+import { dialogOpen } from '/static/dialog.js?v=27';
+import { t } from '/static/text.js?v=25';
 
 const same = (got, want, what = '') => {
   const [a, b] = [JSON.stringify(got), JSON.stringify(want)];
@@ -387,6 +388,14 @@ export const checks = [
     document.activeElement.click();
     ok($('.pl.pl-full') && $('.pl-bigger').getAttribute('aria-pressed') === 'true', 'it does not grow');
     await close();
+  }],
+  ['a hole in the source is told in Greek, as a warning (P25.9)', async () => {
+    const said = (message) => eventText({ level: 'WARN', message });
+    const hole = 'The source has a hole: no picture and no sound for';
+    same(said(`${hole} 6.0 s at 0:24`), 'Προσοχή: η πηγή έχει κενό 6.0 δευτ. στο 0:24 (χωρίς εικόνα και ήχο)');
+    same(said(`${hole} 12.3 s at 1:02:03 (and 2 more)`), 'Προσοχή: η πηγή έχει κενό 12.3 δευτ. στο 1:02:03 (χωρίς εικόνα και ήχο)');
+    same(said(`${hole} ages`), null);
+    same(eventClass({ level: 'WARN', message: `${hole} 6.0 s at 0:24` }), 'warn');
   }],
 ];
 

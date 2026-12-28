@@ -563,7 +563,7 @@ where
     let give_back = GiveBackAtEnd(early);
     let outcome = start().await;
     if let Ok(o) = &outcome {
-        if !o.success && !o.timed_out && !o.cancelled && classify_download_error(&o.stderr_tail) == ErrorCode::RateLimited {
+        if !o.success && !o.timed_out && !o.cancelled && classify_download_error(&yt_dlp_words(&o.stderr_tail)) == ErrorCode::RateLimited {
             warn!("{key} is limiting our requests; no new yt-dlp start there for {} s", RATE_LIMIT_COOL_DOWN.as_secs());
             pacer.penalize(key, RATE_LIMIT_COOL_DOWN);
         }
@@ -1003,6 +1003,16 @@ impl Downloader {
             // full length with a hole in it, on its way to air. No live
             // recording is lost: LIVE_FILTER lets none start.
             "--abort-on-unavailable-fragments".into(),
+            // An extractor may ask for ffmpeg (protocol `m3u8`), which skips a
+            // segment it cannot get and exits 0: yt-dlp's own downloader takes
+            // these lists instead (P25.9). A SAMPLE-AES list and a YouTube clip (a
+            // start and end time) go to ffmpeg whatever we say, and there its
+            // warnings, which yt-dlp silences, are the only sign of a lost segment
+            // ([`lost_a_segment`]). No `-seg_max_retry`: it breaks the clip links.
+            "--downloader".into(),
+            "m3u8:native".into(),
+            "--downloader-args".into(),
+            "ffmpeg_i:-loglevel warning".into(),
             "--socket-timeout".into(),
             "30".into(),
             "--concurrent-fragments".into(),
@@ -1144,6 +1154,9 @@ impl Downloader {
                             sink.lock().unwrap().take(line);
                         }
                     });
+                // ffmpeg's warnings on that route say when a segment was lost (P25.9);
+                // one real run wrote 25 KB, and the default tail lost the line.
+                run_opts.stderr_tail_bytes = 4 << 20;
                 if let Some(token) = opts_of.cancel.clone() {
                     run_opts = run_opts.with_cancel(token);
                 }
@@ -1157,9 +1170,24 @@ impl Downloader {
                     }
                     .into());
                 }
-                self.run_ytdlp(url, args, run_opts, opts_of.cancel.as_ref(), Some(&turn))
+                let mut outcome = self
+                    .run_ytdlp(url, args, run_opts, opts_of.cancel.as_ref(), Some(&turn))
                     .await
-                    .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))
+                    .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))?;
+                let lost = lost_a_segment(&outcome.stderr_tail);
+                outcome.stderr_tail = yt_dlp_words(&outcome.stderr_tail);
+                if outcome.success && lost {
+                    // It exited 0 with a hole in the file: the file is dropped and
+                    // the attempt failed (P25.9). One that cannot be removed now is
+                    // cleared, or refused, before the next run.
+                    let _ = clear_stale_sources_when_free(output_dir).await;
+                    return Err(DownloadError {
+                        code: ErrorCode::Network,
+                        message: "a segment of the stream never arrived; the video would have a hole".to_string(),
+                    }
+                    .into());
+                }
+                Ok(outcome)
             }
         };
         let outcome = plain_then_as_browser(
@@ -2469,6 +2497,44 @@ pub(crate) fn first_error_line(stderr: &str) -> String {
         .collect()
 }
 
+/// A line one of ffmpeg's components wrote (`[http @ 000001b8507f6610] ...`).
+/// yt-dlp's own bracketed words (`[download] ...`) hold no ` @ `.
+fn is_ffmpeg_component_line(line: &str) -> bool {
+    line.trim_start().strip_prefix('[').and_then(|l| l.split_once(']')).is_some_and(|(name, _)| name.contains(" @ "))
+}
+
+/// Whether ffmpeg, downloading for yt-dlp, went on without a segment or with a
+/// part of one (P25.9). It exits 0 then, and two lost in a row do not even show
+/// as a gap in the file's times.
+fn lost_a_segment(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .filter(|l| is_ffmpeg_component_line(l))
+        .any(|l| l.contains("failed too many times, skipping") || l.contains("Stream ends prematurely"))
+}
+
+/// `stderr` without ffmpeg's lines. They can hold full addresses and must
+/// never reach a log, an event or an error message (P25.9).
+fn without_ffmpeg_lines(stderr: &str) -> String {
+    let ffmpegs = |l: &str| {
+        let l = l.trim();
+        is_ffmpeg_component_line(l) || ["Error opening input", "Error opening output", "Last message repeated"].iter().any(|p| l.starts_with(p))
+    };
+    stderr.split_inclusive('\n').filter(|l| !ffmpegs(l)).collect()
+}
+
+/// What yt-dlp itself said on stderr, and no more of it than any other run
+/// keeps: the text a failed download was always judged by.
+fn yt_dlp_words(stderr: &str) -> String {
+    let mut words = without_ffmpeg_lines(stderr);
+    let mut cut = words.len().saturating_sub(omni_core::process::DEFAULT_STDERR_TAIL_BYTES);
+    while !words.is_char_boundary(cut) {
+        cut += 1;
+    }
+    words.drain(..cut);
+    words
+}
+
 /// What a timed-out download says (P17.14): whether it stalled (`idle`) or
 /// ran past its wall clock (`wall`), then yt-dlp's last word, if any.
 fn timeout_message(stalled: bool, idle: Duration, wall: Duration, stderr: &str) -> String {
@@ -3052,6 +3118,10 @@ mod tests {
             "--retry-sleep",
             "fragment:exp=1:20",
             "--abort-on-unavailable-fragments",
+            "--downloader",
+            "m3u8:native",
+            "--downloader-args",
+            "ffmpeg_i:-loglevel warning",
             "--socket-timeout",
             "30",
             "--concurrent-fragments",
@@ -3554,7 +3624,7 @@ mod tests {
     }
 
     /// P17.14 review: a stream yt-dlp hands to its ffmpeg downloader (our
-    /// download arguments plus `--downloader ffmpeg`), against a loopback HLS
+    /// download arguments plus `--downloader m3u8:ffmpeg`), against a loopback HLS
     /// of sixteen segments served one every 2 s. The pinned 2026.08.19 printed
     /// nothing on stdout or stderr until the end (about 34 s); under the
     /// download's own options, scaled to a 16 s idle limit, the growing file
@@ -3598,7 +3668,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
         let last = args.pop().unwrap();
-        args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+        args.extend(["--downloader".to_string(), "m3u8:ffmpeg".to_string(), last]);
         // Seen with the pinned tool: `source.mp4.part` appears at 5.2-6.1 s
         // alone and up to 7.2 s while the rest of the lib runs (yt-dlp's own
         // start, then ffmpeg reads the first segments), then grows by 256 KiB
@@ -3623,7 +3693,7 @@ mod tests {
         server.abort();
         let first_line = *first_line.lock().unwrap();
         eprintln!("ffmpeg route: elapsed {:.1} s, first stdout line at {first_line:?}, stderr {:?}", out.elapsed.as_secs_f64(), out.stderr_tail);
-        if first_line.is_some_and(|t| t < idle) {
+        if first_line.is_some_and(|t| t < idle) || !out.stderr_tail.is_empty() {
             eprintln!("WARNING: this yt-dlp now prints early on its ffmpeg route; the folder growth was not what kept it alive");
         }
         assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
@@ -3696,6 +3766,131 @@ mod tests {
         assert!(!out.timed_out, "{out:?}");
         assert_eq!(classify_for_url(&hole, &out.stderr_tail), ErrorCode::Network, "{}", out.stderr_tail);
         assert!(!dir.join("source.mp4").exists(), "the broken file was left as a source");
+    }
+
+    /// P25.9: ffmpeg's own words, kept as the installed tools wrote them.
+    #[test]
+    fn a_lost_segment_is_read_from_ffmpegs_words_and_no_word_of_it_is_kept() {
+        let skipped = "[in#0/hls @ 0000019e4e11a4d0] Segment 4 of playlist 0 failed too many times, skipping";
+        let cut = "[http @ 000001b8507f6610] Stream ends prematurely at 332760, should be 665520";
+        let harmless = "[http @ 0000019e4e7f6a70] HTTP error 404 Not Found";
+        let opening = "Error opening input file http://127.0.0.1:1/clip.mp4.";
+        let refused = "ERROR: [generic] x: Unable to download webpage: HTTP Error 403: Forbidden";
+        let exited = "ERROR: ffmpeg exited with code 1";
+        let own = "[download] Got error: 332760 bytes read, 332760 more expected. Giving up after 5 retries";
+        assert!(lost_a_segment(&format!("{harmless}\n{skipped}\r\n")));
+        assert!(lost_a_segment(&format!("  {cut}\n{harmless}")));
+        assert!(!lost_a_segment(&[harmless, opening, refused, exited, own].join("\n")));
+        assert!(!lost_a_segment(""));
+        // Only ffmpeg's word counts: a title or a page may hold the same words.
+        assert!(!lost_a_segment("[generic] Stream ends prematurely @ noon] x\nERROR: Stream ends prematurely"));
+
+        let raw = [
+            harmless,
+            refused,
+            skipped,
+            "[hls @ 0000019e4e11a4d0] Opening 'http://127.0.0.1:1/seg04.ts?token=secret' for reading",
+            opening,
+            "Error opening input files: Server returned 404 Not Found",
+            "Error opening output file C:/temp/jobs/7/source.mp4.part.",
+            "    Last message repeated 3 times",
+            own,
+            cut,
+            exited,
+        ]
+        .join("\n");
+        assert_eq!(without_ffmpeg_lines(&raw), format!("{refused}\n{own}\n{exited}"));
+        assert!(!yt_dlp_words(&raw).contains("http://"), "an address survived");
+        assert_eq!(first_error_line(&yt_dlp_words(&raw)), refused);
+        // Without ffmpeg's lines, byte for byte what a run kept before.
+        for plain in ["", "ERROR: x\r\n", "\nERROR: x\n\nlast"] {
+            assert_eq!(yt_dlp_words(plain), plain);
+        }
+        let long = format!("ERROR: first\n{}ERROR: last", "ά".repeat(8192));
+        let kept = yt_dlp_words(&long);
+        assert!(kept.len() <= omni_core::process::DEFAULT_STDERR_TAIL_BYTES && kept.ends_with("ERROR: last") && !kept.contains("first"));
+    }
+
+    /// P25.9: ffmpeg's warnings, seen now, start no cool-down that yt-dlp's own words would not.
+    #[tokio::test]
+    async fn an_ffmpeg_warning_is_no_rate_limit_of_the_platform() {
+        let url = "https://www.youtube.com/watch?v=abcdefghijk";
+        for (stderr, cools) in [
+            ("[http @ 0000019e4e7f6a70] HTTP error 429 Too Many Requests\nERROR: ffmpeg exited with code 1", false),
+            ("ERROR: [youtube] abcdefghijk: HTTP Error 429: Too Many Requests", true),
+        ] {
+            let pacer = HostPacer::default();
+            let run = || async { Ok(RunOutcome { stderr_tail: stderr.into(), cancelled: false, ..cancelled_before_start() }) };
+            paced(&pacer, url, None, None, None, true, run).await.unwrap();
+            let next = paced(&pacer, url, None, None, None, true, run).await.unwrap();
+            assert_eq!(next.stderr_tail.contains("cooling down"), cools, "{stderr}: {}", next.stderr_tail);
+        }
+    }
+
+    /// P25.9: the same on yt-dlp's ffmpeg route, where a lost segment ends in
+    /// exit 0: a SAMPLE-AES list, which yt-dlp gives to ffmpeg whatever we say
+    /// (the key changes nothing in mpeg2video and mp2). Whole it is a file;
+    /// with one segment gone, or two in a row (the times then show no gap), it
+    /// is a failure that is tried again, and no file stays.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_on_the_ffmpeg_route_fails_a_stream_with_a_missing_segment() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("plain.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=12",
+                "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        std::fs::write(site.join("k.bin"), [b'0'; 16]).unwrap();
+        let key = "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k.bin\",IV=0x00000000000000000000000000000001\n#EXTINF";
+        let whole = std::fs::read_to_string(&list).unwrap().replacen("#EXTINF", key, 1);
+        assert!(whole.contains("seg02.ts") && whole.contains("seg03.ts") && whole.contains("SAMPLE-AES"), "{whole}");
+        let one = whole.replace("seg02.ts", "gone02.ts");
+        std::fs::write(site.join("two.m3u8"), one.replace("seg03.ts", "gone03.ts")).unwrap();
+        std::fs::write(site.join("one.m3u8"), one).unwrap();
+        std::fs::write(site.join("whole.m3u8"), whole).unwrap();
+
+        let (port, server) = serve_dir(site, Duration::ZERO).await;
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let fetch = |name: &'static str| {
+            let (dl, url, dir) = (&dl, format!("http://127.0.0.1:{port}/{name}.m3u8"), tmp.path().join(name));
+            async move { dl.download(1, &url, &dir, DownloadOpts::default(), |_| {}).await }
+        };
+        let file = fetch("whole").await.expect("the whole stream downloads");
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        for name in ["one", "two"] {
+            let e = match fetch(name).await {
+                Ok(file) => panic!("{name}: a file with a hole passed as a download: {file:?}"),
+                Err(e) => e,
+            };
+            let d = e.downcast_ref::<DownloadError>().expect("a download error");
+            assert_eq!(d.code, ErrorCode::Network, "{name}: {}", d.message);
+            assert_eq!(d.message, "a segment of the stream never arrived; the video would have a hole", "{name}");
+            let left: Vec<_> = std::fs::read_dir(tmp.path().join(name)).unwrap().map(|f| f.unwrap().file_name()).collect();
+            assert!(!left.iter().any(|n| n.to_string_lossy().starts_with("source.")), "{name}: left behind {left:?}");
+        }
+        server.abort();
     }
 
     /// `path` held open by another program that does not let it be deleted.
@@ -3927,7 +4122,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
             let last = args.pop().unwrap();
-            args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+            args.extend(["--downloader".to_string(), "m3u8:ffmpeg".to_string(), last]);
             args
         };
 
@@ -3945,6 +4140,7 @@ mod tests {
         seg_server.abort();
         assert!(list_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the admitted playlist was never read: {out:?}");
         assert_eq!(seg_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a segment host the rule refuses was reached: {out:?}");
+        assert!(out.stderr_tail.lines().any(is_ffmpeg_component_line), "not the ffmpeg route: {out:?}");
         assert!(!out.success, "{out:?}");
     }
 

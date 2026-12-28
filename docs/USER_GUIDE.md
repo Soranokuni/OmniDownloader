@@ -713,6 +713,12 @@ away («Αφαίρεση», «Ακύρωση»).
 | «Ιστορικό» | on a card in «Χρειάζονται έλεγχο»: the history of the job, step by step, with «Αυτόματη επανάληψη» (§4.10). On the «Εισερχόμενα» tab, the history shows below a selected card |
 | «Τώρα» | in the «Καθυστερούν» strip: try now, without a wait for the next retry (§4.9) |
 
+**A hole in the source.** The history can show «Προσοχή: η πηγή έχει κενό 6.0
+δευτ. στο 0:24 (χωρίς εικόνα και ήχο)» (Caution: the source has a hole). A part
+of the source video is missing. The system delivers the video all the same.
+Look at that point of the video before you put it on air. The system does not do
+this check for a piece that you select, or for a video without sound.
+
 **NOTE:** «Δοκιμή ξανά», «Νέα λήψη» and «Χρήση αυτού του συνδέσμου» do not
 work when a different job has the same link and that job:
 

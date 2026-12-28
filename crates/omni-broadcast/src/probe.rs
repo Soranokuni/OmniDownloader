@@ -555,6 +555,45 @@ pub fn prove_length(probe: &SourceProbe, scan: &str) -> LengthProof {
     LengthProof::Proven(real)
 }
 
+/// A place where the source itself has neither picture nor sound (P25.9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceHole {
+    /// Seconds from the source's first picture.
+    pub at_secs: f64,
+    pub len_secs: f64,
+}
+
+/// The packet times of a scan ([`packet_scan_args`] output), sorted: packets
+/// come in decode order. A line without a time is skipped.
+fn packet_times(scan: &str) -> Vec<f64> {
+    let mut times: Vec<f64> =
+        scan.lines().filter_map(|l| l.split(',').next()?.trim().parse::<f64>().ok()).filter(|t| t.is_finite()).collect();
+    times.sort_by(f64::total_cmp);
+    times
+}
+
+/// Where one stream's packets, pictures or sound, are more than
+/// [`MAX_PACKET_GAP_SECS`] apart: the times on both sides of each gap. From the
+/// times, never the durations: in MP4 the packet before a hole carries the hole
+/// as its duration.
+pub fn packet_gaps(scan: &str) -> Vec<(f64, f64)> {
+    packet_times(scan).windows(2).filter(|w| w[1] - w[0] > MAX_PACKET_GAP_SECS).map(|w| (w[0], w[1])).collect()
+}
+
+/// The holes of a source: a gap in the picture and a gap in the sound over the
+/// same time, for longer than [`MAX_PACKET_GAP_SECS`] (P25.9). A slideshow has
+/// gaps in its picture only, a silent part none at all, and neither is a hole.
+pub fn source_holes(video_scan: &str, audio_scan: &str) -> Vec<SourceHole> {
+    let Some(first) = packet_times(video_scan).first().copied() else { return Vec::new() };
+    let sound = packet_gaps(audio_scan);
+    packet_gaps(video_scan)
+        .iter()
+        .flat_map(|v| sound.iter().map(move |a| (v.0.max(a.0), v.1.min(a.1))))
+        .filter(|(from, to)| to - from > MAX_PACKET_GAP_SECS)
+        .map(|(from, to)| SourceHole { at_secs: from - first, len_secs: to - from })
+        .collect()
+}
+
 /// ffprobe reports rates as `"25/1"` or `"30000/1001"`.
 fn parse_rational(raw: Option<&str>) -> Option<f64> {
     let raw = raw?.trim();
@@ -829,5 +868,53 @@ mod tests {
           "format": { "size": "100" }
         }"#;
         assert_eq!(parse(json).unwrap().duration_secs, 42.0);
+    }
+
+    /// A scan of packets every `step` seconds over each `(from, to)` part.
+    fn scan_of(step: f64, parts: &[(f64, f64)]) -> String {
+        let mut out = String::new();
+        for (from, to) in parts {
+            for i in 0..((to - from) / step).round() as usize {
+                out.push_str(&format!("{:.6},{step:.6}\n", from + i as f64 * step));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_gap_is_two_neighbouring_packets_over_a_second_apart() {
+        assert_eq!(packet_gaps(""), []);
+        assert_eq!(packet_gaps("0.0,0.04\n"), []);
+        // Exactly a second is none; the duration, here the hole's own, says nothing.
+        assert_eq!(packet_gaps("0.0,1.0\n1.0,1.0\n2.0,9.0\n"), []);
+        assert_eq!(packet_gaps("0.0,0.04\n1.0,6.5\n7.5,0.04\n"), [(1.0, 7.5)]);
+        // Decode order, and lines without a time.
+        assert_eq!(packet_gaps("0.0,0.04\n0.5,0.04\n0.25,0.04\nN/A,0.04\n\n3.0,N/A\n2.75\n"), [(0.5, 2.75)]);
+    }
+
+    #[test]
+    fn a_hole_is_a_gap_in_picture_and_sound_at_the_same_place() {
+        let whole = |step| scan_of(step, &[(1.4, 60.0)]);
+        let holed = |step| scan_of(step, &[(1.4, 25.4), (31.4, 60.0)]);
+        let found = source_holes(&holed(0.04), &holed(0.02));
+        assert_eq!(found.len(), 1, "{found:?}");
+        // From the first picture, not from zero.
+        assert!((found[0].at_secs - 24.0).abs() < 0.05 && (found[0].len_secs - 6.0).abs() < 0.05, "{found:?}");
+        // A slideshow, a missing sound, nothing at all, and no judgement.
+        assert_eq!(source_holes(&scan_of(5.0, &[(0.0, 60.0)]), &scan_of(0.02, &[(0.0, 60.0)])), []);
+        assert_eq!(source_holes(&holed(0.04), &whole(0.02)), []);
+        assert_eq!(source_holes(&whole(0.04), &holed(0.02)), []);
+        assert_eq!(source_holes(&whole(0.04), &whole(0.02)), []);
+        assert_eq!(source_holes("", ""), []);
+        assert_eq!(source_holes(&holed(0.04), ""), []);
+        // At different places, or together for a second only.
+        let sound = scan_of(0.02, &[(1.4, 40.0), (46.0, 60.0)]);
+        assert_eq!(source_holes(&holed(0.04), &sound), []);
+        assert_eq!(source_holes("0,1\n5,1\n", "0,1\n4,1\n9,1\n").len(), 1);
+        assert_eq!(source_holes("0,1\n5,1\n", "1,1\n2,1\n3,1\n4,1\n9,1\n"), []);
+        // Two holes, in order.
+        let two = |step| scan_of(step, &[(0.0, 10.0), (12.0, 20.0), (29.0, 40.0)]);
+        let found: Vec<i64> = source_holes(&two(0.04), &two(0.02)).iter().map(|h| h.at_secs.round() as i64).collect();
+        assert_eq!(found, [10, 20]);
     }
 }

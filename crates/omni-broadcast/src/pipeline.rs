@@ -17,6 +17,7 @@ use omni_core::selftest::WatchfolderState;
 use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute, ProbeCache, ProbeSession};
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
+use crate::probe::SourceHole;
 use crate::rewrapper::Rewrapper;
 use crate::clip_gate::{ClipWait, Gate, Why};
 use crate::transcoder::{EncodeNote, LoudnessTarget, Transcoder};
@@ -728,6 +729,40 @@ pub enum WatchfolderSwitch {
     Busy,
     /// A newer save replaced this change (P13.2b): nothing changed.
     Superseded,
+}
+
+/// What the history says about the holes of a source (P25.9): the longest one by
+/// name, and how many more. `None` without a hole.
+fn source_hole_text(holes: &[SourceHole]) -> Option<String> {
+    let longest = holes.iter().max_by(|a, b| a.len_secs.total_cmp(&b.len_secs))?;
+    let at = longest.at_secs.max(0.0).round() as u64;
+    let (h, m, s) = (at / 3600, at / 60 % 60, at % 60);
+    let at = if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") };
+    let more = match holes.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some(format!("The source has a hole: no picture and no sound for {:.1} s at {at}{more}", longest.len_secs))
+}
+
+#[cfg(test)]
+mod source_hole_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_hole_is_told_with_its_length_and_place_and_the_longest_one_names_them() {
+        let hole = |at_secs, len_secs| SourceHole { at_secs, len_secs };
+        let text = |holes: &[SourceHole]| source_hole_text(holes).unwrap_or_default();
+        assert_eq!(source_hole_text(&[]), None);
+        // The gap starts at the last packet before it, a frame before the hole.
+        assert_eq!(text(&[hole(23.98, 6.02)]), "The source has a hole: no picture and no sound for 6.0 s at 0:24");
+        assert_eq!(
+            text(&[hole(5.0, 2.0), hole(754.0, 12.34), hole(900.0, 3.0)]),
+            "The source has a hole: no picture and no sound for 12.3 s at 12:34 (and 2 more)"
+        );
+        assert_eq!(text(&[hole(3723.0, 1.5)]), "The source has a hole: no picture and no sound for 1.5 s at 1:02:03");
+        assert_eq!(text(&[hole(3599.7, 1.5)]), "The source has a hole: no picture and no sound for 1.5 s at 1:00:00");
+    }
 }
 
 /// The message on a video that waited for the old watchfolder (P13.2).
@@ -2174,6 +2209,11 @@ impl BroadcastEngine {
                     drop(encoder);
                     return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await);
                 }
+                // The source came with a hole: said once, and delivered all the same (P25.9).
+                if let Some(text) = source_hole_text(&measured.holes) {
+                    warn!("Job #{job_id}: {text}");
+                    let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &text);
+                }
                 let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 
                 // Room for this file before it is made (plan P1.4): a full disk
@@ -3506,6 +3546,9 @@ mod encoder_order_tests {
         let call = at(concat!("match measure_then_take_encoder", "("));
         let lease = call + body[call..].find(concat!("owns_lease", "(")).expect("lease check after the encoder");
         let room = lease + body[lease..].find(concat!("room_for", "(")).expect("room check after the lease check");
+        // P25.9: a job that is no longer ours writes nothing about its source.
+        assert_eq!(body.matches(concat!("source_hole", "_text(")).count(), 1);
+        assert!(body[lease..room].contains(concat!("source_hole", "_text(&measured.holes)")), "the hole is not told after the lease check");
         assert!(body[room..].contains(concat!("transcode_measured", "(")), "the encode is not after the room check");
         assert!(!body.contains(concat!("transcode_with_probe", "(")));
         let closure = at(concat!("let take_encoder ", "= "));

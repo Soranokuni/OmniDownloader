@@ -26,7 +26,7 @@
  */
 
 import { el } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=24';
+import { t } from '/static/text.js?v=25';
 
 export const MAX_ERRORS = 3;
 const PASSING_MS = 6000;
