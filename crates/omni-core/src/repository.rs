@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 
 use crate::auth::{hash_password, verify_password};
+use crate::busy::BusyJobs;
 use crate::migrations;
 use crate::models::{
     AuditLog, DismissHow, Enqueued, Job, JobEvent, JobStage, JobStatus, Journalist, LoginAttempt, NewJob,
@@ -3802,6 +3803,11 @@ impl Repository {
     /// REQUIRES_REVIEW so a human sees them rather than the daemon retrying the
     /// same failure forever.
     ///
+    /// A lease also expires while the computer sleeps, with its run alive. So a job
+    /// that a run of this process is still `busy` with, under whichever owner, is
+    /// left exactly as it is, its attempts and age included (P25.8): that run's next
+    /// heartbeat renews the lease, or its end settles the row.
+    ///
     /// A row whose delivery marker the watchfolder cannot answer about is not
     /// requeued from scratch but waits for the watchfolder, whatever its attempts,
     /// and one whose marker proves the delivery is finished (P17.6): the rule
@@ -3810,13 +3816,21 @@ impl Repository {
     /// one that cannot be written is logged and left for the next tick.
     ///
     /// Returns `(requeued, sent_to_review)`.
-    pub fn reap_expired_leases(&self) -> Result<(usize, usize)> {
-        self.reap_expired_leases_with(MARKER_CHECK_TIMEOUT, inspect_marker_file)
+    pub fn reap_expired_leases_except(&self, busy: &BusyJobs) -> Result<(usize, usize)> {
+        self.reap_expired_leases_with(busy, MARKER_CHECK_TIMEOUT, inspect_marker_file)
     }
 
-    /// [`Self::reap_expired_leases`] with the marker look and its time limit passed in.
+    /// [`Self::reap_expired_leases_except`] with no run in this process. Tests only:
+    /// in the daemon it would give away a job whose run still works on it (P25.8).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reap_expired_leases(&self) -> Result<(usize, usize)> {
+        self.reap_expired_leases_except(&BusyJobs::new())
+    }
+
+    /// [`Self::reap_expired_leases_except`] with the marker look and its time limit passed in.
     fn reap_expired_leases_with(
         &self,
+        busy: &BusyJobs,
         timeout: std::time::Duration,
         inspect: fn(String, u64) -> MarkerCheck,
     ) -> Result<(usize, usize)> {
@@ -3836,6 +3850,11 @@ impl Repository {
 
         let (mut requeued, mut review) = (0usize, 0usize);
         for (id, (to, bytes, recorded)) in expired {
+            // Asked per row, not once before the loop: the looks at the watchfolder take time.
+            if busy.contains(id) {
+                warn!("Job #{id}: the lease expired while its run still works here (the computer slept, or the database was busy); left to that run");
+                continue;
+            }
             let marker = marker_from_columns(to, bytes, recorded);
             match Self::reap_one_expired(&mut conn, id, marker, &now, self.retry_max_age, timeout, inspect) {
                 Ok(Reaped::Requeued) => requeued += 1,
@@ -12270,7 +12289,7 @@ mod tests {
         let temp_db = NamedTempFile::new()?;
         let repo = Repository::new(temp_db.path())?;
         let delivered = p176_job(&repo, 51, Some("X:/share/51_ANNA_TEST.mxf"), true, 1, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (0, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (0, 0));
         let job = repo.get_job(delivered)?.unwrap();
         assert_eq!((job.status, job.stage), (JobStatus::Completed, JobStage::Done), "a delivered video was requeued");
         assert_eq!(job.file_path.as_deref(), Some("X:/share/51_ANNA_TEST.mxf"));
@@ -12291,7 +12310,7 @@ mod tests {
             "UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?",
             params![recorded],
         )?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (0, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |_, _| MarkerCheck::Missing)?, (0, 0));
         let job = repo.get_job(recorded)?.unwrap();
         assert_eq!(job.status, JobStatus::Completed, "a recorded delivery was requeued");
         assert_eq!(job.file_path.as_deref(), Some("X:/share/52_ANNA_TEST.mxf"));
@@ -12316,7 +12335,7 @@ mod tests {
             let path = format!("X:/share/{n}_ANNA_TEST.mxf");
             let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
             let before = Utc::now();
-            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, unknown)?, (1, 0), "job {n}");
+            assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, unknown)?, (1, 0), "job {n}");
             let job = repo.get_job(id)?.unwrap();
             assert_eq!((job.status, job.stage), (JobStatus::Pending, JobStage::Queued), "job {n}");
             assert!(job.delivery_wait, "job {n}: requeued from scratch, the video could go on air twice");
@@ -12340,7 +12359,7 @@ mod tests {
         let repo = Repository::new(temp_db.path())?;
         let foreign: fn(String, u64) -> MarkerCheck = |path, _| MarkerCheck::WrongSize { path, found: 7, expected: 100 };
         let id = p176_job(&repo, 72, Some("X:/share/72_ANNA_TEST.mxf"), true, 1, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, foreign)?, (1, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, foreign)?, (1, 0));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
         assert!(p176_events(&repo, id).iter().any(|m| m == "Lease expired; requeued (attempt 1/3)"), "{:?}", p176_events(&repo, id));
@@ -12348,13 +12367,13 @@ mod tests {
         repo.pool.get()?.execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![id])?;
 
         let id = p176_job(&repo, 82, Some("X:/share/82_ANNA_TEST.mxf"), true, 3, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, foreign)?, (0, 1));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, foreign)?, (0, 1));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")));
 
         // No marker: not looked at (a look would say delivered and finish it).
         let id = p176_job(&repo, 79, None, true, 1, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
         Ok(())
@@ -12373,7 +12392,7 @@ mod tests {
         for (n, attempts) in [(71u32, 1), (73, 3)] {
             let path = format!("X:/share/{n}_ANNA_TEST.mxf");
             let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
-            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, missing)?, (0, 1), "job {n}");
+            assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, missing)?, (0, 1), "job {n}");
             let job = repo.get_job(id)?.unwrap();
             assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")), "job {n}");
             let msg = format!(
@@ -12582,7 +12601,7 @@ mod tests {
         let renewed = p176_job(&repo, 81, Some("X:/share/81_ANNA_TEST.mxf"), true, 1, 3)?;
         let r = repo.clone();
         *P176_HOOK.lock().unwrap() = Some(Box::new(move || assert!(r.heartbeat(renewed, P176_OWNER, 3600).unwrap())));
-        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        let reaped = repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, p176_look_with_hook);
         *P176_HOOK.lock().unwrap() = None;
         assert_eq!(reaped?, (0, 0));
         let job = repo.get_job(renewed)?.unwrap();
@@ -12597,7 +12616,7 @@ mod tests {
         *P176_HOOK.lock().unwrap() = Some(Box::new(move || {
             assert!(r.finish(finished, P176_OWNER, JobStatus::Completed, None, None, Some("X:/share/82_DELIVERED.mxf")).unwrap())
         }));
-        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        let reaped = repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, p176_look_with_hook);
         *P176_HOOK.lock().unwrap() = None;
         assert_eq!(reaped?, (0, 0));
         let job = repo.get_job(finished)?.unwrap();
@@ -12609,7 +12628,7 @@ mod tests {
         let r = repo.clone();
         *P176_HOOK.lock().unwrap() =
             Some(Box::new(move || assert!(r.mark_delivering(remarked, P176_OWNER, "X:/share/83_ANNA_TEST_1.mxf", 100).unwrap())));
-        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        let reaped = repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, p176_look_with_hook);
         *P176_HOOK.lock().unwrap() = None;
         assert_eq!(reaped?, (0, 0));
         let job = repo.get_job(remarked)?.unwrap();
@@ -12682,10 +12701,80 @@ mod tests {
             "CREATE TRIGGER p176_stuck BEFORE UPDATE ON queue WHEN OLD.url = 'https://example.invalid/v/91'
              BEGIN SELECT RAISE(ABORT, 'row 91 is stuck'); END;",
         )?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (1, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |_, _| MarkerCheck::Missing)?, (1, 0));
         assert_eq!(repo.get_job(second)?.unwrap().status, JobStatus::Pending, "a later row was not reaped");
         assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Running);
         assert!(p176_events(&repo, first).iter().all(|m| !m.contains("Lease expired")), "the failed row was half written");
+        Ok(())
+    }
+
+    /// Every column of job `id` and its events, to prove nothing at all was written.
+    fn p258_all(repo: &Repository, id: i64) -> Result<(Vec<rusqlite::types::Value>, Vec<String>)> {
+        let row = repo.pool.get()?.query_row("SELECT * FROM queue WHERE id = ?", params![id], |r| {
+            (0..r.as_ref().column_count()).map(|i| r.get(i)).collect()
+        })?;
+        Ok((row, p176_events(repo, id)))
+    }
+
+    /// How often [`p258_delivered`] was asked (that test's alone).
+    static P258_LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn p258_delivered(path: String, _: u64) -> MarkerCheck {
+        P258_LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MarkerCheck::Delivered { path }
+    }
+
+    /// P25.8: after the computer slept, the reaper gave a job away whose run still
+    /// worked on it. A busy job is not looked at nor written; any other is reaped,
+    /// and the busy one too once its run is over.
+    #[test]
+    fn the_reaper_leaves_a_job_whose_run_still_works_here() -> Result<()> {
+        let looks = || P258_LOOKS.load(std::sync::atomic::Ordering::SeqCst);
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let working = p176_job(&repo, 111, Some("X:/share/111_ANNA_TEST.mxf"), true, 1, 3)?;
+        let left = p176_job(&repo, 112, None, true, 1, 3)?;
+        let busy = BusyJobs::new();
+        let guard = busy.guard(working, P176_OWNER);
+        let before = p258_all(&repo, working)?;
+
+        assert_eq!(repo.reap_expired_leases_with(&busy, P176_LOOK, p258_delivered)?, (1, 0));
+        assert_eq!(p258_all(&repo, working)?, before, "a job its run still works on was written");
+        assert_eq!(looks(), 0, "the watchfolder was asked about a job its run still works on");
+        assert_eq!(repo.get_job(left)?.unwrap().status, JobStatus::Pending, "a job no run works on was not requeued");
+
+        drop(guard);
+        assert_eq!(repo.reap_expired_leases_with(&busy, P176_LOOK, p258_delivered)?, (0, 0));
+        assert_eq!(looks(), 1);
+        assert_eq!(repo.get_job(working)?.unwrap().status, JobStatus::Completed, "not reaped after its run was over");
+        Ok(())
+    }
+
+    /// P25.8: neither spent attempts nor the age limit (P25.7) sends a busy job to
+    /// review; nor is one given away that is busy only under an earlier owner, whose
+    /// run lost the lease and still uses the workspace.
+    #[test]
+    fn the_reaper_leaves_a_busy_job_whatever_its_attempts_age_and_owner() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let spent = p176_job(&repo, 121, None, true, 3, 3)?;
+        let old = p176_job(&repo, 122, None, true, 1, 3)?;
+        repo.pool.get()?.execute("UPDATE queue SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = ?", params![old])?;
+        let stopping = p176_job(&repo, 123, None, true, 1, 3)?;
+        let busy = BusyJobs::new();
+        let guards = [busy.guard(spent, P176_OWNER), busy.guard(old, P176_OWNER), busy.guard(stopping, "host:1:earlier")];
+        let all = || [spent, old, stopping].iter().map(|id| p258_all(&repo, *id)).collect::<Result<Vec<_>>>();
+        let before = all()?;
+
+        assert_eq!(repo.reap_expired_leases_except(&busy)?, (0, 0));
+        assert_eq!(all()?, before, "a busy job was written");
+
+        // Their runs over, the usual limits judge them.
+        drop(guards);
+        assert_eq!(repo.reap_expired_leases_except(&busy)?, (1, 2));
+        for (id, status) in [(spent, JobStatus::RequiresReview), (old, JobStatus::RequiresReview), (stopping, JobStatus::Pending)] {
+            assert_eq!(repo.get_job(id)?.unwrap().status, status, "job {id}");
+        }
         Ok(())
     }
 

@@ -2448,6 +2448,8 @@ async fn run_daemon(
         // 6. Lease reaper: requeue jobs whose owner died without releasing them.
         {
             let repo_reaper = repo.clone();
+            // The worker loop's own: a job a run here still works on is not given away (P25.8).
+            let reaper_busy = busy_jobs.clone();
             let queue_health = health.clone();
             let reaper_temp = temp_path.clone();
             let reaper_desks = desks.clone();
@@ -2463,8 +2465,8 @@ async fn run_daemon(
                                 // On a blocking thread: the reaper looks at the watchfolder for up to
                                 // 15 s per delivery marker (P17.6). Awaited here, so ticks never overlap;
                                 // a panic there is raised again here, for the guard to note.
-                                let reap_repo = repo_reaper.clone();
-                                match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases()).await) {
+                                let (reap_repo, reap_busy) = (repo_reaper.clone(), reaper_busy.clone());
+                                match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases_except(&reap_busy)).await) {
                                     Ok(Ok((0, 0))) => {}
                                     Ok(Ok((requeued, review))) => warn!(
                                         "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
@@ -5240,7 +5242,20 @@ mod tests {
             .find(|a| a.get(2).map(String::as_str) == Some("\"queue reaper\""))
             .and_then(|a| a.get(3).cloned())
             .expect("the queue reaper's guarded block");
-        assert_eq!(reaper.matches("reap_expired_leases(").count(), 1, "{reaper}");
+        assert_eq!(reaper.matches("reap_expired_leases_except(").count(), 1, "{reaper}");
+        // P25.8: the reaper asks the one registry the worker loop takes its guards from.
+        // With any other it gives a job away whose run still works on it.
+        assert_eq!(daemon.matches("BusyJobs::").count(), 1, "run_daemon has more than one BusyJobs");
+        assert_eq!(daemon.matches("reaper_busy").count(), 2, "reaper_busy is set or used somewhere else too");
+        for (wired, text) in [
+            ("let busy_jobs = omni_core::busy::BusyJobs::new();", &daemon_flat),
+            ("let busy_worker = busy_jobs.clone();", &daemon_flat),
+            ("busy: busy_worker.guard(job.id, &owner)", &daemon_flat),
+            ("let reaper_busy = busy_jobs.clone();", &daemon_flat),
+            ("let (reap_repo, reap_busy) = (repo_reaper.clone(), reaper_busy.clone());", &reaper),
+        ] {
+            assert!(text.contains(wired), "the reaper and the workers do not share one BusyJobs: `{wired}` is gone");
+        }
         // Both blocking joins of the tick re-raise a panic for the guard.
         assert_eq!(reaper.matches("spawn_blocking(").count(), 2, "{reaper}");
         assert_eq!(reaper.matches("joined(tokio::task::spawn_blocking(").count(), 2, "a join of the reaper tick swallows a panic: {reaper}");
@@ -5248,11 +5263,11 @@ mod tests {
         // re-raised panic ends the tick.
         let at = |needle: &str| reaper.find(needle).unwrap_or_else(|| panic!("`{needle}` not in the reaper tick: {reaper}"));
         assert!(
-            at("reap_expired_leases(") < at("queue_watch(") && at("queue_watch(") < at("held::reaper_tick("),
+            at("reap_expired_leases_except(") < at("queue_watch(") && at("queue_watch(") < at("held::reaper_tick("),
             "the queue check is not between the reap and the held sweep: {reaper}"
         );
         assert!(
-            call_args(&reaper, "spawn_blocking", 1).iter().any(|a| a.first().is_some_and(|f| f.contains("reap_expired_leases()"))),
+            call_args(&reaper, "spawn_blocking", 1).iter().any(|a| a.first().is_some_and(|f| f.contains("reap_expired_leases_except(&reap_busy)"))),
             "the lease reaper runs on the async thread: {reaper}"
         );
 

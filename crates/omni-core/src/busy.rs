@@ -5,9 +5,13 @@
 //! within about a second; until it has returned, the job must not be queued
 //! again, or two workers would share one workspace.
 //!
-//! Entries are per `(job, owner)`: if the reaper requeues a stalled job and a
-//! second worker leases it while the first is still unwinding, each has its
-//! own entry and token, and one finishing does not free the other.
+//! The lease reaper asks here too and leaves a busy job alone, however long its
+//! lease has expired (P25.8): after the computer slept every lease has, and the
+//! reaper's tick can come before the runs' heartbeats.
+//!
+//! Entries are per `(job, owner)`: should two workers ever be busy with one
+//! job, each has its own entry and token, and one finishing does not free the
+//! other.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

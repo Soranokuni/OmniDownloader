@@ -174,8 +174,10 @@ impl Drop for LeaseKeeper {
 }
 
 /// Keep the lease alive while we work. If it stops succeeding we have lost the
-/// job -- the reaper requeued it, or an operator cancelled it -- and must stop
-/// rather than deliver a file for a job somebody else now owns.
+/// job (an operator cancelled it, say) and must stop rather than deliver a file
+/// for a job somebody else now owns. A lease that expired meanwhile (the computer
+/// slept) is renewed like any other: this daemon's reaper leaves the job to its
+/// run while the run is in `BusyJobs` (P25.8).
 fn spawn_heartbeat(
     repo: Repository,
     job_id: i64,
@@ -4519,6 +4521,131 @@ mod tests {
         assert!(r.internal_error_lines(id).is_empty());
         // Still counted: the code panicked whoever owns the job now.
         assert_eq!(r.ctx.health.get(omni_core::health::checks::WORKERS).unwrap().state, omni_core::health::Health::Degraded);
+    }
+
+    /// A run whose body works until the test lets it finish (P25.8).
+    struct WorkingRun {
+        id: i64,
+        token: CancellationToken,
+        /// Lets the body finish the job as COMPLETED and return.
+        finish: tokio::sync::oneshot::Sender<()>,
+        /// What the body's `finish` answered, once the run is over.
+        run: tokio::task::JoinHandle<Option<bool>>,
+    }
+
+    /// Queue job `n`, lease it as "w1" and start its run; returns once the body works.
+    async fn start_working_run(r: &LeasedRun, n: u32) -> WorkingRun {
+        let id = r.queue_and_lease(n, "w1", LEASE_SECS);
+        let (leased, token) = r.leased(id, "w1");
+        let (started, body_works) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+        let (ctx, repo) = (r.ctx.clone(), r.repo().clone());
+        let run = tokio::spawn(async move {
+            let answer = Arc::new(Mutex::new(None));
+            let sink = answer.clone();
+            run_leased_job(&ctx, leased, move |_| async move {
+                started.send(()).unwrap();
+                may_finish.await?;
+                *sink.lock().unwrap() = Some(repo.finish(id, "w1", JobStatus::Completed, None, None, None)?);
+                Ok(())
+            })
+            .await;
+            let answer = *answer.lock().unwrap();
+            answer
+        });
+        body_works.await.expect("the body started");
+        WorkingRun { id, token, finish, run }
+    }
+
+    /// The computer slept: the lease of `id` expired long ago.
+    fn expire_lease(r: &LeasedRun, id: i64) {
+        let n = rusqlite::Connection::open(r.db.0.join("omni.db"))
+            .unwrap()
+            .execute("UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?1", rusqlite::params![id])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// P25.8: on wake every lease has expired, and the reaper's tick came before the
+    /// runs' heartbeats: a second worker leased a job the first still ran. The job
+    /// stays with its run, whose next heartbeat renews the lease.
+    ///
+    /// One thread runs this test and the heartbeat, so no heartbeat comes between
+    /// two awaits here: the reaper is always first.
+    #[tokio::test]
+    async fn after_a_sleep_a_job_stays_with_the_run_that_still_works_on_it() {
+        let r = LeasedRun::new(Duration::from_millis(20));
+        let w1 = start_working_run(&r, 1).await;
+        let id = w1.id;
+
+        expire_lease(&r, id);
+        assert_eq!(r.repo().reap_expired_leases_except(&r.busy).unwrap(), (0, 0));
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "a second worker leased a job its first run still works on");
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Running, Some("w1"), 1));
+        assert!(job.lease_expires_at.is_some_and(|t| t < chrono::Utc::now()), "the heartbeat came first: nothing was proved");
+        assert!(!w1.token.is_cancelled(), "the run was told to stop");
+
+        // The run's own heartbeat takes the lease up again.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while r.job(id).lease_expires_at.is_none_or(|t| t <= chrono::Utc::now()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the heartbeat did not renew the expired lease");
+        assert!(!w1.token.is_cancelled());
+
+        w1.finish.send(()).unwrap();
+        assert_eq!(w1.run.await.unwrap(), Some(true), "the run could not finish its own job");
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Completed, None, 1));
+        let events = r.repo().get_job_events(id, 100).unwrap();
+        assert_eq!(events.iter().filter(|e| e.message.starts_with("Leased by")).count(), 1, "{events:?}");
+        assert!(events.iter().all(|e| !e.message.contains("Lease expired")), "{events:?}");
+        assert!(!r.busy.contains(id));
+        assert_eq!(r.repo().reap_expired_leases_except(&r.busy).unwrap(), (0, 0));
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "the finished job ran again");
+    }
+
+    /// The same scene with a reaper that does not know of the run, as before P25.8:
+    /// what the test above prevents.
+    #[tokio::test]
+    async fn a_reaper_that_does_not_know_the_run_gives_its_job_to_a_second_worker() {
+        let r = LeasedRun::new(Duration::from_millis(20));
+        let w1 = start_working_run(&r, 1).await;
+        let id = w1.id;
+
+        expire_lease(&r, id);
+        assert_eq!(r.repo().reap_expired_leases_except(&omni_core::busy::BusyJobs::new()).unwrap(), (1, 0));
+        assert_eq!(r.repo().lease_job("w2", LEASE_SECS).unwrap().map(|j| j.id), Some(id));
+        assert!(r.busy.contains(id), "the first run is over: no two workers on one job");
+        assert!(!w1.token.is_cancelled(), "the first run already knows");
+
+        // It learns of it only at its next heartbeat, and its body still works then.
+        tokio::time::timeout(Duration::from_secs(10), w1.token.cancelled()).await.expect("the lost lease did not stop the run");
+        assert!(r.busy.contains(id) && !w1.run.is_finished());
+
+        w1.finish.send(()).unwrap();
+        assert_eq!(w1.run.await.unwrap(), Some(false), "a run that lost its lease finished the job");
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Running, Some("w2"), 2));
+    }
+
+    /// P25.8: a run that ended without settling its row is no longer busy with it,
+    /// so the reaper takes the job back as before.
+    #[tokio::test]
+    async fn the_reaper_requeues_a_job_whose_run_ended_without_settling_it() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (leased, _) = r.leased(id, "w1");
+        run_leased_job(&r.ctx, leased, |_| async { Ok(()) }).await;
+        assert_eq!(r.job(id).status, JobStatus::Running);
+
+        expire_lease(&r, id);
+        assert_eq!(r.repo().reap_expired_leases_except(&r.busy).unwrap(), (1, 0));
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Pending, None, 1));
     }
 
     #[tokio::test]
