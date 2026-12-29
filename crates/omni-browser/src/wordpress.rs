@@ -61,7 +61,7 @@ const MAX_TITLE: usize = 1000;
 /// error says why the interface gave no answer (no address in it).
 pub async fn article_videos(page_url: &str) -> Result<Option<Article>> {
     article_videos_with(page_url, |url| async move {
-        let how = omni_core::net::PublicGet { timeout: REQUEST_TIMEOUT, lookup: LOOKUP_TIMEOUT, user_agent: USER_AGENT };
+        let how = omni_core::net::PublicGet { timeout: REQUEST_TIMEOUT, lookup: LOOKUP_TIMEOUT, user_agent: USER_AGENT, headers: &[] };
         omni_core::net::get_public(&url, how).await
     })
     .await

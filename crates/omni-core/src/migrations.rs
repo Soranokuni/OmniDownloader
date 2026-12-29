@@ -1207,6 +1207,16 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN source_secs REAL;
         "#,
     ),
+    (
+        57,
+        // P25.3: the video a job makes when its link is a post that holds several
+        // (`urlnorm::normalize` of its address), so that the duplicate rules see it; NULL: the
+        // link itself is the video. It goes with the link: a new link clears it.
+        r#"
+        ALTER TABLE queue ADD COLUMN own_video TEXT;
+        CREATE INDEX idx_queue_own_video ON queue(own_video);
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2867,5 +2877,34 @@ mod tests {
             .unwrap();
         assert_eq!(zero, 0);
         assert!(conn.execute("INSERT INTO assist_usage (day) VALUES ('2026-12-22')", []).is_err(), "one row per day");
+    }
+
+    /// P25.3: a 1.5.0 queue gets `own_video` empty, its jobs as they were, and the index the
+    /// duplicate rules use.
+    #[test]
+    fn migration_own_video_starts_empty_and_keeps_the_jobs() {
+        let this = MIGRATIONS
+            .iter()
+            .find(|(_, sql)| sql.contains("ALTER TABLE queue ADD COLUMN own_video"))
+            .map(|(v, _)| *v)
+            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        current_version(&conn).unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < this) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v]).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO queue (url, url_normalized, slug, journalist, keyword, status)
+                VALUES ('https://site.example/v/', 'https://site.example/v', '1_ANNA_X', 'ANNA', 'X', 'COMPLETED');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        let row: (String, String, String, Option<String>) = conn
+            .query_row("SELECT url, url_normalized, status, own_video FROM queue", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        assert_eq!(row, ("https://site.example/v/".into(), "https://site.example/v".into(), "COMPLETED".into(), None));
+        let on: String = conn.query_row("SELECT tbl_name FROM sqlite_master WHERE name = 'idx_queue_own_video'", [], |r| r.get(0)).unwrap();
+        assert_eq!(on, "queue");
     }
 }

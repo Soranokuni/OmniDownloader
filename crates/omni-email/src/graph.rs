@@ -80,6 +80,32 @@ impl std::fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
+/// An attachment that kept arriving but not within its size's time (P17.22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentTooSlow {
+    pub secs: u64,
+    /// Worth another try (P25.10): the time allowed was short. A large file on a
+    /// line too slow for it would hold up new mail for up to 35 min a try.
+    pub again: bool,
+}
+
+/// The longest time allowed to an attachment that is tried again when it did not arrive in it.
+const TOO_SLOW_AGAIN_MAX: Duration = Duration::from_secs(300);
+
+impl AttachmentTooSlow {
+    pub fn after(limit: Duration) -> Self {
+        Self { secs: limit.as_secs(), again: limit <= TOO_SLOW_AGAIN_MAX }
+    }
+}
+
+impl std::fmt::Display for AttachmentTooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the attachment did not arrive within {} s (60 s plus its size at 1 MB/s)", self.secs)
+    }
+}
+
+impl std::error::Error for AttachmentTooSlow {}
+
 fn graph_status(e: &anyhow::Error) -> Option<StatusCode> {
     e.chain().find_map(|c| c.downcast_ref::<GraphError>()).map(|g| g.status)
 }
@@ -709,10 +735,7 @@ impl MailSource for GraphMailSource {
                 let chunk = match tokio::time::timeout_at(wait_until, resp.chunk()).await {
                     Ok(r) => r.map_err(reqwest::Error::without_url).context("attachment download interrupted")?,
                     Err(_) if tokio::time::Instant::now() >= deadline => {
-                        return Err(anyhow!(
-                            "the attachment did not arrive within {} s (60 s plus its size at 1 MB/s)",
-                            limit.as_secs()
-                        ))
+                        return Err(anyhow::Error::new(AttachmentTooSlow::after(limit)))
                     }
                     Err(_) => return Err(anyhow!("the attachment stopped arriving: nothing for {} s", t.idle.as_secs())),
                 };
@@ -775,6 +798,15 @@ impl MailSource for GraphMailSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P25.10: five minutes is the longest time that is given twice.
+    #[test]
+    fn an_attachment_too_slow_for_a_long_time_is_not_tried_again() {
+        assert!(AttachmentTooSlow::after(Duration::from_secs(300)).again);
+        assert!(!AttachmentTooSlow::after(Duration::from_millis(300_001)).again);
+        let t = AttachmentTiming::default();
+        assert!(!AttachmentTooSlow::after(attachment_deadline(Some(241 * 1024 * 1024), &t)).again, "60 + 241 s");
+    }
 
     #[test]
     fn an_attachment_gets_a_minute_plus_its_size_at_1_mb_per_second() {

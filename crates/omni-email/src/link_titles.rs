@@ -149,7 +149,7 @@ async fn link_info(url: &str, social: Option<&dyn SocialLookup>) -> Option<LinkI
 
 /// The strict address rule (P2.12): the lookup and every redirect hop are checked; a refusal is no title.
 async fn get_public(url: &str) -> Option<reqwest::Response> {
-    let how = omni_core::net::PublicGet { timeout: LOOKUP_TIMEOUT, lookup: ADDRESS_CHECK_TIMEOUT, user_agent: omni_core::net::browser_user_agent() };
+    let how = omni_core::net::PublicGet { timeout: LOOKUP_TIMEOUT, lookup: ADDRESS_CHECK_TIMEOUT, user_agent: omni_core::net::browser_user_agent(), headers: &[] };
     omni_core::net::get_public(url, how).await
 }
 

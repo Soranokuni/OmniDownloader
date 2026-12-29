@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 
 use crate::auth::{hash_password, verify_password};
+use crate::busy::BusyJobs;
 use crate::migrations;
 use crate::models::{
     AuditLog, DismissHow, Enqueued, Job, JobEvent, JobStage, JobStatus, Journalist, LoginAttempt, NewJob,
@@ -221,6 +222,49 @@ pub const WAITING_SPLIT_SQL: &str =
      WHERE status IN ('REQUIRES_REVIEW','MANUAL_DOWNLOAD','FAILED','AWAITING_APPROVAL')
        AND cleared_at IS NULL AND removed_at IS NULL
      GROUP BY 1, 2";
+
+/// The other job that has the attachment of the job `w` (P25.10), lowest id: one
+/// of the same mail for the same attachment that was delivered or done by hand
+/// (hidden or not: archiving a delivered job sets `removed_at`), or that is
+/// neither removed nor cancelled and has the file or is newer (an operator had
+/// the mail read again). `w` must not get the file too, or one video airs
+/// twice. `+o.id`: found by the mail's index, never by walking the rows by id.
+macro_rules! attachment_holder_sql {
+    () => {
+        "(SELECT MIN(+o.id) FROM queue o
+           WHERE o.email_message_id = w.email_message_id AND o.url = w.url AND +o.id <> w.id
+             AND (o.status IN ('COMPLETED', 'COMPLETED_MANUAL') OR o.done_at IS NOT NULL
+                  OR (o.removed_at IS NULL AND o.status <> 'CANCELLED'
+                      AND (o.id > w.id OR o.source_path IS NOT NULL))))"
+    };
+}
+
+/// The attachment jobs waiting for another download try (P25.10), read at every mail poll.
+pub const ATTACHMENTS_WAITING_SQL: &str = concat!(
+    "SELECT w.id, w.url, w.email_message_id, w.created_at, w.not_before, ",
+    attachment_holder_sql!(),
+    " FROM queue w
+     WHERE w.status = 'MANUAL_DOWNLOAD' AND w.source_path IS NULL AND w.not_before IS NOT NULL
+       AND w.removed_at IS NULL AND w.url LIKE 'attachment://%'
+     ORDER BY w.not_before, w.id"
+);
+
+/// The other job that has the attachment of job ?1 (P25.10), read for its card at every desk poll.
+pub const ATTACHMENT_TAKEN_BY_SQL: &str =
+    concat!("SELECT ", attachment_holder_sql!(), " FROM queue w WHERE w.id = ?1 AND w.url LIKE 'attachment://%'");
+
+/// A mail attachment's job that waits for another download try (P25.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingAttachment {
+    pub job_id: i64,
+    pub url: String,
+    pub email_message_id: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub not_before: Option<DateTime<Utc>>,
+    /// The other job of the same mail that has this attachment
+    /// ([`Repository::attachment_taken_by`]): this one must not get it too.
+    pub other: Option<i64>,
+}
 
 /// One group of `WAITING_SPLIT_SQL`.
 struct WaitingGroup {
@@ -978,8 +1022,8 @@ pub struct Recovery {
     pub requeued: usize,
     /// Rows finished as delivered.
     pub finished: usize,
-    /// Rows sent to review for MCR to check Dalet: cut at delivery, their file not
-    /// in the watchfolder (P17.68).
+    /// Rows sent to review: cut at delivery, their file not in the watchfolder
+    /// (P17.68), or out of attempts or past the age limit (P25.7).
     pub reviewed: usize,
     /// Rows that changed while the watchfolder was asked (cancelled by MCR, or
     /// another marker written): nothing written, nothing to try again.
@@ -992,10 +1036,60 @@ pub struct Recovery {
 enum Recovered {
     Requeued,
     Finished,
-    /// Sent to review for MCR to check Dalet (P17.68).
+    /// Sent to review: to check Dalet (P17.68), or not run again (P25.7).
     Review,
     /// The row changed while the watchfolder was asked: nothing written.
     Skipped,
+}
+
+/// A RUNNING row whose run was cut, as start-up recovery and the reaper read it
+/// inside the transaction that writes it.
+struct CutRun {
+    marker: Option<(String, i64, bool)>,
+    /// `delivery_wait` = 1: its finished video waits for the watchfolder.
+    waiting: bool,
+    attempts: i32,
+    max_attempts: i32,
+    /// MCR approved its held video: the run only delivers it.
+    approved: bool,
+    /// When its age starts: `retry_from`, else `created_at`; `None` when neither can be read.
+    since: Option<DateTime<Utc>>,
+}
+
+/// Why a cut run does not go back to the queue on its own (P25.7).
+enum NotAgain {
+    Attempts,
+    Age,
+}
+
+impl CutRun {
+    /// The columns [`Self::from_row`] reads, in its order.
+    const COLUMNS: &'static str = "delivering_to, delivering_bytes, delivering_recorded, delivery_wait = 1, attempts, max_attempts,
+         EXISTS (SELECT 1 FROM held_outputs h WHERE h.job_id = queue.id AND h.decision = 'approved'), retry_from, created_at";
+
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            marker: marker_from_columns(r.get(0)?, r.get(1)?, r.get(2)?),
+            waiting: r.get(3)?,
+            attempts: r.get(4)?,
+            max_attempts: r.get(5)?,
+            approved: r.get(6)?,
+            since: timestamps::parse_opt(r.get(7).ok().flatten()).or_else(|| timestamps::parse_opt(r.get(8).ok().flatten())),
+        })
+    }
+
+    /// The one bound of an automatic run from scratch after a cut: attempts left, and
+    /// younger than `max_age`, as the retry policy of a failed run counts it (an
+    /// unreadable time is young). A finished video that only has to be delivered (it
+    /// waits, or MCR approved it) has no age limit, but its attempts still count.
+    fn not_again(&self, max_age: Duration) -> Option<NotAgain> {
+        if self.attempts >= self.max_attempts {
+            return Some(NotAgain::Attempts);
+        }
+        let any_age = self.waiting || self.approved;
+        let old = self.since.is_some_and(|t| Utc::now() - t >= max_age);
+        (old && !any_age).then_some(NotAgain::Age)
+    }
 }
 
 /// What the reaper did with one expired row.
@@ -1179,6 +1273,39 @@ pub enum OwnCancelOutcome {
     NotFound,
     /// The caller's own job, but no longer waiting.
     NotCancellable,
+}
+
+// The jobs that have the video `?1` (a normalised address), other than `?2`: by their link, or as
+// the video they took from a post (`own_video`, P25.3). For `Repository::duplicate_of`, which says
+// what they mean, and `Repository::twin_of_rerun`. `+status` keeps SQLite on the two address
+// indexes: by the status index it would read every delivered job.
+const ACTIVE_TWIN_SQL: &str = "SELECT id FROM queue
+     WHERE (url_normalized = ?1 OR own_video = ?1) AND id <> ?2
+       AND ((status IN ('PENDING','RUNNING')
+             AND (?4 OR journalist = ?3 OR journalist = 'MCR' OR ?3 = 'MCR'))
+            OR (status = 'AWAITING_APPROVAL' AND journalist = ?3))
+     ORDER BY id ASC LIMIT 1";
+const RECENT_TWIN_SQL: &str = "SELECT id FROM queue
+     WHERE (url_normalized = ?1 OR own_video = ?1) AND id <> ?2
+       AND (?5 OR journalist = ?3)
+       AND +status IN ('COMPLETED','COMPLETED_MANUAL')
+       AND COALESCE(completed_at, updated_at) >= ?4
+     ORDER BY id DESC LIMIT 1";
+const REVIEW_TWIN_SQL: &str = "SELECT id FROM queue
+     WHERE (url_normalized = ?1 OR own_video = ?1) AND id <> ?2 AND +status = 'REQUIRES_REVIEW'
+       AND (error_code = 'DELIVERY_UNCONFIRMED' OR delivering_to IS NOT NULL
+            OR file_path IS NOT NULL OR delivered_at IS NOT NULL)
+     ORDER BY id ASC LIMIT 1";
+
+/// What [`Repository::claim_own_video`] answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// The video is this job's.
+    Taken,
+    /// Another job already has it, by `enqueue`'s duplicate rules. Its id.
+    Held { by: i64 },
+    /// The job is no longer this worker's: nothing was looked at or written.
+    NotOurs,
 }
 
 /// Which of `enqueue`'s duplicate rules another job matched, with its id.
@@ -1446,6 +1573,14 @@ pub struct Repository {
     /// How old (from `retry_from`, else `created_at`) a job in review may be and still get
     /// a second chance (P11.5, `retry.second_chance_window_mins`, clamped).
     second_chance_window: Duration,
+    /// A cut run of a job older than this (from `retry_from`, else `created_at`) is not
+    /// put back in the queue (P25.7, `retry.max_age_mins`, clamped).
+    retry_max_age: Duration,
+}
+
+/// `retry.max_age_mins` as the engine reads it for a failed run: 30..=360 minutes.
+fn retry_max_age(retry: &crate::config::RetryConfig) -> Duration {
+    Duration::minutes(retry.max_age_mins.clamp(30, 360))
 }
 
 impl Repository {
@@ -1471,6 +1606,7 @@ impl Repository {
             events: None,
             redactions: None,
             second_chance_window: crate::second_chance::window(crate::second_chance::DEFAULT_WINDOW_MINS),
+            retry_max_age: retry_max_age(&crate::config::RetryConfig::default()),
         };
         repo.run_migrations()?;
         Ok(repo)
@@ -1504,6 +1640,13 @@ impl Repository {
         self
     }
 
+    /// The age limit of a cut run (P25.7) from the `retry` config: the limit the
+    /// engine has for a failed one, 30..=360 minutes.
+    pub fn with_retry_max_age(mut self, retry: &crate::config::RetryConfig) -> Self {
+        self.retry_max_age = retry_max_age(retry);
+        self
+    }
+
     /// Bring the stored dedup keys (`queue.url_normalized`) up to
     /// [`crate::urlnorm::NORMALIZE_VERSION`] (P14.8b, P14.8c). Does nothing when
     /// the version stored in `app_meta` is current. Otherwise EVERY row gets
@@ -1526,19 +1669,27 @@ impl Repository {
         let mut after: i64 = i64::MIN;
         loop {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let batch: Vec<(i64, String, Option<String>)> = {
-                let mut stmt = tx.prepare("SELECT id, url, url_normalized FROM queue WHERE id > ? ORDER BY id LIMIT ?")?;
-                let rows = stmt.query_map(params![after, RENORMALIZE_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            type Keys = (i64, String, Option<String>, Option<String>);
+            let batch: Vec<Keys> = {
+                let mut stmt = tx.prepare("SELECT id, url, url_normalized, own_video FROM queue WHERE id > ? ORDER BY id LIMIT ?")?;
+                let rows = stmt.query_map(params![after, RENORMALIZE_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let Some(last) = batch.last().map(|(id, _, _)| *id) else {
+            let Some(last) = batch.last().map(|(id, ..)| *id) else {
                 tx.commit()?;
                 break;
             };
-            for (id, url, old) in &batch {
+            for (id, url, old, own) in &batch {
                 let key = crate::urlnorm::normalize(url);
                 if old.as_deref() != Some(key.as_str()) {
                     changed += tx.execute("UPDATE queue SET url_normalized = ? WHERE id = ? AND url = ?", params![key, id, url])?;
+                }
+                // The video taken from a post (P25.3) is compared with these keys.
+                if let Some(own) = own {
+                    let key = crate::urlnorm::normalize(own);
+                    if *own != key {
+                        changed += tx.execute("UPDATE queue SET own_video = ? WHERE id = ? AND own_video = ?", params![key, id, own])?;
+                    }
                 }
             }
             tx.commit()?;
@@ -1733,9 +1884,9 @@ impl Repository {
 
     /// The duplicate rules of [`Self::enqueue`] (plan P1.1), shared with
     /// [`Self::second_chance`] (P11.5) so the two cannot drift: another job with
-    /// the link `normalized` that is queued or running, or waits for MCR's
-    /// approval, for this same journalist (`Active`); or one delivered for this
-    /// journalist inside `dedup_window_hours` (`Recent`; a zero window has none).
+    /// the link `normalized`, or that took it from a post (P25.3), that is queued or
+    /// running, or waits for MCR's approval, for this same journalist (`Active`); or one
+    /// delivered for this journalist inside `dedup_window_hours` (`Recent`; a zero window has none).
     /// `except` is left out of both (the job being re-queued). With
     /// `any_journalist_for_completed`, a delivery for any journalist counts as
     /// `Recent` and a job queued or running for any journalist as `Active` (a
@@ -1761,12 +1912,7 @@ impl Repository {
         // completed-job rule below)?
         let active: Option<i64> = conn
             .query_row(
-                "SELECT id FROM queue
-                 WHERE url_normalized = ?1 AND id <> ?2
-                   AND ((status IN ('PENDING','RUNNING')
-                         AND (?4 OR journalist = ?3 OR journalist = 'MCR' OR ?3 = 'MCR'))
-                        OR (status = 'AWAITING_APPROVAL' AND journalist = ?3))
-                 ORDER BY id ASC LIMIT 1",
+                ACTIVE_TWIN_SQL,
                 params![normalized, except, journalist, any_journalist_for_completed],
                 |r| r.get(0),
             )
@@ -1783,12 +1929,7 @@ impl Repository {
         let cutoff = timestamps::format(Utc::now() - Duration::hours(dedup_window_hours));
         let recent: Option<i64> = conn
             .query_row(
-                "SELECT id FROM queue
-                 WHERE url_normalized = ?1 AND id <> ?2
-                   AND (?5 OR journalist = ?3)
-                   AND status IN ('COMPLETED','COMPLETED_MANUAL')
-                   AND COALESCE(completed_at, updated_at) >= ?4
-                 ORDER BY id DESC LIMIT 1",
+                RECENT_TWIN_SQL,
                 params![normalized, except, journalist, cutoff, any_journalist_for_completed],
                 |r| r.get(0),
             )
@@ -1809,26 +1950,66 @@ impl Repository {
         let Some((Some(normalized), journalist)) = row else {
             return Ok(None);
         };
-        if let Some(twin) = Self::duplicate_of(conn, &normalized, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)? {
-            return Ok(Some(twin.job_id()));
+        for key in std::iter::once(normalized).chain(Self::decided_own_video(conn, id)?) {
+            if let Some(twin) = Self::duplicate_of(conn, &key, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)? {
+                return Ok(Some(twin.job_id()));
+            }
+            // Also a review row whose file may already be in Dalet: a delivery cut and sent to
+            // "check Dalet" (P17.68), a marker kept, or a delivered file or time recorded (the
+            // columns `second_chance` reads as "may be on air already"). Ordinary review rows
+            // are not twins. MCR-only: `enqueue` and `second_chance` keep their rules.
+            let review: Option<i64> = conn.query_row(REVIEW_TWIN_SQL, params![key, id], |r| r.get(0)).optional()?;
+            if review.is_some() {
+                return Ok(review);
+            }
         }
-        // Also a review row whose file may already be in Dalet: a delivery cut and sent to
-        // "check Dalet" (P17.68), a marker kept, or a delivered file or time recorded (the
-        // columns `second_chance` reads as "may be on air already"). Ordinary review rows
-        // are not twins. MCR-only: `enqueue` and `second_chance` keep their rules.
-        Ok(conn
-            .query_row(
-                "SELECT id FROM queue
-                 WHERE url_normalized = ? AND id <> ? AND status = 'REQUIRES_REVIEW'
-                   AND (error_code = 'DELIVERY_UNCONFIRMED' OR delivering_to IS NOT NULL
-                        OR file_path IS NOT NULL OR delivered_at IS NOT NULL)
-                 ORDER BY id ASC LIMIT 1",
-                params![normalized, id],
-                |r| r.get(0),
-            )
-            .optional()?)
+        Ok(None)
     }
 
+    /// The video job `id` took from a post, when the desk has chosen what of it goes to
+    /// Dalet (P23.3): the next run may make it from the file kept for that, without
+    /// asking for it again ([`Self::claim_own_video`]). Any other run asks.
+    fn decided_own_video(conn: &rusqlite::Connection, id: i64) -> Result<Option<String>> {
+        Ok(conn
+            .query_row("SELECT own_video FROM queue WHERE id = ? AND clip_state IN ('cut','whole')", params![id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Job `job_id`, sent as a post that holds several videos, takes the video `key` (its
+    /// normalised address) as its own (P25.3), unless another job already has it by the
+    /// rules of [`Self::enqueue`], which from now on counts the video as this job's. One
+    /// immediate transaction, so of two jobs that ask at once one gets it. Asked again for
+    /// the same video it answers the same; for another one, the job then has that one.
+    pub fn claim_own_video(&self, job_id: i64, owner: &str, key: &str, dedup_window_hours: i64) -> Result<Claim> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let journalist: Option<String> = tx
+            .query_row(
+                "SELECT journalist FROM queue WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+                params![job_id, owner],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(journalist) = journalist else {
+            return Ok(Claim::NotOurs);
+        };
+        if let Some(twin) = Self::duplicate_of(&tx, key, &journalist, dedup_window_hours, Some(job_id), false)? {
+            return Ok(Claim::Held { by: twin.job_id() });
+        }
+        let n = tx.execute(
+            "UPDATE queue SET own_video = ?, updated_at = ? WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![key, timestamps::now_string(), job_id, owner],
+        )?;
+        tx.commit()?;
+        Ok(if n == 1 { Claim::Taken } else { Claim::NotOurs })
+    }
+
+    /// The video job `job_id` took from the post it was sent as ([`Self::claim_own_video`]).
+    pub fn own_video(&self, job_id: i64) -> Result<Option<String>> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row("SELECT own_video FROM queue WHERE id = ?", params![job_id], |r| r.get(0)).optional()?.flatten())
+    }
 
     /// Queue a job, deduplicating by normalized URL (plan P1.1, defect D-10).
     ///
@@ -3077,7 +3258,7 @@ impl Repository {
     pub fn set_leased_job_url(&self, job_id: i64, owner: &str, url: &str) -> Result<bool> {
         let conn = self.pool.get()?;
         let changed = conn.execute(
-            "UPDATE queue SET url = ?, url_normalized = ?, updated_at = ?
+            "UPDATE queue SET url = ?, url_normalized = ?, own_video = NULL, updated_at = ?
              WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
             params![url, crate::urlnorm::normalize(url), timestamps::now_string(), job_id, owner],
         )?;
@@ -3126,7 +3307,7 @@ impl Repository {
     /// `(that job, the file)`. `None` whenever that is not plainly the same
     /// one video: the first job is not delivered, was removed, now has another
     /// link, was given a file by hand, took its video from an unnamed player
-    /// or a repair, or stands for an article of several videos, which this
+    /// or a repair, or stands for an article or a post of several videos, which this
     /// job must find itself. And only in the job's first run: a retry, by MCR
     /// or by itself, downloads. Whether the file is still there is the caller's.
     pub fn reusable_source(&self, job_id: i64) -> Result<Option<(i64, String)>> {
@@ -3137,6 +3318,8 @@ impl Repository {
                  WHERE j.id = ? AND j.attempts <= 1 AND j.retry_from IS NULL AND j.max_videos IS NULL AND j.source_path IS NULL
                    AND f.status = 'COMPLETED' AND f.removed_at IS NULL AND f.archived_source IS NOT NULL
                    AND f.url_normalized = j.url_normalized AND f.max_videos IS NULL AND f.source_path IS NULL
+                   -- One video of a post that may hold more (P25.3): this job reads the post itself.
+                   AND f.own_video IS NULL
                    AND COALESCE(f.extraction_method, '') <> 'player'
                    AND f.candidates_json IS NULL
                    -- `1A`: the first of an article's videos, also when the others were other jobs already.
@@ -3658,9 +3841,15 @@ impl Repository {
     /// Requeue jobs whose lease expired (plan P1.1).
     ///
     /// A lease expires when the worker died without releasing it -- a crash, a
-    /// power cut, a `taskkill`. Jobs with attempts left go back to PENDING;
-    /// the rest go to REQUIRES_REVIEW so a human sees them rather than the
-    /// daemon retrying the same failure forever.
+    /// power cut, a `taskkill`. Jobs with attempts left and younger than the age
+    /// limit go back to PENDING ([`CutRun::not_again`]); the rest go to
+    /// REQUIRES_REVIEW so a human sees them rather than the daemon retrying the
+    /// same failure forever.
+    ///
+    /// A lease also expires while the computer sleeps, with its run alive. So a job
+    /// that a run of this process is still `busy` with, under whichever owner, is
+    /// left exactly as it is, its attempts and age included (P25.8): that run's next
+    /// heartbeat renews the lease, or its end settles the row.
     ///
     /// A row whose delivery marker the watchfolder cannot answer about is not
     /// requeued from scratch but waits for the watchfolder, whatever its attempts,
@@ -3670,13 +3859,21 @@ impl Repository {
     /// one that cannot be written is logged and left for the next tick.
     ///
     /// Returns `(requeued, sent_to_review)`.
-    pub fn reap_expired_leases(&self) -> Result<(usize, usize)> {
-        self.reap_expired_leases_with(MARKER_CHECK_TIMEOUT, inspect_marker_file)
+    pub fn reap_expired_leases_except(&self, busy: &BusyJobs) -> Result<(usize, usize)> {
+        self.reap_expired_leases_with(busy, MARKER_CHECK_TIMEOUT, inspect_marker_file)
     }
 
-    /// [`Self::reap_expired_leases`] with the marker look and its time limit passed in.
+    /// [`Self::reap_expired_leases_except`] with no run in this process. Tests only:
+    /// in the daemon it would give away a job whose run still works on it (P25.8).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reap_expired_leases(&self) -> Result<(usize, usize)> {
+        self.reap_expired_leases_except(&BusyJobs::new())
+    }
+
+    /// [`Self::reap_expired_leases_except`] with the marker look and its time limit passed in.
     fn reap_expired_leases_with(
         &self,
+        busy: &BusyJobs,
         timeout: std::time::Duration,
         inspect: fn(String, u64) -> MarkerCheck,
     ) -> Result<(usize, usize)> {
@@ -3696,8 +3893,13 @@ impl Repository {
 
         let (mut requeued, mut review) = (0usize, 0usize);
         for (id, (to, bytes, recorded)) in expired {
+            // Asked per row, not once before the loop: the looks at the watchfolder take time.
+            if busy.contains(id) {
+                warn!("Job #{id}: the lease expired while its run still works here (the computer slept, or the database was busy); left to that run");
+                continue;
+            }
             let marker = marker_from_columns(to, bytes, recorded);
-            match Self::reap_one_expired(&mut conn, id, marker, &now, timeout, inspect) {
+            match Self::reap_one_expired(&mut conn, id, marker, &now, self.retry_max_age, timeout, inspect) {
                 Ok(Reaped::Requeued) => requeued += 1,
                 Ok(Reaped::Review) => review += 1,
                 Ok(Reaped::Finished | Reaped::Skipped) => {}
@@ -3715,6 +3917,7 @@ impl Repository {
         id: i64,
         marker: Option<(String, i64, bool)>,
         now: &str,
+        max_age: Duration,
         timeout: std::time::Duration,
         inspect: fn(String, u64) -> MarkerCheck,
     ) -> Result<Reaped> {
@@ -3723,20 +3926,21 @@ impl Repository {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // While the share was asked, the run may have renewed its lease, finished, been
         // cancelled or written another marker: then the look is stale and nothing is written.
-        type Row = Option<(i32, i32, bool, Option<String>, Option<i64>, Option<i64>)>;
-        let row: Row = tx
+        let row = tx
             .query_row(
-                "SELECT attempts, max_attempts, delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded
-                 FROM queue
-                 WHERE id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                &format!(
+                    "SELECT {} FROM queue
+                     WHERE id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                    CutRun::COLUMNS
+                ),
                 params![id, now],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                CutRun::from_row,
             )
             .optional()?;
-        let Some((attempts, max_attempts, waiting, to, bytes, recorded)) = row else {
+        let Some(run) = row else {
             return Ok(Reaped::Skipped);
         };
-        if marker_from_columns(to, bytes, recorded) != marker {
+        if run.marker != marker {
             return Ok(Reaped::Skipped);
         }
         // Already in the watchfolder: finishing it is the only safe
@@ -3747,7 +3951,7 @@ impl Repository {
             count_finished(JobStatus::Completed);
             return Ok(Reaped::Finished);
         }
-        if !waiting {
+        if !run.waiting {
             if let Some(MarkerCheck::Unknown { path, reason }) = &check {
                 // The rename may have happened and the share cannot say: the row waits for
                 // the watchfolder (P11.2b), never requeued from scratch nor sent to review.
@@ -3763,41 +3967,65 @@ impl Repository {
                 return Ok(Reaped::Review);
             }
         }
-        if attempts < max_attempts {
-            tx.execute(
-                "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-                 lease_expires_at=NULL, progress=0.0, updated_at=? WHERE id=?",
-                params![now, id],
-            )?;
-            tx.execute(
-                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-                params![
-                    id,
-                    now,
-                    format!("Lease expired; requeued (attempt {attempts}/{max_attempts})")
-                ],
-            )?;
-            tx.commit()?;
-            Ok(Reaped::Requeued)
-        } else {
-            tx.execute(
-                "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
-                 error_code='LEASE_EXPIRED', first_error_code = COALESCE(first_error_code, 'LEASE_EXPIRED'),
-                 error_message=?, updated_at=? WHERE id=?",
-                params![
-                    format!("Lease expired after {attempts} attempts without completing"),
-                    now,
-                    id
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'ERROR', ?)",
-                params![id, now, "Lease expired; attempts exhausted, sent to review"],
-            )?;
+        if let Some(why) = run.not_again(max_age) {
+            Self::review_cut_run(&tx, id, now, "Lease expired", &why, run.attempts, max_age)?;
             tx.commit()?;
             count_finished(JobStatus::RequiresReview);
-            Ok(Reaped::Review)
+            return Ok(Reaped::Review);
         }
+        tx.execute(
+            "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
+             lease_expires_at=NULL, progress=0.0, updated_at=? WHERE id=?",
+            params![now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+            params![
+                id,
+                now,
+                format!("Lease expired; requeued (attempt {}/{})", run.attempts, run.max_attempts)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Reaped::Requeued)
+    }
+
+    /// A cut run that may not start again on its own (P25.7) goes to review as
+    /// LEASE_EXPIRED, any delivery marker kept. `cut` starts both texts and names
+    /// what ended the run ("Lease expired").
+    fn review_cut_run(
+        tx: &rusqlite::Connection,
+        id: i64,
+        now: &str,
+        cut: &str,
+        why: &NotAgain,
+        attempts: i32,
+        max_age: Duration,
+    ) -> Result<()> {
+        let (message, event) = match why {
+            NotAgain::Attempts => (
+                format!("{cut} after {attempts} attempts without completing"),
+                format!("{cut}; attempts exhausted, sent to review"),
+            ),
+            NotAgain::Age => {
+                let line = format!(
+                    "{cut}; the job is older than {} minutes, so it is not retried automatically",
+                    max_age.num_minutes()
+                );
+                (line.clone(), format!("{line}; sent to review"))
+            }
+        };
+        tx.execute(
+            "UPDATE queue SET status='REQUIRES_REVIEW', lease_owner=NULL, lease_expires_at=NULL,
+             error_code='LEASE_EXPIRED', first_error_code = COALESCE(first_error_code, 'LEASE_EXPIRED'),
+             error_message=?, updated_at=? WHERE id=?",
+            params![message, now, id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'ERROR', ?)",
+            params![id, now, event],
+        )?;
+        Ok(())
     }
 
     /// A RUNNING row whose marker the share cannot answer about (P11.2b) waits for
@@ -3921,7 +4149,7 @@ impl Repository {
         let mut report = Recovery { found: ids.len(), ..Recovery::default() };
         for &id in &ids {
             // A row that fails is rolled back (its transaction is dropped) and stays RUNNING.
-            match Self::recover_one_on_startup(&mut conn, id, &prefix, &now, timeout, inspect) {
+            match Self::recover_one_on_startup(&mut conn, id, &prefix, &now, self.retry_max_age, timeout, inspect) {
                 Ok(Recovered::Finished) => report.finished += 1,
                 Ok(Recovered::Requeued) => report.requeued += 1,
                 Ok(Recovered::Review) => report.reviewed += 1,
@@ -3948,13 +4176,14 @@ impl Repository {
     }
 
     /// One of this host's RUNNING rows at start-up (`prefix` is the host's
-    /// `lease_owner` pattern): finished as delivered, put back in the queue, or
-    /// skipped when it changed while the watchfolder was asked.
+    /// `lease_owner` pattern): finished as delivered, put back in the queue, sent
+    /// to review, or skipped when it changed while the watchfolder was asked.
     fn recover_one_on_startup(
         conn: &mut rusqlite::Connection,
         id: i64,
         prefix: &str,
         now: &str,
+        max_age: Duration,
         timeout: std::time::Duration,
         inspect: fn(String, u64) -> MarkerCheck,
     ) -> Result<Recovered> {
@@ -3965,30 +4194,28 @@ impl Repository {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // The panels are up during recovery: MCR may have cancelled the job, or the marker
         // changed, while the share was asked. Then the look is stale and nothing is written.
-        type Row = Option<(bool, Option<String>, Option<i64>, Option<i64>)>;
-        let row: Row = tx
+        let row = tx
             .query_row(
-                "SELECT delivery_wait = 1, delivering_to, delivering_bytes, delivering_recorded FROM queue
-                 WHERE id = ? AND status = 'RUNNING' AND lease_owner LIKE ?",
+                &format!("SELECT {} FROM queue WHERE id = ? AND status = 'RUNNING' AND lease_owner LIKE ?", CutRun::COLUMNS),
                 params![id, prefix],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                CutRun::from_row,
             )
             .optional()?;
-        let Some((waiting, to, bytes, recorded)) = row else {
+        let Some(run) = row else {
             return Ok(Recovered::Skipped);
         };
-        if marker_from_columns(to, bytes, recorded) != marker {
+        if run.marker != marker {
             return Ok(Recovered::Skipped);
         }
         // A marker the share cannot answer about makes the row wait below (P11.2b): it is
         // recovered as a waiting row, so a trusted recipe's marker survives until the wait ends.
         let unknown = matches!(check, Some(MarkerCheck::Unknown { .. }));
-        if Self::recover_if_delivered(&tx, id, now, check.as_ref(), RecoveryCause::Restart, waiting || unknown)? {
+        if Self::recover_if_delivered(&tx, id, now, check.as_ref(), RecoveryCause::Restart, run.waiting || unknown)? {
             tx.commit()?;
             count_finished(JobStatus::Completed);
             return Ok(Recovered::Finished);
         }
-        if waiting {
+        if run.waiting {
             // Its finished video waits for the watchfolder (P11.2a): the daemon stopped
             // between parking it and the requeue, or while delivering it after the wait.
             // It waits again, marker and file kept; the delivery after the wait asks the
@@ -4023,28 +4250,40 @@ impl Repository {
             count_finished(JobStatus::RequiresReview);
             return Ok(Recovered::Review);
         }
-        tx.execute(
-            "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
-             lease_expires_at=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
-             delivering_to=NULL, delivering_bytes=NULL, updated_at=?
-             WHERE id=?",
-            params![now, id],
-        )?;
-        tx.execute(
-            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
-            params![id, now, "Recovered after daemon restart; requeued"],
-        )?;
-        if let Some(MarkerCheck::WrongSize { path, found, expected }) = &check {
+        // Without the bound a job that crashes the program would run at every start, for ever (P25.7).
+        let stopped = run.not_again(max_age);
+        if let Some(why) = &stopped {
+            Self::review_cut_run(&tx, id, now, "Interrupted by a daemon restart", why, run.attempts, max_age)?;
+        } else {
+            tx.execute(
+                "UPDATE queue SET status='PENDING', stage='QUEUED', url_normalized=omni_normalize(url), lease_owner=NULL,
+                 lease_expires_at=NULL, progress=0.0, speed='0 Mbps', eta='--:--',
+                 delivering_to=NULL, delivering_bytes=NULL, updated_at=?
+                 WHERE id=?",
+                params![now, id],
+            )?;
             tx.execute(
                 "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'QUEUED', 'WARN', ?)",
+                params![id, now, "Recovered after daemon restart; requeued"],
+            )?;
+        }
+        if let Some(MarkerCheck::WrongSize { path, found, expected }) = &check {
+            let (stage, so) = if stopped.is_some() { (None, "") } else { (Some("QUEUED"), ", so the job was requeued") };
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, ?, 'WARN', ?)",
                 params![
                     id,
                     now,
-                    format!("{} is in the watchfolder with {found} bytes, not the {expected} this job was delivering; it is not treated as this job's video, so the job was requeued. Check Dalet for a duplicate", marker_file_name(path))
+                    stage,
+                    format!("{} is in the watchfolder with {found} bytes, not the {expected} this job was delivering; it is not treated as this job's video{so}. Check Dalet for a duplicate", marker_file_name(path))
                 ],
             )?;
         }
         tx.commit()?;
+        if stopped.is_some() {
+            count_finished(JobStatus::RequiresReview);
+            return Ok(Recovered::Review);
+        }
         Ok(Recovered::Requeued)
     }
 
@@ -4924,6 +5163,8 @@ impl Repository {
                 completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
                 -- The title belongs to the link it was read from (P23.2).
                 source_title = CASE WHEN COALESCE(?, url) = url THEN source_title END,
+                -- So does the video taken from a post (P25.3).
+                own_video = CASE WHEN COALESCE(?, url) = url THEN own_video END,
                 url = COALESCE(?, url),
                 -- The key of the link it runs with, by today's rules (P14.8c).
                 url_normalized = COALESCE(?, omni_normalize(url)),
@@ -4935,6 +5176,7 @@ impl Repository {
               AND done_at IS NULL
             "#,
             params![
+                new_url,
                 new_url,
                 new_url,
                 new_url.map(crate::urlnorm::normalize),
@@ -5090,8 +5332,11 @@ impl Repository {
             // delivered keeps this job in review, and one batch moves one job per link.
             // Stricter than `enqueue` on deliveries: one for any journalist blocks
             // (MCR may have settled the job with «Νέα λήψη» under its own name).
-            let normalized = crate::urlnorm::normalize(&url);
-            if Self::duplicate_of(&tx, &normalized, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)?.is_some() {
+            let mut twin = false;
+            for key in std::iter::once(crate::urlnorm::normalize(&url)).chain(Self::decided_own_video(&tx, id)?) {
+                twin |= Self::duplicate_of(&tx, &key, &journalist, DEFAULT_DEDUP_WINDOW_HOURS, Some(id), true)?.is_some();
+            }
+            if twin {
                 continue;
             }
             let n = tx.execute(
@@ -7923,11 +8168,14 @@ impl Repository {
     /// one before its source exists. If MCR has already acted on the job,
     /// this changes nothing and returns `false`; so does a job MCR removed
     /// (P18.12), which would otherwise come back to life and be delivered.
+    /// The time of the next try (P25.10) goes too: a worker does not lease a
+    /// queued job before its `not_before`.
     pub fn attach_source(&self, id: i64, source_path: &str) -> Result<bool> {
         let conn = self.pool.get()?;
         let now = timestamps::now_string();
         let n = conn.execute(
-            "UPDATE queue SET source_path = ?, status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), updated_at = ?, cleared_at = NULL
+            "UPDATE queue SET source_path = ?, status = 'PENDING', stage = 'QUEUED', url_normalized = omni_normalize(url), updated_at = ?, cleared_at = NULL,
+                    not_before = NULL, error_code = NULL, error_message = NULL
              WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NULL",
             params![source_path, now, id],
         )?;
@@ -7941,11 +8189,82 @@ impl Repository {
             // «Επαναφορά» and «Δοκιμή ξανά» runs from it. Nothing else changes: it
             // stays parked, removed and unqueued.
             conn.execute(
-                "UPDATE queue SET source_path = ? WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NOT NULL",
+                "UPDATE queue SET source_path = ?, not_before = NULL WHERE id = ? AND status = 'MANUAL_DOWNLOAD' AND removed_at IS NOT NULL",
                 params![source_path, id],
             )?;
         }
         Ok(n == 1)
+    }
+
+    /// An attachment could not be saved for its parked job (P25.10). With
+    /// `next_try` the job waits for another try at that time (`not_before`, no
+    /// error code), also across a restart; without, it is final: a person takes
+    /// the file from the mail. `message` goes to the history, and to the job
+    /// when final. `false` (nothing written) when the job is no longer parked
+    /// without its file, or MCR removed it.
+    pub fn attachment_try_failed(&self, id: i64, message: &str, next_try: Option<DateTime<Utc>>) -> Result<bool> {
+        const PARKED: &str = "id = ? AND status = 'MANUAL_DOWNLOAD' AND source_path IS NULL AND removed_at IS NULL";
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = timestamps::now_string();
+        let waited: Option<bool> = tx
+            .query_row(&format!("SELECT not_before IS NOT NULL FROM queue WHERE {PARKED}"), params![id], |r| r.get(0))
+            .optional()?;
+        let Some(waited) = waited else {
+            return Ok(false);
+        };
+        match next_try {
+            Some(at) => tx.execute(
+                &format!("UPDATE queue SET not_before = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE {PARKED}"),
+                params![timestamps::format(at), now, id],
+            )?,
+            None => tx.execute(
+                &format!(
+                    "UPDATE queue SET not_before = NULL, error_code = 'MANUAL_DOWNLOAD',
+                            first_error_code = COALESCE(first_error_code, 'MANUAL_DOWNLOAD'),
+                            error_message = ?, cleared_at = NULL, updated_at = ?
+                     WHERE {PARKED}"
+                ),
+                params![message, now, id],
+            )?,
+        };
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
+            params![id, now, message],
+        )?;
+        tx.commit()?;
+        // The desk's card changes when the wait starts and when it ends, not at each try.
+        if next_try.is_none() || !waited {
+            if let Some(bus) = &self.events {
+                bus.job(id, "MANUAL_DOWNLOAD", None, None);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The attachment jobs that wait for another try (P25.10), due first.
+    pub fn attachments_waiting(&self) -> Result<Vec<WaitingAttachment>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(ATTACHMENTS_WAITING_SQL)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WaitingAttachment {
+                job_id: r.get(0)?,
+                url: r.get(1)?,
+                email_message_id: r.get(2)?,
+                created_at: timestamps::parse_opt(r.get(3)?),
+                not_before: timestamps::parse_opt(r.get(4)?),
+                other: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The other job of the same mail that has the attachment of job `id`
+    /// (P25.10): delivered, done by hand, or in line to be. `None`: there is
+    /// none, or the job is not a mail attachment's.
+    pub fn attachment_taken_by(&self, id: i64) -> Result<Option<i64>> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(ATTACHMENT_TAKEN_BY_SQL, params![id], |r| r.get(0)).optional()?.flatten())
     }
 
     // ==========================================
@@ -8652,7 +8971,8 @@ impl Repository {
     /// An `attachment://` link is compared exactly (the column's default BINARY
     /// collation): a provider's attachment id may differ only in letter case,
     /// and [`crate::urlnorm::normalize`] lower-cases it. Any other link is
-    /// compared by its normalised form, as `enqueue` stores it.
+    /// compared by its normalised form, as `enqueue` stores it, also with the video
+    /// a job took from the post it was sent as (P25.3).
     pub fn job_of_mail(&self, email_message_id: &str, url: &str) -> Result<Option<(i64, JobStatus)>> {
         let conn = self.pool.get()?;
         let map = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
@@ -8664,7 +8984,7 @@ impl Repository {
             )
         } else {
             conn.query_row(
-                "SELECT id, status FROM queue WHERE email_message_id = ? AND url_normalized = ? ORDER BY id ASC LIMIT 1",
+                "SELECT id, status FROM queue WHERE email_message_id = ?1 AND (url_normalized = ?2 OR own_video = ?2) ORDER BY id ASC LIMIT 1",
                 params![email_message_id, crate::urlnorm::normalize(url)],
                 map,
             )
@@ -12086,7 +12406,7 @@ mod tests {
         let temp_db = NamedTempFile::new()?;
         let repo = Repository::new(temp_db.path())?;
         let delivered = p176_job(&repo, 51, Some("X:/share/51_ANNA_TEST.mxf"), true, 1, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (0, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (0, 0));
         let job = repo.get_job(delivered)?.unwrap();
         assert_eq!((job.status, job.stage), (JobStatus::Completed, JobStage::Done), "a delivered video was requeued");
         assert_eq!(job.file_path.as_deref(), Some("X:/share/51_ANNA_TEST.mxf"));
@@ -12107,7 +12427,7 @@ mod tests {
             "UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?",
             params![recorded],
         )?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (0, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |_, _| MarkerCheck::Missing)?, (0, 0));
         let job = repo.get_job(recorded)?.unwrap();
         assert_eq!(job.status, JobStatus::Completed, "a recorded delivery was requeued");
         assert_eq!(job.file_path.as_deref(), Some("X:/share/52_ANNA_TEST.mxf"));
@@ -12132,7 +12452,7 @@ mod tests {
             let path = format!("X:/share/{n}_ANNA_TEST.mxf");
             let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
             let before = Utc::now();
-            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, unknown)?, (1, 0), "job {n}");
+            assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, unknown)?, (1, 0), "job {n}");
             let job = repo.get_job(id)?.unwrap();
             assert_eq!((job.status, job.stage), (JobStatus::Pending, JobStage::Queued), "job {n}");
             assert!(job.delivery_wait, "job {n}: requeued from scratch, the video could go on air twice");
@@ -12156,7 +12476,7 @@ mod tests {
         let repo = Repository::new(temp_db.path())?;
         let foreign: fn(String, u64) -> MarkerCheck = |path, _| MarkerCheck::WrongSize { path, found: 7, expected: 100 };
         let id = p176_job(&repo, 72, Some("X:/share/72_ANNA_TEST.mxf"), true, 1, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, foreign)?, (1, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, foreign)?, (1, 0));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
         assert!(p176_events(&repo, id).iter().any(|m| m == "Lease expired; requeued (attempt 1/3)"), "{:?}", p176_events(&repo, id));
@@ -12164,13 +12484,13 @@ mod tests {
         repo.pool.get()?.execute("UPDATE queue SET status = 'CANCELLED' WHERE id = ?", params![id])?;
 
         let id = p176_job(&repo, 82, Some("X:/share/82_ANNA_TEST.mxf"), true, 3, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, foreign)?, (0, 1));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, foreign)?, (0, 1));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("LEASE_EXPIRED")));
 
         // No marker: not looked at (a look would say delivered and finish it).
         let id = p176_job(&repo, 79, None, true, 1, 3)?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |path, _| MarkerCheck::Delivered { path })?, (1, 0));
         let job = repo.get_job(id)?.unwrap();
         assert_eq!((job.status, job.delivery_wait), (JobStatus::Pending, false));
         Ok(())
@@ -12189,7 +12509,7 @@ mod tests {
         for (n, attempts) in [(71u32, 1), (73, 3)] {
             let path = format!("X:/share/{n}_ANNA_TEST.mxf");
             let id = p176_job(&repo, n, Some(&path), true, attempts, 3)?;
-            assert_eq!(repo.reap_expired_leases_with(P176_LOOK, missing)?, (0, 1), "job {n}");
+            assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, missing)?, (0, 1), "job {n}");
             let job = repo.get_job(id)?.unwrap();
             assert_eq!((job.status, job.error_code.as_deref()), (JobStatus::RequiresReview, Some("DELIVERY_UNCONFIRMED")), "job {n}");
             let msg = format!(
@@ -12398,7 +12718,7 @@ mod tests {
         let renewed = p176_job(&repo, 81, Some("X:/share/81_ANNA_TEST.mxf"), true, 1, 3)?;
         let r = repo.clone();
         *P176_HOOK.lock().unwrap() = Some(Box::new(move || assert!(r.heartbeat(renewed, P176_OWNER, 3600).unwrap())));
-        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        let reaped = repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, p176_look_with_hook);
         *P176_HOOK.lock().unwrap() = None;
         assert_eq!(reaped?, (0, 0));
         let job = repo.get_job(renewed)?.unwrap();
@@ -12413,7 +12733,7 @@ mod tests {
         *P176_HOOK.lock().unwrap() = Some(Box::new(move || {
             assert!(r.finish(finished, P176_OWNER, JobStatus::Completed, None, None, Some("X:/share/82_DELIVERED.mxf")).unwrap())
         }));
-        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        let reaped = repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, p176_look_with_hook);
         *P176_HOOK.lock().unwrap() = None;
         assert_eq!(reaped?, (0, 0));
         let job = repo.get_job(finished)?.unwrap();
@@ -12425,7 +12745,7 @@ mod tests {
         let r = repo.clone();
         *P176_HOOK.lock().unwrap() =
             Some(Box::new(move || assert!(r.mark_delivering(remarked, P176_OWNER, "X:/share/83_ANNA_TEST_1.mxf", 100).unwrap())));
-        let reaped = repo.reap_expired_leases_with(P176_LOOK, p176_look_with_hook);
+        let reaped = repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, p176_look_with_hook);
         *P176_HOOK.lock().unwrap() = None;
         assert_eq!(reaped?, (0, 0));
         let job = repo.get_job(remarked)?.unwrap();
@@ -12498,10 +12818,80 @@ mod tests {
             "CREATE TRIGGER p176_stuck BEFORE UPDATE ON queue WHEN OLD.url = 'https://example.invalid/v/91'
              BEGIN SELECT RAISE(ABORT, 'row 91 is stuck'); END;",
         )?;
-        assert_eq!(repo.reap_expired_leases_with(P176_LOOK, |_, _| MarkerCheck::Missing)?, (1, 0));
+        assert_eq!(repo.reap_expired_leases_with(&BusyJobs::new(), P176_LOOK, |_, _| MarkerCheck::Missing)?, (1, 0));
         assert_eq!(repo.get_job(second)?.unwrap().status, JobStatus::Pending, "a later row was not reaped");
         assert_eq!(repo.get_job(first)?.unwrap().status, JobStatus::Running);
         assert!(p176_events(&repo, first).iter().all(|m| !m.contains("Lease expired")), "the failed row was half written");
+        Ok(())
+    }
+
+    /// Every column of job `id` and its events, to prove nothing at all was written.
+    fn p258_all(repo: &Repository, id: i64) -> Result<(Vec<rusqlite::types::Value>, Vec<String>)> {
+        let row = repo.pool.get()?.query_row("SELECT * FROM queue WHERE id = ?", params![id], |r| {
+            (0..r.as_ref().column_count()).map(|i| r.get(i)).collect()
+        })?;
+        Ok((row, p176_events(repo, id)))
+    }
+
+    /// How often [`p258_delivered`] was asked (that test's alone).
+    static P258_LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn p258_delivered(path: String, _: u64) -> MarkerCheck {
+        P258_LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MarkerCheck::Delivered { path }
+    }
+
+    /// P25.8: after the computer slept, the reaper gave a job away whose run still
+    /// worked on it. A busy job is not looked at nor written; any other is reaped,
+    /// and the busy one too once its run is over.
+    #[test]
+    fn the_reaper_leaves_a_job_whose_run_still_works_here() -> Result<()> {
+        let looks = || P258_LOOKS.load(std::sync::atomic::Ordering::SeqCst);
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let working = p176_job(&repo, 111, Some("X:/share/111_ANNA_TEST.mxf"), true, 1, 3)?;
+        let left = p176_job(&repo, 112, None, true, 1, 3)?;
+        let busy = BusyJobs::new();
+        let guard = busy.guard(working, P176_OWNER);
+        let before = p258_all(&repo, working)?;
+
+        assert_eq!(repo.reap_expired_leases_with(&busy, P176_LOOK, p258_delivered)?, (1, 0));
+        assert_eq!(p258_all(&repo, working)?, before, "a job its run still works on was written");
+        assert_eq!(looks(), 0, "the watchfolder was asked about a job its run still works on");
+        assert_eq!(repo.get_job(left)?.unwrap().status, JobStatus::Pending, "a job no run works on was not requeued");
+
+        drop(guard);
+        assert_eq!(repo.reap_expired_leases_with(&busy, P176_LOOK, p258_delivered)?, (0, 0));
+        assert_eq!(looks(), 1);
+        assert_eq!(repo.get_job(working)?.unwrap().status, JobStatus::Completed, "not reaped after its run was over");
+        Ok(())
+    }
+
+    /// P25.8: neither spent attempts nor the age limit (P25.7) sends a busy job to
+    /// review; nor is one given away that is busy only under an earlier owner, whose
+    /// run lost the lease and still uses the workspace.
+    #[test]
+    fn the_reaper_leaves_a_busy_job_whatever_its_attempts_age_and_owner() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let spent = p176_job(&repo, 121, None, true, 3, 3)?;
+        let old = p176_job(&repo, 122, None, true, 1, 3)?;
+        repo.pool.get()?.execute("UPDATE queue SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = ?", params![old])?;
+        let stopping = p176_job(&repo, 123, None, true, 1, 3)?;
+        let busy = BusyJobs::new();
+        let guards = [busy.guard(spent, P176_OWNER), busy.guard(old, P176_OWNER), busy.guard(stopping, "host:1:earlier")];
+        let all = || [spent, old, stopping].iter().map(|id| p258_all(&repo, *id)).collect::<Result<Vec<_>>>();
+        let before = all()?;
+
+        assert_eq!(repo.reap_expired_leases_except(&busy)?, (0, 0));
+        assert_eq!(all()?, before, "a busy job was written");
+
+        // Their runs over, the usual limits judge them.
+        drop(guards);
+        assert_eq!(repo.reap_expired_leases_except(&busy)?, (1, 2));
+        for (id, status) in [(spent, JobStatus::RequiresReview), (old, JobStatus::RequiresReview), (stopping, JobStatus::Pending)] {
+            assert_eq!(repo.get_job(id)?.unwrap().status, status, "job {id}");
+        }
         Ok(())
     }
 
@@ -13203,6 +13593,25 @@ mod tests {
         Ok(())
     }
 
+    /// P25.3: the duplicate rules find a video by its link and by the post it was taken from
+    /// through the two indexes: every `enqueue` asks them, on the whole history.
+    #[test]
+    fn the_duplicate_rules_use_both_indexes() -> Result<()> {
+        let temp_db = NamedTempFile::new()?;
+        let repo = Repository::new(temp_db.path())?;
+        let conn = repo.pool.get()?;
+        for (sql, n) in [(ACTIVE_TWIN_SQL, 4), (RECENT_TWIN_SQL, 5), (REVIEW_TWIN_SQL, 2)] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let plan: Vec<String> =
+                stmt.query_map(rusqlite::params_from_iter(vec!["1"; n]), |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+            for index in ["idx_queue_url_norm", "idx_queue_own_video"] {
+                assert!(plan.iter().any(|l| l.contains(index)), "{index}: {plan:?}");
+            }
+            assert!(!plan.iter().any(|l| l.starts_with("SCAN")), "{plan:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_override_moves_the_dedup_key_with_the_link() -> Result<()> {
         let temp_db = NamedTempFile::new()?;
@@ -13434,6 +13843,22 @@ mod tests {
         expire(&repo, id, 3, 3);
         let text = rendered_metrics(|| assert_eq!(repo.reap_expired_leases().unwrap(), (0, 1)));
         assert!(text.contains("omni_jobs_finished_total{status=\"REQUIRES_REVIEW\"} 1"), "{text}");
+        Ok(())
+    }
+
+    /// P25.7: start-up recovery counts a job it gives up on, as the reaper does.
+    #[test]
+    fn start_up_recovery_giving_up_counts_a_review_but_a_requeue_counts_nothing() -> Result<()> {
+        for (attempts, reviewed) in [(1, false), (3, true)] {
+            let (repo, id, _owner, _db) = leased_at("DOWNLOAD", Some(t0()))?;
+            repo.pool.get()?.execute("UPDATE queue SET attempts = ?, max_attempts = 3 WHERE id = ?", params![attempts, id])?;
+            let text = rendered_metrics(|| {
+                let report = repo.recover_on_startup_report("test-host").unwrap();
+                assert_eq!((report.requeued, report.reviewed), (usize::from(!reviewed), usize::from(reviewed)), "{report:?}");
+            });
+            assert_eq!(text.contains("omni_jobs_finished_total{status=\"REQUIRES_REVIEW\"} 1"), reviewed, "{text}");
+            assert_eq!(text.contains("omni_jobs_finished_total"), reviewed, "{text}");
+        }
         Ok(())
     }
 

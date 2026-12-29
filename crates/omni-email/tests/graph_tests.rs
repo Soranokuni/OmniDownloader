@@ -14,9 +14,9 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use omni_core::config::GraphConfig;
-use omni_email::graph::{AttachmentTiming, GraphMailSource, RetryAfter};
+use omni_email::graph::{AttachmentTiming, AttachmentTooSlow, GraphMailSource, RetryAfter};
 use chrono::{TimeZone, Utc};
-use omni_email::source::{MailGone, MailOutcome, MailSource};
+use omni_email::source::{attachment_failure_passes, temporary_fetch_error, MailGone, MailOutcome, MailSource};
 
 #[derive(Clone, Debug)]
 struct Seen {
@@ -582,6 +582,21 @@ async fn an_attachment_whose_answer_never_starts_fails_at_the_base_limit() {
     assert!(!dest.with_extension("part").exists());
 }
 
+/// P25.10: the server closes the connection in the middle of the file. The
+/// download fails, leaves no part, and is worth another try.
+#[tokio::test]
+async fn an_attachment_whose_connection_drops_is_tried_again_and_leaves_no_part() {
+    let addr = raw_server(Sending { chunks: 2, chunk: 100 * 1024, gap: Duration::ZERO, hold: Duration::ZERO, head_never: false }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("attachments").join("12").join("source.mp4");
+    let err = timed_source(addr).download_attachment("AAMk-2", "att-drop", &dest).await.unwrap_err();
+    assert!(!dest.exists());
+    assert!(!dest.with_extension("part").exists());
+    assert!(attachment_failure_passes(&err), "{err:?}");
+    // Why the mail's own rule is not used here: reqwest calls this a decode error.
+    assert_eq!(temporary_fetch_error(&err), None, "{err:?}");
+}
+
 #[tokio::test]
 async fn a_trickling_attachment_ends_at_its_size_deadline() {
     // 3 MiB announced (deadline 1 + 3 = 4 s); 1 KiB every 100 ms keeps each
@@ -600,6 +615,9 @@ async fn a_trickling_attachment_ends_at_its_size_deadline() {
     let err = timed_source(addr).download_attachment("AAMk-2", "att-trickle", &dest).await.unwrap_err();
     let took = started.elapsed();
     assert!(format!("{err:#}").contains("did not arrive within"), "{err:#}");
+    // P25.10: typed, and a short time is worth another try.
+    assert_eq!(err.downcast_ref::<AttachmentTooSlow>(), Some(&AttachmentTooSlow { secs: 4, again: true }));
+    assert!(attachment_failure_passes(&err));
     assert!(took >= Duration::from_millis(3500) && took < Duration::from_secs(6), "took {took:?}");
     assert!(!dest.exists());
     assert!(!dest.with_extension("part").exists());

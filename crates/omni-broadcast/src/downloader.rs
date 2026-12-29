@@ -14,7 +14,7 @@ use omni_core::process::{run, RunOpts, RunOutcome};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::errors::{classify_download_error, ErrorCode};
+use crate::errors::{classify_download_error, classify_for_url, ErrorCode};
 use crate::pacing::{platform_key, HostPacer, PacePermit, Refused, RATE_LIMIT_COOL_DOWN};
 
 pub struct DownloadProgress {
@@ -149,7 +149,7 @@ impl Default for DownloadOpts<'_> {
 
 /// Hosts yt-dlp has a native extractor for, which want to be fetched as
 /// themselves, never with another site's page context.
-const VIDEO_PLATFORMS: &[&str] = &[
+pub(crate) const VIDEO_PLATFORMS: &[&str] = &[
     "youtube.com",
     "youtu.be",
     "youtube-nocookie.com",
@@ -563,7 +563,7 @@ where
     let give_back = GiveBackAtEnd(early);
     let outcome = start().await;
     if let Ok(o) = &outcome {
-        if !o.success && !o.timed_out && !o.cancelled && classify_download_error(&o.stderr_tail) == ErrorCode::RateLimited {
+        if !o.success && !o.timed_out && !o.cancelled && classify_download_error(&yt_dlp_words(&o.stderr_tail)) == ErrorCode::RateLimited {
             warn!("{key} is limiting our requests; no new yt-dlp start there for {} s", RATE_LIMIT_COOL_DOWN.as_secs());
             pacer.penalize(key, RATE_LIMIT_COOL_DOWN);
         }
@@ -984,10 +984,9 @@ impl Downloader {
             item,
             // A live or upcoming video is skipped, not recorded: yt-dlp
             // downloads a live YouTube stream without error and the job sat in
-            // DOWNLOAD until the timeout (protothema, 2026-10-17). `?` lets a
-            // video whose live status is unknown (a plain mp4) through. A raw
-            // HLS/mp4 is never marked live by the generic extractor, so this
-            // does not guard those.
+            // DOWNLOAD until the timeout (protothema, 2026-10-17). A raw HLS list
+            // without an end is live to yt-dlp too, and is skipped. `?` lets a video
+            // whose live status is unknown (a plain mp4) through: not guarded here.
             "--match-filters".into(),
             LIVE_FILTER.into(),
             "--retries".into(),
@@ -996,6 +995,24 @@ impl Downloader {
             "10".into(),
             "--retry-sleep".into(),
             "exp=1:30".into(),
+            // The untyped sleep above is for http only.
+            "--retry-sleep".into(),
+            "fragment:exp=1:20".into(),
+            // A segment that never arrives ends the run (P25.4). By default
+            // yt-dlp leaves it out and exits 0 without a word: a file of the
+            // full length with a hole in it, on its way to air. No live
+            // recording is lost: LIVE_FILTER lets none start.
+            "--abort-on-unavailable-fragments".into(),
+            // An extractor may ask for ffmpeg (protocol `m3u8`), which skips a
+            // segment it cannot get and exits 0: yt-dlp's own downloader takes
+            // these lists instead (P25.9). A SAMPLE-AES list and a YouTube clip (a
+            // start and end time) go to ffmpeg whatever we say, and there its
+            // warnings, which yt-dlp silences, are the only sign of a lost segment
+            // ([`lost_a_segment`]). No `-seg_max_retry`: it breaks the clip links.
+            "--downloader".into(),
+            "m3u8:native".into(),
+            "--downloader-args".into(),
+            "ffmpeg_i:-loglevel warning".into(),
             "--socket-timeout".into(),
             "30".into(),
             "--concurrent-fragments".into(),
@@ -1137,22 +1154,40 @@ impl Downloader {
                             sink.lock().unwrap().take(line);
                         }
                     });
+                // ffmpeg's warnings on that route say when a segment was lost (P25.9);
+                // one real run wrote 25 KB, and the default tail lost the line.
+                run_opts.stderr_tail_bytes = 4 << 20;
                 if let Some(token) = opts_of.cancel.clone() {
                     run_opts = run_opts.with_cancel(token);
                 }
 
                 // The workspace is this job's own; a `source.*` left by an earlier
                 // owner must not be mistaken for this run's file by the fallback scan.
-                if let Err(e) = clear_stale_sources(output_dir).await {
+                if let Err(e) = clear_stale_sources_when_free(output_dir).await {
                     return Err(DownloadError {
-                        code: ErrorCode::PipelineFailed,
+                        code: stale_source_code(&e),
                         message: format!("could not clear a leftover source file in {output_dir:?}: {e}"),
                     }
                     .into());
                 }
-                self.run_ytdlp(url, args, run_opts, opts_of.cancel.as_ref(), Some(&turn))
+                let mut outcome = self
+                    .run_ytdlp(url, args, run_opts, opts_of.cancel.as_ref(), Some(&turn))
                     .await
-                    .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))
+                    .with_context(|| format!("Could not run yt-dlp at {:?}", self.ytdl()))?;
+                let lost = lost_a_segment(&outcome.stderr_tail);
+                outcome.stderr_tail = yt_dlp_words(&outcome.stderr_tail);
+                if outcome.success && lost {
+                    // It exited 0 with a hole in the file: the file is dropped and
+                    // the attempt failed (P25.9). One that cannot be removed now is
+                    // cleared, or refused, before the next run.
+                    let _ = clear_stale_sources_when_free(output_dir).await;
+                    return Err(DownloadError {
+                        code: ErrorCode::Network,
+                        message: "a segment of the stream never arrived; the video would have a hole".to_string(),
+                    }
+                    .into());
+                }
+                Ok(outcome)
             }
         };
         let outcome = plain_then_as_browser(
@@ -1170,7 +1205,7 @@ impl Downloader {
             } else if outcome.cancelled {
                 ErrorCode::PipelineFailed
             } else {
-                classify_download_error(&outcome.stderr_tail)
+                classify_for_url(url, &outcome.stderr_tail)
             };
             let line = if outcome.timed_out {
                 timeout_message(outcome.stalled, opts.idle_timeout, opts.timeout, &outcome.stderr_tail)
@@ -1470,7 +1505,7 @@ impl Downloader {
             Ok(o) if o.success => Probe::from_length(parse_platform_line(&o.stdout)),
             Ok(o) if o.timed_out => Probe::Unknown,
             Ok(o) => {
-                let code = crate::errors::classify_download_error(&o.stderr_tail);
+                let code = classify_for_url(url, &o.stderr_tail);
                 if is_dead_candidate(code) { Probe::Dead(code) } else { Probe::Unknown }
             }
             Err(_) => Probe::Unknown,
@@ -1787,12 +1822,52 @@ pub fn cacheable(a: &ProbeAnswer) -> bool {
             ))
 }
 
+/// Which items of an Instagram post are videos (P25.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumVideos {
+    /// The places of its videos, 1 first; empty for photos only.
+    pub positions: Vec<u32>,
+    /// How many photos and videos it holds.
+    pub items: u32,
+}
+
+/// The album probe's `--print`: one line per item of the post, its last field `F`
+/// for an item with a format to download, else `-`.
+const ALBUM_TEMPLATE: &str = "%(playlist_index)s|%(vcodec)s|%(format_id&F|-)s";
+
+/// [`ALBUM_TEMPLATE`] output. A video has a format whose codec is not `none`
+/// (sound only); a codec yt-dlp does not know is `NA`, as a photo's is, which has
+/// no format. A post that is one video or one photo is a single line whose place
+/// is `NA`. `None` (not known) when any line cannot be read, or the places do not
+/// rise.
+pub fn parse_album_lines(stdout: &str) -> Option<AlbumVideos> {
+    let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut album = AlbumVideos { positions: Vec::new(), items: 0 };
+    let mut last = 0;
+    for line in &lines {
+        let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+        let [place, codec, format] = fields[..] else { return None };
+        let place = if place == "NA" && lines.len() == 1 { 1 } else { place.parse::<u32>().ok()? };
+        if place <= last || place > omni_core::urlnorm::MAX_ALBUM_ITEMS || codec.is_empty() || !matches!(format, "F" | "-") {
+            return None;
+        }
+        last = place;
+        album.items += 1;
+        if format == "F" && codec != "none" {
+            album.positions.push(place);
+        }
+    }
+    (album.items > 0).then_some(album)
+}
+
 /// The merged probes of one extraction attempt (P18.23), so a link is asked of
 /// yt-dlp once however many of the attempt's steps want to know about it. One
 /// per attempt, made with [`ProbeCache::new`] and dropped with it: never shared
 /// across attempts or jobs, never persisted.
 pub struct ProbeCache {
     answers: std::sync::Mutex<std::collections::HashMap<(String, bool), ProbeAnswer>>,
+    /// The album probe's answers (P25.2), by post: another question than the merged probe's.
+    albums: std::sync::Mutex<std::collections::HashMap<String, AlbumVideos>>,
 }
 
 impl Default for ProbeCache {
@@ -1803,7 +1878,21 @@ impl Default for ProbeCache {
 
 impl ProbeCache {
     pub fn new() -> Self {
-        ProbeCache { answers: std::sync::Mutex::new(std::collections::HashMap::new()) }
+        ProbeCache { answers: Default::default(), albums: Default::default() }
+    }
+
+    /// The album kept for `post`, else `run`'s, kept when it is known.
+    pub async fn album<F, Fut>(&self, post: &str, run: F) -> Result<AlbumVideos, ErrorCode>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<AlbumVideos, ErrorCode>>,
+    {
+        if let Some(hit) = self.albums.lock().unwrap_or_else(|p| p.into_inner()).get(post) {
+            return Ok(hit.clone());
+        }
+        let album = run().await?;
+        self.albums.lock().unwrap_or_else(|p| p.into_inner()).insert(post.to_string(), album.clone());
+        Ok(album)
     }
 
     /// The key of `url` asked with or without the sniffer's session: the session
@@ -1843,13 +1932,13 @@ impl Downloader {
     ) -> ProbeAnswer {
         let args = self.probe_facts_args(url, session, socket_timeout_secs);
         match self.capture(url, args, timeout, None).await {
-            Ok(o) => self.facts_answer(&o),
+            Ok(o) => self.facts_answer(url, &o),
             Err(_) => ProbeAnswer::not_run(),
         }
     }
 
-    /// What a merged probe's run said, read once for every caller.
-    fn facts_answer(&self, o: &RunOutcome) -> ProbeAnswer {
+    /// What a merged probe of `url` said, read once for every caller.
+    fn facts_answer(&self, url: &str, o: &RunOutcome) -> ProbeAnswer {
         let (platform, post, entries) = if o.success { parse_facts_line(&o.stdout) } else { (None, None, None) };
         ProbeAnswer {
             ran: true,
@@ -1860,8 +1949,8 @@ impl Downloader {
             post,
             entries,
             printed: o.stdout.lines().any(|l| !l.trim().is_empty()),
-            code_tail: classify_download_error(&o.stderr_tail),
-            code_first_line: classify_download_error(&self.scrubbed(first_error_line(&o.stderr_tail))),
+            code_tail: classify_for_url(url, &o.stderr_tail),
+            code_first_line: classify_for_url(url, &self.scrubbed(first_error_line(&o.stderr_tail))),
         }
     }
 
@@ -1892,6 +1981,33 @@ impl Downloader {
                 args.push(format!("Cookie: {c}"));
             }
         }
+        args.extend(cookie_args(self.cookie_jar.as_deref()));
+        args.push(url.to_string());
+        args
+    }
+}
+
+impl Downloader {
+    /// Which items of the Instagram post at `url` are videos (P25.2), without
+    /// downloading any. `Err`: not known, and why.
+    pub async fn album_videos(&self, url: &str, timeout: Duration) -> Result<AlbumVideos, ErrorCode> {
+        match self.capture(url, self.album_videos_args(url), timeout, None).await {
+            Ok(o) if o.success => parse_album_lines(&o.stdout).ok_or(ErrorCode::PipelineFailed),
+            Ok(o) if o.timed_out => Err(ErrorCode::ExtractTimeout),
+            Ok(o) => Err(classify_for_url(url, &o.stderr_tail)),
+            Err(_) => Err(ErrorCode::PipelineFailed),
+        }
+    }
+
+    /// [`Self::album_videos`]'s arguments. A photo is an item without formats,
+    /// which must not end the run. No `--no-playlist`: the whole album is asked for.
+    fn album_videos_args(&self, url: &str) -> Vec<String> {
+        let (url, _) = target(url);
+        let mut args = hardening_args(self.ffmpeg.as_deref());
+        args.extend(["--simulate", "--ignore-no-formats-error", "--no-warnings", "--playlist-items"].map(String::from));
+        args.push(format!("1:{}", omni_core::urlnorm::MAX_ALBUM_ITEMS));
+        args.extend(["--socket-timeout", "15", "--print", ALBUM_TEMPLATE].map(String::from));
+        args.extend(js_runtime_args(self.deno.as_deref()));
         args.extend(cookie_args(self.cookie_jar.as_deref()));
         args.push(url.to_string());
         args
@@ -2288,6 +2404,24 @@ fn lexically_directly_inside(p: &Path, output_dir: &Path) -> bool {
     p.is_absolute() && p.parent() == Some(output_dir)
 }
 
+/// How long a leftover source that another program has open is waited for (P25.4).
+const STALE_IN_USE_WAIT: Duration = Duration::from_secs(5);
+
+/// Windows' ERROR_SHARING_VIOLATION: another program has the file open.
+fn in_use(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(32)
+}
+
+/// The code of a leftover source that could not be cleared: one in use, by
+/// another run of the same job that has not ended yet, is free a little later.
+fn stale_source_code(e: &std::io::Error) -> ErrorCode {
+    if in_use(e) {
+        ErrorCode::Network
+    } else {
+        ErrorCode::PipelineFailed
+    }
+}
+
 /// Remove every `source.*` file left in `dir` by an earlier owner of the job,
 /// so the fallback scan can only ever see this run's output. A file that
 /// cannot be removed is an error: running on with it present is the bug.
@@ -2302,6 +2436,19 @@ async fn clear_stale_sources(dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// [`clear_stale_sources`], waiting up to [`STALE_IN_USE_WAIT`] for a file that is in use.
+async fn clear_stale_sources_when_free(dir: &Path) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + STALE_IN_USE_WAIT;
+    loop {
+        match clear_stale_sources(dir).await {
+            Err(e) if in_use(&e) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            done => return done,
+        }
+    }
 }
 
 /// The largest complete `source.*` file in the job's workspace.
@@ -2348,6 +2495,44 @@ pub(crate) fn first_error_line(stderr: &str) -> String {
         .chars()
         .take(500)
         .collect()
+}
+
+/// A line one of ffmpeg's components wrote (`[http @ 000001b8507f6610] ...`).
+/// yt-dlp's own bracketed words (`[download] ...`) hold no ` @ `.
+fn is_ffmpeg_component_line(line: &str) -> bool {
+    line.trim_start().strip_prefix('[').and_then(|l| l.split_once(']')).is_some_and(|(name, _)| name.contains(" @ "))
+}
+
+/// Whether ffmpeg, downloading for yt-dlp, went on without a segment or with a
+/// part of one (P25.9). It exits 0 then, and two lost in a row do not even show
+/// as a gap in the file's times.
+fn lost_a_segment(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .filter(|l| is_ffmpeg_component_line(l))
+        .any(|l| l.contains("failed too many times, skipping") || l.contains("Stream ends prematurely"))
+}
+
+/// `stderr` without ffmpeg's lines. They can hold full addresses and must
+/// never reach a log, an event or an error message (P25.9).
+fn without_ffmpeg_lines(stderr: &str) -> String {
+    let ffmpegs = |l: &str| {
+        let l = l.trim();
+        is_ffmpeg_component_line(l) || ["Error opening input", "Error opening output", "Last message repeated"].iter().any(|p| l.starts_with(p))
+    };
+    stderr.split_inclusive('\n').filter(|l| !ffmpegs(l)).collect()
+}
+
+/// What yt-dlp itself said on stderr, and no more of it than any other run
+/// keeps: the text a failed download was always judged by.
+fn yt_dlp_words(stderr: &str) -> String {
+    let mut words = without_ffmpeg_lines(stderr);
+    let mut cut = words.len().saturating_sub(omni_core::process::DEFAULT_STDERR_TAIL_BYTES);
+    while !words.is_char_boundary(cut) {
+        cut += 1;
+    }
+    words.drain(..cut);
+    words
 }
 
 /// What a timed-out download says (P17.14): whether it stalled (`idle`) or
@@ -2930,6 +3115,13 @@ mod tests {
             "10",
             "--retry-sleep",
             "exp=1:30",
+            "--retry-sleep",
+            "fragment:exp=1:20",
+            "--abort-on-unavailable-fragments",
+            "--downloader",
+            "m3u8:native",
+            "--downloader-args",
+            "ffmpeg_i:-loglevel warning",
             "--socket-timeout",
             "30",
             "--concurrent-fragments",
@@ -3432,7 +3624,7 @@ mod tests {
     }
 
     /// P17.14 review: a stream yt-dlp hands to its ffmpeg downloader (our
-    /// download arguments plus `--downloader ffmpeg`), against a loopback HLS
+    /// download arguments plus `--downloader m3u8:ffmpeg`), against a loopback HLS
     /// of sixteen segments served one every 2 s. The pinned 2026.08.19 printed
     /// nothing on stdout or stderr until the end (about 34 s); under the
     /// download's own options, scaled to a 16 s idle limit, the growing file
@@ -3476,7 +3668,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
         let last = args.pop().unwrap();
-        args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+        args.extend(["--downloader".to_string(), "m3u8:ffmpeg".to_string(), last]);
         // Seen with the pinned tool: `source.mp4.part` appears at 5.2-6.1 s
         // alone and up to 7.2 s while the rest of the lib runs (yt-dlp's own
         // start, then ffmpeg reads the first segments), then grows by 256 KiB
@@ -3501,12 +3693,261 @@ mod tests {
         server.abort();
         let first_line = *first_line.lock().unwrap();
         eprintln!("ffmpeg route: elapsed {:.1} s, first stdout line at {first_line:?}, stderr {:?}", out.elapsed.as_secs_f64(), out.stderr_tail);
-        if first_line.is_some_and(|t| t < idle) {
+        if first_line.is_some_and(|t| t < idle) || !out.stderr_tail.is_empty() {
             eprintln!("WARNING: this yt-dlp now prints early on its ffmpeg route; the folder growth was not what kept it alive");
         }
         assert!(out.elapsed > idle, "the download must outlast the idle limit to prove anything: {out:?}");
         assert!(out.success && !out.stalled && !out.timed_out, "{out:?}");
         assert!(printed_path_in_dir(&[dir.join("source.mp4").to_string_lossy().into_owned()], &dir).is_some());
+    }
+
+    /// P25.4: a stream with a segment missing is a failure, never a file with a
+    /// hole that says its full length. Our own arguments (one retry instead of
+    /// ten, or the test waits two minutes) against a loopback HLS, whole and
+    /// with its third segment gone, and a live window (no end in its list).
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_fails_a_stream_with_a_missing_segment() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("whole.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=12",
+                "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        let whole = std::fs::read_to_string(&list).unwrap();
+        assert!(whole.contains("seg02.ts") && whole.contains("#EXT-X-ENDLIST"), "{whole}");
+        std::fs::write(site.join("hole.m3u8"), whole.replace("seg02.ts", "gone.ts")).unwrap();
+        let live = whole.replace("#EXT-X-ENDLIST", "").replace("#EXT-X-PLAYLIST-TYPE:VOD", "");
+        std::fs::write(site.join("live.m3u8"), live).unwrap();
+
+        let (port, server) = serve_dir(site, Duration::ZERO).await;
+        let url = |name: &str| format!("http://127.0.0.1:{port}/{name}");
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let fetch = |name: &'static str| {
+            let (dl, url, dir) = (&dl, url(&format!("{name}.m3u8")), tmp.path().join(name));
+            async move { dl.download(1, &url, &dir, DownloadOpts::default(), |_| {}).await }
+        };
+        let file = fetch("whole").await.expect("the whole stream downloads");
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        // A live list is skipped, never recorded: the flag can end no recording.
+        let e = fetch("live").await.unwrap_err();
+        assert_eq!(e.downcast_ref::<DownloadError>().map(|d| d.code), Some(ErrorCode::LiveStream), "{e:#}");
+
+        let dir = tmp.path().join("hole");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hole = url("hole.m3u8");
+        let mut args = Downloader::build_args(&hole, &dir, &dl.own_tools(DownloadOpts::default()));
+        let last = args.pop().unwrap();
+        args.extend(["--fragment-retries".to_string(), "1".to_string(), last]);
+        let out = run(&ytdl, args, RunOpts::new(Duration::from_secs(120))).await.unwrap();
+        server.abort();
+        assert!(!out.success, "a file with a hole passed as a download; stderr {:?}", out.stderr_tail);
+        assert!(!out.timed_out, "{out:?}");
+        assert_eq!(classify_for_url(&hole, &out.stderr_tail), ErrorCode::Network, "{}", out.stderr_tail);
+        assert!(!dir.join("source.mp4").exists(), "the broken file was left as a source");
+    }
+
+    /// P25.9: ffmpeg's own words, kept as the installed tools wrote them.
+    #[test]
+    fn a_lost_segment_is_read_from_ffmpegs_words_and_no_word_of_it_is_kept() {
+        let skipped = "[in#0/hls @ 0000019e4e11a4d0] Segment 4 of playlist 0 failed too many times, skipping";
+        let cut = "[http @ 000001b8507f6610] Stream ends prematurely at 332760, should be 665520";
+        let harmless = "[http @ 0000019e4e7f6a70] HTTP error 404 Not Found";
+        let opening = "Error opening input file http://127.0.0.1:1/clip.mp4.";
+        let refused = "ERROR: [generic] x: Unable to download webpage: HTTP Error 403: Forbidden";
+        let exited = "ERROR: ffmpeg exited with code 1";
+        let own = "[download] Got error: 332760 bytes read, 332760 more expected. Giving up after 5 retries";
+        assert!(lost_a_segment(&format!("{harmless}\n{skipped}\r\n")));
+        assert!(lost_a_segment(&format!("  {cut}\n{harmless}")));
+        assert!(!lost_a_segment(&[harmless, opening, refused, exited, own].join("\n")));
+        assert!(!lost_a_segment(""));
+        // Only ffmpeg's word counts: a title or a page may hold the same words.
+        assert!(!lost_a_segment("[generic] Stream ends prematurely @ noon] x\nERROR: Stream ends prematurely"));
+
+        let raw = [
+            harmless,
+            refused,
+            skipped,
+            "[hls @ 0000019e4e11a4d0] Opening 'http://127.0.0.1:1/seg04.ts?token=secret' for reading",
+            opening,
+            "Error opening input files: Server returned 404 Not Found",
+            "Error opening output file C:/temp/jobs/7/source.mp4.part.",
+            "    Last message repeated 3 times",
+            own,
+            cut,
+            exited,
+        ]
+        .join("\n");
+        assert_eq!(without_ffmpeg_lines(&raw), format!("{refused}\n{own}\n{exited}"));
+        assert!(!yt_dlp_words(&raw).contains("http://"), "an address survived");
+        assert_eq!(first_error_line(&yt_dlp_words(&raw)), refused);
+        // Without ffmpeg's lines, byte for byte what a run kept before.
+        for plain in ["", "ERROR: x\r\n", "\nERROR: x\n\nlast"] {
+            assert_eq!(yt_dlp_words(plain), plain);
+        }
+        let long = format!("ERROR: first\n{}ERROR: last", "ά".repeat(8192));
+        let kept = yt_dlp_words(&long);
+        assert!(kept.len() <= omni_core::process::DEFAULT_STDERR_TAIL_BYTES && kept.ends_with("ERROR: last") && !kept.contains("first"));
+    }
+
+    /// P25.9: ffmpeg's warnings, seen now, start no cool-down that yt-dlp's own words would not.
+    #[tokio::test]
+    async fn an_ffmpeg_warning_is_no_rate_limit_of_the_platform() {
+        let url = "https://www.youtube.com/watch?v=abcdefghijk";
+        for (stderr, cools) in [
+            ("[http @ 0000019e4e7f6a70] HTTP error 429 Too Many Requests\nERROR: ffmpeg exited with code 1", false),
+            ("ERROR: [youtube] abcdefghijk: HTTP Error 429: Too Many Requests", true),
+        ] {
+            let pacer = HostPacer::default();
+            let run = || async { Ok(RunOutcome { stderr_tail: stderr.into(), cancelled: false, ..cancelled_before_start() }) };
+            paced(&pacer, url, None, None, None, true, run).await.unwrap();
+            let next = paced(&pacer, url, None, None, None, true, run).await.unwrap();
+            assert_eq!(next.stderr_tail.contains("cooling down"), cools, "{stderr}: {}", next.stderr_tail);
+        }
+    }
+
+    /// P25.9: the same on yt-dlp's ffmpeg route, where a lost segment ends in
+    /// exit 0: a SAMPLE-AES list, which yt-dlp gives to ffmpeg whatever we say
+    /// (the key changes nothing in mpeg2video and mp2). Whole it is a file;
+    /// with one segment gone, or two in a row (the times then show no gap), it
+    /// is a failure that is tried again, and no file stays.
+    #[tokio::test]
+    async fn the_pinned_yt_dlp_on_the_ffmpeg_route_fails_a_stream_with_a_missing_segment() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+        let ytdl = omni_core::dependencies::ytdl_exe_in(&bin);
+        let ffmpeg = bin.join("ffmpeg.exe");
+        if !ytdl.is_file() || !ffmpeg.is_file() {
+            eprintln!("WARNING: skipped, no yt-dlp or ffmpeg in {bin:?}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let seg = site.join("seg%02d.ts").to_string_lossy().into_owned();
+        let list = site.join("plain.m3u8").to_string_lossy().into_owned();
+        let made = run(
+            &ffmpeg,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=12",
+                "-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg.as_str(),
+                list.as_str(),
+            ],
+            RunOpts::new(Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        std::fs::write(site.join("k.bin"), [b'0'; 16]).unwrap();
+        let key = "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k.bin\",IV=0x00000000000000000000000000000001\n#EXTINF";
+        let whole = std::fs::read_to_string(&list).unwrap().replacen("#EXTINF", key, 1);
+        assert!(whole.contains("seg02.ts") && whole.contains("seg03.ts") && whole.contains("SAMPLE-AES"), "{whole}");
+        let one = whole.replace("seg02.ts", "gone02.ts");
+        std::fs::write(site.join("two.m3u8"), one.replace("seg03.ts", "gone03.ts")).unwrap();
+        std::fs::write(site.join("one.m3u8"), one).unwrap();
+        std::fs::write(site.join("whole.m3u8"), whole).unwrap();
+
+        let (port, server) = serve_dir(site, Duration::ZERO).await;
+        let dl = Downloader::new(&ytdl, Some(&ffmpeg), &HostPacer::default()).with_egress(loopback_only());
+        let fetch = |name: &'static str| {
+            let (dl, url, dir) = (&dl, format!("http://127.0.0.1:{port}/{name}.m3u8"), tmp.path().join(name));
+            async move { dl.download(1, &url, &dir, DownloadOpts::default(), |_| {}).await }
+        };
+        let file = fetch("whole").await.expect("the whole stream downloads");
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        for name in ["one", "two"] {
+            let e = match fetch(name).await {
+                Ok(file) => panic!("{name}: a file with a hole passed as a download: {file:?}"),
+                Err(e) => e,
+            };
+            let d = e.downcast_ref::<DownloadError>().expect("a download error");
+            assert_eq!(d.code, ErrorCode::Network, "{name}: {}", d.message);
+            assert_eq!(d.message, "a segment of the stream never arrived; the video would have a hole", "{name}");
+            let left: Vec<_> = std::fs::read_dir(tmp.path().join(name)).unwrap().map(|f| f.unwrap().file_name()).collect();
+            assert!(!left.iter().any(|n| n.to_string_lossy().starts_with("source.")), "{name}: left behind {left:?}");
+        }
+        server.abort();
+    }
+
+    /// `path` held open by another program that does not let it be deleted.
+    #[cfg(windows)]
+    fn hold_open(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
+        std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(path).unwrap()
+    }
+
+    /// P25.4: another run of the job still has its source for a moment.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stale_source_in_use_for_a_second_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("source.mp4");
+        std::fs::write(&stale, b"old").unwrap();
+        let held = hold_open(&stale);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        clear_stale_sources_when_free(dir.path()).await.unwrap();
+        assert!(!stale.exists());
+        holder.join().unwrap();
+    }
+
+    /// P25.4 (job 201): in use for longer, the job waits and tries again; it
+    /// was lost as an unexpected error. The clock is the test's, so the wait
+    /// costs nothing; yt-dlp is never started with the old file there.
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_source_that_stays_in_use_is_a_retried_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("source.mp4");
+        std::fs::write(&stale, b"old").unwrap();
+        let _held = hold_open(&stale);
+        let dl = Downloader::new(dir.path().join("no-such-yt-dlp.exe"), None, &HostPacer::default());
+        let started = tokio::time::Instant::now();
+        let e = dl
+            .download(201, "https://video.example/v", dir.path(), DownloadOpts::default(), |_| {})
+            .await
+            .unwrap_err();
+        let waited = started.elapsed();
+        let d = e.downcast_ref::<DownloadError>().expect("a download error");
+        assert_eq!(d.code, ErrorCode::Network, "{}", d.message);
+        assert!(d.code.is_retryable());
+        assert!(waited >= STALE_IN_USE_WAIT && waited < STALE_IN_USE_WAIT * 2, "{waited:?}");
+        assert!(stale.exists());
+    }
+
+    #[test]
+    fn only_a_file_in_use_makes_a_failed_clearing_retryable() {
+        for (os, want) in [(32, ErrorCode::Network), (5, ErrorCode::PipelineFailed), (3, ErrorCode::PipelineFailed)] {
+            assert_eq!(stale_source_code(&std::io::Error::from_raw_os_error(os)), want, "{os}");
+        }
+        assert_eq!(stale_source_code(&std::io::Error::other("x")), ErrorCode::PipelineFailed);
     }
 
     #[test]
@@ -3681,7 +4122,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut args = Downloader::build_args(&url, &dir, &dl.own_tools(DownloadOpts::default()));
             let last = args.pop().unwrap();
-            args.extend(["--downloader".to_string(), "ffmpeg".to_string(), last]);
+            args.extend(["--downloader".to_string(), "m3u8:ffmpeg".to_string(), last]);
             args
         };
 
@@ -3699,6 +4140,7 @@ mod tests {
         seg_server.abort();
         assert!(list_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the admitted playlist was never read: {out:?}");
         assert_eq!(seg_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a segment host the rule refuses was reached: {out:?}");
+        assert!(out.stderr_tail.lines().any(is_ffmpeg_component_line), "not the ffmpeg route: {out:?}");
         assert!(!out.success, "{out:?}");
     }
 
@@ -4554,7 +4996,11 @@ mod platform_probe_tests {
     }
 
     fn answer_of(o: RunOutcome) -> ProbeAnswer {
-        Downloader::new("yt-dlp", None, &HostPacer::default()).facts_answer(&o)
+        answer_for("https://www.example.gr/story", o)
+    }
+
+    fn answer_for(url: &str, o: RunOutcome) -> ProbeAnswer {
+        Downloader::new("yt-dlp", None, &HostPacer::default()).facts_answer(url, &o)
     }
 
     const FULL_LINE: &str = "154.5|720|False|not_live|NA|twitter|1234\n";
@@ -4636,6 +5082,96 @@ mod platform_probe_tests {
         assert_eq!(plain[i + 1], "1");
     }
 
+    /// P25.2: the places of an album's videos; anything else is not known, never a guess.
+    #[test]
+    fn an_albums_lines_name_the_places_of_its_videos() {
+        let album = |positions: &[u32], items: u32| Some(AlbumVideos { positions: positions.to_vec(), items });
+        for (stdout, want) in [
+            ("1|vp09.00.21.08|F\r\n2|NA|-\r\n3|vp09.00.30.08|F\r\n4|NA|-\r\n", album(&[1, 3], 4)),
+            ("01|NA|-\n02|NA|-\n03|avc1.64001f|F\n", album(&[3], 3)),
+            // A video whose codec yt-dlp does not know; sound only; a photo.
+            ("1|NA|F\n2|NA|-\n", album(&[1], 2)),
+            ("1|none|F\n2|avc1.64001f|F\n", album(&[2], 2)),
+            ("NA|avc1.64001f|F\n", album(&[1], 1)),
+            ("NA|NA|F\n", album(&[1], 1)),
+            ("1|NA|-\n2|NA|-\n", album(&[], 2)),
+            ("NA|NA|-\n", album(&[], 1)),
+            ("\n 1 | avc1.64001f | F \n\n", album(&[1], 1)),
+            ("20|avc1.64001f|F", album(&[20], 1)),
+            // Not known.
+            ("", None),
+            ("\n \n", None),
+            ("garbage", None),
+            ("1|avc1.64001f", None),
+            ("1|avc1.64001f|F\ngarbage", None),
+            ("NA|avc1.64001f|F\nNA|NA|-", None),
+            ("0|avc1.64001f|F", None),
+            ("21|avc1.64001f|F", None),
+            ("-1|avc1.64001f|F", None),
+            ("2|avc1.64001f|F\n1|avc1.64001f|F", None),
+            ("1|avc1.64001f|F\n1|avc1.64001f|F", None),
+            ("1||F", None),
+            ("1|avc1|x", None),
+            ("1|avc1|F|F", None),
+        ] {
+            assert_eq!(parse_album_lines(stdout), want, "{stdout:?}");
+        }
+    }
+
+    /// P25.2: the album probe asks for every item, photos too, with the jar and the
+    /// hardening every other probe has, and never with our fragment.
+    #[test]
+    fn the_album_probe_asks_for_every_item_of_the_post() {
+        let mut dl = Downloader::new("yt-dlp", None, &HostPacer::default());
+        dl.deno = Some(PathBuf::from("C:/bin/deno.exe"));
+        dl.cookie_jar = Some(PathBuf::from("C:/temp/jar.txt"));
+        let post = "https://www.instagram.com/p/AbCdEfGhIj1";
+        let want: Vec<String> = [
+            "--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--simulate", "--ignore-no-formats-error", "--no-warnings",
+            "--playlist-items", "1:20", "--socket-timeout", "15", "--print", "%(playlist_index)s|%(vcodec)s|%(format_id&F|-)s", "--js-runtimes",
+            "deno:C:/bin/deno.exe", "--cookies", "C:/temp/jar.txt", post,
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(dl.album_videos_args(post), want);
+        assert_eq!(dl.album_videos_args(&format!("{post}#omni-item=3")), want);
+        // An album's item is asked of yt-dlp as an X post's is.
+        let item = Downloader::build_args(&format!("{post}#omni-item=13"), Path::new("C:/temp/jobs/7"), &DownloadOpts::default());
+        let at = item.iter().position(|a| a == "--playlist-items").unwrap();
+        assert_eq!((item[at + 1].as_str(), item.last().unwrap().as_str()), ("13", post));
+    }
+
+    /// P25.2: an album probe that does not end in time is a passing failure.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_album_probe_that_takes_too_long_is_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("fake-yt-dlp.cmd");
+        std::fs::write(&shim, "@echo off\r\n:again\r\ngoto again\r\n").unwrap();
+        let dl = Downloader::new(&shim, None, &HostPacer::default());
+        let got = dl.album_videos("https://www.instagram.com/p/AbCdEfGhIj1", Duration::from_millis(300)).await;
+        assert_eq!(got, Err(ErrorCode::ExtractTimeout));
+        assert!(ErrorCode::ExtractTimeout.is_retryable());
+    }
+
+    /// P25.2: a known album is asked once in an attempt; an unknown one again.
+    #[tokio::test]
+    async fn a_known_album_is_asked_once_and_an_unknown_one_again() {
+        let cache = ProbeCache::new();
+        let runs = &std::sync::atomic::AtomicUsize::new(0);
+        let ask = |answer: Result<AlbumVideos, ErrorCode>| {
+            cache.album("https://www.instagram.com/p/AbCdEfGhIj1", move || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(answer)
+            })
+        };
+        let album = AlbumVideos { positions: vec![3], items: 4 };
+        assert_eq!(ask(Err(ErrorCode::Network)).await, Err(ErrorCode::Network));
+        assert_eq!(ask(Ok(album.clone())).await, Ok(album.clone()));
+        assert_eq!(ask(Err(ErrorCode::Network)).await, Ok(album));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     /// P18.23: each of the three old probes' answers comes out of the one merged run
     /// as it did out of its own: a drift in classification, or a login wall or rate
     /// limit read as something else, fails here.
@@ -4673,6 +5209,19 @@ mod platform_probe_tests {
         }
         assert_eq!(fail("ERROR: [twitter] 1: This post is unavailable").code_tail, ErrorCode::LoginRequired);
         assert_eq!(answer_of(cooling_down("x.com", Duration::from_secs(30))).code_tail, ErrorCode::RateLimited);
+    }
+
+    /// P25.1: an embedded X post that holds only a link has no video, so it is no
+    /// candidate; the same failure on a news page still says nothing.
+    #[test]
+    fn a_link_only_x_post_probes_as_no_video() {
+        let run = || facts_run(false, false, "", "ERROR: Unsupported URL: https://www.example.org/story");
+        let post = answer_for("https://x.com/i/status/1900000000000000001", run());
+        assert_eq!(has_video(&post), Some(false));
+        assert_eq!(candidate(&post), Probe::Dead(ErrorCode::NoStreamFound));
+        assert_eq!(has_video(&answer_for("https://www.example.gr/story", run())), None);
+        let waits = facts_run(false, false, "", "ERROR: [generic] story: Unable to download webpage: The read operation timed out");
+        assert_eq!(has_video(&answer_for("https://x.com/i/status/1900000000000000001", waits)), None, "a passing failure proves nothing");
     }
 
     /// P21.5 KEY: a probe that succeeded and printed nothing (yt-dlp's Telegram

@@ -19,9 +19,9 @@
  */
 
 import { el } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=24';
-import { infoDialog, dialogOpen } from '/static/dialog.js?v=26';
-import { undoLast } from '/static/undo.js?v=27';
+import { t } from '/static/text.js?v=25';
+import { infoDialog, dialogOpen } from '/static/dialog.js?v=27';
+import { undoLast } from '/static/undo.js?v=28';
 
 const actions = new WeakMap();
 let scope = () => null;

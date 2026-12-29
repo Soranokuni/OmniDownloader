@@ -1038,7 +1038,9 @@ same rules:
   watchfolder (§11.1) with that record. When the share answers, the two rules
   above apply.
 - If the job has no record (it stopped before the final rename), the job runs
-  again from its link.
+  again from its link. It does this only while it has tries left and is not
+  older than `retry.max_age_mins`. If not, it goes to review
+  (`LEASE_EXPIRED`).
 
 ---
 
@@ -1258,6 +1260,19 @@ cannot change it.
   number of held mails and the minutes since the oldest one. An expiring
   client secret has priority on this line.
 
+**An attached video that does not download.**
+
+- When the download of an attachment fails for a temporary cause (for example
+  a dropped connection), the service tries it again by itself. The first wait
+  is 1 minute. The waits increase to a maximum of 10 minutes. The service
+  handles new mail first.
+- During this time the job is in «Χειροκίνητη λήψη». Its card gives the time of
+  the next try.
+- The service stops after `retry.max_age_mins` (2 hours by default). It stops
+  immediately if the mailbox says that the attachment is not there, or if a
+  file of more than approximately 240 MB arrives too slowly. The card then
+  tells you to save the attachment from the mail.
+
 **One automatic second reading.** The service reads a failed mail again one
 time, by itself. This occurs after the first good mail check that follows one
 of these events:
@@ -1333,7 +1348,7 @@ forward mail to the ingest mailbox. Do these steps:
 | `performance.low_priority` | true | The encode, the loudness pass, the packet scan and the rewrap run below normal priority. |
 | `performance.gpu_decode` | off | `auto`: the graphics card decodes the source, only if it is progressive 8-bit 4:2:0 H.264. The CPU decodes all other sources. |
 | `performance.auto_tune` | true | The speed test sets `max_concurrent_transcodes` by itself. |
-| `retention_days` | 7 | How long the service keeps the working files of finished jobs. |
+| `retention_days` | 7 | How long the service keeps the working files of finished jobs. The file of a mail attachment stays while its job waits for a person, for a maximum of 90 days. |
 | `mail_text_retention_days` | 30 | How long the service keeps mail text for the desk. The real maximum is 90, because the service removes the handled-mail records after 90 days. |
 | `archive.enabled`, `archive.retention_days` | true, 14 | The archive of downloaded sources. |
 | `log.retention_days`, `log.max_total_mb` | 30, 2048 | The number of daily log files to keep, and the maximum size (MB) of the older files together. `0` = no size limit. The service reads them at start. An environment variable `RUST_LOG` on the service replaces `log.filter`. The log then tells you this at each start. |
@@ -2328,12 +2343,12 @@ not change. Look at job #N first.
 | `LONG_VIDEO` | no | Not an error. The video is longer than `clip.ask_over_mins` and waits until MCR selects the whole video or a piece (User Guide, §4.4). The service keeps the original for 3 days (§4). |
 | `SITE_CHECK` | no | The site shows a check for human visitors in place of the article. The service does not try to pass this check. The public WordPress interface of the site gave no video. MCR opens the article and sends the link of the video itself. |
 | `SOURCE_TOO_LONG` | no | The source is longer than 3 hours, and MCR is not asked: `clip.ask_over_mins` is 0, or a repair found the video. The service refuses it immediately after the probe, before the encode. There is no second route, and the service does not look for a different video on the page. The desk shows «Το βίντεο διαρκεί πάνω από 3 ώρες. Κόψτε το σε μικρότερα κομμάτια και στείλτε τα ξανά.» Ask for the video in parts that are shorter than 3 hours. |
-| `MANUAL_DOWNLOAD` | no | A file-transfer link that a person must get (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder). Download it manually and mark it done. The service downloads one-file shares on Dropbox, Google Drive, OneDrive and SharePoint directly, with no account. |
+| `MANUAL_DOWNLOAD` | no | A file-transfer link that a person must get (WeTransfer, MyAirBridge, TransferNow, Filemail, MEGA, or a shared folder). Download it manually and mark it done. The service downloads one-file shares on Dropbox, Google Drive, OneDrive and SharePoint directly, with no account. Or an attached video that the service could not download from the mail: save it from the mail. |
 | `PROBE_FAILED` | no | The downloaded file is not readable, or is not an accepted video container. Accepted: MP4/MOV/3GP, MKV/WebM, MPEG-TS, MPEG-PS, AVI, WMV, FLV, MXF, DV, GXF, Ogg, raw H.264/HEVC/MPEG video and still images. The service always refuses playlists (HLS, DASH, concat) and scripts (AviSynth, VapourSynth). |
 | `TRANSCODE_FAILED`, `TRANSCODE_TIMEOUT` | no | The encode failed, or took longer than six times the length of the clip (minimum 10 minutes, maximum 3 hours). If the service cannot read the length, it calculates the length from the size at 1 MB for each second. A loudness measurement (EBU R128) that fails, stops at its time limit or gives no result is also `TRANSCODE_FAILED`. Its time limit is two times the length of the clip (minimum 60 seconds, maximum 6 hours). The service never delivers such a clip without loudness correction. Only a clip with silent sound, or sound too short to measure, continues without correction. `TRANSCODE_FAILED` uses the second route (above) one time, then goes to review. Report it if it occurs again. |
 | `REWRAP_FAILED`, `REWRAP_TIMEOUT` | no | The MXF wrap failed, or took longer than the file size allows (2 minutes plus 1 second for each 20 MB, minimum 10 minutes). Report it if it occurs again. |
 | `COMPLIANCE_FAILED` | no | The result is not to broadcast specification. The service did **not deliver** it. |
-| `LEASE_EXPIRED` | no | Interrupted again and again (crash or restart). |
+| `LEASE_EXPIRED` | no | A crash or a restart interrupted the job. The job has no tries left, or it is older than `retry.max_age_mins`. The service does not run it again automatically. |
 | `REJECTED_BY_MCR` | no | MCR rejected a repaired video. |
 | `APPROVAL_EXPIRED` | no | Not approved in 24 h of open MCR desk time. The service deleted the held file. |
 | `HELD_FILE_CHANGED` | no | The held file changed. The service did not deliver it. |

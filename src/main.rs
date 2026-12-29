@@ -1533,7 +1533,8 @@ async fn run_daemon(
     let events = omni_core::events::EventBus::new();
     let mut repo = Repository::new(&db_path)?
         .with_events(events.clone())
-        .with_second_chance_window(&config.retry);
+        .with_second_chance_window(&config.retry)
+        .with_retry_max_age(&config.retry);
     // Cookie jars are logins (P3.5): their values join the log redactor before anything uses them,
     // and every later read of a jar registers its values again (a jar the sign-in command stored).
     if let Some(r) = &log_redactions {
@@ -2319,7 +2320,7 @@ async fn run_daemon(
                 }
                 if r.requeued + r.finished + r.reviewed > 0 {
                     warn!(
-                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered, {} sent to review to check Dalet.",
+                        "Recovered {} orphaned job(s) from a previous run: {} requeued, {} finished as delivered, {} sent to review.",
                         r.requeued + r.finished + r.reviewed,
                         r.requeued,
                         r.finished,
@@ -2447,6 +2448,8 @@ async fn run_daemon(
         // 6. Lease reaper: requeue jobs whose owner died without releasing them.
         {
             let repo_reaper = repo.clone();
+            // The worker loop's own: a job a run here still works on is not given away (P25.8).
+            let reaper_busy = busy_jobs.clone();
             let queue_health = health.clone();
             let reaper_temp = temp_path.clone();
             let reaper_desks = desks.clone();
@@ -2462,8 +2465,8 @@ async fn run_daemon(
                                 // On a blocking thread: the reaper looks at the watchfolder for up to
                                 // 15 s per delivery marker (P17.6). Awaited here, so ticks never overlap;
                                 // a panic there is raised again here, for the guard to note.
-                                let reap_repo = repo_reaper.clone();
-                                match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases()).await) {
+                                let (reap_repo, reap_busy) = (repo_reaper.clone(), reaper_busy.clone());
+                                match joined(tokio::task::spawn_blocking(move || reap_repo.reap_expired_leases_except(&reap_busy)).await) {
                                     Ok(Ok((0, 0))) => {}
                                     Ok(Ok((requeued, review))) => warn!(
                                         "Lease reaper: {requeued} job(s) requeued, {review} sent to review"
@@ -4221,8 +4224,8 @@ async fn run_one_task(
                 }
                 // Email attachments (plan P4.6) live outside temp/jobs so the
                 // start-up sweep cannot take a queued job's only source; this is
-                // where they go once their job is long finished.
-                let removed = sweep_orphan_job_dirs(&repo, &temp_path.join("attachments"), retention_days);
+                // where they go once nobody needs their job any more (P25.10).
+                let removed = sweep_finished_attachments(&repo, &temp_path.join("attachments"), retention_days);
                 if removed > 0 {
                     info!("Retention: removed {removed} saved email attachment(s)");
                 }
@@ -4397,14 +4400,36 @@ async fn startup_sweep(repo: &Repository, jobs_root: &std::path::Path) -> anyhow
     Ok(omni_broadcast::delivery::WatchfolderDelivery::sweep_orphan_job_dirs(jobs_root, &keep).await)
 }
 
-/// Remove `{dir}/{id}` directories (`temp/jobs`, `temp/attachments`) whose
-/// job is gone or long finished.
+/// Remove `{dir}/{id}` directories (`temp/jobs`, the locker captures) whose
+/// job is gone or ended long enough ago.
+fn sweep_orphan_job_dirs(repo: &Repository, jobs_dir: &std::path::Path, keep_days: i64) -> usize {
+    sweep_job_dirs(repo, jobs_dir, keep_days, |job, cutoff| job.status.is_terminal() && job.updated_at.is_some_and(|t| t < cutoff))
+}
+
+/// Remove `temp/attachments/{id}` directories whose job is gone, or finished
+/// ([`omni_core::models::Job::is_finished`]) and last changed or cleared long
+/// enough ago (P25.10). An attachment cannot be downloaded again as a link can:
+/// its file stays while the job waits for a person. The upper bound is the
+/// job's row, purged 90 days after it ended (`PURGE_JOB_IDS_SQL`).
+fn sweep_finished_attachments(repo: &Repository, dir: &std::path::Path, keep_days: i64) -> usize {
+    sweep_job_dirs(repo, dir, keep_days, |job, cutoff| {
+        job.is_finished() && job.updated_at.is_some_and(|t| job.cleared_at.map_or(t, |c| c.max(t)) < cutoff)
+    })
+}
+
+/// Remove `{dir}/{id}` directories whose job is gone or `stale` at the cutoff,
+/// `keep_days` ago.
 ///
 /// Deliberately keyed on the directory name being a job id, never on a
 /// filename prefix: job 1's prefix also matches jobs 10-19 and 100-199, which
 /// is defect D-04 and is exactly why per-job directories exist.
-fn sweep_orphan_job_dirs(repo: &Repository, jobs_dir: &std::path::Path, keep_days: i64) -> usize {
-    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
+fn sweep_job_dirs(
+    repo: &Repository,
+    dir: &std::path::Path,
+    keep_days: i64,
+    stale: impl Fn(&omni_core::models::Job, chrono::DateTime<chrono::Utc>) -> bool,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
 
@@ -4428,10 +4453,7 @@ fn sweep_orphan_job_dirs(repo: &Repository, jobs_dir: &std::path::Path, keep_day
             // No such job: nothing will ever come back for these files.
             Ok(None) => true,
             // Finished long enough ago that a retry is not coming.
-            Ok(Some(job)) => {
-                job.status.is_terminal()
-                    && job.updated_at.map(|t| t < cutoff).unwrap_or(false)
-            }
+            Ok(Some(job)) => stale(&job, cutoff),
             Err(_) => false,
         };
 
@@ -4582,6 +4604,10 @@ fn sweep_evidence_with(
     }
     (removed, stray)
 }
+
+#[cfg(test)]
+#[path = "attachment_sweep_tests.rs"]
+mod attachment_sweep_tests;
 
 #[cfg(test)]
 #[path = "staging_sweep_tests.rs"]
@@ -5095,6 +5121,17 @@ mod tests {
         assert_eq!(daemon.matches(own).count(), 0, "the worker loop counts downloads on a semaphore of its own");
     }
 
+    /// P25.7: the daemon's repository (reaper, start-up recovery) has the configured
+    /// age limit, from the moment it is opened.
+    #[test]
+    fn the_daemons_repository_has_the_configured_retry_age_limit() {
+        let main = scan_code(include_str!("main.rs"));
+        let daemon = fn_text(&main, "", "run_daemon");
+        let opened = daemon.split(concat!("let mut repo = Repository::", "new(&db_path)?")).nth(1).expect("run_daemon opens the repository");
+        let chain = opened.split(';').next().unwrap();
+        assert!(chain.contains(concat!(".with_retry_max_age(", "&config.retry)")), "{chain}");
+    }
+
     /// The source without its test module and without whole-line `//` comments.
     fn scan_code(src: &str) -> String {
         let end = src.find("#[cfg(test)]\nmod tests {").or_else(|| src.find("#[cfg(test)]\r\nmod tests {")).unwrap_or(src.len());
@@ -5228,7 +5265,20 @@ mod tests {
             .find(|a| a.get(2).map(String::as_str) == Some("\"queue reaper\""))
             .and_then(|a| a.get(3).cloned())
             .expect("the queue reaper's guarded block");
-        assert_eq!(reaper.matches("reap_expired_leases(").count(), 1, "{reaper}");
+        assert_eq!(reaper.matches("reap_expired_leases_except(").count(), 1, "{reaper}");
+        // P25.8: the reaper asks the one registry the worker loop takes its guards from.
+        // With any other it gives a job away whose run still works on it.
+        assert_eq!(daemon.matches("BusyJobs::").count(), 1, "run_daemon has more than one BusyJobs");
+        assert_eq!(daemon.matches("reaper_busy").count(), 2, "reaper_busy is set or used somewhere else too");
+        for (wired, text) in [
+            ("let busy_jobs = omni_core::busy::BusyJobs::new();", &daemon_flat),
+            ("let busy_worker = busy_jobs.clone();", &daemon_flat),
+            ("busy: busy_worker.guard(job.id, &owner)", &daemon_flat),
+            ("let reaper_busy = busy_jobs.clone();", &daemon_flat),
+            ("let (reap_repo, reap_busy) = (repo_reaper.clone(), reaper_busy.clone());", &reaper),
+        ] {
+            assert!(text.contains(wired), "the reaper and the workers do not share one BusyJobs: `{wired}` is gone");
+        }
         // Both blocking joins of the tick re-raise a panic for the guard.
         assert_eq!(reaper.matches("spawn_blocking(").count(), 2, "{reaper}");
         assert_eq!(reaper.matches("joined(tokio::task::spawn_blocking(").count(), 2, "a join of the reaper tick swallows a panic: {reaper}");
@@ -5236,11 +5286,11 @@ mod tests {
         // re-raised panic ends the tick.
         let at = |needle: &str| reaper.find(needle).unwrap_or_else(|| panic!("`{needle}` not in the reaper tick: {reaper}"));
         assert!(
-            at("reap_expired_leases(") < at("queue_watch(") && at("queue_watch(") < at("held::reaper_tick("),
+            at("reap_expired_leases_except(") < at("queue_watch(") && at("queue_watch(") < at("held::reaper_tick("),
             "the queue check is not between the reap and the held sweep: {reaper}"
         );
         assert!(
-            call_args(&reaper, "spawn_blocking", 1).iter().any(|a| a.first().is_some_and(|f| f.contains("reap_expired_leases()"))),
+            call_args(&reaper, "spawn_blocking", 1).iter().any(|a| a.first().is_some_and(|f| f.contains("reap_expired_leases_except(&reap_busy)"))),
             "the lease reaper runs on the async thread: {reaper}"
         );
 
@@ -5476,11 +5526,14 @@ mod tests {
         let arm = &rest[..end];
         let blocking: Vec<String> = call_args(arm, "spawn_blocking", 1).into_iter().filter_map(|a| a.into_iter().next()).collect();
         let sweeps = blocking.iter().find(|b| b.contains("sweep_orphan_job_dirs(")).expect("no spawn_blocking holds the sweeps");
-        for (callee, n) in [("sweep_orphan_job_dirs(", 3), ("sweep_evidence(", 1), ("sweep_idle_scratch(", 1), ("trim_logs(", 1)] {
+        for (callee, n) in [("sweep_orphan_job_dirs(", 2), ("sweep_finished_attachments(", 1), ("sweep_evidence(", 1), ("sweep_idle_scratch(", 1), ("trim_logs(", 1)] {
             assert_eq!(arm.matches(callee).count(), n, "`{callee}` calls in the retention arm");
             assert_eq!(sweeps.matches(callee).count(), n, "`{callee}` runs outside the blocking closure");
         }
-        assert!(!main.contains("async fn sweep_orphan_job_dirs("), "sweep_orphan_job_dirs is async again");
+        assert!(arm.contains("sweep_finished_attachments(&repo, &temp_path.join(\"attachments\"), retention_days)"), "the attachments are swept by another rule");
+        for f in ["sweep_orphan_job_dirs(", "sweep_finished_attachments(", "sweep_job_dirs("] {
+            assert!(!main.contains(&format!("async fn {f}")), "{f} is async again");
+        }
     }
 
     use super::*;

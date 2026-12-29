@@ -114,6 +114,32 @@ pub fn temporary_fetch_error(e: &anyhow::Error) -> Option<Temporary> {
     (temporary == Some(true)).then_some(Temporary::Other)
 }
 
+/// Whether a failed [`MailSource::download_attachment`] is worth another try
+/// later (P25.10). No: the message or the attachment is gone, the server refused
+/// it (a 4xx but 408 and 429), or the file is too large for the line. Yes:
+/// everything else, bounded by the retry limit.
+///
+/// Not [`temporary_fetch_error`]: reqwest reports a connection dropped in the
+/// middle of a body as a decode error, which that one calls permanent.
+pub fn attachment_failure_passes(e: &anyhow::Error) -> bool {
+    use crate::graph::{AttachmentTooSlow, GraphError, RetryAfter};
+    if e.chain().any(|c| c.is::<RetryAfter>()) {
+        return true;
+    }
+    e.chain()
+        .find_map(|c| {
+            if c.is::<MailGone>() {
+                return Some(false);
+            }
+            if let Some(slow) = c.downcast_ref::<AttachmentTooSlow>() {
+                return Some(slow.again);
+            }
+            let status = c.downcast_ref::<GraphError>()?.status;
+            Some(status.is_server_error() || matches!(status.as_u16(), 408 | 429))
+        })
+        .unwrap_or(true)
+}
+
 /// Mailbox reachability, for the admin Mail card.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailHealth {
@@ -163,6 +189,11 @@ pub trait MailSource: Send + Sync {
 
     /// Save one attachment to `dest` (a file path) and return it.
     async fn download_attachment(&self, mail_id: &str, attachment_id: &str, dest: &Path) -> Result<PathBuf>;
+
+    /// Whether a later poll of this source can try a failed attachment again (P25.10).
+    fn tries_attachments_again(&self) -> bool {
+        true
+    }
 
     /// Reply to the sender from the ingest mailbox (plan P5.2).
     async fn reply(&self, mail_id: &str, html: &str, text: &str) -> Result<()>;
@@ -214,6 +245,27 @@ mod tests {
         assert_eq!(temporary_fetch_error(&panic), None, "a panic is a failure of the mail");
         let gone = anyhow::Error::new(MailGone("id1".into()));
         assert_eq!(temporary_fetch_error(&gone), None);
+    }
+
+    /// P25.10: which failed attachment downloads are tried again.
+    #[test]
+    fn a_failed_attachment_passes_unless_it_is_gone_refused_or_too_large_for_the_line() {
+        use crate::graph::AttachmentTooSlow;
+        let passes = |e: anyhow::Error| attachment_failure_passes(&e.context("saving the attachment"));
+        assert!(passes(anyhow::Error::new(RetryAfter(Duration::from_secs(30)))));
+        for status in [500, 502, 503, 504, 408, 429] {
+            assert!(passes(graph(status)), "{status}");
+        }
+        for status in [400, 401, 403, 404, 410] {
+            assert!(!passes(graph(status)), "{status}");
+        }
+        assert!(!passes(anyhow::Error::new(MailGone("id1".into()))));
+        assert!(passes(anyhow::Error::new(AttachmentTooSlow { secs: 70, again: true })));
+        assert!(!passes(anyhow::Error::new(AttachmentTooSlow { secs: 900, again: false })));
+        // A locked or full disk, a stall, a sign-in: bounded by the retry limit.
+        assert!(passes(io(ErrorKind::PermissionDenied)));
+        assert!(passes(anyhow::anyhow!("the attachment stopped arriving: nothing for 60 s")));
+        assert!(passes(anyhow::anyhow!("Graph login failed (401 Unauthorized): x")));
     }
 
     #[test]

@@ -49,6 +49,9 @@ const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// How long one name lookup of the rule may take in an [`ProxyOptions::open`] proxy.
 pub const OPEN_LOOKUP: Duration = Duration::from_secs(4);
 
+/// The wait before a name that did not resolve is looked up once more (P25.1).
+const LOOKUP_AGAIN_AFTER: Duration = Duration::from_millis(500);
+
 /// The environment variables a tool run behind a proxy must not inherit: with
 /// them a tool (ffmpeg reads `no_proxy` even when given `-http_proxy`) would
 /// connect to the hosts they name directly, around the rule.
@@ -351,12 +354,20 @@ where
             return refuse(&mut client, "403 Forbidden").await;
         }
     }
-    // Fails closed: a name that does not resolve, or not in time, is refused.
-    let checked = match crate::net::check_public_with(&url, &rules.allow, rules.lookup, resolve).await {
+    // Fails closed: a name that does not resolve, or not in time, is refused. That
+    // is a passing fault, not a verdict (P25.1): looked up once more, then a 502,
+    // which the tools report as a network failure. An address the rule refuses is a 403.
+    let mut verdict = crate::net::check_public_with(&url, &rules.allow, rules.lookup, &resolve).await;
+    if verdict.as_ref().is_err_and(|e| e.is_unknown()) {
+        tokio::time::sleep(LOOKUP_AGAIN_AFTER).await;
+        verdict = crate::net::check_public_with(&url, &rules.allow, rules.lookup, &resolve).await;
+    }
+    let checked = match verdict {
         Ok(c) => c,
-        Err(_) => {
+        Err(why) => {
             let _ = refused.send(site_for_log(&url));
-            return refuse(&mut client, "403 Forbidden").await;
+            let status = if why.is_unknown() { "502 Bad Gateway" } else { "403 Forbidden" };
+            return refuse(&mut client, status).await;
         }
     };
     // The addresses the rule checked, and no others: an IP literal is its own.

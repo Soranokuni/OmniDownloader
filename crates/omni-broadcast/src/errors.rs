@@ -273,7 +273,7 @@ impl ErrorCode {
             Self::TranscodeTimeout => "Λήξη χρόνου κατά τη μετατροπή.",
             Self::RewrapTimeout => "Λήξη χρόνου κατά την ενθυλάκωση.",
             Self::DeliverTimeout => "Λήξη χρόνου κατά την παράδοση.",
-            Self::LeaseExpired => "Η εργασία διακόπηκε και δεν ολοκληρώθηκε μετά από επανειλημμένες προσπάθειες.",
+            Self::LeaseExpired => "Η εργασία διακόπηκε (επανεκκίνηση ή σφάλμα) και δεν ξαναδοκιμάζεται αυτόματα. Πατήστε «Δοκιμή ξανά» ή επικολλήστε άλλον σύνδεσμο.",
             Self::ManualDownload => "Σύνδεσμος μεταφοράς αρχείων (WeTransfer κ.λπ.). Κατεβάστε το αρχείο από τον σύνδεσμο, βάλτε το στο Dalet και πατήστε «Ολοκληρώθηκε».",
             Self::PipelineFailed => "Απρόβλεπτο σφάλμα. Δείτε την «Αιτία» και το «Ιστορικό» σε αυτή την κάρτα, και δοκιμάστε ξανά ή δώστε άλλον σύνδεσμο.",
             Self::DrmProtected => "Το βίντεο έχει προστασία αντιγραφής (DRM) και δεν μπορεί να κατέβει. Ζητήστε το αρχείο από την πηγή ή βάλτε το στο Dalet με άλλο τρόπο και πατήστε «Ολοκληρώθηκε».",
@@ -292,54 +292,41 @@ impl ErrorCode {
         }
     }
 
-    /// Whether the sniffer should be tried after this failure.
-    pub fn should_try_sniffer(&self) -> bool {
-        matches!(self, Self::UnsupportedUrl | Self::Http403 | Self::NoStreamFound)
-    }
-
     /// Whether to open `url` in the browser after yt-dlp failed on it with
     /// this code (plan P3.1, rule 5).
     ///
-    /// A news article: yes — yt-dlp failing there is the normal route to the
-    /// embedded player. A platform post: only where the sniffer can help.
-    /// yt-dlp's extractor knows which video belongs to the post; the page does
-    /// not. An X reply without a video of its own plays the thread parent's,
-    /// and sniffing it delivered someone else's video under the reply's name.
+    /// A page on a video platform: never (P25.5). yt-dlp's extractor knows
+    /// which video belongs to the post; the page does not, and plays the
+    /// thread's, a reply's or a recommended one. Those were delivered under the
+    /// post's name; no platform link the browser opened ever gave its own video.
+    /// The code's waits and retries are what helps there.
     ///
-    /// YouTube: never. Its page holds sign-in and recommendation links, not
-    /// a stream the browser can see, and sniffing it after a 403 on
-    /// 2026-10-06 "found" a video id read out of a `/ServiceLogin` link,
-    /// which then failed under a misleading error.
+    /// Any other page: yes, yt-dlp failing on an article is the normal route to
+    /// its embedded player, except where there is nothing to look for:
+    ///
+    /// - a live video is live in the browser too: it would only find the same
+    ///   stream, or a sibling that is already its own job (P1.18);
+    /// - a site that refuses us for now (P11.4) refuses the browser as well;
+    /// - a page that does not exist has no player;
+    /// - the video was found or downloaded already: too long (P17.66, P23.3),
+    ///   no room for it, or its delivery failed. The browser would fetch it
+    ///   again, or take another one from the page. A file that could not be
+    ///   read, encoded or passed is not among these: yt-dlp's generic reader may
+    ///   have taken another one than the article's.
     pub fn should_sniff(&self, url: &str) -> bool {
-        // A live video is live in the browser too: the sniffer would only find
-        // the same stream, or a sibling that is already its own job (P1.18).
-        if *self == Self::LiveStream {
-            return false;
-        }
-        // A platform refusing us for now (P11.4) refuses the browser's
-        // requests too; the retry is what helps.
-        if *self == Self::RateLimited {
-            return false;
-        }
-        // A source over 3 hours (P17.66) is the page's video: sniffing would
-        // fetch the same video again, or deliver another one from the page.
-        if *self == Self::SourceTooLong {
-            return false;
-        }
-        // A long video (P23.3) was found: there is nothing to look for.
-        if *self == Self::LongVideo {
-            return false;
-        }
-        // A page that does not exist has no player to find.
-        if *self == Self::PageNotFound || crate::downloader::is_youtube(url) {
-            return false;
-        }
-        // yt-dlp's extractor read the post and found no video in it; the
-        // post's page would only offer the browser someone else's.
-        if *self == Self::NoStreamFound && crate::downloader::is_video_platform(url) {
-            return false;
-        }
-        !crate::downloader::is_video_platform(url) || self.should_try_sniffer()
+        !crate::downloader::is_video_platform(url)
+            && !matches!(
+                self,
+                Self::LiveStream
+                    | Self::RateLimited
+                    | Self::PageNotFound
+                    | Self::SourceTooLong
+                    | Self::LongVideo
+                    | Self::LowDisk
+                    | Self::DeliveryFailed
+                    | Self::DeliverTimeout
+                    | Self::DeliveryUnconfirmed
+            )
     }
 }
 
@@ -471,12 +458,12 @@ pub const CLASSIFIED: &[ErrorCode] = &[
     ErrorCode::RateLimited,
     ErrorCode::IsPhoto,
     ErrorCode::SourceTooLong,
+    ErrorCode::ExtractTimeout,
 ];
 
 /// Every other code, and why the text classifier does not look for it. A new
 /// code goes in one of the two lists, or a test fails.
 pub const NOT_CLASSIFIED: &[(ErrorCode, &str)] = &[
-    (ErrorCode::ExtractTimeout, "set by the benchmark only; no job path raises it"),
     (ErrorCode::DeliverTimeout, "nothing raises it; a failed delivery is DELIVERY_FAILED"),
     (ErrorCode::LeaseExpired, "set by the reaper in SQL; the engine's lost lease is recognised by type, not text"),
     (ErrorCode::PipelineFailed, "the fallback"),
@@ -534,8 +521,26 @@ pub fn login_hint_el(domain: &str, jar_exists: bool) -> String {
     }
 }
 
+/// The card's text for a mail attachment that did not download (P25.10): the
+/// MANUAL_DOWNLOAD code's own hint speaks of a file-locker link.
+pub const ATTACHMENT_HINT_EL: &str = "Το βίντεο είναι συνημμένο στο email και δεν κατέβηκε από μόνο του. Ανοίξτε το email, αποθηκεύστε το συνημμένο, βάλτε το στο Dalet και πατήστε «Ολοκληρώθηκε».";
+
+/// The card's text for a mail attachment that is tried again by itself (P25.10),
+/// at `at` (`HH:MM`); `None` when that time has come.
+pub fn attachment_retry_hint_el(at: Option<&str>) -> String {
+    let when = at.map_or_else(|| "σε λίγο".to_string(), |at| format!("στις {at}"));
+    format!("Το συνημμένο του email δεν κατέβηκε ακόμα. Το σύστημα δοκιμάζει ξανά μόνο του {when}. Δεν χρειάζεται να κάνετε κάτι.")
+}
+
+/// The card's text for a mail attachment that job `other` of the same mail has
+/// (P25.10): nobody puts the file into Dalet for this one, or it airs twice.
+pub fn attachment_taken_hint_el(other: i64) -> String {
+    format!("Το ίδιο συνημμένο το έχει η εργασία #{other}. Εδώ δεν χρειάζεται να κάνετε κάτι· πατήστε «Αφαίρεση».")
+}
+
 /// What the card tells the operator for a job that failed with `code`: the
-/// code's own hint, except a login wall on a video platform (or a site that has
+/// code's own hint, except for a mail attachment that did not download (P25.10)
+/// and for a login wall on a video platform (or a site that has
 /// a jar), which names the site and says whether a jar is already there. A
 /// login wall on a news article does not name the article's site: the wall was
 /// the embedded player's, which this link does not tell, so the generic hint stands.
@@ -544,6 +549,10 @@ pub fn hint_for_job(code: ErrorCode, url: &str, repo: &omni_core::repository::Re
         if let Some((domain, jar)) = login_wall_site(url, |d| repo.has_cookie_jar(d).unwrap_or(false)) {
             return login_hint_el(&domain, jar);
         }
+    }
+    // A locker link's own file, once the browser has it, runs under `CAPTURE_URL`: not a mail's.
+    if code == ErrorCode::ManualDownload && url.starts_with("attachment://") && url != omni_core::locker::CAPTURE_URL {
+        return ATTACHMENT_HINT_EL.to_string();
     }
     code.hint_el().to_string()
 }
@@ -567,6 +576,7 @@ pub fn login_wall_site(url: &str, has_jar: impl Fn(&str) -> bool) -> Option<(Str
 /// run whatever else the tail says.
 pub fn classify_download_error(stderr: &str) -> ErrorCode {
     let s = stderr.to_lowercase();
+    let on_one_line = |a: &str, b: &str| s.lines().any(|l| l.contains(a) && l.contains(b));
 
     // A full disk (P17.15): yt-dlp's "[Errno 28] No space left on device", or
     // ffmpeg's under it. First, because the job's own cleanup has just freed its
@@ -585,6 +595,9 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("in your location")
         || s.contains("geo restricted")
         || s.contains("geo-restricted")
+        || s.contains("not available in your region")
+        // TikTok.
+        || s.contains("your ip address is blocked from accessing this post")
     {
         return ErrorCode::GeoBlocked;
     }
@@ -608,6 +621,7 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("rate limit exceeded")
         || s.contains("http error 429")
         || s.contains("too many requests")
+        || s.contains("your ip is likely being blocked by youtube")
     {
         return ErrorCode::RateLimited;
     }
@@ -627,6 +641,13 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("account associated with this video has been terminated")
         || s.contains("this video is no longer available")
         || s.contains("removed by the uploader")
+        // X (P25.4).
+        || s.contains("requested tweet is unavailable")
+        || s.contains("this broadcast is no longer available")
+        // TikTok: a stream it keeps no recording of, and its code for a gone post.
+        || s.contains("this livestream has ended")
+        // A deleted recording, before the live rule its words would match.
+        || s.contains("live stream recording is not available")
     {
         return ErrorCode::PrivateOrRemoved;
     }
@@ -650,15 +671,40 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("age-restricted")
         || s.contains("you need to log in")
         || s.contains("you must log in")
+        // Instagram, a post its owner shows to some viewers only (P25.1).
+        || s.contains("this content isn't available to everyone")
+        || s.contains("this content isn’t available to everyone")
+        || s.contains("can't be seen by certain audiences")
+        || s.contains("can’t be seen by certain audiences")
+        // Vimeo, X and Instagram (P25.4). X's "NSFW tweet requires authentication" is above.
+        || s.contains("protected by a password")
+        || s.contains("you are not authorized to view this protected tweet")
+        || s.contains("this content is unreachable")
     {
         return ErrorCode::LoginRequired;
+    }
+    // Our egress proxy could not open the connection (P25.1): a name that did not
+    // resolve or a host that did not answer, as urllib and curl word it. Before the
+    // 403 rule, whose "tunnel connection failed: 403" is the proxy's refusal.
+    if [502, 503, 504].iter().any(|n| {
+        s.contains(&format!("tunnel connection failed: {n}")) || s.contains(&format!("connect tunnel failed, response {n}"))
+    }) {
+        return ErrorCode::Network;
     }
     if s.contains("http error 403") || s.contains("403 forbidden") {
         return ErrorCode::Http403;
     }
     // A post with photos, or text only: yt-dlp's extractor read the post and
     // it has no video. Not unexpected, and not something to sniff for.
-    if s.contains("no video could be found in this tweet") || s.contains("there's no video in this post") {
+    if s.contains("no video could be found in this tweet")
+        || s.contains("there's no video in this post")
+        || s.contains("there is no video in this post")
+    {
+        return ErrorCode::NoStreamFound;
+    }
+    // The same of a photo on these three (P25.1). Any other extractor that finds no
+    // formats is often a broken one.
+    if s.lines().any(|l| l.contains("no video formats found") && ["[facebook", "[instagram", "[twitter"].iter().any(|t| l.contains(t))) {
         return ErrorCode::NoStreamFound;
     }
     // The page, not a media segment: "Unable to download webpage: HTTP Error
@@ -690,11 +736,57 @@ pub fn classify_download_error(stderr: &str) -> ErrorCode {
         || s.contains("remote end closed connection")
         || s.contains("http error 5")
         || s.contains("incomplete read")
+        // A file or a stream that did not arrive whole (P25.4). A 403 or a 429 in
+        // the same line has its own code above.
+        || on_one_line("[download] got error", "giving up after")
+        || on_one_line("bytes read", "more expected")
+        || s.contains("not found, unable to continue")
+        || s.contains("unexpected_eof_while_reading")
+        || s.contains("eof occurred in violation of protocol")
     {
         return ErrorCode::Network;
     }
 
     ErrorCode::PipelineFailed
+}
+
+/// [`classify_download_error`] for a yt-dlp run on `url`, which says what its
+/// error means there (P25.1).
+///
+/// - An X post without a video of its own but with a link: yt-dlp hands the
+///   link to its generic reader, whose failure is then the post's. The post
+///   has no video, and the browser would take one out of its replies. A
+///   failure that passes, a full disk and a live stream keep their code, and
+///   so does an unsupported address of X itself.
+/// - A Facebook photo's page, which yt-dlp does not support, is a photo.
+pub fn classify_for_url(url: &str, stderr: &str) -> ErrorCode {
+    let code = classify_download_error(stderr);
+    if matches!(code, ErrorCode::Network | ErrorCode::RateLimited | ErrorCode::LowDisk | ErrorCode::LiveStream) {
+        return code;
+    }
+    let error = crate::downloader::first_error_line(stderr);
+    let unsupported = error.strip_prefix("ERROR: Unsupported URL:").map(str::trim);
+    let site = |u: &str| omni_core::urlnorm::registrable_domain(u);
+    let no_video = match site(url).as_deref() {
+        Some("x.com") => match unsupported {
+            Some(named) => site(named).as_deref() != Some("x.com"),
+            None => error.starts_with("ERROR: [generic]"),
+        },
+        Some("facebook.com") => unsupported.is_some() && is_photo_path(url),
+        _ => false,
+    };
+    if no_video {
+        ErrorCode::NoStreamFound
+    } else {
+        code
+    }
+}
+
+/// `…/photo`, `…/photo/` or `…/photo.php`: Facebook's page of one photo.
+fn is_photo_path(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    path.split_once('/').is_some_and(|(_, p)| matches!(p.trim_end_matches('/'), "photo" | "photo.php"))
 }
 
 #[cfg(test)]
@@ -907,6 +999,11 @@ mod tests {
         assert_eq!(hint_for_job(ErrorCode::LoginRequired, article, &repo), login_hint_el("news.example", true));
         // Another code keeps its own hint.
         assert_eq!(hint_for_job(ErrorCode::GeoBlocked, url, &repo), ErrorCode::GeoBlocked.hint_el());
+        // P25.10: a mail attachment is not a file-locker link; a locker's is.
+        assert_eq!(hint_for_job(ErrorCode::ManualDownload, "attachment://m1@example.gr/a1", &repo), ATTACHMENT_HINT_EL);
+        for locker in ["https://we.tl/t-abc123", omni_core::locker::CAPTURE_URL] {
+            assert_eq!(hint_for_job(ErrorCode::ManualDownload, locker, &repo), ErrorCode::ManualDownload.hint_el(), "{locker}");
+        }
     }
 
     #[test]
@@ -950,7 +1047,6 @@ mod tests {
         for url in ["https://www.portal.example/story/1", "https://x.com/i/status/1", "https://www.youtube.com/watch?v=abc"] {
             assert!(!c.should_sniff(url), "{url}");
         }
-        assert!(!c.should_try_sniffer());
         assert!(ErrorCode::PipelineFailed.should_sniff("https://www.portal.example/story/1"), "an article is still sniffed for others");
     }
 
@@ -1126,39 +1222,37 @@ mod tests {
         assert!(uses.iter().all(|c| c.is_retryable()));
     }
 
+    /// P25.5: a platform's own page is never opened, whatever the code (job 569: an X post
+    /// without a video gave the GIF of a reply). An article keeps the browser, except where
+    /// there is nothing to look for.
     #[test]
-    fn the_sniffer_is_tried_exactly_where_it_can_help() {
-        assert!(ErrorCode::UnsupportedUrl.should_try_sniffer());
-        assert!(ErrorCode::Http403.should_try_sniffer());
-        // No point opening a browser for a video that no longer exists.
-        assert!(!ErrorCode::PrivateOrRemoved.should_try_sniffer());
-        assert!(!ErrorCode::GeoBlocked.should_try_sniffer());
-        assert!(!ErrorCode::LiveStream.should_try_sniffer());
-    }
-
-    #[test]
-    fn a_platform_post_is_sniffed_only_where_the_sniffer_can_help() {
-        let reply = "https://x.com/SomeReader/status/1900000000000000011";
-        let article = "https://www.portal.gr/article/1";
-        // yt-dlp said the reply has no video. Its page plays the thread
-        // parent's video, and that must not be delivered under this job.
-        assert!(!ErrorCode::PipelineFailed.should_sniff(reply));
-        // Now classified as such ("No video could be found in this tweet").
-        assert!(!ErrorCode::NoStreamFound.should_sniff(reply));
-        // A page that does not exist has no player either (P3.10).
-        assert!(!ErrorCode::PageNotFound.should_sniff(article));
-        // Transient: retried, not sniffed.
-        assert!(!ErrorCode::Network.should_sniff(reply));
-        assert!(ErrorCode::Http403.should_sniff(reply));
-        // YouTube's own extractor is the only way to its video.
-        for yt in ["https://www.youtube.com/watch?v=Eksg5qHdZho&t=89s", "https://youtu.be/l0lr6MGpMu4"] {
-            for code in [ErrorCode::Http403, ErrorCode::UnsupportedUrl, ErrorCode::PipelineFailed] {
-                assert!(!code.should_sniff(yt), "{code} sniffed {yt}");
+    fn a_platform_page_is_never_sniffed_and_an_article_is_where_it_can_help() {
+        for host in crate::downloader::VIDEO_PLATFORMS {
+            for url in [format!("https://{host}/post/1"), format!("https://www.{host}/post/1?s=20"), format!("https://M.{host}/1")] {
+                for code in ErrorCode::ALL {
+                    assert!(!code.should_sniff(&url), "{code} opened {url}");
+                }
             }
         }
-        // An article is sniffed whatever yt-dlp said.
-        assert!(ErrorCode::PipelineFailed.should_sniff(article));
-        assert!(ErrorCode::UnsupportedUrl.should_sniff(article));
+        const NOTHING_TO_FIND: [ErrorCode; 9] = [
+            ErrorCode::PageNotFound,
+            ErrorCode::LiveStream,
+            ErrorCode::DeliveryFailed,
+            ErrorCode::LowDisk,
+            ErrorCode::SourceTooLong,
+            ErrorCode::DeliverTimeout,
+            ErrorCode::DeliveryUnconfirmed,
+            ErrorCode::RateLimited,
+            ErrorCode::LongVideo,
+        ];
+        // An article, a short link, and a site whose name only ends like a platform's.
+        for url in ["https://www.portal.example/story/1", "https://bit.ly/abc", "https://notx.com/story/1"] {
+            for code in ErrorCode::ALL {
+                assert_eq!(code.should_sniff(url), !NOTHING_TO_FIND.contains(&code), "{code} {url}");
+            }
+        }
+        assert!(ErrorCode::Http403.should_sniff("https://www.portal.example/story/1"));
+        assert!(ErrorCode::UnsupportedUrl.should_sniff("https://www.portal.example/story/1"));
     }
 
     #[test]
@@ -1222,7 +1316,6 @@ mod tests {
     fn the_page_evidence_codes_are_terminal_and_listed_once() {
         for c in [ErrorCode::DrmProtected, ErrorCode::NoVideoOnPage, ErrorCode::VideoUnresolved] {
             assert!(!c.is_retryable(), "{c} must not be retried");
-            assert!(!c.should_try_sniffer());
             assert_eq!(ErrorCode::ALL.iter().filter(|x| **x == c).count(), 1);
         }
         assert_eq!(ErrorCode::ALL.len(), 37);
@@ -1242,7 +1335,6 @@ mod tests {
         assert_eq!(c.as_str(), "DELIVERY_UNCONFIRMED");
         assert_eq!(ErrorCode::from_code("DELIVERY_UNCONFIRMED"), Some(c));
         assert!(!c.is_retryable(), "a delivery that may be on air must not be retried on its own");
-        assert!(!c.should_try_sniffer());
         assert!(!CLASSIFIED.contains(&c));
         assert_eq!(NOT_CLASSIFIED.iter().filter(|(x, _)| *x == c).count(), 1);
         assert_eq!(
@@ -1271,7 +1363,6 @@ mod tests {
         assert!(!c.is_retryable(), "a photo never becomes a video by waiting");
         assert_eq!(c.retry_max_attempts(), None);
         assert_eq!(retry_after(c, 1, Duration::zero(), Duration::minutes(120)), None);
-        assert!(!c.should_try_sniffer());
         assert!(!c.uses_exhausted_hint());
         assert!(CLASSIFIED.contains(&c));
         assert_eq!(code_in_text("IS_PHOTO: IS_PHOTO: the link is a photo, not a video"), Some(c));
@@ -1294,7 +1385,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"LONG_VIDEO\"");
         assert!(!c.is_retryable());
         assert_eq!(retry_after(c, 1, Duration::zero(), Duration::minutes(120)), None);
-        assert!(!c.should_try_sniffer() && !c.should_sniff("https://www.portal.example/story/1"));
+        assert!(!c.should_sniff("https://www.portal.example/story/1"));
         assert_eq!(code_in_text("LONG_VIDEO: x"), None);
         assert!(!omni_core::site_health::counts_against_site(c.as_str()));
         assert!(!crate::downloader::is_dead_candidate(c));
@@ -1308,7 +1399,7 @@ mod tests {
         assert_eq!(ErrorCode::ALL.last(), Some(&c));
         assert_eq!((c.as_str(), ErrorCode::from_code("SITE_CHECK")), ("SITE_CHECK", Some(c)));
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"SITE_CHECK\"");
-        assert!(!c.is_retryable() && !c.should_try_sniffer() && !c.uses_exhausted_hint());
+        assert!(!c.is_retryable() && !c.uses_exhausted_hint());
         assert_eq!(code_in_text("SITE_CHECK: x"), None);
         assert!(!omni_core::site_health::counts_against_site(c.as_str()));
         assert_ne!(c.hint_el(), ErrorCode::NoVideoOnPage.hint_el());
@@ -1342,7 +1433,6 @@ mod tests {
         assert!(c.uses_exhausted_hint());
         assert_eq!(c.hint_el(), "Ο ιστότοπος περιορίζει προσωρινά τις λήψεις. Γίνεται αυτόματη επανάληψη.");
 
-        assert!(!c.should_try_sniffer());
         for url in ["https://www.youtube.com/watch?v=abc", "https://x.com/a/status/1", "https://www.news.example/story/1"] {
             assert!(!c.should_sniff(url), "{url}");
         }
@@ -1475,6 +1565,150 @@ mod tests {
         }
     }
 
+    /// P25.1: what yt-dlp says of a post without a video, a post for some
+    /// viewers only, and a connection our own proxy could not open.
+    #[test]
+    fn a_post_without_a_video_and_a_name_that_did_not_resolve_say_so() {
+        const REPORT: &str = "; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U";
+        let formats = |who: &str| format!("ERROR: {who}: No video formats found!{REPORT}");
+        let curl = |status: u16| {
+            format!("ERROR: [Instagram] AbCdEfGhIj1: Unable to download webpage: Failed to perform, curl: (7) CONNECT tunnel failed, response {status}. See https://curl.se/libcurl/c/libcurl-errors.html")
+        };
+        let urllib = |status: &str| format!("ERROR: [twitter] 1900000000000000001: Unable to download JSON metadata: Tunnel connection failed: {status}");
+        let cases: Vec<(String, ErrorCode)> = vec![
+            (formats("[facebook] 4700000000000001"), ErrorCode::NoStreamFound),
+            (formats("[Instagram] AbCdEfGhIj1"), ErrorCode::NoStreamFound),
+            (formats("[twitter] 1900000000000000001"), ErrorCode::NoStreamFound),
+            // Any other extractor: often a broken one, so today's code.
+            (formats("[megatvcom] 1"), ErrorCode::PipelineFailed),
+            ("ERROR: [Instagram] AbCdEfGhIj1: There is no video in this post".into(), ErrorCode::NoStreamFound),
+            ("ERROR: [Instagram] AbCdEfGhIj1: There's no video in this post".into(), ErrorCode::NoStreamFound),
+            (
+                "ERROR: [Instagram] AbCdEfGhIj1: This content isn't available to everyone: It can't be seen by certain audiences.".into(),
+                ErrorCode::LoginRequired,
+            ),
+            ("ERROR: [Instagram] AbCdEfGhIj1: This content isn’t available to everyone".into(), ErrorCode::LoginRequired),
+            ("ERROR: [Instagram] AbCdEfGhIj1: It can’t be seen by certain audiences.".into(), ErrorCode::LoginRequired),
+            ("ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later.".into(), ErrorCode::RateLimited),
+            (curl(502), ErrorCode::Network),
+            (curl(503), ErrorCode::Network),
+            (curl(504), ErrorCode::Network),
+            (urllib("502 Bad Gateway"), ErrorCode::Network),
+            (urllib("503 Service Unavailable"), ErrorCode::Network),
+            (urllib("504 Gateway Timeout"), ErrorCode::Network),
+            // It wins over a 403 of an earlier line; a refusal of the proxy's rule stays one.
+            (format!("ERROR: HTTP Error 403: Forbidden\n{}", urllib("502 Bad Gateway")), ErrorCode::Network),
+            (urllib("403 Forbidden"), ErrorCode::Http403),
+        ];
+        for (msg, want) in &cases {
+            assert_eq!(classify_download_error(msg), *want, "{msg}");
+        }
+        for post in ["https://www.facebook.com/reel/4700000000000001", "https://www.instagram.com/p/AbCdEfGhIj1/", "https://x.com/i/status/1"] {
+            assert!(!ErrorCode::NoStreamFound.should_sniff(post), "{post}");
+        }
+    }
+
+    /// P25.4: a download that is not whole, and what the sites say when they
+    /// refuse for now, for good, or for a visitor without a login.
+    #[test]
+    fn a_broken_download_and_the_sites_own_words_are_named() {
+        const GONE: &str = "ERROR: [download] Got error: HTTP Error 404: File not found. Giving up after 2 retries\nERROR: write to closed file";
+        let cases: &[(&str, ErrorCode)] = &[
+            // Verbatim from the installed yt-dlp, two segments of a stream missing.
+            (GONE, ErrorCode::Network),
+            ("ERROR: [download] Got error: 1024 bytes read, 2048 more expected. Giving up after 10 retries", ErrorCode::Network),
+            ("ERROR: 1024 bytes read, 2048 more expected", ErrorCode::Network),
+            ("ERROR: fragment 3 not found, unable to continue", ErrorCode::Network),
+            ("ERROR: [download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries\nERROR: write to closed file", ErrorCode::Http403),
+            ("ERROR: [download] Got error: HTTP Error 429: Too Many Requests. Giving up after 10 retries", ErrorCode::RateLimited),
+            ("ERROR: [download] Got error: [Errno 28] No space left on device. Giving up after 10 retries", ErrorCode::LowDisk),
+            ("ERROR: [generic] Unable to download webpage: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)", ErrorCode::Network),
+            ("ERROR: [generic] Unable to download webpage: [SSL: UNEXPECTED_EOF_WHILE_READING]", ErrorCode::Network),
+            ("ERROR: [generic] Unable to download webpage: EOF occurred in violation of protocol (_ssl.c:1000)", ErrorCode::Network),
+            // A broken extractor says these too: as before, so the nightly yt-dlp is tried (P18.8).
+            ("ERROR: [youtube] abc: Failed to extract any player response", ErrorCode::PipelineFailed),
+            ("ERROR: [TikTok] 1: Unexpected response from webpage request", ErrorCode::PipelineFailed),
+            ("ERROR: [twitter] 1: Could not retrieve guest token", ErrorCode::PipelineFailed),
+            ("ERROR: [twitter] 1: Syndication endpoint returned empty JSON response", ErrorCode::PipelineFailed),
+            ("ERROR: [youtube] abc: Video unavailable. Your IP is likely being blocked by Youtube", ErrorCode::RateLimited),
+            ("ERROR: [vimeo] 1: This video is protected by a password, use the --video-password option", ErrorCode::LoginRequired),
+            ("ERROR: [twitter] 1: NSFW tweet requires authentication", ErrorCode::LoginRequired),
+            ("ERROR: [twitter] 1: You are not authorized to view this protected tweet", ErrorCode::LoginRequired),
+            ("ERROR: [Instagram] abc: This content is unreachable", ErrorCode::LoginRequired),
+            ("ERROR: [twitter] 1: Requested tweet is unavailable", ErrorCode::PrivateOrRemoved),
+            ("ERROR: [twitter:broadcast] 1abc: This broadcast is no longer available", ErrorCode::PrivateOrRemoved),
+            ("ERROR: [tiktok:live] 1: This livestream has ended", ErrorCode::PrivateOrRemoved),
+            // yt-dlp's words for every status it does not know, not for a removed video.
+            ("ERROR: [TikTok] 1: Video not available, status code 0", ErrorCode::PipelineFailed),
+            // The recording was deleted: not a stream to wait two hours for.
+            ("ERROR: [youtube] abc: This live stream recording is not available.", ErrorCode::PrivateOrRemoved),
+            ("ERROR: [generic] 1: This video is not available in your region", ErrorCode::GeoBlocked),
+            ("ERROR: [TikTok] 1: Your IP address is blocked from accessing this post", ErrorCode::GeoBlocked),
+            // Half of a pair, another site's words, or an address that says them: as before.
+            ("ERROR: giving up after 3 tries", ErrorCode::PipelineFailed),
+            ("ERROR: [download] Got error: something odd", ErrorCode::PipelineFailed),
+            ("ERROR: 3 more expected", ErrorCode::PipelineFailed),
+            ("ERROR: [portal] 1: Video not available, status code 7", ErrorCode::PipelineFailed),
+            ("ERROR: [youtube] abc: This live stream is offline", ErrorCode::LiveStream),
+            ("ERROR: Unsupported URL: https://news.example/giving-up-after-10-retries-protected-by-a-password", ErrorCode::UnsupportedUrl),
+            ("ERROR: Unsupported URL: https://news.example/this-livestream-has-ended-not-available-in-your-region", ErrorCode::UnsupportedUrl),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_download_error(text), *want, "{text}");
+            assert_eq!(classify_for_url("https://www.portal.example/story/1", text), *want, "{text}");
+        }
+        for (text, want) in [
+            (GONE, ErrorCode::Network),
+            ("ERROR: [download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries", ErrorCode::Http403),
+            ("ERROR: [twitter] 1: Requested tweet is unavailable", ErrorCode::PrivateOrRemoved),
+        ] {
+            assert_eq!(classify_for_url("https://x.com/someone/status/1900000000000000001", text), want, "{text}");
+        }
+    }
+
+    /// P25.1: an X post without a video of its own, whose link yt-dlp followed,
+    /// and a Facebook photo, are posts without a video.
+    #[test]
+    fn a_link_only_x_post_and_a_facebook_photo_have_no_video() {
+        const POST: &str = "https://x.com/someone/status/1900000000000000001";
+        const GONE: &str = "ERROR: Unsupported URL: https://www.example.org/story";
+        for (url, stderr, want) in [
+            (POST, GONE, ErrorCode::NoStreamFound),
+            ("https://twitter.com/someone/status/1900000000000000001", GONE, ErrorCode::NoStreamFound),
+            ("https://mobile.twitter.com/someone/status/1900000000000000001?s=20", GONE, ErrorCode::NoStreamFound),
+            ("https://x.com/i/status/1900000000000000001#omni-item=2", GONE, ErrorCode::NoStreamFound),
+            (POST, "WARNING: something\nERROR: Unsupported URL: https://www.example.org/x.com/story", ErrorCode::NoStreamFound),
+            (POST, "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden", ErrorCode::NoStreamFound),
+            (POST, "ERROR: [generic] story: Unable to download webpage: HTTP Error 404: Not Found", ErrorCode::NoStreamFound),
+            // Waiting helps, or the code says more.
+            (POST, "ERROR: [generic] story: Unable to download webpage: The read operation timed out", ErrorCode::Network),
+            (POST, "ERROR: [generic] Unable to download webpage: Tunnel connection failed: 502 Bad Gateway", ErrorCode::Network),
+            (POST, "ERROR: [generic] story: HTTP Error 429: Too Many Requests", ErrorCode::RateLimited),
+            (POST, "ERROR: [generic] unable to write data: [Errno 28] No space left on device", ErrorCode::LowDisk),
+            (POST, "ERROR: [generic] story: This live event will begin in 3 hours", ErrorCode::LiveStream),
+            // X's own address: as before.
+            (POST, "ERROR: Unsupported URL: https://x.com/i/status/1900000000000000001", ErrorCode::UnsupportedUrl),
+            (POST, "ERROR: Unsupported URL: https://twitter.com/i/broadcasts/1abc", ErrorCode::UnsupportedUrl),
+            // Not the followed link's reader: as before.
+            (POST, "ERROR: unable to download video data: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            (POST, "ERROR: [twitter] 1900000000000000001: This post is unavailable", ErrorCode::LoginRequired),
+            (POST, "WARNING: [generic] Falling back\nERROR: unable to download video data: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            // Any other site: as before.
+            ("https://www.example.org/story", GONE, ErrorCode::UnsupportedUrl),
+            ("https://notx.com/i/status/1", GONE, ErrorCode::UnsupportedUrl),
+            ("https://www.example.org/story", "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            // A Facebook photo.
+            ("https://www.facebook.com/photo/?fbid=4700000000000001&set=a.1", "ERROR: Unsupported URL: https://www.facebook.com/photo/?fbid=4700000000000001&set=a.1", ErrorCode::NoStreamFound),
+            ("https://www.facebook.com/photo?fbid=4700000000000001", "ERROR: Unsupported URL: https://www.facebook.com/photo?fbid=4700000000000001", ErrorCode::NoStreamFound),
+            ("https://m.facebook.com/photo.php?fbid=4700000000000001", "ERROR: Unsupported URL: https://m.facebook.com/photo.php?fbid=4700000000000001", ErrorCode::NoStreamFound),
+            ("https://www.facebook.com/photo/?fbid=4700000000000001", "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden", ErrorCode::Http403),
+            ("https://www.facebook.com/photography.page/about", "ERROR: Unsupported URL: https://www.facebook.com/photography.page/about", ErrorCode::UnsupportedUrl),
+            ("https://www.example.org/photo/1", "ERROR: Unsupported URL: https://www.example.org/photo/1", ErrorCode::UnsupportedUrl),
+        ] {
+            assert_eq!(classify_for_url(url, stderr), want, "{url}: {stderr}");
+        }
+    }
+
     #[test]
     fn the_approval_codes_are_terminal_stable_and_greek() {
         let cases = [
@@ -1488,7 +1722,6 @@ mod tests {
             assert_eq!(c.as_str(), text);
             assert_eq!(ErrorCode::from_code(text), Some(c));
             assert!(!c.is_retryable(), "{c} must not be retried");
-            assert!(!c.should_try_sniffer());
             assert_eq!(ErrorCode::ALL.iter().filter(|x| **x == c).count(), 1);
             assert!(c.hint_el().chars().any(|ch| ('\u{0370}'..='\u{03FF}').contains(&ch)), "{c}");
         }

@@ -733,45 +733,84 @@ pub fn queue_article_siblings(
     }
 }
 
-/// The other videos of an X post that holds several (P18.29).
+/// The other videos of a post that holds several (P18.29).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostItemsPlan {
     /// Index for the job itself (`1` becomes `1A` when the post has more videos to queue).
     pub primary_index: String,
-    /// `(K, url, index_str)` to queue: video K of the post, as an item URL.
+    /// `(K, url, index_str)` to queue: the video at place K of the post.
     pub items: Vec<(u32, String, String)>,
     /// Videos of the post beyond the cap, not queued.
     pub over_cap: u32,
 }
 
-/// Plan the items of a post with `count` videos whose job (video 1) has `index`:
-/// videos 2..=min(count, cap) as `1B`, `1C`, … where the cap is
-/// [`omni_core::urlnorm::MAX_POST_ITEMS`], lower when the journalist asked for
-/// the first `max_videos`. Items among `queued` (the job's children from an
-/// earlier attempt) are not planned again. A retry of a job already renamed
-/// `1A` keeps the names it had. Pure.
-pub fn plan_post_items(post: &str, index: &str, count: u32, max_videos: Option<usize>, queued: &[String]) -> PostItemsPlan {
-    use omni_core::urlnorm::{with_post_item, MAX_POST_ITEMS};
-    let cap = match max_videos.filter(|n| *n > 0) {
-        Some(n) => MAX_POST_ITEMS.min(u32::try_from(n).unwrap_or(u32::MAX)),
-        None => MAX_POST_ITEMS,
-    };
-    let last = count.min(cap);
-    let over_cap = count.saturating_sub(cap).min(count.saturating_sub(1));
-    if last < 2 {
+/// Videos 2..=`count` of the X post `post` as item URLs (P18.29): the list
+/// [`queue_post_items`] takes. yt-dlp counts a post's videos only.
+pub fn x_post_others(post: &str, count: u32) -> Vec<(u32, String)> {
+    (2..=count).map(|k| (k, omni_core::urlnorm::with_post_item(post, k))).collect()
+}
+
+/// Plan the items of a post whose job (its first video) has `index`. `others`
+/// are its other videos in the post's order, each with its place K in the post
+/// (P25.2: an album's photos have a place too). They become `1B`, `1C`, … up to
+/// [`omni_core::urlnorm::MAX_POST_ITEMS`] videos in all, fewer when the
+/// journalist asked for the first `max_videos`. Items among `queued` (the job's
+/// children from an earlier attempt) are not planned again. A retry of a job
+/// already renamed `1A` keeps the names it had. Pure.
+pub fn plan_post_items(index: &str, others: &[(u32, String)], max_videos: Option<usize>, queued: &[String]) -> PostItemsPlan {
+    let most = omni_core::urlnorm::MAX_POST_ITEMS as usize;
+    let cap = max_videos.filter(|n| *n > 0).map_or(most, |n| most.min(n));
+    let taken = &others[..others.len().min(cap - 1)];
+    let over_cap = (others.len() - taken.len()) as u32;
+    if taken.is_empty() {
         return PostItemsPlan { primary_index: index.to_string(), items: Vec::new(), over_cap };
     }
-    // `1A` is this job renamed by an earlier attempt: its items stay `1B`, `1C`.
-    let renamed = index.len() > 1 && index.ends_with('A') && index[..index.len() - 1].bytes().all(|b| b.is_ascii_digit());
-    let base = if renamed { &index[..index.len() - 1] } else { index };
-    let (numeric, name) = suffixer(base);
+    let (numeric, name) = suffixer(post_base_index(index));
     let primary_index = if numeric { name(0) } else { index.to_string() };
     let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
-    let items = (2..=last)
-        .map(|k| (k, with_post_item(post, k), name(k as usize - 1)))
+    let items = taken
+        .iter()
+        .enumerate()
+        .map(|(i, (k, url))| (*k, url.clone(), name(i + 1)))
         .filter(|(_, url, _)| !keys.contains(&facts_key(url)))
         .collect();
     PostItemsPlan { primary_index, items, over_cap }
+}
+
+/// The index a post's items are named after: `1A` is the post's job renamed by an
+/// earlier attempt, and its items stay `1B`, `1C`.
+fn post_base_index(index: &str) -> &str {
+    match index.strip_suffix('A') {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => index,
+    }
+}
+
+/// No planned item gets the name of a child the job has already (P25.3): a later
+/// attempt may see a video the first one did not, and the names follow the videos.
+/// `children` are the job's, address and index: an item that is one of them is called
+/// what it is, one whose name is taken gets the next free one, and the others keep
+/// theirs. Pure.
+fn keep_names_apart(items: &mut [(u32, String, String)], index: &str, children: &[(String, String)]) {
+    let (_, name) = suffixer(post_base_index(index));
+    let mut used: Vec<String> = children.iter().map(|(_, i)| i.clone()).collect();
+    let mut nameless = Vec::new();
+    for (n, (_, url, label)) in items.iter_mut().enumerate() {
+        let key = facts_key(url);
+        if let Some((_, own)) = children.iter().find(|(u, _)| facts_key(u) == key) {
+            label.clone_from(own);
+        } else if used.contains(label) {
+            nameless.push(n);
+        } else {
+            used.push(label.clone());
+        }
+    }
+    for n in nameless {
+        if let Some(free) = (1..1000).map(&name).find(|i| !used.contains(i)) {
+            used.push(free.clone());
+            items[n].2 = free;
+        }
+    }
 }
 
 /// The timeline line for one item of a post.
@@ -785,8 +824,9 @@ fn post_item_event(k: u32, url: &str, index: &str, r: &omni_core::models::Enqueu
     }
 }
 
-/// The X post `post` behind `job` holds `count` videos (P18.29): queue videos
-/// 2..N as their own jobs (children of this one, through
+/// The post behind `job` holds more videos than the job's own (P18.29): queue
+/// `others`, each with its place in the post ([`plan_post_items`]), as their own
+/// jobs (children of this one, through
 /// [`omni_core::repository::Repository::enqueue`] and its dedup), and rename this
 /// job `1` → `1A`. Items among `queued` (this job's children) are never queued
 /// again. Returns the item URLs of the post, queued now or before, so this
@@ -797,8 +837,7 @@ pub fn queue_post_items(
     repo: &omni_core::repository::Repository,
     owner: &str,
     job: &mut omni_core::models::Job,
-    post: &str,
-    count: u32,
+    others: &[(u32, String)],
     queued: &[String],
 ) -> Vec<String> {
     let job_id = job.id;
@@ -814,10 +853,19 @@ pub fn queue_post_items(
         }
     }
     let max = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
-    let plan = plan_post_items(post, &job.index_str, count, max, &[]);
+    let count = others.len() as u32 + 1;
+    let mut plan = plan_post_items(&job.index_str, others, max, &[]);
     let planned: Vec<String> = plan.items.iter().map(|(_, u, _)| u.clone()).collect();
     if planned.is_empty() {
         return Vec::new();
+    }
+    match repo.jobs_with_children(job_id) {
+        Ok(jobs) => {
+            let children: Vec<(String, String)> =
+                jobs.into_iter().filter(|j| j.parent_job_id == Some(job_id)).map(|j| (j.url, j.index_str)).collect();
+            keep_names_apart(&mut plan.items, &job.index_str, &children);
+        }
+        Err(e) => tracing::warn!("Job #{job_id}: could not read the names of the videos already queued: {e:#}"),
     }
     let keys: Vec<String> = queued.iter().map(|u| facts_key(u)).collect();
 
@@ -835,10 +883,9 @@ pub fn queue_post_items(
     }
 
     let names: Vec<&str> = plan.items.iter().map(|(_, _, i)| i.as_str()).collect();
-    let line = format!(
-        "The post holds {count} videos; this job downloads the first, the others are queued as {}",
-        names.join(", ")
-    );
+    // The first may be another job's (P25.3).
+    let mine = if others.first().is_some_and(|(k, _)| *k == 1) { "one of them" } else { "the first" };
+    let line = format!("The post holds {count} videos; this job downloads {mine}, the others are queued as {}", names.join(", "));
     tracing::info!("Job #{job_id}: {line}");
     let _ = repo.record_event(job_id, "INFO", Some(omni_core::models::JobStage::Extract), &line);
     if plan.over_cap > 0 {
@@ -1019,36 +1066,77 @@ mod tests {
     fn a_post_with_several_videos_plans_one_item_per_other_video() {
         let post = "https://x.com/i/status/1900000000000000001";
         let item = |k: u32| format!("{post}#omni-item={k}");
-        let p = plan_post_items(post, "1", 3, None, &[]);
+        let p = plan_post_items("1", &x_post_others(post, 3), None, &[]);
         assert_eq!(p.primary_index, "1A");
         assert_eq!(p.items, vec![(2, item(2), "1B".to_string()), (3, item(3), "1C".to_string())]);
         assert_eq!(p.over_cap, 0);
 
-        let one = plan_post_items(post, "1", 1, None, &[]);
+        let one = plan_post_items("1", &x_post_others(post, 1), None, &[]);
         assert_eq!((one.primary_index.as_str(), one.items.len(), one.over_cap), ("1", 0, 0), "one video: as before");
         // Two videos and two photos: yt-dlp counts the videos only.
-        assert_eq!(plan_post_items(post, "1", 2, None, &[]).items, vec![(2, item(2), "1B".to_string())]);
+        assert_eq!(plan_post_items("1", &x_post_others(post, 2), None, &[]).items, vec![(2, item(2), "1B".to_string())]);
 
-        let many = plan_post_items(post, "1", 15, None, &[]);
+        let many = plan_post_items("1", &x_post_others(post, 15), None, &[]);
         assert_eq!(many.items.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(), (2..=10).collect::<Vec<_>>());
         assert_eq!(many.items.last().unwrap().2, "1J");
         assert_eq!(many.over_cap, 5);
 
-        let asked = plan_post_items(post, "1", 3, Some(2), &[]);
+        let asked = plan_post_items("1", &x_post_others(post, 3), Some(2), &[]);
         assert_eq!(asked.items, vec![(2, item(2), "1B".to_string())], "the journalist's count caps it");
         assert_eq!(asked.over_cap, 1);
-        assert!(plan_post_items(post, "1", 3, Some(1), &[]).items.is_empty());
+        assert!(plan_post_items("1", &x_post_others(post, 3), Some(1), &[]).items.is_empty());
 
-        let retry = plan_post_items(post, "1A", 3, None, &[]);
+        let retry = plan_post_items("1A", &x_post_others(post, 3), None, &[]);
         assert_eq!(retry.primary_index, "1A", "a retry keeps its name");
         assert_eq!(retry.items, p.items, "and its items theirs");
 
-        let left = plan_post_items(post, "1A", 3, None, &[item(2)]);
+        let left = plan_post_items("1A", &x_post_others(post, 3), None, &[item(2)]);
         assert_eq!(left.items, vec![(3, item(3), "1C".to_string())], "an item queued before is not planned again");
 
-        let named = plan_post_items(post, "3B", 3, None, &[]);
+        let named = plan_post_items("3B", &x_post_others(post, 3), None, &[]);
         assert_eq!(named.primary_index, "3B", "a lettered index keeps its name");
         assert_eq!(named.items.iter().map(|(_, _, i)| i.as_str()).collect::<Vec<_>>(), ["3B2", "3B3"]);
+    }
+
+    /// P25.2: an album whose first video is item 3 (photos before it): this job
+    /// takes item 3, and the names follow the videos, not their places.
+    #[test]
+    fn an_albums_other_videos_are_named_in_order_whatever_their_places() {
+        let item = |k: u32| format!("https://www.instagram.com/p/AbCdEfGhIj1#omni-item={k}");
+        let others = |ks: &[u32]| ks.iter().map(|k| (*k, item(*k))).collect::<Vec<_>>();
+        let p = plan_post_items("1", &others(&[7]), None, &[]);
+        assert_eq!((p.primary_index.as_str(), p.over_cap), ("1A", 0));
+        assert_eq!(p.items, vec![(7, item(7), "1B".to_string())]);
+
+        let retry = plan_post_items("1A", &others(&[7, 9]), None, &[item(7)]);
+        assert_eq!(retry.items, vec![(9, item(9), "1C".to_string())], "an item queued before keeps its letter");
+
+        // The cap counts videos, not places.
+        let many = plan_post_items("1", &others(&(2..=20).collect::<Vec<_>>()), None, &[]);
+        assert_eq!((many.items.len(), many.over_cap), (9, 10));
+        let far = plan_post_items("1", &others(&[18, 19, 20]), None, &[]);
+        assert_eq!(far.items.iter().map(|(k, _, i)| (*k, i.as_str())).collect::<Vec<_>>(), [(18, "1B"), (19, "1C"), (20, "1D")]);
+    }
+
+    /// P25.3: a retry that sees a video the first attempt did not: the children keep their
+    /// names, the new video gets a free one, and with nothing in the way nothing changes.
+    #[test]
+    fn a_posts_item_never_gets_the_name_of_a_child() {
+        let url = |k: u32| format!("https://www.facebook.com/watch?v={k}");
+        let names = |index: &str, children: &[(u32, &str)]| -> Vec<String> {
+            let others: Vec<(u32, String)> = (2..=4).map(|k| (k, url(k))).collect();
+            let children: Vec<(String, String)> = children.iter().map(|(k, i)| (url(*k), i.to_string())).collect();
+            let mut items = plan_post_items(index, &others, None, &[]).items;
+            keep_names_apart(&mut items, index, &children);
+            items.into_iter().map(|(_, _, i)| i).collect()
+        };
+        assert_eq!(names("1", &[]), ["1B", "1C", "1D"]);
+        assert_eq!(names("1A", &[(2, "1B"), (4, "1D")]), ["1B", "1C", "1D"]);
+        assert_eq!(names("1A", &[(3, "1B")]), ["1C", "1B", "1D"]);
+        assert_eq!(names("1A", &[(4, "1B")]), ["1D", "1C", "1B"]);
+        assert_eq!(names("3B", &[(3, "3B2")]), ["3B3", "3B2", "3B4"]);
+        // A child given another link since keeps its name too.
+        assert_eq!(names("1A", &[(9, "1C")]), ["1B", "1E", "1D"]);
     }
 
     fn s(v: &[&str]) -> Vec<String> {

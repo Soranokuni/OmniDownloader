@@ -6,7 +6,7 @@ use omni_core::config::{GpuDecode, LivePerformance, PerformanceConfig};
 use omni_core::process::RunOpts;
 
 use crate::errors::{disk_full_text, ErrorCode};
-use crate::probe::{LengthProof, SourceProbe};
+use crate::probe::{LengthProof, SourceHole, SourceProbe};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -881,6 +881,8 @@ pub struct Measured {
     pub size_bytes: u64,
     pub loudness: Option<LoudnessMeasurement>,
     pub length: LengthProof,
+    /// Where the source itself has neither picture nor sound (P25.9).
+    pub holes: Vec<SourceHole>,
 }
 
 impl Transcoder {
@@ -1017,26 +1019,55 @@ impl Transcoder {
     /// cannot run, fails, times out or is cancelled leaves the length not
     /// proven, and the plan is the one before P18.21.
     pub async fn prove_length(&self, probe: &SourceProbe, source: &Path) -> LengthProof {
+        self.prove_length_by_scan(probe, source).await.0
+    }
+
+    /// [`Self::prove_length`] and the holes in the source (P25.9). The scan
+    /// behind the proof shows them; only one with a gap asks for the sound's too.
+    async fn prove_length_and_find_holes(&self, probe: &SourceProbe, source: &Path) -> (LengthProof, Vec<SourceHole>) {
+        let (length, scan) = self.prove_length_by_scan(probe, source).await;
+        let holes = self.holes_in(probe, source, &scan).await;
+        (length, holes)
+    }
+
+    /// Where picture and sound are both missing, given the picture's packet scan.
+    /// One more scan, of the sound, and only when the picture has a gap: a normal
+    /// source costs nothing. A source without sound is not judged, and a scan
+    /// that fails, times out or is cancelled finds no hole and never fails the job.
+    async fn holes_in(&self, probe: &SourceProbe, source: &Path, video_scan: &str) -> Vec<SourceHole> {
+        let Some(audio) = &probe.audio else { return Vec::new() };
+        if crate::probe::packet_gaps(video_scan).is_empty() {
+            return Vec::new();
+        }
+        match self.packet_scan(source, audio.index).await {
+            Ok(out) if out.success => crate::probe::source_holes(video_scan, &out.stdout),
+            _ => Vec::new(),
+        }
+    }
+
+    async fn packet_scan(&self, source: &Path, stream_index: usize) -> Result<omni_core::process::RunOutcome> {
+        let args = crate::probe::packet_scan_args(source, stream_index);
+        let opts = self.tool_opts(RunOpts::new(crate::probe::PROBE_TIMEOUT).capture_stdout(), &self.performance.get());
+        omni_core::process::run(&self.ffprobe_path, &args, opts).await
+    }
+
+    /// [`Self::prove_length`] and the scan it read: empty when none ran or it failed.
+    async fn prove_length_by_scan(&self, probe: &SourceProbe, source: &Path) -> (LengthProof, String) {
         // A piece lies inside the source (checked before): its length is the choice itself (P23.3).
         if let Some(cut) = &self.cut {
-            return LengthProof::Proven(cut.len_secs());
+            return (LengthProof::Proven(cut.len_secs()), String::new());
         }
         if let Err(why) = crate::probe::length_claim(probe) {
-            return LengthProof::NotProven(why);
+            return (LengthProof::NotProven(why), String::new());
         }
-        let args = crate::probe::packet_scan_args(source, probe.video.index);
-        let opts = self.tool_opts(RunOpts::new(crate::probe::PROBE_TIMEOUT).capture_stdout(), &self.performance.get());
-        match omni_core::process::run(&self.ffprobe_path, &args, opts).await {
-            Ok(out) if out.success => crate::probe::prove_length(probe, &out.stdout),
-            Ok(out) => LengthProof::NotProven(if out.timed_out {
-                "the packet scan timed out".into()
-            } else if out.cancelled {
-                "the packet scan was cancelled".into()
-            } else {
-                format!("the packet scan failed with {:?}", out.exit_code)
-            }),
-            Err(e) => LengthProof::NotProven(format!("the packet scan did not run: {e}")),
-        }
+        let failed = match self.packet_scan(source, probe.video.index).await {
+            Ok(out) if out.success => return (crate::probe::prove_length(probe, &out.stdout), out.stdout),
+            Ok(out) if out.timed_out => "the packet scan timed out".into(),
+            Ok(out) if out.cancelled => "the packet scan was cancelled".into(),
+            Ok(out) => format!("the packet scan failed with {:?}", out.exit_code),
+            Err(e) => format!("the packet scan did not run: {e}"),
+        };
+        (LengthProof::NotProven(failed), String::new())
     }
 
     /// The ffmpeg plan the transcode builds for this source: its length checked
@@ -1138,8 +1169,8 @@ impl Transcoder {
             let measurement = self.measure_loudness(probe, loudness, input_path, size).await?;
             Ok::<_, anyhow::Error>(measurement)
         };
-        let (measurement, length) = tokio::join!(loudness_pass, self.prove_length(probe, input_path));
-        Ok(Measured { size_bytes: size, loudness: measurement?, length })
+        let (measurement, (length, holes)) = tokio::join!(loudness_pass, self.prove_length_and_find_holes(probe, input_path));
+        Ok(Measured { size_bytes: size, loudness: measurement?, length, holes })
     }
 
     /// Pass two: the encode, with the values [`Self::measure_for_transcode`]
@@ -1496,7 +1527,7 @@ mod tests {
         let call = &call[..call.find(';').expect("statement")];
         assert_eq!(call, concat!("self.", "measure_loudness(probe, loudness, input_path, size).await?"), "{body}");
         // P22.6: the length check runs beside it, and the failure still goes on.
-        assert!(body.contains(concat!("tokio::join!(loudness_pass, self.", "prove_length(probe, input_path))")), "{body}");
+        assert!(body.contains(concat!("tokio::join!(loudness_pass, self.", "prove_length_and_find_holes(probe, input_path))")), "{body}");
         assert!(body.contains("loudness: measurement?"), "{body}");
         // The one-call path passes the measurement's failure on as well.
         let body = fn_body("transcode_with_probe");
@@ -1507,7 +1538,77 @@ mod tests {
         let body = fn_body("transcode_measured");
         assert!(!body.contains(concat!("measure_", "loudness(")), "{body}");
         // Nor scans the packets: the encoder slot is held for the encode only (P22.6).
-        assert!(!body.contains(concat!("prove_", "length(")) && !body.contains("plan_for_source("), "{body}");
+        for scan in [concat!("prove_", "length"), concat!("holes_", "in("), concat!("packet_", "scan"), "plan_for_source("] {
+            assert!(!body.contains(scan), "{scan}: {body}");
+        }
+    }
+
+    /// P25.9: the sound is scanned only behind a gap in the picture, once, and a
+    /// second scan that fails or is cancelled finds no hole and changes nothing
+    /// else. The ffprobe is a script that notes its runs.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_sound_is_scanned_only_behind_a_gap_and_that_scan_never_fails_the_job() {
+        use crate::probe::{AudioStream, ScanType, VideoStream};
+        use tokio_util::sync::CancellationToken;
+        let audio = AudioStream { index: 1, codec: "aac".into(), channels: 2, channel_layout: None, sample_rate: 48_000, language: None, is_default: true };
+        let gap = [0.0, 8.0];
+        // The picture's times, the second run's own lines, sound or not, a piece or not; runs, holes.
+        for (name, picture, second, sound, piece, runs, holes) in [
+            ("hole", gap, "echo 0.0,0.02\r\necho 8.0,0.02", true, false, 2, 1),
+            ("whole", [0.0, 0.5], "echo 0.0,0.02\r\necho 8.0,0.02", true, false, 1, 0),
+            ("no sound", gap, "echo 0.0,0.02\r\necho 8.0,0.02", false, false, 1, 0),
+            ("a piece", gap, "echo 0.0,0.02\r\necho 8.0,0.02", true, true, 0, 0),
+            ("failed", gap, "echo 0.0,0.02\r\necho 8.0,0.02\r\nexit /b 1", true, false, 2, 0),
+            ("cancelled", gap, "ping -n 60 127.0.0.1 >nul\r\necho 0.0,0.02\r\necho 8.0,0.02", true, false, 2, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ffprobe = dir.path().join("ffprobe.cmd");
+            let [a, b] = picture;
+            std::fs::write(
+                &ffprobe,
+                format!(
+                    "@echo off\r\nif exist \"%~dp0run1\" goto second\r\necho x> \"%~dp0run1\"\r\necho {a:.1},0.04\r\necho {b:.1},0.04\r\nexit /b 0\r\n\
+                     :second\r\necho x> \"%~dp0run2\"\r\n{second}\r\n"
+                ),
+            )
+            .unwrap();
+            let probe = SourceProbe {
+                duration_secs: 8.04,
+                size_bytes: 1,
+                video: VideoStream { index: 0, codec: "h264".into(), width: 320, height: 180, fps: 25.0, scan: ScanType::Progressive, pix_fmt: None, duration_secs: None },
+                audio: sound.then(|| audio.clone()),
+                audio_stream_count: 1,
+                container: "mp4".into(),
+                start_secs: None,
+                first_video_index: Some(0),
+            };
+            let token = CancellationToken::new();
+            let t = Transcoder::new("no-ffmpeg.exe", &ffprobe)
+                .with_cancel(token.clone())
+                .with_piece(piece.then(|| Cut::new(0, 4000, 8000).unwrap()));
+            let started = std::time::Instant::now();
+            let second_run = dir.path().join("run2");
+            let cancel_it = async {
+                while name == "cancelled" && !second_run.exists() {
+                    assert!(started.elapsed() < StdDuration::from_secs(30), "the second scan never started");
+                    tokio::time::sleep(StdDuration::from_millis(20)).await;
+                }
+                if name == "cancelled" {
+                    token.cancel();
+                }
+            };
+            let ((length, found), ()) = tokio::join!(t.prove_length_and_find_holes(&probe, Path::new("a.mp4")), cancel_it);
+            assert!(started.elapsed() < StdDuration::from_secs(40), "{name}: the cancel did not end the scan");
+            let made = ["run1", "run2"].iter().filter(|r| dir.path().join(r).exists()).count();
+            assert_eq!((made, found.len()), (runs, holes), "{name}: {found:?}");
+            match name {
+                "a piece" => assert_eq!(length, LengthProof::Proven(4.0)),
+                "whole" => assert!(matches!(&length, LengthProof::NotProven(why) if why.contains("the header says")), "{length:?}"),
+                // The proof is the one before P25.9, whatever the second scan did.
+                _ => assert_eq!(length, LengthProof::NotProven("a 8.000 s gap in the picture".into()), "{name}"),
+            }
+        }
     }
 
     #[test]

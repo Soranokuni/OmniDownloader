@@ -391,6 +391,23 @@ pub const KEYWORD_SOURCE_PAGE_TITLE: &str = "page_title";
 pub const KEYWORD_SOURCE_PAGE_TITLE_NONE: &str = "page_title_none";
 
 impl Job {
+    /// Nobody has anything left to do with this job (P25.10): removed, delivered,
+    /// done by hand, cancelled, or failed and cleared from the list. A job in
+    /// review, held or in manual download waits for a person, cleared or not.
+    /// The same rule as the `open` SQL of `Repository::finished_mail_in`.
+    pub fn is_finished(&self) -> bool {
+        self.removed_at.is_some()
+            || match self.status {
+                JobStatus::Completed | JobStatus::CompletedManual | JobStatus::Cancelled => true,
+                JobStatus::Failed => self.cleared_at.is_some(),
+                JobStatus::Pending
+                | JobStatus::Running
+                | JobStatus::RequiresReview
+                | JobStatus::ManualDownload
+                | JobStatus::AwaitingApproval => false,
+            }
+    }
+
     /// How long the video behind the link is: the delivered file's length, or
     /// the source's when only a piece of it was made (P23.3).
     pub fn video_secs(&self) -> f64 {

@@ -399,6 +399,7 @@ export default {
   'event.sniffing': 'Ψάχνει το βίντεο μέσα στη σελίδα',
   'event.sniffed': 'Βρέθηκε το βίντεο στη σελίδα',
   'event.sniff_none': 'Δεν βρέθηκε βίντεο στη σελίδα',
+  'event.source_hole': 'Προσοχή: η πηγή έχει κενό {secs} δευτ. στο {at} (χωρίς εικόνα και ήχο)',
 
   // ---- Videos held for approval (approval.js) ----
   'approval.title': 'Για έγκριση ({n})',

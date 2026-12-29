@@ -287,6 +287,87 @@ fn a_hidden_attachment_job_is_shown_again_once_its_file_is_attached() {
     assert!(repo.get_job(id).unwrap().unwrap().cleared_at.is_none());
 }
 
+/// P25.10: nobody has anything left to do only with a delivered, hand-done,
+/// cancelled or removed job, or a failed one cleared from the list.
+#[test]
+fn a_job_is_finished_only_when_nobody_waits_for_it() {
+    let (_d, repo) = repo();
+    let mut row = repo.get_job(job(&repo, 1, JobStatus::Pending)).unwrap().unwrap();
+    let now = Some(chrono::Utc::now());
+    for status in JobStatus::ALL {
+        let ended = matches!(status, JobStatus::Completed | JobStatus::CompletedManual | JobStatus::Cancelled);
+        row.status = status;
+        (row.cleared_at, row.removed_at) = (None, None);
+        assert_eq!(row.is_finished(), ended, "{status:?}");
+        row.cleared_at = now;
+        assert_eq!(row.is_finished(), ended || status == JobStatus::Failed, "{status:?} cleared");
+        row.removed_at = now;
+        assert!(row.is_finished(), "{status:?} removed");
+    }
+}
+
+/// P25.10: a failed attachment waits on its job, is final without a next try,
+/// and only while the job is parked without its file. A set time is no "late".
+#[test]
+fn a_failed_attachment_waits_on_its_job_or_is_final() {
+    let (d, repo) = repo();
+    let bus = omni_core::events::EventBus::new();
+    let mut rx = bus.subscribe();
+    let repo = repo.with_events(bus);
+    let mut told = || std::iter::from_fn(|| rx.try_recv().ok()).filter(|m| m.contains("MANUAL_DOWNLOAD")).count();
+    let mail_job = |n: usize| {
+        let mut new = NewJob::new("attachment://m1@example.gr/Att1", format!("{n}_ANNA_TEST"), "ANNA");
+        new.status = JobStatus::ManualDownload;
+        new.email_message_id = Some("<m1@example.gr>".into());
+        repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id()
+    };
+    let row = |id: i64| repo.get_job(id).unwrap().unwrap();
+    let id = mail_job(1);
+    assert!(repo.attachments_waiting().unwrap().is_empty(), "a job still downloading waits for nothing");
+    told();
+
+    let at = chrono::Utc::now() + chrono::Duration::minutes(30);
+    assert!(repo.attachment_try_failed(id, "not yet", Some(at)).unwrap());
+    assert_eq!(told(), 1, "the desk is told the wait started");
+    assert!(repo.attachment_try_failed(id, "not yet", Some(at)).unwrap());
+    assert_eq!(told(), 0, "and not at each try");
+    let w = &repo.attachments_waiting().unwrap()[0];
+    assert_eq!((w.job_id, w.email_message_id.as_deref(), w.other), (id, Some("<m1@example.gr>"), None));
+    assert!(w.created_at.is_some() && w.not_before.is_some());
+    assert_eq!((row(id).error_code, row(id).error_message), (None, None));
+    assert!(!row(id).is_late(at, LateAfter::default()));
+    assert_eq!(repo.queue_summary(LateAfter::default()).unwrap().late, 0);
+
+    // A newer job of the same mail and attachment, unless it was cancelled or removed.
+    let newer = mail_job(2);
+    assert_ne!(newer, id);
+    assert_eq!(repo.attachments_waiting().unwrap()[0].other, Some(newer));
+    repo.remove_job(newer).unwrap();
+    assert_eq!(repo.attachments_waiting().unwrap()[0].other, None);
+
+    // The file arrives: a worker gets the job at once, whatever the time set.
+    assert!(repo.attach_source(id, "W:/a/source.mp4").unwrap());
+    assert_eq!(row(id).not_before, None);
+    assert_eq!(repo.lease_job("w", 600).unwrap().map(|j| j.id), Some(id));
+    assert!(!repo.attachment_try_failed(id, "late news", None).unwrap(), "written on a running job");
+    assert_eq!(row(id).status, JobStatus::Running);
+
+    // Removed while its file downloads: nothing written; the file is kept for a restore.
+    assert!(!repo.attachment_try_failed(newer, "late news", Some(at)).unwrap());
+    assert_eq!(row(newer).not_before, None);
+    assert!(repo.restore_job(newer).unwrap());
+    told();
+    assert!(repo.attachment_try_failed(newer, "by hand", None).unwrap());
+    assert_eq!(told(), 1);
+    let r = row(newer);
+    assert_eq!((r.status, r.not_before, r.error_code.as_deref(), r.first_error_code.as_deref(), r.error_message.as_deref()),
+        (JobStatus::ManualDownload, None, Some("MANUAL_DOWNLOAD"), Some("MANUAL_DOWNLOAD"), Some("by hand")));
+    // The file after a final failure (the mail read again) clears the error.
+    assert!(repo.attach_source(newer, "W:/b/source.mp4").unwrap());
+    assert_eq!((row(newer).error_code, row(newer).error_message), (None, None));
+    drop(d);
+}
+
 #[test]
 fn today_starts_at_the_boundary_given_not_at_utc_midnight() {
     let (d, repo) = repo();

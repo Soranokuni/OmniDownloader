@@ -174,8 +174,10 @@ impl Drop for LeaseKeeper {
 }
 
 /// Keep the lease alive while we work. If it stops succeeding we have lost the
-/// job -- the reaper requeued it, or an operator cancelled it -- and must stop
-/// rather than deliver a file for a job somebody else now owns.
+/// job (an operator cancelled it, say) and must stop rather than deliver a file
+/// for a job somebody else now owns. A lease that expired meanwhile (the computer
+/// slept) is renewed like any other: this daemon's reaper leaves the job to its
+/// run while the run is in `BusyJobs` (P25.8).
 fn spawn_heartbeat(
     repo: Repository,
     job_id: i64,
@@ -300,8 +302,9 @@ async fn after_panic(ctx: &JobRunCtx, job_id: i64, owner: &str, payload: Box<dyn
 /// gets nothing; a row at DELIVER or later, or one that cannot be read, is
 /// settled by the delivery marker and the watchfolder (completed, or review
 /// to check Dalet), never requeued; any other is requeued after
-/// [`PANIC_RETRY_SECS`] with `requeue_message` on its first attempt, else
-/// sent to review with `review_message`. One ERROR event ending in `text`
+/// [`PANIC_RETRY_SECS`] with `requeue_message` on its first attempt while it is
+/// younger than the engine's `retry_max_age`, or its video is approved (P25.7),
+/// else sent to review with `review_message`. One ERROR event ending in `text`
 /// follows, only after the row was written.
 async fn settle_after_internal_error(
     ctx: &JobRunCtx,
@@ -313,16 +316,21 @@ async fn settle_after_internal_error(
 ) {
     let repo = &ctx.repo;
     // A row that cannot be read is treated as delivering: never a requeue on a guess.
-    let (delivering, attempts) = match repo.get_job(job_id) {
+    let (delivering, once_more) = match repo.get_job(job_id) {
         Ok(Some(j)) if j.lease_owner.as_deref() != Some(owner) || j.status != JobStatus::Running => {
             info!("Job #{job_id}: no longer ours after the internal error; nothing written");
             return;
         }
-        Ok(Some(j)) => (is_delivering(j.status, j.stage), Some(j.attempts)),
+        Ok(Some(j)) => {
+            // A video MCR approved has only to be delivered: no age limit, as for the reaper and
+            // start-up. In review the held sweep would delete its file, so an unreadable row counts as one.
+            let young = || retry_age(&j) < ctx.engine.retry_max_age() || !matches!(repo.approved_held(job_id), Ok(None));
+            (is_delivering(j.status, j.stage), j.attempts <= 1 && young())
+        }
         Ok(None) => return,
         Err(e) => {
             warn!("Job #{job_id}: the job could not be read after the internal error: {e:#}");
-            (true, None)
+            (true, false)
         }
     };
 
@@ -353,7 +361,7 @@ async fn settle_after_internal_error(
         }
     } else {
         let code = ErrorCode::PipelineFailed.as_str();
-        let written = if attempts.is_some_and(|a| a <= 1) {
+        let written = if once_more {
             repo.requeue_after(job_id, owner, chrono::Duration::seconds(PANIC_RETRY_SECS), code, requeue_message)
         } else {
             repo.finish(job_id, owner, JobStatus::RequiresReview, Some(code), Some(review_message), None)
@@ -436,6 +444,15 @@ pub(crate) fn wait_for_watchfolder(
     Ok(true)
 }
 
+/// The age an automatic retry of `job` is judged by: since MCR last started it
+/// afresh (`retry_from`), else since it was queued. An unreadable or legacy
+/// timestamp is no reason to stop, so it reads as 0: the attempts still bound the job.
+fn retry_age(job: &omni_core::models::Job) -> chrono::Duration {
+    job.retry_from
+        .or(job.created_at)
+        .map_or_else(chrono::Duration::zero, |from| chrono::Utc::now() - from)
+}
+
 /// The retry policy for a run that failed with `code` (P11.3a), as every
 /// failed run's lease holder applies it: `true` when the job goes back to the
 /// queue for the code's next wait (whatever the requeue could write: a job
@@ -457,11 +474,7 @@ pub(crate) fn retry_by_policy(
 ) -> Result<bool> {
     let row = repo.get_job(job_id)?;
     let attempts = row.as_ref().map(|j| j.attempts).unwrap_or(1);
-    // An unreadable or legacy timestamp is no reason to stop: the waits still bound the job.
-    let age = row
-        .as_ref()
-        .and_then(|j| j.retry_from.or(j.created_at))
-        .map_or_else(chrono::Duration::zero, |from| chrono::Utc::now() - from);
+    let age = row.as_ref().map_or_else(chrono::Duration::zero, retry_age);
     let (Some(delay), Some(max)) =
         (omni_broadcast::errors::retry_after(code, attempts, age, engine.retry_max_age()), code.retry_max_attempts())
     else {
@@ -857,6 +870,12 @@ pub(crate) fn source_words_note(repo: Repository) -> omni_broadcast::pipeline::S
         if omni_core::locker::is_locker(url) || (info.uploader.is_none() && info.description.is_none()) {
             return;
         }
+        // The first video of an album is downloaded by its place (P25.2): the row's link is the post.
+        let sent = omni_core::urlnorm::post_item(url).and_then(|(post, _)| {
+            let row = repo.get_job(job_id).ok().flatten()?;
+            (omni_core::urlnorm::instagram_post(&row.url).as_deref() == Some(post)).then_some(row.url)
+        });
+        let url = sent.as_deref().unwrap_or(url);
         let post = omni_email::link_titles::RawPost { title: info.title, description: info.description, author: info.uploader };
         if let Some(title) = omni_email::link_titles::info_from_post(&post, url).and_then(|i| i.title) {
             keep_source_title(&repo, job_id, url, &title);
@@ -1330,6 +1349,19 @@ async fn run_job_steps(
         warn!("Job #{job_id}: cancelled; not scanning the page");
         return Ok(());
     }
+    // A Facebook post may hold an album, which yt-dlp does not read (P25.3): its page names
+    // the videos. An article's child, and a link to one video, are not asked about.
+    let mut facebook_album = false;
+    let mut facebook_end: Option<anyhow::Error> = None;
+    let facebook_post = is_web && job.parent_job_id.is_none() && page_referer.is_none() && omni_browser::facebook::post(&orig_url).is_some();
+    if facebook_post {
+        let Some(taken) = take_facebook_album(repo, engine, &*repair.env, owner, &mut job, &orig_url, egress_allow, &cancel).await? else {
+            return Ok(());
+        };
+        scan_siblings.extend(taken.items);
+        facebook_album = taken.album;
+        facebook_end = taken.end;
+    }
     // The page scan, for a page neither the site's API nor a video platform named.
     let is_platform = omni_broadcast::downloader::is_video_platform(&orig_url);
     let mut scan = omni_broadcast::downloader::PageScan::default();
@@ -1379,8 +1411,12 @@ async fn run_job_steps(
     let mut deferred_scan: Option<omni_broadcast::downloader::PageScan> = None;
     // yt-dlp's failed download of the job's own link, for the nightly build's try (P18.8).
     let mut own_try: Option<nightly_rung::OwnAttempt> = None;
+    // The job's own link is an Instagram post whose items were read (P25.2).
+    let mut album_read = false;
     let mut process_result = if let Some(made) = reused {
         made
+    } else if let Some(end) = facebook_end {
+        Err(end)
     } else if sniff_first {
         note_event(
             repo,
@@ -1408,6 +1444,7 @@ async fn run_job_steps(
                 page_referer = a.page_referer;
                 scan_siblings.extend(a.scan_siblings);
                 siblings_hold_the_rest = a.siblings_hold_the_rest;
+                album_read = is_platform && a.album_read;
                 pick_refused = a.only_furniture;
                 furniture_urls.extend(a.furniture_urls);
                 login_site = a.login_site;
@@ -1445,8 +1482,11 @@ async fn run_job_steps(
     // The post's other videos are this job's children, queued now or by an earlier
     // attempt (P18.29): the browser, or the repair ladder, could take one of them
     // as this job's video (the sniffed streams are not their addresses). The job
-    // ends with its own download's failure, as an item job does.
-    let has_post_items = scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
+    // ends with its own download's failure, as an item job does. The same when the
+    // job's own link is an album, whatever was queued (P25.2): its page plays other
+    // posts' videos too. Not for an article that embeds one: its own player may be there.
+    // The same for a Facebook album, whose children are watch addresses (P25.3).
+    let mut has_post_items = album_read || facebook_album || scan_siblings.iter().any(|u| omni_core::urlnorm::post_item(u).is_some());
 
     // A direct share's error text says the link that was sent, never the direct address (P11.15a2).
     if locker_direct {
@@ -1467,8 +1507,8 @@ async fn run_job_steps(
     // yt-dlp could not resolve the page. For a news portal that is expected:
     // the video is behind an embedded player, so sniff the actual stream and
     // retry with the session context (referer/UA/cookies) it needs to avoid 403.
-    // A platform post is sniffed only where that can help (`should_sniff`):
-    // its page also plays other posts' videos.
+    // A platform's own page is never sniffed (`should_sniff`, P25.5):
+    // it also plays other people's videos.
     // What the browser saw, kept for a job that ends without a video (P10.1).
     let mut snapshot: Option<omni_browser::PageSnapshot> = None;
     let mut sniffed_streams: Vec<String> = Vec::new();
@@ -1495,8 +1535,13 @@ async fn run_job_steps(
     // The browser opened the page and found no video in it (P21.6b), not a timeout
     // or a browser that never started.
     let mut sniff_saw_nothing = false;
+    // It found none, and yt-dlp's own failure, which may pass, was kept for its retries (P25.5).
+    let mut kept_passing = false;
     // The browser ended on the site's robot check, not on the page (P23.5).
     let mut robot_check = false;
+    // yt-dlp was asked first and the browser ended on a video platform's page (P25.5): that
+    // page is not opened again, and no repair looks for a video in it.
+    let mut left_to_ytdlp = false;
     // The article's text by the site's WordPress interface (P23.5): whether it may be asked, and
     // the videos it named, once it was.
     let mut may_ask_text = false;
@@ -1537,6 +1582,10 @@ async fn run_job_steps(
         };
         let vendor = sniffed.vendor;
         snapshot = Some(sniffed.snapshot);
+        #[cfg(test)]
+        if let (Some(s), Ok(url)) = (&mut snapshot, LANDED_ON.try_with(String::clone)) {
+            s.final_url = Some(url);
+        }
         // The article's own player was needed and could not be read (P18.20c):
         // review before anything is probed, downloaded or handed to yt-dlp,
         // which could take the same promo link.
@@ -1563,14 +1612,22 @@ async fn run_job_steps(
             snapshot.as_ref().and_then(|s| s.final_url.as_deref()),
         );
         match sniffed.media {
-            Ok(_) if early_end == Some(SniffEnd::LandedOnPlatform) => {
+            _ if early_end == Some(SniffEnd::LandedOnPlatform) => {
                 sniff_end = SniffEnd::LandedOnPlatform;
+                if !sniff_first {
+                    // yt-dlp's own failure stands (P25.5), and what the browser saw is the
+                    // platform's page: no evidence of the link's.
+                    left_to_ytdlp = true;
+                    robot_check = false;
+                    snapshot = None;
+                    own_try = own_before_sniff.take();
+                }
                 note_event(
                     repo,
                     job_id,
                     "INFO",
                     Some(JobStage::Extract),
-                    "The browser ended on a video platform's page; leaving the choice to yt-dlp",
+                    if sniff_first { "The browser ended on a video platform's page; leaving the choice to yt-dlp" } else { LANDED_NOT_TAKEN },
                 );
             }
             Ok(mut bundle) => {
@@ -1785,6 +1842,15 @@ async fn run_job_steps(
                             mark_from_player(repo, job_id, owner);
                         }
                         retry_job.url = primary;
+                        // The article's own video may be an album whose first item is a photo (P25.2).
+                        let mut album_unread = None;
+                        if let Some(post) = omni_core::urlnorm::instagram_post(&retry_job.url) {
+                            let Some(album) = take_album_videos(repo, engine, &probes, owner, &mut retry_job, &post, None, &cancel).await else {
+                                return Ok(());
+                            };
+                            has_post_items |= is_platform && album.read;
+                            album_unread = album.unread;
+                        }
                         sniff_referer = Some(referer.clone());
                         if !repo.set_stage(job_id, owner, JobStage::Download)? {
                             warn!("Job #{job_id}: no longer ours; not downloading the sniffed stream");
@@ -1801,6 +1867,7 @@ async fn run_job_steps(
                                 delivery,
                             )
                             .await;
+                        process_result = or_albums_failure(process_result, album_unread);
                     }
                     None if all_dead.is_some() => {
                         // Every video the browser found is gone: the job ends as a failed
@@ -1913,6 +1980,7 @@ async fn run_job_steps(
                     );
                 }
                 sniff_saw_nothing = sniff_saw_nothing_in(&sniff_err);
+                kept_passing = !sniff_first && sniff_saw_nothing && process_result.as_ref().is_err_and(|e| may_pass(classify_pipeline_error(e)));
                 let previous = std::mem::replace(&mut process_result, Ok(omni_broadcast::pipeline::RunOutcome::Delivered));
                 let (end, result) = after_sniff_error(previous, sniff_err);
                 sniff_end = end;
@@ -2068,7 +2136,7 @@ async fn run_job_steps(
         match wordpress_try::take_articles_video(&take, &job, named, &mut furniture_urls).await? {
             Taken::Stop => return Ok(()),
             Taken::Nothing => {}
-            Taken::Done(result) => process_result = result,
+            Taken::Done(result) => (process_result, kept_passing) = (result, false),
             Taken::Failed(failure) => {
                 text_failure = Some(failure);
                 own_try = wordpress_try::leave_siblings_alone(repo, job_id, &orig_url, own_try, &mut furniture_urls)?;
@@ -2086,7 +2154,8 @@ async fn run_job_steps(
         && text_failure.is_none()
         && process_result.as_ref().is_err_and(|e| {
             use ErrorCode::*;
-            matches!(classify_pipeline_error(e), NoStreamFound | UnsupportedUrl | Http403 | PipelineFailed)
+            // A failure kept for its retries (P25.5) too: nobody saw the page, so nobody may say it has no video.
+            kept_passing || matches!(classify_pipeline_error(e), NoStreamFound | UnsupportedUrl | Http403 | PipelineFailed)
         })
     {
         // A refusal (403) may pass, as everywhere: its retries come first.
@@ -2152,12 +2221,16 @@ async fn run_job_steps(
             }
 
             // The page's failure is final, but the article's video by its text may still come (P23.5).
-            if let Some((passing, why)) = text_failure.as_ref().filter(|(c, _)| c.is_retryable() && !code.is_retryable()) {
+            if let Some((passing, why)) = text_failure.as_ref().filter(|(c, _)| waits_for_text(*c, code, kept_passing)) {
                 if retry_by_policy(repo, engine, job_id, owner, *passing, why)? {
                     return Ok(());
                 }
             }
             if !retry_by_policy(repo, engine, job_id, owner, code, &message)? {
+                // Its retries are over, and the browser saw no video: that is the answer (P25.5).
+                if kept_passing {
+                    (code, message) = (ErrorCode::NoStreamFound, readable_cause(&no_video_in_page()));
+                }
                 // yt-dlp could not read the job's own link: one try with its
                 // nightly build (P18.8), before the page's second look and the
                 // repair ladder. A video it made ends the job here.
@@ -2197,6 +2270,7 @@ async fn run_job_steps(
                     && matches!(code, ErrorCode::NoStreamFound | ErrorCode::UnsupportedUrl | ErrorCode::Http403)
                     && !omni_broadcast::downloader::is_video_platform(&orig_url)
                     && !siblings_hold_the_rest
+                    && !left_to_ytdlp
                     && !robot_check
                 {
                     // An unnamed player page that failed says nothing of the page's own video (P21.6a).
@@ -2232,7 +2306,7 @@ async fn run_job_steps(
                 // only with repair on; a held video waits for MCR.
                 let tried = repair::Tried::of(&job, &orig_url, page_referer.as_deref(), &sniffed_streams, sniff_referer.as_deref());
                 // Never for a file-locker share: its link is not a page (P11.15a2).
-                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items {
+                let ladder = if siblings_hold_the_rest || locker_direct || post_item || has_post_items || left_to_ytdlp {
                     None
                 } else if !robot_check {
                     repair::after_failure_with(repair, &job, owner, &orig_url, code, &snapshot, tried, furniture_urls.clone(), &cancel).await
@@ -2580,7 +2654,7 @@ enum SniffEnd {
     Cancelled,
     LeaseLost,
     /// The browser ended on a video platform's page (a meta refresh or script redirect): yt-dlp
-    /// follows it and takes the post itself, as before.
+    /// follows it and takes the post itself; when yt-dlp went first, its failure stands (P25.5).
     LandedOnPlatform,
     /// No browser was free in time (P17.18): the page was never read. Neither yt-dlp's pick
     /// nor the page's second look; the job is retried as NETWORK.
@@ -2610,14 +2684,26 @@ fn after_sniff_error(
     (SniffEnd::Error, previous.map_err(|p| after_failed_sniff(p, sniff_err)))
 }
 
-/// How a sniff ends before its streams are looked at: it failed, or (for a page the browser was
-/// asked about first) it ended on a video platform's page, which yt-dlp follows instead.
-/// `None`: the streams it found are looked at.
+/// The history line of a link, first tried by yt-dlp, that led the browser to a video
+/// platform's page (P25.5).
+const LANDED_NOT_TAKEN: &str = "The browser ended on a video platform's page; nothing is taken from it, yt-dlp's answer stands";
+
+#[cfg(test)]
+tokio::task_local! {
+    /// For tests: where the job's browser says it ended. No test reaches a real platform.
+    static LANDED_ON: String;
+}
+
+/// How a sniff ends before its streams are looked at: it failed, or it ended on a video
+/// platform's page, which also plays other people's videos. Asked first, the browser leaves that
+/// page to yt-dlp, which follows it; asked after yt-dlp, it leaves yt-dlp's own answer, with or
+/// without a stream seen there (P25.5). `None`: the streams it found are looked at.
 fn sniff_result_end(sniff_first: bool, media_ok: bool, final_url: Option<&str>) -> Option<SniffEnd> {
-    if !media_ok {
+    let landed = omni_broadcast::downloader::landed_on_platform(final_url);
+    if !media_ok && (sniff_first || !landed) {
         return Some(SniffEnd::Error);
     }
-    (sniff_first && omni_broadcast::downloader::landed_on_platform(final_url)).then_some(SniffEnd::LandedOnPlatform)
+    landed.then_some(SniffEnd::LandedOnPlatform)
 }
 
 /// Whether yt-dlp's own pick is tried after the sniffer, asked first, ended as `end`: only when
@@ -2642,6 +2728,8 @@ struct YtdlpAttempt {
     furniture_urls: Vec<String>,
     login_site: Option<String>,
     login_guard: Option<omni_broadcast::pipeline::LoginSiteGuard>,
+    /// See [`AlbumTake::read`].
+    album_read: bool,
     /// The job as yt-dlp downloaded it, when it did (not a verdict on the page scan).
     downloaded: Option<omni_core::models::Job>,
 }
@@ -2801,17 +2889,38 @@ async fn ytdlp_attempt(
                 n = engine.post_video_count(&probes, job_id, &job.url) => n,
             };
             match counted {
-                Ok(n) if n >= 2 => scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &post, n, queued)),
-                Ok(_) => {}
+                Ok(n) if n >= 2 => {
+                    let others = omni_broadcast::article::x_post_others(&post, n);
+                    scan_siblings.extend(omni_broadcast::article::queue_post_items(repo, owner, job, &others, queued));
+                }
+                // No video in the post: its download says so.
+                Ok(_) | Err(ErrorCode::NoStreamFound) => {}
                 Err(code) => note_event(
                     repo,
                     job_id,
-                    "INFO",
+                    "WARN",
                     Some(JobStage::Extract),
                     &format!("Could not count the videos of the post ({}); this job takes its first video", code.as_str()),
                 ),
             }
         }
+    }
+    // An Instagram post may be an album, its first item a photo (P25.2). Only one the
+    // journalist sent has its other videos queued: not an article's, whether it is
+    // this sibling job, the page scan's pick, or the one video yt-dlp reads there.
+    let own = omni_core::urlnorm::instagram_post(&job.url);
+    let sent = own.is_some() && job.parent_job_id.is_none() && page_referer.is_none();
+    let only_scanned = videos.first().filter(|_| scan_count == 1).and_then(|u| omni_core::urlnorm::instagram_post(u));
+    let mut album = AlbumTake::default();
+    if let Some(post) = own.or(only_scanned) {
+        let Some(taken) = take_album_videos(repo, engine, &probes, owner, job, &post, sent.then_some(queued), cancel).await else {
+            return Ok(None);
+        };
+        if !sent && omni_core::urlnorm::post_item(&job.url).is_some() {
+            page_referer.get_or_insert_with(|| orig_url.to_string());
+        }
+        scan_siblings.extend(taken.items.iter().cloned());
+        album = taken;
     }
     if !still_ours(repo, job_id, owner) {
         warn!("Job #{job_id}: no longer ours; not downloading");
@@ -2870,7 +2979,11 @@ async fn ytdlp_attempt(
             )
             .await
     };
+    // Only for the post's own job: an article is opened in the browser now, not later (P25.2).
+    let unread = album.unread.filter(|_| omni_core::urlnorm::instagram_post(orig_url).is_some());
+    let result = or_albums_failure(result, unread);
     Ok(Some(YtdlpAttempt {
+        album_read: album.read,
         downloaded,
         result,
         page_referer,
@@ -2882,6 +2995,256 @@ async fn ytdlp_attempt(
         login_site,
         login_guard,
     }))
+}
+
+/// The videos of the Instagram post `post` behind `job` (P25.2), whatever their
+/// places among its photos: this job takes the first (`job.url` in memory only;
+/// the row keeps what was sent) and the others are queued now as its children, as
+/// an X post's are, unless `queued` (its children so far) is `None`: an article's
+/// post, of which the job only takes the first video. A post with no video, or one
+/// that could not be read, is downloaded as it was sent, and yt-dlp says what is
+/// wrong with it. `None`: cancelled, or no longer ours; nothing was written.
+async fn take_album_videos(
+    repo: &Repository,
+    engine: &BroadcastEngine,
+    probes: &omni_broadcast::downloader::ProbeCache,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    post: &str,
+    queued: Option<&[String]>,
+    cancel: &CancellationToken,
+) -> Option<AlbumTake> {
+    use omni_core::urlnorm::with_post_item;
+    let job_id = job.id;
+    let album = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        a = engine.album_videos(probes, job_id, post) => a,
+    };
+    if cancel.is_cancelled() || !still_ours(repo, job_id, owner) {
+        warn!("Job #{job_id}: no longer ours; not taking the post's videos");
+        return None;
+    }
+    let say = |line: String| note_event(repo, job_id, "INFO", Some(JobStage::Extract), &line);
+    let album = match album {
+        Ok(a) => a,
+        Err(code) if matches!(code, ErrorCode::Network | ErrorCode::RateLimited | ErrorCode::ExtractTimeout) => {
+            let line = format!(
+                "Could not count the videos of the post ({}); this job takes its first item, and other videos of the post may be missing",
+                code.as_str()
+            );
+            note_event(repo, job_id, "WARN", Some(JobStage::Extract), &line);
+            return Some(AlbumTake { unread: Some(code), ..Default::default() });
+        }
+        Err(code) => {
+            say(format!("Could not count the videos of the post ({}); this job takes its first video", code.as_str()));
+            return Some(AlbumTake::default());
+        }
+    };
+    // A post that is one video keeps the fallback of a single post.
+    let read = album.items > 1 || album.positions.is_empty();
+    let Some((&first, rest)) = album.positions.split_first() else {
+        say(format!("The post holds {} items and no video", album.items));
+        return Some(AlbumTake { read, ..Default::default() });
+    };
+    let mut items = Vec::new();
+    if let Some(queued) = queued {
+        let others: Vec<(u32, String)> = rest.iter().map(|k| (*k, with_post_item(post, *k))).collect();
+        items = omni_broadcast::article::queue_post_items(repo, owner, job, &others, queued);
+    } else if !rest.is_empty() {
+        say(format!("The post holds {} videos; this job downloads the first, the other {} are not queued", rest.len() + 1, rest.len()));
+    }
+    if first > 1 {
+        say(format!("The first video of the post is item {first} of {}; this job downloads it", album.items));
+        job.url = with_post_item(post, first);
+    }
+    Some(AlbumTake { items, read, unread: None })
+}
+
+/// The wait before a Facebook post that could not be read is asked for once more (P25.3).
+const FACEBOOK_READ_AGAIN: Duration = Duration::from_secs(3);
+
+/// What [`take_facebook_album`] made of a post.
+#[derive(Debug, Default)]
+struct FacebookTake {
+    /// The post holds an album, by its page or by what an earlier attempt queued of it:
+    /// never opened for this job's video, neither by the sniffer nor by the repair ladder.
+    album: bool,
+    /// The addresses of its other videos, queued now or before.
+    items: Vec<String>,
+    /// The job ends with this failure, and nothing is downloaded.
+    end: Option<anyhow::Error>,
+}
+
+/// The videos of the Facebook post `sent` that `job` was sent as (P25.3), by the post's own
+/// page: this job takes the first that no other job has (`job.url` in memory only; the row
+/// keeps what was sent, and the video is claimed, [`Repository::claim_own_video`], so the
+/// duplicate rules see it) and the others are queued now as its children, as an Instagram
+/// album's are ([`take_album_videos`]). None left: the job ends without a video. A post that
+/// is no album, or that could not be read, is yt-dlp's as before, unless an earlier attempt
+/// found an album in it. `Ok(None)`: cancelled, no longer ours, or ended; nothing more to do.
+async fn take_facebook_album(
+    repo: &Repository,
+    engine: &BroadcastEngine,
+    env: &dyn repair::Env,
+    owner: &str,
+    job: &mut omni_core::models::Job,
+    sent: &str,
+    egress_allow: &omni_core::net::CidrSet,
+    cancel: &CancellationToken,
+) -> Result<Option<FacebookTake>> {
+    use omni_browser::facebook::PostRead;
+    use omni_core::repository::Claim;
+    use omni_core::urlnorm::normalize;
+    let job_id = job.id;
+    let read = {
+        // In line with the yt-dlp runs on Facebook; the turn is given back before this job's own.
+        let _turn = match omni_broadcast::pacing::platform_key(sent) {
+            Some(key) => match engine.pacer().acquire(key, cancel).await {
+                Ok(turn) => Some(turn),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        let twice = async {
+            match env.facebook_post(sent).await {
+                PostRead::Unknown => {
+                    tokio::time::sleep(FACEBOOK_READ_AGAIN).await;
+                    env.facebook_post(sent).await
+                }
+                read => read,
+            }
+        };
+        until_cancelled(cancel, twice).await
+    };
+    let Some(read) = read.filter(|_| !cancel.is_cancelled() && still_ours(repo, job_id, owner)) else {
+        warn!("Job #{job_id}: no longer ours; not taking the post's videos");
+        return Ok(None);
+    };
+    let say = |level: &str, line: String| note_event(repo, job_id, level, Some(JobStage::Extract), &line);
+    // This job's children as they are now: a video of theirs, whatever became of it, is not this job's.
+    let children: Vec<omni_core::models::Job> =
+        repo.jobs_with_children(job_id)?.into_iter().filter(|j| j.parent_job_id == Some(job_id)).collect();
+    let queued = omni_broadcast::article::queued_children(&children, job_id);
+    let child_with = |key: &str| children.iter().find(|j| normalize(&j.url) == key).map(|j| j.id);
+    // An earlier attempt read the album: it queued one of its videos, or took one.
+    let own_before = repo.own_video(job_id)?;
+    let known = own_before.is_some() || queued.iter().any(|u| normalize(u).starts_with("https://www.facebook.com/watch?v="));
+    let ends = |code: ErrorCode, why: &str| {
+        let end = Some(anyhow::anyhow!("{}: {why}", code.as_str()).context(code.as_str()));
+        Ok(Some(FacebookTake { album: true, end, ..Default::default() }))
+    };
+    let unread = "the post is an album by an earlier attempt, and its videos could not be read now";
+    let (mut videos, items, unseen) = match read {
+        PostRead::Album { videos, items, unseen } => (videos, items, unseen),
+        PostRead::Unknown if known => return ends(ErrorCode::Network, unread),
+        PostRead::Unknown => {
+            say("INFO", "The page of the post could not be read; trying yt-dlp".to_string());
+            return Ok(Some(FacebookTake::default()));
+        }
+        // The one video left in it may be another job's.
+        PostRead::Other if known => {
+            say("WARN", "The post no longer reads as the album an earlier attempt found; nothing is downloaded from it".to_string());
+            return ends(ErrorCode::NoStreamFound, "the post no longer reads as the album an earlier attempt found");
+        }
+        PostRead::Other => return Ok(Some(FacebookTake::default())),
+    };
+    if unseen > 0 {
+        say("WARN", format!("{unseen} of the {items} items of the post could not be looked at, and may hold a video"));
+    }
+    if videos.is_empty() {
+        return match (unseen, known) {
+            (0, _) => {
+                say("INFO", format!("The post holds {items} photos and no video"));
+                ends(ErrorCode::NoStreamFound, "the post holds photos and no video")
+            }
+            (_, true) => ends(ErrorCode::Network, unread),
+            // Only items that could not be looked at: yt-dlp's own answer.
+            (_, false) => Ok(Some(FacebookTake { album: true, ..Default::default() })),
+        };
+    }
+    // The page's addresses are judged like the job's own; those over the cap are never requested.
+    for video in videos.iter_mut().take(omni_core::urlnorm::MAX_POST_ITEMS as usize) {
+        match until_cancelled(cancel, egress::vet_url(video, egress_allow)).await {
+            Some(Ok(normal)) => *video = normal,
+            Some(Err(why)) => {
+                egress::end_job_internal_address(repo, job_id, owner, &why)?;
+                return Ok(None);
+            }
+            None => return Ok(None),
+        }
+    }
+    // The video this row took before, then the others in the post's order, as many as the
+    // journalist asked for. Claimed before the others are queued: after a stop in between,
+    // the next run takes the same one and queues the rest.
+    let keys: Vec<String> = videos.iter().take(omni_core::urlnorm::MAX_POST_ITEMS as usize).map(|v| normalize(v)).collect();
+    let before = keys.iter().position(|k| Some(k) == own_before.as_ref());
+    let asked = job.max_videos.filter(|n| *n > 0).map_or(keys.len(), |n| keys.len().min(n as usize));
+    let mut own = None;
+    let mut whose = Vec::new();
+    for i in before.into_iter().chain((0..asked).filter(|i| Some(*i) != before)) {
+        if let Some(child) = child_with(&keys[i]) {
+            whose.push((i, child));
+            continue;
+        }
+        match repo.claim_own_video(job_id, owner, &keys[i], omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)? {
+            Claim::Taken => {
+                own = Some(i);
+                break;
+            }
+            Claim::Held { by } => {
+                say("INFO", format!("Video {} of the post is already job #{by}", i + 1));
+                whose.push((i, by));
+            }
+            Claim::NotOurs => {
+                warn!("Job #{job_id}: no longer ours; not taking the post's videos");
+                return Ok(None);
+            }
+        }
+    }
+    let Some(own) = own else {
+        whose.sort_unstable();
+        let whose: Vec<String> = whose.iter().map(|(i, by)| format!("video {} is job #{by}", i + 1)).collect();
+        let rest = if videos.len() > asked { format!("; its videos after number {asked} are not taken") } else { String::new() };
+        say("WARN", format!("No video of the post is left for this job: {}{rest}", whose.join(", ")));
+        return if unseen > 0 { ends(ErrorCode::Network, unread) } else { ends(ErrorCode::NoStreamFound, "the post's videos are other jobs' already") };
+    };
+    let photos = items.saturating_sub(unseen).saturating_sub(videos.len() as u32);
+    let mine = if own == 0 { "the first video".to_string() } else { format!("video {}", own + 1) };
+    say("INFO", format!("The post holds {photos} photos and {} videos; this job downloads {mine}", videos.len()));
+    let first = videos[own].clone();
+    let others: Vec<(u32, String)> = (1..).zip(videos).filter(|(k, _)| *k as usize != own + 1).collect();
+    let items = omni_broadcast::article::queue_post_items(repo, owner, job, &others, &queued);
+    job.url = first;
+    Ok(Some(FacebookTake { album: true, items, end: None }))
+}
+
+/// What [`take_album_videos`] made of a post.
+#[derive(Debug, Default, PartialEq)]
+struct AlbumTake {
+    /// The item URLs of the post's other videos, queued now or before.
+    items: Vec<String>,
+    /// The post is an album, or has no video. When it is the job's own link, its page
+    /// must not be opened for this job's video, neither by the sniffer nor by the repair ladder.
+    read: bool,
+    /// The passing reason its items could not be read.
+    unread: Option<ErrorCode>,
+}
+
+/// The download of a post whose items could not be read for a passing reason
+/// (P25.2) says "no video" of its first item only: that is the probe's failure,
+/// which is tried again, not a verdict on the post.
+fn or_albums_failure(
+    result: Result<omni_broadcast::pipeline::RunOutcome>,
+    unread: Option<ErrorCode>,
+) -> Result<omni_broadcast::pipeline::RunOutcome> {
+    match (result, unread) {
+        (Err(e), Some(code)) if classify_pipeline_error(&e) == ErrorCode::NoStreamFound => {
+            Err(anyhow::anyhow!("the first item of the post has no video, and its other items could not be read: {}", readable_cause(&e))
+                .context(code.as_str()))
+        }
+        (result, _) => result,
+    }
 }
 
 /// The site or yt-dlp's page scan named a video for this job: the API
@@ -3492,6 +3855,22 @@ async fn without_videoless_posts(
     kept
 }
 
+/// Whether the video named by the article's text, which failed with `text`, sets the job's waits
+/// (P23.5): not when the page's own failure `page` may pass, unless the browser saw that the page
+/// holds no video (`kept`, P25.5). A stream that is still live is then waited for as one.
+fn waits_for_text(text: ErrorCode, page: ErrorCode, kept: bool) -> bool {
+    text.is_retryable() && (kept || !page.is_retryable())
+}
+
+/// Whether yt-dlp's failure on a page is kept when the browser then saw no video in it.
+fn may_pass(code: ErrorCode) -> bool {
+    code.is_retryable() && code != ErrorCode::Http403
+}
+
+fn no_video_in_page() -> anyhow::Error {
+    anyhow::anyhow!("{}: no video found in the page", ErrorCode::NoStreamFound.as_str()).context(ErrorCode::NoStreamFound.as_str())
+}
+
 /// The job's failure once the sniffer has also come back empty-handed.
 ///
 /// A page the browser opened and found no video on is reported as that
@@ -3499,12 +3878,12 @@ async fn without_videoless_posts(
 /// means it has no extractor for the portal, which is why the sniffer ran,
 /// and told MCR to "try a direct video link" for an article that has none.
 /// A browser that never got that far leaves yt-dlp's failure standing.
+/// So does a failure that may pass (P25.5), a dropped connection or a timeout: it
+/// is not "no video", and its retries come first. Not a refusal (HTTP 403): many
+/// sites refuse yt-dlp and show the browser the whole page.
 fn after_failed_sniff(previous: anyhow::Error, sniff_err: anyhow::Error) -> anyhow::Error {
     match sniff_err.downcast_ref::<omni_browser::BrowserError>() {
-        Some(omni_browser::BrowserError::NoStreamFound(_)) => {
-            anyhow::anyhow!("{}: no video found in the page", ErrorCode::NoStreamFound.as_str())
-                .context(ErrorCode::NoStreamFound.as_str())
-        }
+        Some(omni_browser::BrowserError::NoStreamFound(_)) if !may_pass(classify_pipeline_error(&previous)) => no_video_in_page(),
         // The link opened as an image (P15.5): a photo, not a page.
         Some(omni_browser::BrowserError::IsPhoto(_)) => {
             anyhow::anyhow!("{}: the link is a photo, not a video", ErrorCode::IsPhoto.as_str())
@@ -3986,6 +4365,61 @@ mod tests {
         assert!(r.heartbeats_stopped().await);
     }
 
+    /// P25.7: the one retry after an internal error has the age limit of every automatic retry.
+    #[tokio::test]
+    async fn a_first_panic_of_a_job_older_than_the_age_limit_goes_to_review() {
+        let ago = |mins: i64| omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::minutes(mins));
+        // (minutes since it was queued, since a person's retry, whether it runs again); the limit is 120.
+        for (n, (queued, retried, again)) in [(121, None, false), (118, None, true), (600, Some(5), true)].into_iter().enumerate() {
+            let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+            let id = r.queue_and_lease(n as u32 + 1, "w1", LEASE_SECS);
+            rusqlite::Connection::open(r.db.0.join("omni.db"))
+                .unwrap()
+                .execute("UPDATE queue SET created_at = ?1, retry_from = ?2 WHERE id = ?3", rusqlite::params![ago(queued), retried.map(ago), id])
+                .unwrap();
+            let (leased, _) = r.leased(id, "w1");
+            run_leased_job(&r.ctx, leased, |_| async { panic!("first run") }).await;
+
+            let job = r.job(id);
+            let want = if again { JobStatus::Pending } else { JobStatus::RequiresReview };
+            assert_eq!(job.status, want, "queued {queued} minutes ago, retried {retried:?}");
+            assert_eq!((job.attempts, job.lease_owner.as_deref()), (1, None));
+            assert_eq!(job.error_code.as_deref(), Some(ErrorCode::PipelineFailed.as_str()));
+            assert_eq!(r.internal_error_lines(id).len(), 1);
+            if !again {
+                assert_eq!(job.error_message.as_deref(), Some("internal error (panic): first run"));
+                assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "leased again");
+            }
+        }
+    }
+
+    /// P25.7: an approved video whose run fails before DELIVER keeps its one retry at any
+    /// age: in review the held sweep would delete the file MCR approved.
+    #[tokio::test]
+    async fn a_first_panic_of_an_old_job_with_an_approved_video_is_still_requeued() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (sha, until) = ("a".repeat(64), chrono::Utc::now() + chrono::Duration::hours(24));
+        assert!(r.repo().hold_output(id, "w1", "temp/held/1/clip.mxf", 1000, &sha, Some(9.0), until).unwrap());
+        assert!(r.repo().finish(id, "w1", JobStatus::AwaitingApproval, None, None, None).unwrap());
+        assert!(r.repo().approve_held(id, &sha, "desk 1").unwrap());
+        rusqlite::Connection::open(r.db.0.join("omni.db"))
+            .unwrap()
+            .execute(
+                "UPDATE queue SET created_at = ?1, retry_from = ?1 WHERE id = ?2",
+                rusqlite::params![omni_core::timestamps::format(chrono::Utc::now() - chrono::Duration::minutes(600)), id],
+            )
+            .unwrap();
+        for want in [JobStatus::Pending, JobStatus::RequiresReview] {
+            r.end_backoff(id);
+            assert_eq!(r.repo().lease_job("w2", LEASE_SECS).unwrap().map(|j| j.id), Some(id));
+            let (leased, _) = r.leased(id, "w2");
+            run_leased_job(&r.ctx, leased, |_| async { panic!("before DELIVER") }).await;
+            assert_eq!(r.job(id).status, want, "one retry, then review");
+            assert!(r.repo().approved_held(id).unwrap().is_some());
+        }
+    }
+
     #[tokio::test]
     async fn a_normal_job_body_behaves_as_before() {
         let r = LeasedRun::new(Duration::from_millis(20));
@@ -4087,6 +4521,131 @@ mod tests {
         assert!(r.internal_error_lines(id).is_empty());
         // Still counted: the code panicked whoever owns the job now.
         assert_eq!(r.ctx.health.get(omni_core::health::checks::WORKERS).unwrap().state, omni_core::health::Health::Degraded);
+    }
+
+    /// A run whose body works until the test lets it finish (P25.8).
+    struct WorkingRun {
+        id: i64,
+        token: CancellationToken,
+        /// Lets the body finish the job as COMPLETED and return.
+        finish: tokio::sync::oneshot::Sender<()>,
+        /// What the body's `finish` answered, once the run is over.
+        run: tokio::task::JoinHandle<Option<bool>>,
+    }
+
+    /// Queue job `n`, lease it as "w1" and start its run; returns once the body works.
+    async fn start_working_run(r: &LeasedRun, n: u32) -> WorkingRun {
+        let id = r.queue_and_lease(n, "w1", LEASE_SECS);
+        let (leased, token) = r.leased(id, "w1");
+        let (started, body_works) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+        let (ctx, repo) = (r.ctx.clone(), r.repo().clone());
+        let run = tokio::spawn(async move {
+            let answer = Arc::new(Mutex::new(None));
+            let sink = answer.clone();
+            run_leased_job(&ctx, leased, move |_| async move {
+                started.send(()).unwrap();
+                may_finish.await?;
+                *sink.lock().unwrap() = Some(repo.finish(id, "w1", JobStatus::Completed, None, None, None)?);
+                Ok(())
+            })
+            .await;
+            let answer = *answer.lock().unwrap();
+            answer
+        });
+        body_works.await.expect("the body started");
+        WorkingRun { id, token, finish, run }
+    }
+
+    /// The computer slept: the lease of `id` expired long ago.
+    fn expire_lease(r: &LeasedRun, id: i64) {
+        let n = rusqlite::Connection::open(r.db.0.join("omni.db"))
+            .unwrap()
+            .execute("UPDATE queue SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?1", rusqlite::params![id])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// P25.8: on wake every lease has expired, and the reaper's tick came before the
+    /// runs' heartbeats: a second worker leased a job the first still ran. The job
+    /// stays with its run, whose next heartbeat renews the lease.
+    ///
+    /// One thread runs this test and the heartbeat, so no heartbeat comes between
+    /// two awaits here: the reaper is always first.
+    #[tokio::test]
+    async fn after_a_sleep_a_job_stays_with_the_run_that_still_works_on_it() {
+        let r = LeasedRun::new(Duration::from_millis(20));
+        let w1 = start_working_run(&r, 1).await;
+        let id = w1.id;
+
+        expire_lease(&r, id);
+        assert_eq!(r.repo().reap_expired_leases_except(&r.busy).unwrap(), (0, 0));
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "a second worker leased a job its first run still works on");
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Running, Some("w1"), 1));
+        assert!(job.lease_expires_at.is_some_and(|t| t < chrono::Utc::now()), "the heartbeat came first: nothing was proved");
+        assert!(!w1.token.is_cancelled(), "the run was told to stop");
+
+        // The run's own heartbeat takes the lease up again.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while r.job(id).lease_expires_at.is_none_or(|t| t <= chrono::Utc::now()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the heartbeat did not renew the expired lease");
+        assert!(!w1.token.is_cancelled());
+
+        w1.finish.send(()).unwrap();
+        assert_eq!(w1.run.await.unwrap(), Some(true), "the run could not finish its own job");
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Completed, None, 1));
+        let events = r.repo().get_job_events(id, 100).unwrap();
+        assert_eq!(events.iter().filter(|e| e.message.starts_with("Leased by")).count(), 1, "{events:?}");
+        assert!(events.iter().all(|e| !e.message.contains("Lease expired")), "{events:?}");
+        assert!(!r.busy.contains(id));
+        assert_eq!(r.repo().reap_expired_leases_except(&r.busy).unwrap(), (0, 0));
+        assert!(r.repo().lease_job("w2", LEASE_SECS).unwrap().is_none(), "the finished job ran again");
+    }
+
+    /// The same scene with a reaper that does not know of the run, as before P25.8:
+    /// what the test above prevents.
+    #[tokio::test]
+    async fn a_reaper_that_does_not_know_the_run_gives_its_job_to_a_second_worker() {
+        let r = LeasedRun::new(Duration::from_millis(20));
+        let w1 = start_working_run(&r, 1).await;
+        let id = w1.id;
+
+        expire_lease(&r, id);
+        assert_eq!(r.repo().reap_expired_leases_except(&omni_core::busy::BusyJobs::new()).unwrap(), (1, 0));
+        assert_eq!(r.repo().lease_job("w2", LEASE_SECS).unwrap().map(|j| j.id), Some(id));
+        assert!(r.busy.contains(id), "the first run is over: no two workers on one job");
+        assert!(!w1.token.is_cancelled(), "the first run already knows");
+
+        // It learns of it only at its next heartbeat, and its body still works then.
+        tokio::time::timeout(Duration::from_secs(10), w1.token.cancelled()).await.expect("the lost lease did not stop the run");
+        assert!(r.busy.contains(id) && !w1.run.is_finished());
+
+        w1.finish.send(()).unwrap();
+        assert_eq!(w1.run.await.unwrap(), Some(false), "a run that lost its lease finished the job");
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Running, Some("w2"), 2));
+    }
+
+    /// P25.8: a run that ended without settling its row is no longer busy with it,
+    /// so the reaper takes the job back as before.
+    #[tokio::test]
+    async fn the_reaper_requeues_a_job_whose_run_ended_without_settling_it() {
+        let r = LeasedRun::new(HEARTBEAT_INTERVAL);
+        let id = r.queue_and_lease(1, "w1", LEASE_SECS);
+        let (leased, _) = r.leased(id, "w1");
+        run_leased_job(&r.ctx, leased, |_| async { Ok(()) }).await;
+        assert_eq!(r.job(id).status, JobStatus::Running);
+
+        expire_lease(&r, id);
+        assert_eq!(r.repo().reap_expired_leases_except(&r.busy).unwrap(), (1, 0));
+        let job = r.job(id);
+        assert_eq!((job.status, job.lease_owner.as_deref(), job.attempts), (JobStatus::Pending, None, 1));
     }
 
     #[tokio::test]
@@ -5260,13 +5819,22 @@ mod sniff_fallback_tests {
 
 
     #[test]
-    fn a_sniff_that_ended_on_a_platform_page_is_not_taken_but_only_when_the_browser_was_first() {
+    fn a_sniff_that_ended_on_a_platform_page_is_never_taken() {
         let post = Some("https://www.youtube.com/watch?v=abcdefghijk");
         let page = Some("https://www.example-news.gr/article");
         assert_eq!(sniff_result_end(true, true, post), Some(SniffEnd::LandedOnPlatform));
         assert_eq!(sniff_result_end(true, true, page), None);
         assert_eq!(sniff_result_end(true, true, None), None);
-        assert_eq!(sniff_result_end(false, true, post), None, "yt-dlp went first for this page");
+        // yt-dlp went first (P25.5): its answer stands, whether the post showed a stream or none.
+        assert_eq!(sniff_result_end(false, true, post), Some(SniffEnd::LandedOnPlatform));
+        assert_eq!(sniff_result_end(false, false, post), Some(SniffEnd::LandedOnPlatform));
+        assert!(!falls_back_to_ytdlp(false, SniffEnd::LandedOnPlatform), "yt-dlp is not asked twice");
+        for page in [page, None] {
+            assert_eq!(sniff_result_end(false, true, page), None);
+            assert_eq!(sniff_result_end(false, false, page), Some(SniffEnd::Error));
+        }
+        // Asked first, a browser that failed there is a failed browser, as before.
+        assert_eq!(sniff_result_end(true, false, post), Some(SniffEnd::Error));
         assert_eq!(sniff_result_end(true, false, page), Some(SniffEnd::Error));
         assert!(falls_back_to_ytdlp(true, sniff_result_end(true, true, post).unwrap()));
     }

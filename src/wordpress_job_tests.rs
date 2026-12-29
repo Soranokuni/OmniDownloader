@@ -20,7 +20,7 @@ use omni_core::models::{Job, NewJob};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const OWNER: &str = "w1";
-const CHECK: &str = "<!doctype html><html><head><meta name=\"robots\" content=\"noindex\"><title>Browser verification</title></head><body><h1>One moment</h1><p>Checking the visitor.</p></body></html>";
+pub(super) const CHECK: &str = "<!doctype html><html><head><meta name=\"robots\" content=\"noindex\"><title>Browser verification</title></head><body><h1>One moment</h1><p>Checking the visitor.</p></body></html>";
 /// A page that is this answers with it.
 const ERROR_500: &str = "500 Internal Server Error";
 const ERROR_403: &str = "403 Forbidden";

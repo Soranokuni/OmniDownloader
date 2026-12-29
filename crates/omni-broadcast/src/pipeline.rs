@@ -17,6 +17,7 @@ use omni_core::selftest::WatchfolderState;
 use crate::downloader::{DownloadError, DownloadOpts, Downloader, FormatRoute, ProbeCache, ProbeSession};
 use crate::errors::ErrorCode;
 use crate::preview::{self, PreviewEncoder};
+use crate::probe::SourceHole;
 use crate::rewrapper::Rewrapper;
 use crate::clip_gate::{ClipWait, Gate, Why};
 use crate::transcoder::{EncodeNote, LoudnessTarget, Transcoder};
@@ -730,6 +731,40 @@ pub enum WatchfolderSwitch {
     Superseded,
 }
 
+/// What the history says about the holes of a source (P25.9): the longest one by
+/// name, and how many more. `None` without a hole.
+fn source_hole_text(holes: &[SourceHole]) -> Option<String> {
+    let longest = holes.iter().max_by(|a, b| a.len_secs.total_cmp(&b.len_secs))?;
+    let at = longest.at_secs.max(0.0).round() as u64;
+    let (h, m, s) = (at / 3600, at / 60 % 60, at % 60);
+    let at = if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") };
+    let more = match holes.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some(format!("The source has a hole: no picture and no sound for {:.1} s at {at}{more}", longest.len_secs))
+}
+
+#[cfg(test)]
+mod source_hole_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_hole_is_told_with_its_length_and_place_and_the_longest_one_names_them() {
+        let hole = |at_secs, len_secs| SourceHole { at_secs, len_secs };
+        let text = |holes: &[SourceHole]| source_hole_text(holes).unwrap_or_default();
+        assert_eq!(source_hole_text(&[]), None);
+        // The gap starts at the last packet before it, a frame before the hole.
+        assert_eq!(text(&[hole(23.98, 6.02)]), "The source has a hole: no picture and no sound for 6.0 s at 0:24");
+        assert_eq!(
+            text(&[hole(5.0, 2.0), hole(754.0, 12.34), hole(900.0, 3.0)]),
+            "The source has a hole: no picture and no sound for 12.3 s at 12:34 (and 2 more)"
+        );
+        assert_eq!(text(&[hole(3723.0, 1.5)]), "The source has a hole: no picture and no sound for 1.5 s at 1:02:03");
+        assert_eq!(text(&[hole(3599.7, 1.5)]), "The source has a hole: no picture and no sound for 1.5 s at 1:00:00");
+    }
+}
+
 /// The message on a video that waited for the old watchfolder (P13.2).
 pub fn waiting_video_review_message(old: &Path, new: &Path) -> String {
     format!(
@@ -1310,7 +1345,15 @@ impl BroadcastEngine {
     /// so ("No video could be found in this tweet"); a failure that proves
     /// nothing (network, login, timeout) is `None`.
     /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
+    /// An Instagram post is asked about all its items (P25.2): its first may be a photo.
     pub async fn post_has_video(&self, cache: &ProbeCache, job_id: i64, url: &str) -> Option<bool> {
+        if omni_core::urlnorm::instagram_post(url).is_some() {
+            return match self.album_videos(cache, job_id, url).await {
+                Ok(album) => Some(!album.positions.is_empty()),
+                Err(ErrorCode::NoStreamFound) => Some(false),
+                Err(_) => None,
+            };
+        }
         let key = ProbeCache::key(url, false);
         let answer = cache.answer(key, || self.probe_facts(job_id, url, None, 30, std::time::Duration::from_secs(60))).await;
         crate::downloader::has_video(&answer)
@@ -1357,6 +1400,23 @@ impl BroadcastEngine {
         crate::downloader::post_count(&answer)
     }
 
+    /// Which items of the Instagram post at `url` are videos (P25.2), as
+    /// yt-dlp's extractor lists them without downloading. `Err` when the probe
+    /// could not tell. A known answer is kept in the attempt's `ProbeCache`,
+    /// apart from the merged probe's, which is about the first item only.
+    pub async fn album_videos(&self, cache: &ProbeCache, job_id: i64, url: &str) -> std::result::Result<crate::downloader::AlbumVideos, ErrorCode> {
+        cache
+            .album(&omni_core::urlnorm::normalize(url), || async {
+                // The site's cookie jar, for the length of the call (P3.5).
+                let jar = crate::cookie_file::for_url(&self.repo, url, &self.temp_dir, true);
+                self.downloader_for(job_id, JobStage::Extract)
+                    .with_cookie_jar(jar.as_ref())
+                    .album_videos(url, std::time::Duration::from_secs(30))
+                    .await
+            })
+            .await
+    }
+
     /// What yt-dlp says about one of the sniffer's candidates without downloading it (P3.15):
     /// live, gone, readable or unknown, asked with the sniffer's referer, user agent and cookies.
     /// Answered from the attempt's `ProbeCache` when the same URL was asked already (P18.23).
@@ -1373,7 +1433,15 @@ impl BroadcastEngine {
             .then_some(ProbeSession { referer, user_agent, cookie_header: cookies });
         let key = ProbeCache::key(url, session.is_some());
         let answer = cache.answer(key, || self.probe_facts(job_id, url, session, 15, std::time::Duration::from_secs(15))).await;
-        crate::downloader::candidate(&answer)
+        let state = crate::downloader::candidate(&answer);
+        // Its first item is a photo: an album that may hold a video further on is not gone (P25.2).
+        if state == crate::downloader::Probe::Dead(ErrorCode::NoStreamFound)
+            && omni_core::urlnorm::instagram_post(url).is_some()
+            && self.post_has_video(cache, job_id, url).await != Some(false)
+        {
+            return crate::downloader::Probe::Unknown;
+        }
+        state
     }
 
     /// One merged yt-dlp probe of `url` for job `job_id` (P18.23), with the
@@ -2140,6 +2208,11 @@ impl BroadcastEngine {
                 if !self.repo.owns_lease(job_id, owner).unwrap_or(true) {
                     drop(encoder);
                     return Err(self.lost(job_id, JobStage::Transcode, &job_temp).await);
+                }
+                // The source came with a hole: said once, and delivered all the same (P25.9).
+                if let Some(text) = source_hole_text(&measured.holes) {
+                    warn!("Job #{job_id}: {text}");
+                    let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &text);
                 }
                 let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 
@@ -3473,6 +3546,9 @@ mod encoder_order_tests {
         let call = at(concat!("match measure_then_take_encoder", "("));
         let lease = call + body[call..].find(concat!("owns_lease", "(")).expect("lease check after the encoder");
         let room = lease + body[lease..].find(concat!("room_for", "(")).expect("room check after the lease check");
+        // P25.9: a job that is no longer ours writes nothing about its source.
+        assert_eq!(body.matches(concat!("source_hole", "_text(")).count(), 1);
+        assert!(body[lease..room].contains(concat!("source_hole", "_text(&measured.holes)")), "the hole is not told after the lease check");
         assert!(body[room..].contains(concat!("transcode_measured", "(")), "the encode is not after the room check");
         assert!(!body.contains(concat!("transcode_with_probe", "(")));
         let closure = at(concat!("let take_encoder ", "= "));

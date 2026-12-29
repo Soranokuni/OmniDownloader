@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use omni_core::config::AppConfig;
 use omni_core::models::JobStatus;
 use omni_core::repository::Repository;
-use omni_email::graph::{GraphError, RetryAfter};
+use omni_email::graph::{AttachmentTooSlow, GraphError, RetryAfter};
 use omni_email::mail::{AttachmentMeta, InboundMail};
 use omni_email::source::{MailGone, MailHeader, MailHealth, MailOutcome, MailSource};
 use omni_email::watcher::{Backoff, EmailWatcher, FIRST_RUN_LOOKBACK, MAX_PROCESS_ATTEMPTS, URGENT_PRIORITY_BOOST};
@@ -51,6 +51,27 @@ struct FakeSource {
     stop_on_fetch: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Fetching these ids fails with the error given (P17.8).
     fetch_errors: Mutex<HashMap<String, FetchError>>,
+    /// How the next attachment downloads end, in order (P25.10); then as `download_fault` says.
+    download_script: Mutex<std::collections::VecDeque<DownloadFault>>,
+    /// How every download ends once the script is used up; `None`: it works.
+    download_fault: Mutex<Option<DownloadFault>>,
+    /// Run inside every download, before it ends: what MCR does meanwhile.
+    during_download: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The mailbox does not answer a listing.
+    fail_listing: std::sync::atomic::AtomicBool,
+    /// The mailbox has no credentials.
+    unconfigured: std::sync::atomic::AtomicBool,
+}
+
+/// How an attachment download ends (P25.10).
+#[derive(Clone, Copy)]
+enum DownloadFault {
+    /// The connection drops in the middle of the file.
+    Dropped,
+    Refused(FetchError),
+    /// Too large for the line: not within its long time.
+    TooSlow,
+    Panic,
 }
 
 /// An error a Graph fetch can end with (P17.8).
@@ -127,10 +148,13 @@ impl MailSource for FakeSource {
         "fake:ingest@example.gr".into()
     }
     fn is_configured(&self) -> bool {
-        true
+        !self.unconfigured.load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn list_changed(&self, since: DateTime<Utc>, max: usize) -> Result<Vec<MailHeader>> {
         self.listings.lock().unwrap().push(since);
+        if self.fail_listing.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("operation timed out");
+        }
         let inbox = self.inbox.lock().unwrap();
         let mut out: Vec<MailHeader> = inbox
             .iter()
@@ -180,6 +204,21 @@ impl MailSource for FakeSource {
     }
     async fn download_attachment(&self, _: &str, att: &str, dest: &Path) -> Result<PathBuf> {
         self.downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(during) = self.during_download.lock().unwrap().as_ref() {
+            during();
+        }
+        // Taken first, so a panic poisons none of the locks.
+        let scripted = self.download_script.lock().unwrap().pop_front();
+        let fault = scripted.or(*self.download_fault.lock().unwrap());
+        match fault {
+            Some(DownloadFault::Dropped) => {
+                return Err(anyhow::anyhow!("error decoding response body").context("attachment download interrupted"))
+            }
+            Some(DownloadFault::Refused(e)) => return Err(e.build()),
+            Some(DownloadFault::TooSlow) => return Err(anyhow::Error::new(AttachmentTooSlow { secs: 1500, again: false })),
+            Some(DownloadFault::Panic) => panic!("attempt to subtract with overflow while saving {att}"),
+            None => {}
+        }
         if self.partial_downloads.load(std::sync::atomic::Ordering::SeqCst) {
             std::fs::create_dir_all(dest.parent().unwrap())?;
             std::fs::write(dest, "vid")?;
@@ -436,7 +475,12 @@ async fn a_failed_attachment_download_leaves_the_job_for_mcr_and_the_mail_proces
     assert_eq!(jobs[0].status, JobStatus::ManualDownload);
     assert!(jobs[0].source_path.is_none());
     let events = repo.get_job_events(jobs[0].id, 10).unwrap();
-    assert!(events.iter().any(|e| e.message.contains("Could not save the attachment")), "{events:?}");
+    // The connection may come back: it is tried again (P25.10), no error yet.
+    assert!(
+        events.iter().any(|e| e.message.contains("Could not save the attachment") && e.message.ends_with("it is tried again by itself")),
+        "{events:?}"
+    );
+    assert!(jobs[0].not_before.is_some() && jobs[0].error_code.is_none(), "{:?}", jobs[0]);
     // The job exists, so retrying the mail would only duplicate it.
     assert_eq!(source.marks(), vec![("m1".to_string(), MailOutcome::Processed)]);
 }
@@ -2640,4 +2684,614 @@ async fn a_mail_is_stored_with_whether_it_is_bulk_and_asks() {
     assert_eq!(got("<list1@example.gr>"), ("NO_LINKS".into(), true, Some(true)));
     assert_eq!(got("<pin2@example.gr>"), ("IGNORED".into(), true, Some(false)));
     assert_eq!(got("<p1@example.gr>"), ("NO_LINKS".into(), false, Some(false)));
+}
+
+// ---------------------------------------------------------------------------
+// P25.10: a failed attachment download is tried again.
+// ---------------------------------------------------------------------------
+
+/// The watcher these tests use: attachments under `dir`, time from `clock`.
+fn attachment_watcher(dir: &tempfile::TempDir, repo: &Repository, source: &Arc<FakeSource>, clock: &Clock) -> EmailWatcher {
+    watcher_at(test_config(), repo.clone(), source.clone())
+        .with_attachments_dir(dir.path().join("attachments"))
+        .with_clock(clock.reader())
+}
+
+fn only_job(repo: &Repository) -> omni_core::models::Job {
+    let jobs = jobs_sorted(repo);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    jobs.into_iter().next().unwrap()
+}
+
+/// Two mails with a video each; another file, or the second would be a re-send of the first.
+fn two_mails_with_video() -> Vec<InboundMail> {
+    let mut second = mail_with_video("m2");
+    second.attachments[0].name = "diloseis.mp4".into();
+    vec![mail_with_video("m1"), second]
+}
+
+/// `job` has the whole file and a worker really gets it now.
+fn assert_released(repo: &Repository, id: i64) {
+    let job = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.not_before), (JobStatus::Pending, None), "{job:?}");
+    assert_eq!((job.error_code.as_deref(), job.error_message.as_deref()), (None, None));
+    assert_eq!(std::fs::read_to_string(job.source_path.expect("source_path recorded")).unwrap(), "video att/1+x=");
+    assert_eq!(repo.lease_job("w", 600).unwrap().map(|j| j.id), Some(id), "the job is not leasable");
+}
+
+/// 1 KEY: the connection drops once. The job waits for its next try, the mail
+/// is processed, nothing is downloaded before the time, and the next try gives
+/// the job its file.
+#[tokio::test]
+async fn a_dropped_attachment_download_is_tried_again() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    let job = only_job(&repo);
+    assert_eq!((job.status, job.source_path.as_deref(), job.error_code.as_deref()), (JobStatus::ManualDownload, None, None));
+    assert!(job.not_before.is_some(), "the failed download is not tried again");
+    assert_eq!(repo.get_processed_mail("<m1@example.gr>").unwrap().unwrap().outcome, "JOBS");
+
+    clock.advance(Duration::seconds(50));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 1, "tried before its time");
+
+    clock.advance(Duration::seconds(20));
+    watcher.poll_once().await.unwrap();
+    assert_released(&repo, job.id);
+    clock.advance(Duration::minutes(30));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 2);
+}
+
+/// 2: the wait lives on the job: a new watcher over the same database (a
+/// restart) goes on with it.
+#[tokio::test]
+async fn a_restart_goes_on_with_the_attachments_that_wait() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    attachment_watcher(&dir, &repo, &source, &clock).poll_once().await.unwrap();
+    let id = only_job(&repo).id;
+
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 1, "tried before its time");
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_released(&repo, id);
+    assert_eq!(downloads(&source), 2);
+}
+
+/// `job` was given to a person: the code, the text, and no further try.
+fn assert_final(repo: &Repository, id: i64, text: &str) {
+    let job = repo.get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.error_code.as_deref(), job.not_before), (JobStatus::ManualDownload, Some("MANUAL_DOWNLOAD"), None), "{job:?}");
+    assert!(job.source_path.is_none());
+    assert!(job.error_message.as_deref().unwrap_or_default().contains(text), "{:?}", job.error_message);
+    let events = repo.get_job_events(id, 50).unwrap();
+    assert!(events.iter().any(|e| e.level == "WARN" && e.message.contains(text)), "{events:?}");
+}
+
+/// 3: an attachment that fails for longer than the retry limit is given to a
+/// person and never downloaded again. Its tries are spaced further apart.
+#[tokio::test]
+async fn an_attachment_that_fails_past_the_limit_is_left_to_a_person() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    *source.download_fault.lock().unwrap() = Some(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    for _ in 0..119 {
+        watcher.poll_once().await.unwrap();
+        assert!(only_job(&repo).not_before.is_some(), "ended within the limit");
+        clock.advance(Duration::minutes(1));
+    }
+    let tries = downloads(&source);
+    assert!((10..=20).contains(&tries), "{tries} tries in two hours");
+
+    *source.download_fault.lock().unwrap() = None;
+    clock.advance(Duration::minutes(2));
+    watcher.poll_once().await.unwrap();
+    assert_final(&repo, only_job(&repo).id, "for over 120 min; download it from the mail by hand");
+    clock.advance(Duration::minutes(30));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), tries, "downloaded after the limit");
+}
+
+/// 3b: the limit also ends the wait while the mailbox does not even list.
+#[tokio::test]
+async fn the_limit_ends_the_wait_while_the_mailbox_does_not_answer() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+
+    source.fail_listing.store(true, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::minutes(119));
+    watcher.poll_once().await.unwrap_err();
+    assert!(only_job(&repo).not_before.is_some(), "ended within the limit");
+    clock.advance(Duration::minutes(2));
+    watcher.poll_once().await.unwrap_err();
+    assert_final(&repo, only_job(&repo).id, "for over 120 min");
+    assert_eq!(downloads(&source), 1);
+}
+
+/// 4: a refusal, or a file too large for the line, is final after one download.
+#[tokio::test]
+async fn a_refused_attachment_is_final_at_once() {
+    for fault in [DownloadFault::Refused(FetchError::Status(404)), DownloadFault::TooSlow] {
+        let (dir, repo) = repo();
+        let source = FakeSource::with(vec![mail_with_video("m1")]);
+        *source.download_fault.lock().unwrap() = Some(fault);
+        let clock = Clock::new();
+        let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+        watcher.poll_once().await.unwrap();
+        assert_final(&repo, only_job(&repo).id, "download it from the mail by hand");
+        clock.advance(Duration::minutes(20));
+        watcher.poll_once().await.unwrap();
+        assert_eq!(downloads(&source), 1);
+    }
+}
+
+/// 4b: a busy server is tried again, and never before the time it asked for,
+/// at the first failure and at a later one. A refusal at a retry is final.
+#[tokio::test]
+async fn a_busy_server_is_tried_again_when_it_asked() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().extend([
+        DownloadFault::Refused(FetchError::Status(503)),
+        DownloadFault::Refused(FetchError::RetryAfter(300)),
+        DownloadFault::Refused(FetchError::Status(404)),
+    ]);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    assert!(only_job(&repo).not_before.is_some(), "a 503 is final");
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 2);
+    clock.advance(Duration::seconds(290));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 2, "tried before the server's time");
+    clock.advance(Duration::seconds(20));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 3);
+    assert_final(&repo, only_job(&repo).id, "404");
+
+    // At the first failure.
+    let (dir, repo) = self::repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Refused(FetchError::RetryAfter(300)));
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    clock.advance(Duration::seconds(290));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 1, "tried before the server's time");
+    clock.advance(Duration::seconds(20));
+    watcher.poll_once().await.unwrap();
+    assert_released(&repo, only_job(&repo).id);
+}
+
+/// 5: new mail goes before a retry; a retry that fails neither fails the poll
+/// nor stops new mail, and the other waiting attachments wait for a later poll.
+#[tokio::test]
+async fn new_mail_goes_before_a_retry_and_a_failed_retry_stops_nothing() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(two_mails_with_video());
+    *source.download_fault.lock().unwrap() = Some(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    assert_eq!((downloads(&source), jobs_sorted(&repo).len()), (2, 2));
+
+    clock.advance(Duration::seconds(70));
+    source.arrive(numbered(1));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let (log, seen) = (recorded.clone(), repo.clone());
+    *source.during_download.lock().unwrap() =
+        Some(Box::new(move || log.lock().unwrap().push(seen.get_processed_mail("<r1@example.gr>").unwrap().is_some())));
+    let r = watcher.poll_once().await.expect("a failed retry failed the poll");
+    assert_eq!(r.processed, 1, "{r:?}");
+    assert_eq!(*recorded.lock().unwrap(), vec![true], "one retry, after the new mail");
+
+    source.arrive(numbered(2));
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+}
+
+/// 6: a job MCR removed is not tried; restored, it goes on.
+#[tokio::test]
+async fn a_removed_job_is_not_tried_until_it_is_restored() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    let id = only_job(&repo).id;
+    repo.remove_job(id).unwrap();
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 1, "downloaded for a removed job");
+
+    assert!(repo.restore_job(id).unwrap());
+    watcher.poll_once().await.unwrap();
+    assert_released(&repo, id);
+}
+
+/// 6b: MCR acts on the job while its file downloads: it is not revived when the
+/// download works, nor written on when it fails.
+#[tokio::test]
+async fn a_job_mcr_changes_during_a_retry_is_left_as_it_is() {
+    type Act = fn(&Repository, i64);
+    let acts: [(&str, Act); 3] = [
+        ("cancelled", |r, id| r.update_job_status(id, JobStatus::Cancelled, None, None, None).unwrap()),
+        ("done by hand", |r, id| r.update_job_status(id, JobStatus::CompletedManual, None, None, None).unwrap()),
+        ("removed", |r, id| assert!(matches!(r.remove_job(id).unwrap(), omni_core::repository::RemoveOutcome::Removed { .. }))),
+    ];
+    for (what, act) in acts {
+        for fault in [None, Some(DownloadFault::Dropped), Some(DownloadFault::Refused(FetchError::Status(404)))] {
+            let (dir, repo) = repo();
+            let source = FakeSource::with(vec![mail_with_video("m1")]);
+            source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+            let clock = Clock::new();
+            let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+            watcher.poll_once().await.unwrap();
+            let id = only_job(&repo).id;
+
+            *source.download_fault.lock().unwrap() = fault;
+            let desk = repo.clone();
+            *source.during_download.lock().unwrap() = Some(Box::new(move || act(&desk, id)));
+            clock.advance(Duration::seconds(70));
+            watcher.poll_once().await.unwrap();
+            assert_eq!(downloads(&source), 2);
+            let job = repo.get_job(id).unwrap().unwrap();
+            assert_ne!(job.status, JobStatus::Pending, "{what}: revived");
+            assert_eq!(job.removed_at.is_some(), what == "removed");
+            assert_ne!(job.error_code.as_deref(), Some("MANUAL_DOWNLOAD"), "{what}: written on");
+            assert!(repo.lease_job("w", 600).unwrap().is_none(), "{what}: a worker got it");
+
+            *source.during_download.lock().unwrap() = None;
+            clock.advance(Duration::minutes(15));
+            watcher.poll_once().await.unwrap();
+            assert_eq!(downloads(&source), 2, "{what}: downloaded again");
+        }
+    }
+}
+
+/// How many jobs have a file: each is a delivery.
+fn with_a_file(repo: &Repository) -> Vec<i64> {
+    jobs_sorted(repo).iter().filter(|j| j.source_path.is_some()).map(|j| j.id).collect()
+}
+
+/// 7 KEY: an operator has the mail read again while its attachment waits, and
+/// the retry is due in the same poll. The new job gets the file, the old one is
+/// ended: one video, one delivery.
+#[tokio::test]
+async fn a_mail_read_again_while_its_attachment_waits_gives_one_file() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    let old = only_job(&repo).id;
+
+    clock.advance(Duration::seconds(70));
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
+    let new = jobs_sorted(&repo).iter().map(|j| j.id).max().unwrap();
+    assert_ne!(new, old, "the re-read made no job of its own");
+    assert_eq!((with_a_file(&repo), downloads(&source)), (vec![new], 2), "both jobs got the file");
+
+    clock.advance(Duration::minutes(15));
+    watcher.poll_once().await.unwrap();
+    assert_final(&repo, old, &format!("is with job #{new}; this one is not tried again"));
+    assert_eq!((with_a_file(&repo), downloads(&source)), (vec![new], 2));
+}
+
+/// 7b: the re-read's own download fails too: only the newer job is tried on.
+#[tokio::test]
+async fn of_two_waiting_jobs_of_one_attachment_only_the_newer_is_tried() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().extend([DownloadFault::Dropped, DownloadFault::Dropped]);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    let old = only_job(&repo).id;
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    watcher.poll_once().await.unwrap();
+    let new = jobs_sorted(&repo).iter().map(|j| j.id).max().unwrap();
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_eq!((with_a_file(&repo), downloads(&source)), (vec![new], 3));
+    assert_final(&repo, old, &format!("is with job #{new}; this one is not tried again"));
+}
+
+/// The mail's record failed after its attachment did: the job is not tried from
+/// a record that does not exist; the next reading of the mail fills it.
+#[tokio::test]
+async fn a_mail_not_recorded_fills_its_waiting_job_when_it_is_read_again() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    break_mail_record(&dir);
+    assert_eq!(watcher.poll_once().await.unwrap().retrying, 1);
+    let id = only_job(&repo).id;
+    mend_mail_record(&dir);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    assert_released(&repo, id);
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(downloads(&source), 2);
+}
+
+/// 8: a panic in a retry is final for that job; the poll goes on to the next one.
+#[tokio::test]
+async fn a_panic_in_a_retry_ends_that_job_only() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(two_mails_with_video());
+    source
+        .download_script
+        .lock()
+        .unwrap()
+        .extend([DownloadFault::Dropped, DownloadFault::Dropped, DownloadFault::Panic]);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    let ids: Vec<i64> = jobs_sorted(&repo).iter().map(|j| j.id).collect();
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.expect("the panic ended the poll");
+    assert_final(&repo, ids[0], "download it from the mail by hand");
+    assert_released(&repo, ids[1]);
+}
+
+/// A stop is heard between two retries, as between two mails.
+#[tokio::test]
+async fn a_stop_between_two_retries_leaves_the_rest_waiting() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(two_mails_with_video());
+    source.download_script.lock().unwrap().extend([DownloadFault::Dropped, DownloadFault::Dropped]);
+    let clock = Clock::new();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock).with_stop(stop.clone());
+    watcher.poll_once().await.unwrap();
+    clock.advance(Duration::seconds(70));
+    *source.during_download.lock().unwrap() = Some(Box::new(move || stop.store(true, std::sync::atomic::Ordering::SeqCst)));
+    watcher.poll_once().await.unwrap();
+    assert_eq!((downloads(&source), with_a_file(&repo).len()), (3, 1));
+}
+
+/// A mail without a Message-ID: its link names no mail, its key does.
+#[tokio::test]
+async fn the_attachment_of_a_mail_without_a_message_id_is_tried_again() {
+    let (dir, repo) = repo();
+    let mut m = mail_with_video("m1");
+    m.internet_message_id = String::new();
+    let source = FakeSource::with(vec![m]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(&dir, &repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_released(&repo, only_job(&repo).id);
+}
+
+/// 10: a saved mail file is read once: a failure of its attachment is final.
+#[tokio::test]
+async fn a_saved_mails_attachment_that_fails_is_final_at_once() {
+    use omni_email::eml::EmlSource;
+    let (dir, repo) = repo();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/11_attachment_only.eml");
+    let source = Arc::new(EmlSource::new([("saved.eml".to_string(), std::fs::read(path).unwrap())]));
+    // The attachments' folder is a file: nothing can be saved under it.
+    let blocked = dir.path().join("attachments");
+    std::fs::write(&blocked, "x").unwrap();
+    let watcher = watcher_at(test_config(), repo.clone(), source.clone()).with_attachments_dir(blocked);
+    watcher.ingest(&source.fetch_mail("saved.eml").await.unwrap()).await.unwrap();
+    let jobs = jobs_sorted(&repo);
+    assert_eq!(jobs.len(), 2);
+    for j in jobs {
+        assert_final(&repo, j.id, "download it from the mail by hand");
+    }
+}
+
+/// 3c: the limit also ends the wait while the mailbox has no credentials.
+#[tokio::test]
+async fn the_limit_ends_the_wait_while_the_mailbox_is_not_configured() {
+    use omni_email::watcher::{LiveMail, MailSettings};
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    attachment_watcher(&dir, &repo, &source, &clock).poll_once().await.unwrap();
+    let id = only_job(&repo).id;
+
+    source.unconfigured.store(true, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::minutes(121));
+    let settings = MailSettings { source: source.clone(), secret_expires: None };
+    let live = LiveMail::new(settings.clone());
+    let watcher = Arc::new(attachment_watcher(&dir, &repo, &source, &clock).with_live_mail(live.clone()));
+    let (stop, rx) = tokio::sync::broadcast::channel(1);
+    let looping = tokio::spawn(watcher.start_polling_loop(rx));
+    // Saved settings start a round of the loop at once.
+    for _ in 0..100 {
+        live.replace(settings.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if only_job(&repo).not_before.is_none() {
+            break;
+        }
+    }
+    stop.send(()).unwrap();
+    looping.await.unwrap();
+    assert_final(&repo, id, "for over 120 min");
+    assert_eq!(downloads(&source), 1);
+}
+
+// One attachment, one delivery (P25.10 review): every case below has two jobs of
+// one mail for one attachment.
+
+/// The first job of the mail waits for another try; its watcher and clock.
+async fn first_waits(dir: &tempfile::TempDir, repo: &Repository) -> (Arc<FakeSource>, Clock, EmailWatcher, i64) {
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    source.download_script.lock().unwrap().push_back(DownloadFault::Dropped);
+    let clock = Clock::new();
+    let watcher = attachment_watcher(dir, repo, &source, &clock);
+    watcher.poll_once().await.unwrap();
+    let id = only_job(repo).id;
+    (source, clock, watcher, id)
+}
+
+/// An operator has the mail read again; the new job, whose first download ends as `fault` says.
+async fn read_again(repo: &Repository, source: &FakeSource, watcher: &EmailWatcher, fault: Option<DownloadFault>) -> i64 {
+    source.download_script.lock().unwrap().extend(fault);
+    let before = jobs_sorted(repo).len();
+    repo.request_mail_reprocess("<m1@example.gr>", "it@station.test").unwrap();
+    assert_eq!(watcher.poll_once().await.unwrap().reprocessed, 1);
+    let jobs = jobs_sorted(repo);
+    assert_eq!(jobs.len(), before + 1, "the re-read made no job of its own");
+    jobs.last().unwrap().id
+}
+
+fn deliver(repo: &Repository, id: i64) {
+    assert!(repo.lease_job_by_id(id, "w", 600).unwrap());
+    assert!(repo.finish(id, "w", JobStatus::Completed, None, None, Some("X:/out/a.mxf")).unwrap());
+}
+
+/// a: a person put the older job's video into Dalet by hand; the newer job,
+/// still waiting, is not downloaded.
+#[tokio::test]
+async fn an_attachment_put_into_dalet_by_hand_is_not_downloaded_for_the_newer_job() {
+    let (dir, repo) = repo();
+    let (source, clock, watcher, old) = first_waits(&dir, &repo).await;
+    let new = read_again(&repo, &source, &watcher, Some(DownloadFault::Dropped)).await;
+    watcher.poll_once().await.unwrap();
+    assert_final(&repo, old, &format!("is with job #{new}"));
+    repo.mark_job_done(old, "mcr").unwrap();
+    assert_eq!(repo.get_job(old).unwrap().unwrap().status, JobStatus::CompletedManual);
+
+    clock.advance(Duration::minutes(5));
+    watcher.poll_once().await.unwrap();
+    assert_eq!((downloads(&source), with_a_file(&repo)), (2, vec![]), "a second file of a video already in Dalet");
+    assert_final(&repo, new, &format!("The attachment of this email is with job #{old}; this one is not tried again"));
+}
+
+/// b: the newer job is delivered and archived (hidden); the older one, removed
+/// meanwhile and then restored, is not downloaded.
+#[tokio::test]
+async fn a_restored_job_is_not_downloaded_when_the_archived_one_was_delivered() {
+    let (dir, repo) = repo();
+    let (source, clock, watcher, old) = first_waits(&dir, &repo).await;
+    repo.remove_job(old).unwrap();
+    let new = read_again(&repo, &source, &watcher, None).await;
+    deliver(&repo, new);
+    repo.archive_job(new).unwrap();
+    assert!(repo.get_job(new).unwrap().unwrap().removed_at.is_some(), "archiving hides it");
+
+    assert!(repo.restore_job(old).unwrap());
+    clock.advance(Duration::minutes(30));
+    watcher.poll_once().await.unwrap();
+    assert_eq!((downloads(&source), with_a_file(&repo)), (2, vec![new]));
+    assert_final(&repo, old, &format!("is with job #{new}"));
+}
+
+/// c: the newer job is removed, so the older one gets the file; the newer one,
+/// restored, is not downloaded too.
+#[tokio::test]
+async fn a_restored_newer_job_is_not_downloaded_when_the_older_has_the_file() {
+    let (dir, repo) = repo();
+    let (source, clock, watcher, old) = first_waits(&dir, &repo).await;
+    let new = read_again(&repo, &source, &watcher, Some(DownloadFault::Dropped)).await;
+    repo.remove_job(new).unwrap();
+    clock.advance(Duration::seconds(70));
+    watcher.poll_once().await.unwrap();
+    assert_eq!(with_a_file(&repo), vec![old]);
+
+    assert!(repo.restore_job(new).unwrap());
+    clock.advance(Duration::minutes(5));
+    watcher.poll_once().await.unwrap();
+    assert_eq!((downloads(&source), with_a_file(&repo)), (3, vec![old]));
+    assert_final(&repo, new, &format!("is with job #{old}"));
+}
+
+/// d: a person marks the other job done while the retry downloads: the file is
+/// not released.
+#[tokio::test]
+async fn a_job_marked_done_during_the_others_retry_stops_its_release() {
+    let (dir, repo) = repo();
+    let (source, clock, watcher, old) = first_waits(&dir, &repo).await;
+    let new = read_again(&repo, &source, &watcher, Some(DownloadFault::Dropped)).await;
+    watcher.poll_once().await.unwrap();
+    let desk = repo.clone();
+    *source.during_download.lock().unwrap() = Some(Box::new(move || {
+        desk.mark_job_done(old, "mcr").unwrap();
+    }));
+    clock.advance(Duration::minutes(5));
+    watcher.poll_once().await.unwrap();
+    assert_eq!((downloads(&source), with_a_file(&repo)), (3, vec![]), "released after the video was put into Dalet");
+    assert_final(&repo, new, &format!("is with job #{old}"));
+}
+
+/// e: an operator who has a delivered mail read again gets a new file at once.
+#[tokio::test]
+async fn a_delivered_mail_read_again_by_an_operator_downloads_at_once() {
+    let (dir, repo) = repo();
+    let source = FakeSource::with(vec![mail_with_video("m1")]);
+    let watcher = attachment_watcher(&dir, &repo, &source, &Clock::new());
+    watcher.poll_once().await.unwrap();
+    let old = only_job(&repo).id;
+    deliver(&repo, old);
+    // Past the window in which the same address is a duplicate.
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    conn.execute("UPDATE queue SET created_at = '2020-01-01T00:00:00.000Z', completed_at = '2020-01-01T00:00:00.000Z', delivered_at = '2020-01-01T00:00:00.000Z', updated_at = '2020-01-01T00:00:00.000Z'", []).unwrap();
+    let new = read_again(&repo, &source, &watcher, None).await;
+    assert_released(&repo, new);
+    assert_eq!(downloads(&source), 2);
+}
+
+/// f: the mail's record is lost and the system reads the mail again by itself:
+/// it finds the oldest job, whose attachment the newer one already has.
+#[tokio::test]
+async fn a_reading_does_not_fill_a_job_whose_attachment_another_has() {
+    let (dir, repo) = repo();
+    let (source, _clock, watcher, old) = first_waits(&dir, &repo).await;
+    let new = read_again(&repo, &source, &watcher, None).await;
+    let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+    assert_eq!(conn.execute("DELETE FROM processed_mail", []).unwrap(), 1);
+    assert_eq!(watcher.poll_once().await.unwrap().processed, 1);
+    assert_eq!((downloads(&source), with_a_file(&repo)), (2, vec![new]), "both jobs got the file");
+    assert_final(&repo, old, &format!("is with job #{new}"));
+}
+
+/// g: another job that was cancelled, or removed, and never delivered has not
+/// the attachment, even with its file on disk: the waiting one is tried.
+#[tokio::test]
+async fn an_undelivered_cancelled_or_removed_job_does_not_stop_the_retry() {
+    for removed in [false, true] {
+        let (dir, repo) = repo();
+        let (source, clock, watcher, old) = first_waits(&dir, &repo).await;
+        let new = read_again(&repo, &source, &watcher, None).await;
+        if removed {
+            repo.remove_job(new).unwrap();
+        } else {
+            repo.cancel_job(new).unwrap();
+        }
+        clock.advance(Duration::seconds(70));
+        watcher.poll_once().await.unwrap();
+        assert_released(&repo, old);
+        assert_eq!(downloads(&source), 3, "removed: {removed}");
+    }
 }

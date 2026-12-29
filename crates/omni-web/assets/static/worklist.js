@@ -9,8 +9,8 @@
  * Pure: no DOM, no requests. mcr.js builds the cards from what this says.
  */
 
-import { t } from '/static/text.js?v=24';
-import EL from '/static/text.el.js?v=24';
+import { t } from '/static/text.js?v=25';
+import EL from '/static/text.el.js?v=25';
 import { lengthFrames, shortTime } from '/static/timecode.js?v=1';
 
 /** The groups after «Για έγκριση», in the order they are shown (their names

@@ -17,23 +17,23 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=26';
+import { toast } from '/static/toast.js?v=27';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, overrideJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, sameVideoNode, jobActions,
   keepFocus, focusAddress, restoreFocus,
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder, pieceNote, linkTitleNode,
-} from '/static/desk.js?v=43';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=27';
+} from '/static/desk.js?v=44';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=28';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=26';
-import { whyText } from '/static/worklist.js?v=25';
-import { t, tn } from '/static/text.js?v=24';
-import { navCard } from '/static/keys.js?v=24';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=26';
+} from '/static/status.js?v=27';
+import { whyText } from '/static/worklist.js?v=26';
+import { t, tn } from '/static/text.js?v=25';
+import { navCard } from '/static/keys.js?v=25';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=27';
 
 /* ------------------------------------------------------------------ *
  * State

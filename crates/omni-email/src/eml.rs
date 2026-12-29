@@ -58,6 +58,11 @@ impl MailSource for EmlSource {
         true
     }
 
+    /// Each file is read once and no later poll of it exists (P25.10).
+    fn tries_attachments_again(&self) -> bool {
+        false
+    }
+
     /// Files are handed to the watcher one by one; there is nothing to list.
     async fn list_changed(&self, _since: DateTime<Utc>, _max: usize) -> Result<Vec<MailHeader>> {
         Ok(Vec::new())

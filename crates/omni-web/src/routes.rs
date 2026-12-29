@@ -524,7 +524,23 @@ fn job_for_desk(
             .collect();
         v["offer_slugs"] = names.into();
     }
-    if let Some(code) = job.error_code.as_deref().and_then(omni_broadcast::errors::ErrorCode::from_code) {
+    // A mail attachment without its file (P25.10). When another job of the mail has it, the
+    // card never asks a person to put it into Dalet: it would air twice.
+    let no_attachment = job.status == JobStatus::ManualDownload
+        && job.source_path.is_none()
+        && job.url.starts_with("attachment://")
+        && job.url != omni_core::locker::CAPTURE_URL;
+    let taken = if no_attachment {
+        repo.attachment_taken_by(job.id).unwrap_or_else(|e| {
+            tracing::warn!("Job #{}: who has its attachment could not be read: {e:#}", job.id);
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(other) = taken {
+        v["hint"] = serde_json::Value::String(omni_broadcast::errors::attachment_taken_hint_el(other));
+    } else if let Some(code) = job.error_code.as_deref().and_then(omni_broadcast::errors::ErrorCode::from_code) {
         // A job that stopped retrying must not say a retry is under way (P11.3a); a queued
         // or running one, or a video waiting for the watchfolder, still is. Only the codes
         // whose own hint says so swap it (`uses_exhausted_hint`).
@@ -534,6 +550,17 @@ fn job_for_desk(
         } else {
             // A login wall names the site and says whether its cookies are there (P3.5).
             omni_broadcast::errors::hint_for_job(code, &job.url, repo)
+        };
+        v["hint"] = serde_json::Value::String(hint);
+    } else if no_attachment && job.error_code.is_none() {
+        // Tried again by itself, or (no time set) still downloading or parked before
+        // such tries existed.
+        let hint = match job.not_before {
+            Some(_) => {
+                let at = next_try.map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string());
+                omni_broadcast::errors::attachment_retry_hint_el(at.as_deref())
+            }
+            None => omni_broadcast::errors::ATTACHMENT_HINT_EL.to_string(),
         };
         v["hint"] = serde_json::Value::String(hint);
     }
@@ -4509,6 +4536,80 @@ mod tests {
         assert!(!is_submittable_url(""));
         assert!(!is_submittable_url(&format!("https://x/{}", "a".repeat(3000))));
         assert!(!is_submittable_url("https://x/\u{0}evil"));
+    }
+
+    /// P25.10: what the card says for a mail attachment that did not download,
+    /// waiting for its next try or final; a locker link keeps its own text.
+    #[test]
+    fn a_mail_attachments_card_says_whether_it_is_tried_again() {
+        use omni_broadcast::errors::{ErrorCode, ATTACHMENT_HINT_EL};
+        use omni_core::models::{LateAfter, NewJob};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = omni_core::repository::Repository::new(dir.path().join("omni.db")).unwrap();
+        let parked = |url: &str| {
+            let mut new = NewJob::new(url, "1_ANNA_TEST", "ANNA");
+            new.status = JobStatus::ManualDownload;
+            repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id()
+        };
+        let card = |id: i64| job_for_desk(&repo, &repo.get_job(id).unwrap().unwrap(), LateAfter::default());
+        let id = parked("attachment://m1@example.gr/a1");
+        assert_eq!(card(id)["hint"], ATTACHMENT_HINT_EL, "a row from before the tries");
+
+        let at = chrono::Utc::now() + chrono::Duration::minutes(5);
+        assert!(repo.attachment_try_failed(id, "not yet", Some(at)).unwrap());
+        let v = card(id);
+        let clock = at.with_timezone(&chrono::Local).format("%H:%M");
+        assert_eq!(
+            v["hint"].as_str().unwrap(),
+            format!("Το συνημμένο του email δεν κατέβηκε ακόμα. Το σύστημα δοκιμάζει ξανά μόνο του στις {clock}. Δεν χρειάζεται να κάνετε κάτι.")
+        );
+        assert_eq!((&v["late"], &v["wait_reason"]), (&serde_json::json!(false), &serde_json::Value::Null));
+
+        assert!(repo.attachment_try_failed(id, "not yet", Some(chrono::Utc::now() - chrono::Duration::minutes(1))).unwrap());
+        assert!(card(id)["hint"].as_str().unwrap().contains("δοκιμάζει ξανά μόνο του σε λίγο. Δεν"));
+        assert!(repo.attachment_try_failed(id, "by hand", None).unwrap());
+        assert_eq!(card(id)["hint"], ATTACHMENT_HINT_EL);
+
+        let locker = parked("https://we.tl/t-abc123");
+        assert!(card(locker)["hint"].is_null(), "a locker link without a code: the page's own text");
+        assert!(repo.retry_job(locker, None).unwrap());
+        assert!(repo.lease_job_by_id(locker, "w", 600).unwrap());
+        assert!(repo.finish(locker, "w", JobStatus::ManualDownload, Some("MANUAL_DOWNLOAD"), None, None).unwrap());
+        assert_eq!(card(locker)["hint"], ErrorCode::ManualDownload.hint_el());
+    }
+
+    /// P25.10: a job whose attachment another job of the mail has never asks a
+    /// person to put the file into Dalet: it would air twice.
+    #[test]
+    fn a_card_names_the_job_that_has_the_same_attachment() {
+        use omni_broadcast::errors::ATTACHMENT_HINT_EL;
+        use omni_core::models::{LateAfter, NewJob};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = omni_core::repository::Repository::new(dir.path().join("omni.db")).unwrap();
+        let parked = |n: u32| {
+            let mut new = NewJob::new("attachment://m1@example.gr/a1", format!("{n}_ANNA_TEST"), "ANNA");
+            new.status = JobStatus::ManualDownload;
+            new.email_message_id = Some("<m1@example.gr>".into());
+            repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id()
+        };
+        let card = |id: i64| job_for_desk(&repo, &repo.get_job(id).unwrap().unwrap(), LateAfter::default())["hint"].as_str().unwrap().to_string();
+        let taken = |n: i64| format!("Το ίδιο συνημμένο το έχει η εργασία #{n}. Εδώ δεν χρειάζεται να κάνετε κάτι· πατήστε «Αφαίρεση».");
+        let (old, new) = (parked(1), parked(2));
+        assert_eq!(card(new), ATTACHMENT_HINT_EL, "the older one has no file");
+        let at = chrono::Utc::now() + chrono::Duration::minutes(5);
+        for id in [old, new] {
+            assert!(repo.attachment_try_failed(id, "not yet", Some(at)).unwrap());
+        }
+        assert_eq!(card(old), taken(new), "waiting");
+        assert!(card(new).contains("δοκιμάζει ξανά μόνο του"));
+        assert!(repo.attachment_try_failed(old, "by hand", None).unwrap());
+        assert_eq!(card(old), taken(new), "final");
+
+        // Put into Dalet by hand: now the newer one's card says so, waiting and final.
+        repo.mark_job_done(old, "mcr").unwrap();
+        assert_eq!(card(new), taken(old), "waiting");
+        assert!(repo.attachment_try_failed(new, "by hand", None).unwrap());
+        assert_eq!(card(new), taken(old), "final");
     }
 
     /// P11.3a: a NETWORK job that went to review says how many tries it had
