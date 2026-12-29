@@ -3419,7 +3419,7 @@ async fn the_copy_press_answers_at_once_and_a_second_copy_needs_a_yes() -> Resul
     assert_eq!((status, json), (StatusCode::ACCEPTED, json!({ "status": "started", "kind": "started", "name": NAME })));
     assert_eq!(
         copies_ended(&app, &[id]).await?,
-        [json!({ "id": id, "state": "done", "code": null, "ingested": true, "name": NAME })]
+        [json!({ "id": id, "state": "done", "code": null, "ingested": true, "name": NAME, "copied_as": NAME })]
     );
     assert_eq!((file_names(&target), std::fs::read(target.join(NAME))?), (vec![NAME.to_string()], b"MXF 1".to_vec()));
     assert!(!file.exists() && file.parent().unwrap().join("Ingested").join(NAME).exists());
@@ -3450,8 +3450,9 @@ async fn the_copy_press_answers_at_once_and_a_second_copy_needs_a_yes() -> Resul
 }
 
 /// A mail of three videos with one gone from its folder: two are copied, the
-/// third is told and stays unmarked. Negative control: answer `Missing` with a
-/// mark in `ingest_copy::check` → the third is marked.
+/// third is told, with its file's name, and stays unmarked. Negative controls:
+/// answer `Missing` with a mark in `ingest_copy::check` → the third is marked;
+/// drop the look-up of the name in `press_mail` → it has none.
 #[tokio::test]
 async fn a_mail_copies_what_is_there_and_says_what_is_missing() -> Result<()> {
     let (app, _dir, wf, target) = copy_app()?;
@@ -3475,6 +3476,7 @@ async fn a_mail_copies_what_is_there_and_says_what_is_missing() -> Result<()> {
     assert_eq!(status, StatusCode::OK, "{json}");
     let kinds: Vec<_> = json["jobs"].as_array().unwrap().iter().map(|j| (j["id"].as_i64(), j["kind"].as_str(), j["code"].as_str())).collect();
     assert_eq!(kinds, [(Some(ids[0]), Some("started"), None), (Some(ids[1]), None, Some("MISSING")), (Some(ids[2]), Some("started"), None)]);
+    assert_eq!(json["jobs"][1]["name"], "2_ANNA_INGEST.mxf", "a refused video without its name: {json}");
     copies_ended(&app, &ids).await?;
     assert_eq!(file_names(&target), ["1_ANNA_INGEST.mxf", "3_ANNA_INGEST.mxf"]);
     let marked: Vec<bool> = ids.iter().map(|id| app.repo.get_job(*id).unwrap().unwrap().ingested_at.is_some()).collect();
@@ -3482,6 +3484,27 @@ async fn a_mail_copies_what_is_there_and_says_what_is_missing() -> Result<()> {
     let (_, list) = app.send("GET", "/api/mails?filter=all", &app.mcr_token, None).await?;
     let entry = list["entries"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap().clone();
     assert_eq!(entry["jobs"][0]["ingest_copy_state"], "done", "{entry}");
+    Ok(())
+}
+
+/// The name was taken in Dalet: the desk is told the one the copy got, as a
+/// name and never as a path, and only while the copy counts as done.
+#[tokio::test]
+async fn the_desk_is_told_the_name_the_copy_got() -> Result<()> {
+    let (app, _dir, wf, target) = copy_app()?;
+    let (id, _) = delivered_job(&app, &wf, 1, None, None)?;
+    std::fs::write(target.join("1_ANNA_INGEST.mxf"), b"another clip")?;
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/ingested?mode=copy"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let ended = copies_ended(&app, &[id]).await?;
+    assert_eq!(
+        ended,
+        [json!({ "id": id, "state": "done", "code": null, "ingested": true, "name": "1_ANNA_INGEST.mxf", "copied_as": "1_ANNA_INGEST_2.mxf" })]
+    );
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let ended = copies_ended(&app, &[id]).await?;
+    assert_eq!((ended[0]["state"].as_str(), &ended[0]["copied_as"]), (Some("undone"), &Value::Null));
     Ok(())
 }
 
@@ -3497,6 +3520,7 @@ async fn a_failed_copy_and_a_wrong_folder_are_told_and_the_journalist_sees_nothi
     assert_eq!(status, StatusCode::ACCEPTED);
     let ended = copies_ended(&app, &[id]).await?;
     assert_eq!((ended[0]["state"].as_str(), ended[0]["code"].as_str(), ended[0]["ingested"].as_bool()), (Some("failed"), Some("NO_FOLDER"), Some(false)));
+    assert!(ended[0]["copied_as"].is_null(), "{ended:?}");
     assert!(file.exists() && !target.exists());
     let (_, json) = app.send("GET", "/api/jobs/mine", &app.user_token, None).await?;
     let job = json["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).unwrap().clone();

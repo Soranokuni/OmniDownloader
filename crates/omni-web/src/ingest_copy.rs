@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use omni_broadcast::ingest::{in_work_now, IngestOutcome};
 use omni_broadcast::ingest_copy::{start, CopyOutcome, StartOutcome};
-use omni_core::repository::ingest_copy as state_of;
+use omni_core::repository::{ingest_copy as state_of, IngestCopyState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -112,7 +112,7 @@ pub(crate) async fn press(
 }
 
 /// The mail's button in copy mode: each of `ids` answers for itself; one
-/// already in work is left out.
+/// already in work is left out. A refusal names the video's file too.
 pub(crate) async fn press_mail(state: &AppState, principal: &Principal, ids: Vec<i64>, target: &Path) -> Vec<Value> {
     let mut jobs = Vec::with_capacity(ids.len());
     for id in ids {
@@ -126,11 +126,22 @@ pub(crate) async fn press_mail(state: &AppState, principal: &Principal, ids: Vec
                 answer.insert("id".into(), json!(id));
                 answer.insert("code".into(), json!(e.code));
                 answer.insert("message".into(), json!(e.message));
+                if !answer.contains_key("name") {
+                    if let Some(name) = recorded_name(state, id) {
+                        answer.insert("name".into(), json!(name));
+                    }
+                }
                 Value::Object(answer)
             }
         });
     }
     jobs
+}
+
+/// The name of job `id`'s delivered file; `None` when it has none.
+fn recorded_name(state: &AppState, id: i64) -> Option<String> {
+    let file = state.repo.ingest_candidate(id).ok().flatten()?.file_path?;
+    Some(file_name_of(Path::new(&file))).filter(|name| !name.is_empty())
 }
 
 /// Whether a copy of job `id` stays in Dalet after its ingest was taken back.
@@ -147,7 +158,8 @@ pub struct StateQuery {
 /// `GET /api/jobs/ingest-state?ids=1,2,3`: how the copies the desk started go.
 /// Work not quite ended is `running` whatever the row says by now (the copy landed
 /// and the original is on its move, or a new press would still be `BUSY`),
-/// so a desk that waits for the end never sees the half of it.
+/// so a desk that waits for the end never sees the half of it. `copied_as`: the
+/// name a `done` copy got in the Dalet folder, never its path.
 pub async fn api_ingest_state(
     RequireMcr(_): RequireMcr,
     State(state): State<AppState>,
@@ -170,12 +182,44 @@ pub async fn api_ingest_state(
     let jobs: Vec<Value> = rows
         .into_iter()
         .map(|r| {
-            // No state yet not ingested: a cut move of the old way being finished, with no copy.
-            let going = (r.state.is_some() || !r.ingested) && working.contains(&r.id);
-            let (shown, code) = if going { (Some(state_of::RUNNING.to_string()), None) } else { (r.state, r.code) };
-            let name = r.file_path.as_deref().map(|p| file_name_of(Path::new(p)));
-            json!({ "id": r.id, "state": shown, "code": code, "ingested": r.ingested, "name": name })
+            let working = working.contains(&r.id);
+            told(r, working)
         })
         .collect();
     Ok(Json(json!({ "jobs": jobs })))
+}
+
+/// One copy as the desk is told of it; `working`: its work is not quite ended.
+fn told(r: IngestCopyState, working: bool) -> Value {
+    // No state yet not ingested: a cut move of the old way being finished, with no copy.
+    let going = (r.state.is_some() || !r.ingested) && working;
+    // An ingested one is the end for the desk, in work or not: it has its name in Dalet by then.
+    let landed = r.state.as_deref() == Some(state_of::DONE) && (r.ingested || !going);
+    let copied_as = r.copy_to.as_deref().filter(|_| landed).map(|p| file_name_of(Path::new(p)));
+    let (shown, code) = if going { (Some(state_of::RUNNING.to_string()), None) } else { (r.state, r.code) };
+    let name = r.file_path.as_deref().map(|p| file_name_of(Path::new(p)));
+    json!({ "id": r.id, "state": shown, "code": code, "ingested": r.ingested, "name": name, "copied_as": copied_as })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ingest is written a moment before its work ends, and the desk takes that answer as the
+    /// last: it must carry the name the copy got, not leave the desk to name the clip that had it.
+    #[test]
+    fn an_ingest_whose_work_is_just_ending_has_its_name_in_dalet() {
+        let row = |ingested| IngestCopyState {
+            id: 1,
+            state: Some(state_of::DONE.into()),
+            code: None,
+            ingested,
+            file_path: Some(r"D:\watch\X.mxf".into()),
+            copy_to: Some(r"D:\dalet\X_2.mxf".into()),
+        };
+        assert_eq!(told(row(true), true)["copied_as"], "X_2.mxf");
+        assert_eq!(told(row(true), false)["copied_as"], "X_2.mxf");
+        let moving = told(row(false), true);
+        assert_eq!((&moving["state"], &moving["copied_as"]), (&json!("running"), &Value::Null));
+    }
 }

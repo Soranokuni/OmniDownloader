@@ -167,3 +167,34 @@ fn a_second_copy_keeps_the_first_marker_until_it_has_its_own() {
     let r = row(&repo, id);
     assert_eq!((r.copy_to, r.copy_bytes), (None, None));
 }
+
+/// The question of a second copy says when the first one landed: neither a move that did not follow
+/// nor the undo changes that time; a copy that failed has the time of its failure.
+/// Negative control: set `ingest_copy_at` again in `clear_ingest` or in `ingest_copy_not_moved` → fails.
+#[test]
+fn the_time_of_a_landed_copy_stays_when_it_landed() {
+    let landed: chrono::DateTime<chrono::Utc> = "2026-12-11T08:00:00Z".parse().unwrap();
+    for not_moved in [false, true] {
+        let (dir, repo, id) = delivered();
+        let set_landed = || {
+            let conn = rusqlite::Connection::open(dir.path().join("omni.db")).unwrap();
+            assert_eq!(conn.execute("UPDATE queue SET ingest_copy_at = '2026-12-11T08:00:00.000Z' WHERE id = ?1", [id]).unwrap(), 1);
+        };
+        copied(&repo, id);
+        set_landed();
+        assert_eq!(row(&repo, id).copy_at, Some(landed));
+        if not_moved {
+            assert!(repo.ingest_copy_not_moved(id, FILE, "MOVE_IN_USE", "x").unwrap());
+            assert_eq!((row(&repo, id).copy_at, code(&repo, id).as_deref()), (Some(landed), Some("MOVE_IN_USE")), "a move that did not follow");
+        }
+        assert!(repo.finish_ingest(id, "desk", FILE, Some(MOVED), "moved").unwrap());
+        assert!(repo.clear_ingest(id, "desk", MOVED, Some(FILE), "back").unwrap());
+        let r = row(&repo, id);
+        assert_eq!((r.copy_state.as_deref(), r.copy_at), (Some(ingest_copy::UNDONE), Some(landed)), "the undo (not moved before: {not_moved})");
+
+        assert!(repo.start_ingest_copy(id, FILE, true).unwrap());
+        set_landed();
+        assert!(repo.fail_ingest_copy(id, FILE, "SIZE", "x", CopyMarker::Keep).unwrap());
+        assert!(row(&repo, id).copy_at > Some(landed), "a failure without its own time");
+    }
+}

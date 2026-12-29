@@ -372,11 +372,16 @@ export default {
   // «Ingest στο Dalet» (P27.1, experimental, off unless the administrator turns it on): the file is
   // copied into the Dalet folder, then the original moves into Ingested.
   'desk.dalet.title': 'Αντιγράφει το βίντεο στον φάκελο του Dalet και μετά μετακινεί το αρχικό στον υποφάκελο Ingested. Μην το περάσετε και με το χέρι.',
+  // The copy landed, the original did not move: the next press only moves it.
+  'desk.dalet.title_move': 'Το βίντεο είναι ήδη στο Dalet. Το κουμπί μετακινεί μόνο το αρχικό στον υποφάκελο Ingested.',
   'desk.dalet.running': 'Αντιγράφεται στο Dalet…',
-  'desk.dalet.done.one': 'Το {name} αντιγράφηκε στο Dalet και το αρχικό μετακινήθηκε στο Ingested.',
-  'desk.dalet.done.other': '{n} βίντεο αντιγράφηκαν στο Dalet και τα αρχικά μετακινήθηκαν στο Ingested.',
-  'desk.dalet.done_some.one': 'Μόνο 1 από τα {total} βίντεο αντιγράφηκε στο Dalet και το αρχικό του μετακινήθηκε στο Ingested.',
-  'desk.dalet.done_some.other': 'Μόνο {n} από τα {total} βίντεο αντιγράφηκαν στο Dalet και τα αρχικά τους μετακινήθηκαν στο Ingested.',
+  // The fact first: a narrow card cuts the line. `done_as`: the name was taken there.
+  'desk.dalet.done.one': 'Στο Dalet: {name}. Το αρχικό μετακινήθηκε στο Ingested.',
+  'desk.dalet.done.other': 'Στο Dalet: {n} βίντεο. Τα αρχικά μετακινήθηκαν στο Ingested.',
+  'desk.dalet.done_as': 'Στο Dalet ως {as}. Το αρχικό μετακινήθηκε στο Ingested.',
+  // Both steps done: one that is in Dalet with its original not moved is told apart, with its reason.
+  'desk.dalet.done_some.one': 'Ολοκληρώθηκε μόνο 1 από τα {total} βίντεο: είναι στο Dalet και το αρχικό του στο Ingested.',
+  'desk.dalet.done_some.other': 'Ολοκληρώθηκαν μόνο {n} από τα {total} βίντεο: είναι στο Dalet και τα αρχικά τους στο Ingested.',
   'desk.dalet.undone': 'Το {name} επέστρεψε στον φάκελό του. Το αντίγραφο έμεινε στον φάκελο του Dalet.',
   'desk.dalet.kept': 'Το αντίγραφο έμεινε στον φάκελο του Dalet.',
   'desk.dalet.unknown': 'Δεν ξέρουμε πώς τελείωσε η αντιγραφή. Δείτε την κατάστασή του στη λίστα.',

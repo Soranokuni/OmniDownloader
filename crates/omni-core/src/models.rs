@@ -268,7 +268,7 @@ pub struct Job {
     /// Why the copy failed, or why the move after a `done` copy did not happen.
     #[serde(default)]
     pub ingest_copy_code: Option<String>,
-    /// The last change of `ingest_copy_state`.
+    /// When the copy landed, once it did; before that, the last change of `ingest_copy_state`.
     #[serde(default)]
     pub ingest_copy_at: Option<DateTime<Utc>>,
     /// The move under way (written right before the rename, cleared after it).

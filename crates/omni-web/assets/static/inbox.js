@@ -1541,7 +1541,8 @@ function rowStatus(e, titled) {
     return { main: titled || e.section === 'ask' ? null : [t('mail.no_video')] };
   }
   const c = { ok: 0, run: 0, wait: 0, off: 0, photo: 0, ingested: 0 };
-  for (const j of js) if (tone(j) in c) c[tone(j)] += 1;
+  // One on its way to Dalet is said by `onWay` below, never among the delivered too.
+  for (const j of js) if (tone(j) in c && !isCopying(j)) c[tone(j)] += 1;
   const part = (name, key) => (c[name] ? [sumPart(name, tn(key, c[name]))] : []);
   const working = [...part('run', 'mail.sum.run'), ...part('wait', 'mail.sum.wait')];
   const rest = [...part('ingested', 'mail.sum.ingested'), ...part('off', 'mail.sum.cancelled'), ...part('photo', 'mail.sum.photo')];
@@ -1567,9 +1568,9 @@ function rowStatus(e, titled) {
     return { main: [el('span', { class: 'mail-progress' }, segbar(e), words)], more: joined([...copies, ...onWay, ...part('ok', 'mail.sum.done'), ...rest]) };
   }
   if (e.to_ingest > 0) {
-    const other = c.ok - e.to_ingest;
-    const closed = other > 0 ? [sumPart('ok', tn('mail.sum.settled', other))] : [];
     const ready = e.to_ingest - copying;
+    const other = c.ok - ready;
+    const closed = other > 0 ? [sumPart('ok', tn('mail.sum.settled', other))] : [];
     // Every one of them is on its way to Dalet: that is the one thing to read.
     if (ready <= 0) return { main: onWay, more: joined([...copies, ...closed, ...rest]) };
     return { main: [sumPart('ok', t('mail.sum.ready', { n: ready, total }))], more: joined([...copies, ...onWay, ...closed, ...rest]) };
@@ -2063,6 +2064,8 @@ async function ingestMail(button, e, copy = false) {
   const row = actOn(button);
   button.disabled = true;
   slotBusy(button, true);
+  // Where the focus was (actOn), before the button went off: for «Άκυρο» of a second copy.
+  const addr = actedFocus;
   let jobs = [];
   try {
     if (e.kind === 'manual') {
@@ -2128,7 +2131,9 @@ async function ingestMail(button, e, copy = false) {
     };
     // The answer comes when the copies ended: never over a field being typed in meanwhile.
     const typing = () => !!document.activeElement?.matches('input, textarea, select') && !!cards.get(row)?.card.contains(document.activeElement);
-    await followCopies(jobs, { nameOf, after: afterAction, answer: (words, ids) => answer(words, ids, typing() ? null : row) });
+    await followCopies(jobs, {
+      nameOf, after: afterAction, answer: (words, ids) => answer(words, ids, typing() ? null : row), refocus: () => restoreFocus(listHost(), addr),
+    });
     return;
   }
   afterAction();

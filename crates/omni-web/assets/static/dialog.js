@@ -89,6 +89,8 @@ function present(box, onAnswer, { onKey: other = null, mayLeave = () => true, re
   // of a double click on the button that opened the window (P27.2).
   let pressed = null;
   overlay.addEventListener('pointerdown', (ev) => { pressed = ev.target; });
+  // A press beside the box, as that second click, leaves the focus in it.
+  overlay.addEventListener('mousedown', (ev) => { if (ev.target === overlay) ev.preventDefault(); });
   overlay.addEventListener('click', (ev) => { if (ev.target === overlay && pressed === overlay && ev.detail <= 1 && mayLeave()) close(false); });
   document.addEventListener('keydown', onKey, true);
   document.body.append(overlay);

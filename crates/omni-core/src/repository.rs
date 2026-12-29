@@ -852,6 +852,8 @@ pub struct IngestCopyState {
     pub code: Option<String>,
     pub ingested: bool,
     pub file_path: Option<String>,
+    /// Its path in the Dalet folder: where a `done` copy is.
+    pub copy_to: Option<String>,
 }
 
 /// One job as MCR's «Έγινε ingest» (P18.28, `omni_broadcast::ingest`) reads it.
@@ -880,7 +882,7 @@ pub struct IngestRow {
     /// `copy_to` is of an earlier copy, kept while a confirmed second one is not
     /// yet at its own marker: a staging file there says nothing of the earlier one.
     pub copy_earlier: bool,
-    /// The last change of `copy_state`.
+    /// When the copy landed, once it did (its undo does not change it); before that, the last change of `copy_state`.
     pub copy_at: Option<DateTime<Utc>>,
 }
 
@@ -5928,8 +5930,7 @@ impl Repository {
         let n = tx.execute(
             "UPDATE queue SET file_path = COALESCE(?1, file_path),
                     ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL, updated_at = ?2,
-                    -- The copy in Dalet stays; only the record says the ingest was taken back (P27.1).
-                    ingest_copy_at = CASE WHEN ingest_copy_state = 'done' THEN ?2 ELSE ingest_copy_at END,
+                    -- The copy in Dalet stays, and so does its time; only the record says the ingest was taken back (P27.1).
                     ingest_copy_state = CASE WHEN ingest_copy_state = 'done' THEN 'undone' ELSE ingest_copy_state END,
                     ingest_copy_code = NULL
              WHERE id = ?3 AND ingested_at IS NOT NULL AND file_path = ?4",
@@ -6110,13 +6111,13 @@ impl Repository {
     }
 
     /// The copy is in Dalet but the original did not move into `Ingested\`:
-    /// it stays `done`, with `code` and its WARN event.
+    /// it stays `done`, with the time it landed, `code` and its WARN event.
     pub fn ingest_copy_not_moved(&self, id: i64, current: &str, code: &str, event: &str) -> Result<bool> {
         let mut conn = self.pool.get()?;
         let now = timestamps::now_string();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "UPDATE queue SET ingest_copy_code = ?1, ingest_copy_at = ?2, updated_at = ?2
+            "UPDATE queue SET ingest_copy_code = ?1, updated_at = ?2
              WHERE id = ?3 AND ingest_copy_state = 'done'
                AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?4",
             params![code, now, id, current],
@@ -6223,11 +6224,18 @@ impl Repository {
     pub fn ingest_copy_states(&self, ids: &[i64]) -> Result<Vec<IngestCopyState>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ingest_copy_state, ingest_copy_code, ingested_at IS NOT NULL, file_path FROM queue
+            "SELECT id, ingest_copy_state, ingest_copy_code, ingested_at IS NOT NULL, file_path, ingest_copy_to FROM queue
              WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
         )?;
         let rows = stmt.query_map(params![serde_json::to_string(ids)?], |r| {
-            Ok(IngestCopyState { id: r.get(0)?, state: r.get(1)?, code: r.get(2)?, ingested: r.get(3)?, file_path: r.get(4)? })
+            Ok(IngestCopyState {
+                id: r.get(0)?,
+                state: r.get(1)?,
+                code: r.get(2)?,
+                ingested: r.get(3)?,
+                file_path: r.get(4)?,
+                copy_to: r.get(5)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

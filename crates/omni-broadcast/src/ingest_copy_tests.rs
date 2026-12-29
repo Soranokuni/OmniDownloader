@@ -7,8 +7,8 @@ use crate::delivery::{short_writes, sweep_ingest_copy_target};
 use crate::ingest::{unmark_ingested, UningestOutcome, INGESTED_DIR};
 use omni_core::models::{JobStatus, NewJob};
 use omni_core::repository::{IngestRow, DEFAULT_DEDUP_WINDOW_HOURS};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const OWNER: &str = "host:1:0";
 const ACTOR: &str = "mcr-test";
@@ -648,11 +648,17 @@ async fn a_move_that_did_not_happen_is_written_once_it_can_be() {
     let r = rig();
     let (id, original) = r.one();
     let repo = r.repo.clone();
+    let reached = Arc::new(AtomicBool::new(false));
+    let there = reached.clone();
     let hook = at(CopyStep::BeforeMove, move |_| {
         repo.refuse_ingest_copy_ends(true).unwrap();
+        there.store(true, Ordering::SeqCst);
         anyhow::bail!("a test refuses the move")
     });
     let mut end = go(&r, id, Seams { waits: QUICK, ..hook }).await;
+    while !reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(end.try_recv().is_err(), "the work ended with its end not written");
     assert_eq!(r.press(id).await.0, StartOutcome::Busy);

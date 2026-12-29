@@ -1705,7 +1705,7 @@ fn health_is_told_in_plain_greek() {
     assert!(toast.contains("if (document.hidden) node.leave.hold();\n    else node.leave.run();"), "a hidden page's news runs out unseen");
     for module in ["desk.js", "mcr.js", "inbox.js", "approval.js", "notify.js", "user.js", "undo.js"] {
         let src = assets.get(&format!("static/{module}")).unwrap();
-        assert!(src.contains("import { toast } from '/static/toast.js?v="), "{module} does not use the desk's messages");
+        assert!(src.contains("import { toast, clearError } from '/static/toast.js?v=") || src.contains("import { toast } from '/static/toast.js?v="), "{module} does not use the desk's messages");
         let app_import = src.split("from '/static/app.js").next().and_then(|s| s.rsplit("import").next()).unwrap_or("");
         assert!(!app_import.contains("toast"), "{module} still takes toast() from app.js");
     }
@@ -4946,7 +4946,9 @@ fn the_desk_is_readable() {
 
     // 7. Under the sticky header: one variable, the page's scroll padding; no card counts it twice.
     assert!(has(":root", "--sticky-top: 61px;") && has("html", "scroll-padding-top: calc(var(--sticky-top) + 12px);"), "a focused card hides under the header");
-    assert!(!css.contains("scroll-margin-top"), "a card adds the header's height a second time");
+    // Only what is in the bars themselves takes it back: the focus on it must not move the page (P27.2).
+    assert_eq!(css.matches("scroll-margin-top").count(), 1, "a card adds the header's height a second time");
+    assert!(css.contains(".topbar :is(a, button, input), .desk-page .tabs :is(a, button, input) { scroll-margin-top: calc(-1 * var(--sticky-top) - 12px); }"), "the focus on a button of the header moves the page");
     assert!(has(".rail-sticky", "top: calc(var(--sticky-top) + 12px);"), "the rail sticks under the header by a number of its own");
 
     // 8. Targets: «Τεχνικές λεπτομέρειες» and the other folds 28 px buttons; the rest at least 24 px.
@@ -5598,7 +5600,7 @@ fn the_ingest_button_copies_into_dalet_only_in_copy_mode() {
     // A video: its button's words, title and request.
     let builder = function_body(desk, "jobActions");
     assert!(builder.contains("const copy = ingestCopy();\n  if (copy) RUN.ingest = (j, anchor) => copyJob(j, after, anchor);"), "the press does not act in the mode the card was drawn with:\n{builder}");
-    let on = builder.find("else if (next === 'ingest' && copy) first = button('ingest', 'btn btn-state', t('action.ingest_copy'), t('desk.dalet.title'));").expect("no button in copy mode");
+    let on = builder.find("else if (next === 'ingest' && copy) first = button('ingest', 'btn btn-state', t('action.ingest_copy'), t(copyTrouble(job) === 'move' ? 'desk.dalet.title_move' : 'desk.dalet.title'));").expect("no button in copy mode");
     let off = builder.find("else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));").expect("no button with the copy off");
     assert!(on < off, "copy mode is never reached");
     assert!(function_body(desk, "startCopy").contains("api(`/api/jobs/${id}/ingested?mode=copy${again ? '&again=1' : ''}`, { method: 'POST' })"), "a copy's request does not say its mode");
@@ -5629,6 +5631,7 @@ fn the_ingest_button_copies_into_dalet_only_in_copy_mode() {
         ("mail.dalet.button", "Ingest στο Dalet ({n})"),
         ("mail.dalet.running", "Αντιγράφεται στο Dalet… ({n})"),
         ("desk.dalet.running", "Αντιγράφεται στο Dalet…"),
+        ("desk.dalet.title_move", "Το βίντεο είναι ήδη στο Dalet. Το κουμπί μετακινεί μόνο το αρχικό στον υποφάκελο Ingested."),
         ("desk.dalet.title", "Αντιγράφει το βίντεο στον φάκελο του Dalet και μετά μετακινεί το αρχικό στον υποφάκελο Ingested. Μην το περάσετε και με το χέρι."),
     ] {
         assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
@@ -5703,7 +5706,8 @@ fn a_running_copy_closes_the_gate_and_a_failed_one_says_why() {
 /// started; a press is told once, when all of its copies ended; a part is told as a part, and each
 /// file that did not get there is named with its reason. A second copy is asked first, never in red,
 /// and the undo says that the copy stayed in Dalet.
-/// Negative controls: the `done_some` line of `tellCopies` removed → fails; `asks` sent with no
+/// Negative controls: `clearCopyErrors(jobs)` or the `refocus()` call of `followCopies` removed → fails
+/// (here and in `desk_page/checks.js`); the `done_some` line of `tellCopies` removed → fails; `asks` sent with no
 /// `confirmDialog` → fails.
 #[test]
 fn a_copy_into_dalet_is_told_when_it_ended_and_a_part_as_a_part() {
@@ -5719,10 +5723,34 @@ fn a_copy_into_dalet_is_told_when_it_ended_and_a_part_as_a_part() {
     let tell = function_body(desk, "tellCopies");
     assert!(tell.contains("const ok = rows.filter((r) => r.ingested);"), "a copy with no move counts as done");
     assert!(tell.contains("if (ok.length < pressed) words = tn('desk.dalet.done_some', ok.length, { total: pressed });"), "a part is told as all:\n{tell}");
-    assert!(tell.contains("if (rest.length) toast(rest.map((r) => `${r.name}: ${why(r)}`).join(' · '), 'bad');"), "a failed file is not named with its reason:\n{tell}");
+    assert!(tell.contains("if (rest.length) copyError(rest.map((r) => ({ id: r.id, name: r.name, why: why(r) })));"), "a failed file is not named with its reason:\n{tell}");
     for key in ["desk.dalet.done_some.one", "desk.dalet.done_some.other"] {
-        assert!(words[key].starts_with("Μόνο ") && words[key].contains("από τα {total} βίντεο"), "`{key}` reads as a full success: {}", words[key]);
+        assert!(words[key].starts_with("Ολοκληρώθηκ") && words[key].contains(" μόνο ") && words[key].contains("από τα {total} βίντεο"), "`{key}` reads as a full success: {}", words[key]);
     }
+    // P27.3: the fact comes first, as a narrow card cuts the line; one video under the name Dalet got.
+    for (key, text) in [
+        ("desk.dalet.done.one", "Στο Dalet: {name}. Το αρχικό μετακινήθηκε στο Ingested."),
+        ("desk.dalet.done.other", "Στο Dalet: {n} βίντεο. Τα αρχικά μετακινήθηκαν στο Ingested."),
+        ("desk.dalet.done_as", "Στο Dalet ως {as}. Το αρχικό μετακινήθηκε στο Ingested."),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+    let renamed = tell.find("if (ok.length === 1 && as && as !== ok[0].asked) words = t('desk.dalet.done_as', { as });").expect("a copy with another name is told under the old one");
+    assert!(renamed < tell.find("if (ok.length < pressed)").unwrap(), "a part with another name is told as all");
+    // P27.3: a press takes away the red messages of its own videos, before it can show new ones; no other.
+    let clear = follow.find("clearCopyErrors(jobs);").expect("an old red message stays");
+    assert!(clear < follow.find("copyError(").expect("a refusal is not kept by its videos"), "a press takes away its own message");
+    assert!(!follow.contains("toast(stale.message") && follow.contains("told.some((j) => j.code)) copyError(lines)"), "a refusal's message has no videos:\n{follow}");
+    assert!(function_body(&assets["static/toast.js"], "clearError").contains("if (node && node.isConnected) drop(node);"), "a message that goes drops the focus");
+    // P27.3: «Άκυρο» gives the focus back, by its address: the list was drawn again behind the question.
+    assert!(follow.contains("if (refocus) refocus();\n    return;"), "the focus is lost after the question:\n{follow}");
+    assert!(function_body(desk, "copyJob").find("focusAddress(").expect("no address") < function_body(desk, "copyJob").find("startCopy(").unwrap());
+    let mail = function_body(inbox, "ingestMail");
+    assert!(mail.find("const addr = actedFocus;").expect("no address") < mail.find("await api(").unwrap(), "the address may be another act's by then");
+    assert!(mail.contains("refocus: () => restoreFocus(listHost(), addr)"), "{mail}");
+    // P27.3: a video on its way to Dalet is not counted among the delivered ones too.
+    let status = function_body(inbox, "rowStatus");
+    assert!(status.contains("for (const j of js) if (tone(j) in c && !isCopying(j)) c[tone(j)] += 1;") && status.contains("const other = c.ok - ready;"), "{status}");
 
     // The watcher: first at 700 ms, then every 2 s, one question at a time, on through a lost answer.
     let ask = function_body(desk, "askCopies");

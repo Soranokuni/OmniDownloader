@@ -191,7 +191,7 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
     },
 
     watchfolder() {
-      const path = textInput('wz-wf', S.cfg.watchfolder_resolved || S.cfg.watchfolder_path,
+      const path = textInput('wz-wf', S.watch.text ?? (S.cfg.watchfolder_resolved || S.cfg.watchfolder_path),
         '\\\\192.168.4.42\\FileIngest');
       const result = el('p', { class: 'note', style: 'white-space:pre-line' });
       // Shown in every mode when the test says access denied: the usual cause is a service
@@ -224,7 +224,7 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
           S.watch = text === path.value ? { tested: r.ok === true, ok: r.ok === true, answer: r, saved: false, text }
             : { tested: false, ok: null, answer: null, saved: false };
         } catch (err) {
-          S.watch = { tested: false, ok: false, answer: { message: probeError(err) }, saved: false };
+          S.watch = { tested: false, ok: false, answer: { message: probeError(err) }, saved: false, text };
         }
         btn.disabled = false; paint(); refresh();
       } }, t('wizard.test'));
@@ -742,7 +742,8 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
   };
 
   // The page's language switch redraws the open step; values typed on it and
-  // not yet saved are filled again from the saved settings.
+  // not yet saved are filled again from the saved settings, but for a tested
+  // folder: its result stays beside it.
   onLanguageChange(() => show());
   show();
 }

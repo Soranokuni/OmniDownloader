@@ -57,6 +57,9 @@ html { height: 100%; }
 /* It holds for every card (a mail, a video, a queue or review card, an approval card), with 12 px
  * under the header: no card adds a `scroll-margin-top` of its own, which would count it twice. */
 html { scroll-padding-top: calc(var(--sticky-top) + 12px); }
+/* What is in the header and the tabs is in view already: the focus on it (a dialog closed, the Tab key)
+ * must not scroll the page to clear it of itself (P27.2). */
+.topbar :is(a, button, input), .desk-page .tabs :is(a, button, input) { scroll-margin-top: calc(-1 * var(--sticky-top) - 12px); }
 
 body {
   margin: 0;

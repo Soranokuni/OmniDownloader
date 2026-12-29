@@ -9,7 +9,7 @@
  */
 
 import { api, el, render, safeHref, icon } from '/static/app.js?v=11';
-import { toast } from '/static/toast.js?v=29';
+import { toast, clearError } from '/static/toast.js?v=29';
 import { STATUS, isPhoto, needsAttention } from '/static/status.js?v=29';
 import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=41';
 import { undoToast, pressAnswered } from '/static/undo.js?v=30';
@@ -942,19 +942,51 @@ export async function startCopy(id, again = false) {
 
 /** «Ingest στο Dalet» of one video. */
 export async function copyJob(job, after, anchor = null) {
+  const list = anchor?.closest('[role="tabpanel"]') || document.body;
+  const addr = focusAddress(list);
   await followCopies([await startCopy(job.id)], {
     nameOf: () => deliveredName(job),
     after,
     answer: (words) => undoToast(words, () => uningestJob(job, after), { anchor }),
+    refocus: () => restoreFocus(list, addr),
   });
+}
+
+/** The red messages about copies still on screen: { node, lines: [{ id, name, why }] }. */
+let copyErrors = [];
+
+/** Each video with its reason; those with one reason (no folder: all of a mail) are named together. */
+function copyWords(lines) {
+  const by = new Map();
+  for (const { name, why } of lines) by.set(why, [...(by.get(why) || []), name].filter(Boolean));
+  return [...by].map(([why, names]) => (names.length ? `${names.join(', ')}: ${why}` : why)).join(' · ');
+}
+
+function copyError(lines) {
+  copyErrors.push({ node: toast(copyWords(lines), 'bad'), lines });
+}
+
+/** A new press on any of `jobs`: what an earlier one said of them is over. What it said of other
+ *  videos stays: the card of one refused at the press shows nothing of it. */
+function clearCopyErrors(jobs) {
+  const old = copyErrors.filter(({ node }) => node.isConnected);
+  copyErrors = [];
+  for (const e of old) {
+    const rest = e.lines.filter((l) => !jobs.some((j) => j.id === l.id));
+    if (rest.length === e.lines.length) { copyErrors.push(e); continue; }
+    clearError(e.node);
+    if (rest.length) copyError(rest);
+  }
 }
 
 /**
  * What a press's answers lead to: the refused ones are told now, the started ones when they have
  * all ended, and a second copy of what may be in Dalet already is asked first. `nameOf(id)`: the
- * file's name when the answer has none; `answer(words, ids)`: the «Αναίρεση» of what succeeded.
+ * file's name when the answer has none; `answer(words, ids)`: the «Αναίρεση» of what succeeded;
+ * `refocus()`: the focus back to where the press was, after «Άκυρο» (the list was drawn again behind it).
  */
-export async function followCopies(jobs, { nameOf, after, answer }, asked = false) {
+export async function followCopies(jobs, { nameOf, after, answer, refocus = null }, asked = false) {
+  clearCopyErrors(jobs);
   const asks = asked ? [] : jobs.filter((j) => j.code === 'ALREADY_COPIED' || j.code === 'CHECK_DALET');
   const refused = jobs.filter((j) => (j.code || j.kind === 'pending') && !asks.includes(j));
   const started = jobs.filter((j) => j.kind === 'started').map((j) => ({ id: j.id, name: j.name || nameOf(j.id) }));
@@ -965,13 +997,14 @@ export async function followCopies(jobs, { nameOf, after, answer }, asked = fals
   after();
   const stale = refused.find((j) => j.code === 'MODE_CHANGED');
   if (stale) {
-    toast(stale.message, 'bad');
+    copyError([{ id: stale.id, why: stale.message }]);
     modeChanged(stale.code);
   }
   const told = refused.filter((j) => j.code !== 'MODE_CHANGED');
   if (told.length) {
-    const words = told.map((j) => `${j.name || nameOf(j.id)}: ${j.message || t('desk.ingest.pending')}`).join(' · ');
-    toast(words, told.some((j) => j.code) ? 'bad' : 'warn');
+    const lines = told.map((j) => ({ id: j.id, name: j.name || nameOf(j.id), why: j.message || t('desk.ingest.pending') }));
+    if (told.some((j) => j.code)) copyError(lines);
+    else toast(copyWords(lines), 'warn');
   }
   if (!asks.length) return;
   const line = (j) => {
@@ -983,7 +1016,10 @@ export async function followCopies(jobs, { nameOf, after, answer }, asked = fals
     title: t('desk.dalet.again.title'),
     body: [...asks.map(line), t('desk.dalet.again.look')],
     confirm: t('desk.dalet.again.button'),
-  }))) return;
+  }))) {
+    if (refocus) refocus();
+    return;
+  }
   const answers = [];
   for (const j of asks) {
     const r = await startCopy(j.id, true);
@@ -999,7 +1035,10 @@ function tellCopies(rows, pressed, answer) {
   // Taken back meanwhile on another desk: neither a success nor a failure.
   const rest = rows.filter((r) => !r.ingested && r.state !== 'undone');
   if (ok.length) {
-    let words = tn('desk.dalet.done', ok.length, { name: ok[0].name });
+    const as = ok[0].copied_as;
+    let words = tn('desk.dalet.done', ok.length, { name: ok[0].asked });
+    // Its name was taken in Dalet: the one it got, to be found there.
+    if (ok.length === 1 && as && as !== ok[0].asked) words = t('desk.dalet.done_as', { as });
     if (ok.length < pressed) words = tn('desk.dalet.done_some', ok.length, { total: pressed });
     answer(words, ok.map((r) => r.id));
   }
@@ -1007,7 +1046,7 @@ function tellCopies(rows, pressed, answer) {
     if (r.state === 'failed') return copyWhy(r.code);
     return r.state === 'done' ? copyWhy(r.code || 'MOVE_FAILED') : t('desk.dalet.unknown');
   };
-  if (rest.length) toast(rest.map((r) => `${r.name}: ${why(r)}`).join(' · '), 'bad');
+  if (rest.length) copyError(rest.map((r) => ({ id: r.id, name: r.name, why: why(r) })));
 }
 
 /* One watcher per desk, for every copy this page started: the first question soon after the press,
@@ -1059,7 +1098,7 @@ function settleCopies(ids, told) {
       if (row && !row.ingested && row.state === 'done' && !row.code && ++was.landed < COPY_LANDED_ASKS) continue;
       p.left.delete(id);
       startedHere.delete(id);
-      p.rows.push({ id, state: null, ...row, name: (row && row.name) || was.name });
+      p.rows.push({ id, state: null, ...row, name: (row && row.name) || was.name, asked: was.name });
       redraw.add(p.after);
     }
   }
@@ -1439,7 +1478,7 @@ export function jobActions(job, opts) {
   if (next === 'cut') first = button('cut', 'btn btn-state warn', t('action.cut'), t('card.note.cut'));
   else if (next === 'retry') first = button('retry', 'btn btn-state warn', t('action.retry'));
   else if (next === 'finish') first = button('finish', 'btn btn-state warn', t('action.done'), finishTitle(job));
-  else if (next === 'ingest' && copy) first = button('ingest', 'btn btn-state', t('action.ingest_copy'), t('desk.dalet.title'));
+  else if (next === 'ingest' && copy) first = button('ingest', 'btn btn-state', t('action.ingest_copy'), t(copyTrouble(job) === 'move' ? 'desk.dalet.title_move' : 'desk.dalet.title'));
   else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));
   // Its copy to Dalet runs (P27.1): the same button, off, in its place.
   else if (opts.ctx !== 'review' && !isGone(job) && isCopying(job)) first = el('button', { class: 'btn btn-state', type: 'button', disabled: true, 'data-act': 'ingest' }, t('desk.dalet.running'));

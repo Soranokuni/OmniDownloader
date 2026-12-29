@@ -7,7 +7,7 @@ import * as desk from '/static/desk.js?v=46';
 import * as notify from '/static/notify.js?v=41';
 import { syncApproval } from '/static/approval.js?v=41';
 import { confirmDialog, dialogOpen } from '/static/dialog.js?v=29';
-import { clearNews } from '/static/toast.js?v=29';
+import { clearNews, toast } from '/static/toast.js?v=29';
 import { t, tn } from '/static/text.js?v=27';
 
 const same = (got, want, what = '') => {
@@ -52,6 +52,13 @@ const job = (id, more = {}) => ({
   id, url: `https://news.example/video/${id}`, slug: `${id}_PAPADOPOULOS_THEMA`, journalist: 'PAPADOPOULOS', index_str: String(id),
   status: 'REQUIRES_REVIEW', stage: 'EXTRACT', progress: 0, created_at: '2026-12-29T08:00:00.000Z', updated_at: '2026-12-29T08:10:00.000Z', ...more,
 });
+/** A delivered video; `mailOf`: a mail of today with these videos. */
+const delivered = (id, more = {}) => job(id, { status: 'COMPLETED', stage: 'DONE', file_path: `D:\\watch\\${id}_THEMA.mxf`, ...more });
+const mailOf = (jobs, more = {}) => ({
+  kind: 'mail', key: '<m1@news.example>', at: new Date().toISOString(), subject: 'THEMATA', from_name: 'N. Papadopoulos', from_address: 'n@news.example',
+  journalist: 'PAPADOPOULOS', how: null, outcome: 'JOBS', preview: '', attachments: 0, jobs, removed: 0, archived_jobs: 0, mail_archived: false,
+  ingested: 0, open_links: 0, other_links: 0, advice: null, dismissed: null, today: true, ...more,
+});
 const status = (n, more = {}) => ({ checks: {}, queue: { waiting_today: n, waiting_older: 0, oldest_today_at: null, today_since: SINCE, ...more } });
 /** What the desk said of videos that need a person, since it was last asked. */
 const told = () => {
@@ -87,6 +94,11 @@ export const checks = [
       const under = box(p.$('.topbar')).bottom;
       if (name === 'mcr.html') same(Math.round(box(p.$('.tabs')).top), Math.round(under), 'the tabs');
       if (name === 'admin.html') ok(box(p.$('.admin-nav')).top >= under, 'the header covers the sidebar');
+      // The focus goes back to a button up there when a dialog closes: the page stays where it was.
+      for (const b of p.doc.querySelectorAll('.topbar :is(a, button), .desk-page .tabs :is(a, button)')) {
+        b.focus();
+        same(p.win.scrollY, 3500, `${name}: the focus on #${b.id} moved the page`);
+      }
       p.close();
     }
   }],
@@ -108,6 +120,7 @@ export const checks = [
     overlay().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
     ok(dialogOpen(), 'a press that began elsewhere closed it');
     pointer(overlay(), 2);
+    ok(!overlay().dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, detail: 2 })), 'it takes the focus out of the box');
     ok(dialogOpen(), 'the second click closed it');
     pointer(overlay(), 1);
     ok(!dialogOpen(), 'a click outside does not close it');
@@ -330,6 +343,100 @@ export const checks = [
     const stages = [...p.doc.querySelectorAll('#my-jobs > .card')].map((c) => c.textContent.includes(t('user.stage', { text: '' }).trim()));
     same(stages, [false, true, true, false]);
     p.close();
+  }],
+  // P27.3, «Ingest στο Dalet».
+  ['a press takes away the red message of its own videos, and says the name Dalet got', async () => {
+    const red = () => [...document.querySelectorAll('.toast.bad .toast-text')].map((n) => n.textContent);
+    const press = (id) => desk.copyJob(delivered(id), () => {});
+    const refused = { status: 409, error: { code: 'BUSY', message: 'busy' } };
+    let end = { state: 'failed', code: 'NO_SPACE', ingested: false };
+    const starts = (id) => ({ status: 'started', kind: 'started', name: `${id}_THEMA.mxf` });
+    server = {
+      'POST /api/jobs/21/ingested': starts(21),
+      'POST /api/jobs/22/ingested': starts(22),
+      'GET /api/jobs/ingest-state': ({ query }) => ({ jobs: query.get('ids').split(',').map((id) => ({ id: Number(id), name: `${id}_THEMA.mxf`, copied_as: null, ...end })) }),
+    };
+    desk.setIngestCopy(true);
+    toast('another', 'bad');
+    await press(21);
+    await press(22);
+    const why = (id) => `${id}_THEMA.mxf: ${desk.copyWhy('NO_SPACE')}`;
+    await until(() => red().length === 3, 'both failures');
+    same(red().sort(), [why(21), why(22), 'another'].sort());
+    end = { state: 'done', code: null, ingested: true, copied_as: '21_THEMA_2.mxf' };
+    await press(21);
+    same(red().sort(), [why(22), 'another'].sort(), 'as the new press starts');
+    const said = () => [...document.querySelectorAll('.undo .rc-text')].map((n) => n.textContent);
+    await until(() => said().includes(t('desk.dalet.done_as', { as: '21_THEMA_2.mxf' })), 'the name in Dalet');
+    same(red().sort(), [why(22), 'another'].sort(), 'after it succeeded');
+    // Two of a mail refused in one message: a press on one leaves what was said of the other.
+    const no = (id, message = 'gone') => ({ id, code: 'MISSING', name: `${id}.mxf`, message });
+    await desk.followCopies([no(21), no(24, 'other'), no(23)], { nameOf: String, after() {}, answer() {} });
+    ok(red().includes('21.mxf, 23.mxf: gone · 24.mxf: other'), `each is told, one reason once: ${red()}`);
+    await press(21);
+    same(red().sort(), [why(22), '24.mxf: other · 23.mxf: gone', 'another'].sort(), 'the others of the mail');
+    server['POST /api/jobs/22/ingested'] = refused;
+    await press(22);
+    same(red(), ['another', '24.mxf: other · 23.mxf: gone', `${desk.deliveredName(delivered(22))}: busy`], 'a refused press');
+    for (const close of document.querySelectorAll('.toast.bad .toast-close')) close.click();
+    desk.setIngestCopy(false);
+  }],
+  ['the button after a copy that did not move says that it only moves', () => {
+    const title = (more) => desk.jobActions(delivered(23, more), { ctx: 'completed', after() {} }).querySelector('[data-act="ingest"]').title;
+    desk.setIngestCopy(true);
+    same(title({ ingest_copy_state: 'done', ingest_copy_code: 'MOVE_IN_USE' }), t('desk.dalet.title_move'));
+    same(title({ ingest_copy_state: 'failed', ingest_copy_code: 'SIZE' }), t('desk.dalet.title'));
+    desk.setIngestCopy(false);
+    same(title({ ingest_copy_state: 'done', ingest_copy_code: 'MOVE_IN_USE' }), t('desk.ingest.title'), 'switched off');
+  }],
+  ['after «Άκυρο» the focus is on the same button of the card, or of the mail, drawn again', async () => {
+    const asks = { code: 'ALREADY_COPIED', message: 'x', name: '31_THEMA.mxf', at: '2026-12-29T08:00:00.000Z' };
+    let draws = 0;
+    const mail = mailOf([delivered(31)], { state: 'done', section: 'ready', to_ingest: 1 });
+    server = {
+      'GET /api/system/status': { ...status(0), ingest_copy: true },
+      'GET /api/jobs': () => { draws += 1; return { jobs: [delivered(31, { updated_at: new Date(1.8e12 + draws).toISOString() })], total: 1, counts: {} }; },
+      'GET /api/mails': () => ({ entries: [mail], counts: { all: 1 }, total: 1, page: 1, pages: 1, per_page: 25 }),
+      'POST /api/jobs/31/ingested': { status: 409, error: { code: asks.code, message: asks.message }, name: asks.name, at: asks.at },
+      'POST /api/mails/ingested': { status: 'ok', jobs: [{ id: 31, ...asks }] },
+    };
+    for (const [hash, row] of [['#completed', '#completed-body [data-job="31"]'], ['#email', '#inbox-list .mail']]) {
+      const p = await page('mcr.html', { hash });
+      const button = () => p.$(`${row} [data-act="ingest"]`);
+      const label = hash === '#email' ? t('mail.dalet.button', { n: 1 }) : t('action.ingest_copy');
+      await until(() => button() && button().textContent === label, `${hash}: the button`);
+      const old = button();
+      old.focus();
+      old.click();
+      await until(() => p.$('.dlg'), `${hash}: the question`);
+      await until(() => button() !== old, `${hash}: the list drawn again behind it`);
+      p.$('.dlg-actions button').click();
+      await sleep(50);
+      ok(!p.$('.dlg') && !button().disabled, `${hash}: it did not close`);
+      ok(p.doc.activeElement === button(), `${hash}: the focus is on ${p.doc.activeElement.outerHTML.slice(0, 80)}`);
+      p.close();
+    }
+  }],
+  ['a video on its way to Dalet is counted once in its mail\'s status', async () => {
+    const copies = [41, 42, 43].map((id) => delivered(id, { ingest_copy_state: 'running' }));
+    const done = [44, 45].map((id) => delivered(id));
+    const sum = (key, n) => tn(key, n);
+    for (const [name, jobs, more, want] of [
+      ['needs MCR', [...copies, ...done, job(46, { status: 'FAILED' })], { state: 'attention', section: 'needs', to_ingest: 5 }, [sum('mail.dalet.sum.running', 3), sum('mail.sum.done', 2)]],
+      ['needs MCR, all on their way', [...copies, job(46, { status: 'FAILED' })], { state: 'attention', section: 'needs', to_ingest: 3 }, [sum('mail.dalet.sum.running', 3)]],
+      ['active', [...copies, ...done, job(46, { status: 'PENDING', stage: 'QUEUED' })], { state: 'active', section: 'active', to_ingest: 5 }, [sum('mail.dalet.sum.running', 3), sum('mail.sum.done', 2)]],
+      ['ready', [...copies, ...done, delivered(46, { status: 'COMPLETED_MANUAL' })], { state: 'done', section: 'ready', to_ingest: 5 }, [sum('mail.dalet.sum.running', 3), sum('mail.sum.settled', 1)]],
+    ]) {
+      server = {
+        'GET /api/system/status': { ...status(0), ingest_copy: true },
+        'GET /api/mails': { entries: [mailOf(jobs, more)], counts: { all: 1 }, total: 1, page: 1, pages: 1, per_page: 25 },
+      };
+      const p = await page('mcr.html', { hash: '#email' });
+      await until(() => p.$('#inbox-list .mail .mail-more'), `${name}: the row`);
+      same([...p.doc.querySelectorAll('#inbox-list .mail .mail-more .sum-part')].map((n) => n.lastChild.textContent), want, name);
+      if (name === 'ready') ok(p.$('#inbox-list .mail .mail-sum').textContent.includes(t('mail.sum.ready', { n: 2, total: 6 })), 'the ready ones');
+      p.close();
+    }
   }],
 ];
 
