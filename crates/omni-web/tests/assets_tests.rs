@@ -378,24 +378,24 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 45),
-        ("inbox.js", 54),
-        ("approval.js", 40),
-        ("notify.js", 40),
-        ("mcr.js", 84),
-        ("status.js", 28),
-        ("status.css", 15),
-        ("worklist.js", 27),
-        ("undo.js", 29),
-        ("dialog.js", 28),
-        ("keys.js", 26),
-        ("sound.js", 25),
-        ("board.js", 23),
-        ("user.js", 40),
-        ("toast.js", 28),
-        ("text.js", 26),
-        ("text.el.js", 26),
-        ("player.js", 3),
+        ("desk.js", 46),
+        ("inbox.js", 55),
+        ("approval.js", 41),
+        ("notify.js", 41),
+        ("mcr.js", 85),
+        ("status.js", 29),
+        ("status.css", 16),
+        ("worklist.js", 28),
+        ("undo.js", 30),
+        ("dialog.js", 29),
+        ("keys.js", 27),
+        ("sound.js", 26),
+        ("board.js", 24),
+        ("user.js", 41),
+        ("toast.js", 29),
+        ("text.js", 27),
+        ("text.el.js", 27),
+        ("player.js", 4),
         ("timecode.js", 1),
     ] {
         let needle = format!("/static/{module}?v=");
@@ -408,6 +408,13 @@ fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
             }
         }
         assert_eq!(found, [version.to_string()].into(), "{module} is imported under different versions");
+        // The browser tests' own pages: another `?v=` there is another copy of the module, with its own state.
+        for page in [include_str!("desk_page/checks.js"), include_str!("player_page/checks.js")] {
+            for (i, _) in page.match_indices(needle.as_str()) {
+                let rest = &page[i + needle.len()..];
+                assert!(rest.starts_with(&format!("{version}'")), "a browser test imports an old {module}");
+            }
+        }
     }
     let mcr = assets.get("static/mcr.js").expect("mcr.js shipped");
     assert!(mcr.contains("applyJobEvent"), "mcr.js does not apply job events in place");
@@ -1511,10 +1518,10 @@ fn a_refused_secret_save_is_told_in_greek_on_a_greek_page() {
     );
     // The server sends that code.
     assert!(include_str!("../src/routes.rs").contains("\"SECRET_STORE_UNREADABLE\""), "the server never sends the code");
-    // app.js changed in P17.50 and again in P19: every page imports it at v=10.
+    // app.js changed in P17.50, in P19 and in P27: every page imports it at v=11.
     for (name, src) in &assets {
         for (i, _) in src.match_indices("/static/app.js?v=") {
-            assert!(src[i..].starts_with("/static/app.js?v=10'"), "{name} imports an old app.js");
+            assert!(src[i..].starts_with("/static/app.js?v=11'"), "{name} imports an old app.js");
         }
     }
 }
@@ -1870,7 +1877,7 @@ fn the_desk_works_from_the_keyboard() {
     assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
     // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
     let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
-    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=29';"), "keys.js does not reach undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=30';"), "keys.js does not reach undoLast");
     assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
     // E: only on the focused card itself (not a button in its row), through the card's declared act.
     let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
@@ -3058,8 +3065,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=40"), "user.html does not import user.js?v=40");
-    assert!(!page.contains("/static/user.js?v=39"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=41"), "user.html does not import user.js?v=41");
+    assert!(!page.contains("/static/user.js?v=40"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -3136,11 +3143,11 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=71"), "admin.html does not import admin.js?v=71");
-    assert!(!admin.contains("/static/admin.js?v=70"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=72"), "admin.html does not import admin.js?v=72");
+    assert!(!admin.contains("/static/admin.js?v=71"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
-    assert!(login.contains("/static/login.js?v=11"), "login.html does not import login.js?v=11");
-    assert!(!login.contains("/static/login.js?v=10\""), "login.html still imports the old login.js");
+    assert!(login.contains("/static/login.js?v=12"), "login.html does not import login.js?v=12");
+    assert!(!login.contains("/static/login.js?v=11\""), "login.html still imports the old login.js");
 
     let js = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(js.contains("password_change_required"), "admin.js ignores the first-run flag");
@@ -3262,7 +3269,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["40".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["41".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -5776,7 +5783,8 @@ fn the_dalet_copy_card_tests_its_folder_and_has_words_for_every_answer() {
     assert!(settings.contains("api('/api/admin/settings/ingest-copy/test', { method: 'POST', body: { path } })"));
     assert!(settings.contains("api('/api/admin/settings/ingest-copy', { method: 'POST', body: { enabled, path } })"));
     assert_eq!(settings.matches("if (mine !== daletAsked) return;").count(), 2, "an older test's answer covers a newer path");
-    let probe = function_body(settings, "probeText");
+    // P27.2: in admin-common.js, for the wizard too.
+    let probe = function_body(&assets["static/admin-common.js"], "probeText");
     assert!(probe.contains("if (!r.code || !has(key)) return r.message"), "an unknown code hides the server's message:\n{probe}");
 
     for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
@@ -5806,4 +5814,35 @@ fn the_dalet_copy_card_tests_its_folder_and_has_words_for_every_answer() {
             }
         }
     }
+}
+
+/// P27.2, what the browser test (`player_browser_tests.rs`, `desk_page/checks.js`) cannot reach: the
+/// opened mail's offer card shows the end of its address; the mail's own acts tell the alarm how many
+/// videos they bring back, by the server's word and only once it answered; the day is known before the
+/// alarm looks; the wizard says a folder probe's answer in the page's language.
+/// Negative controls: `shortUrl` back in `offerCard` → fails; `expectOwn` before the unarchive → fails.
+#[test]
+fn a_mails_own_undo_and_the_wizards_probe_are_wired() {
+    let assets = all_assets();
+    let inbox = module_code(&assets, "inbox.js");
+    let offer = function_body(&inbox, "offerCard");
+    assert!(offer.contains("title: o.url }, offerUrl(o.url))") && !offer.contains("shortUrl("), "two offers of one site look the same:\n{offer}");
+
+    let archive = function_body(&inbox, "archiveMail");
+    let at = |body: &str, needle: &str| body.find(needle).unwrap_or_else(|| panic!("no {needle}:\n{body}"));
+    assert!(at(archive, "const waited = waitingNow();") < at(archive, "await api('/api/mails/archive'"), "the number before the act is read after it");
+    assert!(at(archive, "await unarchiveWhenStopped(key);") < at(archive, "expectOwn(waitsToday(broughtBack(hidden, back)), waited);"), "expected before the server did it");
+    let restore = function_body(&inbox, "unarchiveMail");
+    assert!(at(restore, "const waited = waitingNow();") < at(restore, "await api('/api/mails/unarchive'"));
+    assert!(at(restore, "await api('/api/mails/unarchive'") < at(restore, "expectOwn(n, waited + n);"), "expected before the server did it");
+    assert!(inbox.contains("jobs.filter((j) => (answer?.restored || []).includes(j.id))"), "a video the server did not bring back is expected");
+    let status = module_code(&assets, "mcr.js");
+    assert!(function_body(&status, "loadStatusOnce").contains("setToday(data.queue);\n  watchStatus(data);"), "the day is not known to the alarm's allowance");
+
+    let wizard = module_code(&assets, "wizard.js");
+    let step = wizard.split("    watchfolder() {").nth(1).and_then(|s| s.split("\n    },\n").next()).expect("the watchfolder step");
+    assert!(step.contains("result.textContent = S.watch.answer ? probeText(S.watch.answer) : '';") && step.matches("probeError(err)").count() == 2, "the wizard answers in the server's English:\n{step}");
+    assert!(!step.contains("r.message") && step.contains("advice.hidden = !/^DENIED/.test((S.watch.answer && S.watch.answer.code) || '');"), "the advice still looks for English words");
+    // A pass is for the path that was asked about, not for one typed meanwhile.
+    assert!(step.contains("body: { path: text }") && step.contains("S.watch = text === path.value ?"), "a passing test is credited to another path:\n{step}");
 }

@@ -8,14 +8,15 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, render, safeHref, icon } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
-import { STATUS, isPhoto } from '/static/status.js?v=28';
-import { undoToast, pressAnswered } from '/static/undo.js?v=29';
-import { confirmDialog } from '/static/dialog.js?v=28';
-import { openPlayer } from '/static/player.js?v=3';
+import { api, el, render, safeHref, icon } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
+import { STATUS, isPhoto, needsAttention } from '/static/status.js?v=29';
+import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=41';
+import { undoToast, pressAnswered } from '/static/undo.js?v=30';
+import { confirmDialog } from '/static/dialog.js?v=29';
+import { openPlayer } from '/static/player.js?v=4';
 import { rangeText, toFrames } from '/static/timecode.js?v=1';
-import { t, tn, has } from '/static/text.js?v=26';
+import { t, tn, has } from '/static/text.js?v=27';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -565,6 +566,7 @@ export function rowOf(node) {
 }
 
 export async function retryJob(job, after) {
+  forgetOwn();
   try {
     await api(`/api/jobs/${job.id}/retry`, { method: 'POST' });
     toast(t('desk.retry.done', { name: fileName(job) }), 'ok');
@@ -575,6 +577,7 @@ export async function retryJob(job, after) {
 export async function overrideJob(job, url, after) {
   const trimmed = (url || '').trim();
   if (!trimmed) { toast(t('desk.override.empty'), 'bad'); return false; }
+  forgetOwn();
   try {
     await api(`/api/jobs/${job.id}/override`, { method: 'POST', body: { url: trimmed } });
     toast(t('desk.override.done', { name: fileName(job) }), 'ok');
@@ -660,12 +663,26 @@ export function renameForm(job, after, rerender) {
     preview);
 }
 
+/** Since when a video is today's (ms, on the server's clock), from every status payload; NaN: not known. */
+let todaySince = NaN;
+export function setToday(queue) {
+  todaySince = queue && typeof queue.today_since === 'string' ? Date.parse(queue.today_since) : NaN;
+}
+
+/** How many of `jobs` the desk's alarm counts: they need a person, and were made or retried today
+ *  (as the server's `waiting_today`). None when the day is not known. */
+export function waitsToday(jobs) {
+  return jobs.filter((j) => needsAttention(j) && Date.parse(j.retry_from || j.created_at) >= todaySince).length;
+}
+
 /** MCR's «Αφαίρεση» (P18.12): cancel and hide, never a delete. Sent at once,
  *  so a running tool stops now; the job leaves the lists and stays in its
  *  mail behind «Εμφάνιση αφαιρεμένων». «Αναίρεση» brings it back, and runs a
  *  video that was waiting or running again. */
 export async function removeJob(job, after, anchor = null) {
+  forgetOwn();
   const name = fileName(job);
+  const waited = waitingNow();
   let removed;
   try {
     removed = await api(`/api/jobs/${job.id}/remove`, { method: 'POST' });
@@ -676,6 +693,7 @@ export async function removeJob(job, after, anchor = null) {
   undoToast(t('desk.remove.done', { name }), async () => {
     try {
       await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
+      expectOwn(waitsToday([{ ...job, status: removed?.was }]), waited);
       if (wasLive) {
         await api(`/api/jobs/${job.id}/retry`, { method: 'POST' });
         toast(t('desk.retry.done', { name }), 'ok');
@@ -694,8 +712,11 @@ export async function removeJob(job, after, anchor = null) {
 
 /** «Επαναφορά» of a removed job (P18.12): it is shown again, with the status it has. */
 export async function restoreJob(job, after) {
+  const waited = waitingNow();
   try {
     await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
+    const n = waitsToday([job]);
+    expectOwn(n, waited + n);
     toast(t('desk.restore.done', { name: fileName(job) }), 'ok');
   } catch (e) { toast(e.message, 'bad'); }
   after();
@@ -704,6 +725,7 @@ export async function restoreJob(job, after) {
 /** MCR cancels a waiting or running video; the row and its history stay (P7.20).
  *  Sent at once, so a running tool stops now; «Αναίρεση» puts it back in the queue. */
 export async function cancelJob(job, after, anchor = null) {
+  forgetOwn();
   const name = fileName(job);
   try {
     await api(`/api/jobs/${job.id}/cancel`, { method: 'POST' });
@@ -741,6 +763,7 @@ export const canFinish = (job) => !job.removed_at && !job.done_at
 
 /** «Ολοκληρώθηκε». */
 export async function finishJob(job, after, anchor = null) {
+  forgetOwn();
   const name = fileName(job);
   if (finishKind(job) === 'manual_delivery' && !(await confirmDialog({
     title: t('desk.markdone.title', { name }),
@@ -788,8 +811,10 @@ export async function unfinishJob(job, after) {
 
 /** «Αρχειοθέτηση»: hidden at once, nothing stopped or deleted; «Αναίρεση» shows it again. */
 export async function archiveJob(job, after, anchor = null) {
+  forgetOwn();
   const done = job.status === 'COMPLETED' || job.status === 'COMPLETED_MANUAL';
   const name = done ? deliveredName(job) : fileName(job);
+  const waited = waitingNow();
   try {
     await api(`/api/jobs/${job.id}/archive`, { method: 'POST' });
   } catch (e) { toast(e.message, 'bad'); return; }
@@ -797,6 +822,7 @@ export async function archiveJob(job, after, anchor = null) {
   undoToast(t('desk.archive.done', { name }), async () => {
     try {
       await api(`/api/jobs/${job.id}/restore`, { method: 'POST' });
+      expectOwn(waitsToday([job]), waited);
       toast(t('desk.restore.done', { name }), 'ok');
     } catch (e) {
       toast(e.message, 'bad');
@@ -1153,6 +1179,15 @@ const isGone = (job) => !!job.removed_at;
 const RETRYABLE = ['REQUIRES_REVIEW', 'FAILED', 'CANCELLED'];
 /** A job's link as a person reads it: without our own `#omni-item=K` (P18.29b). */
 const shownUrl = (url) => String(url ?? '').replace(/#omni-item=\d{1,2}$/, '');
+
+/** An offered video's address in one line (44 letters, what its narrowest card shows): the site and
+ *  the END of the address, where two videos of one site differ (P27.2). */
+export function offerUrl(url) {
+  const s = shownUrl(url).replace(/^https?:\/\/(www\.)?/i, '');
+  if (s.length <= 44) return s;
+  const host = s.split(/[/?#]/, 1)[0].slice(0, 22);
+  return `${host}…${s.slice(host.length + 1 - 44)}`;
+}
 
 /** Not removed or archived, not closed by MCR: a video the opened mail still works on. */
 const working = (j) => !isGone(j) && !j.done_at;

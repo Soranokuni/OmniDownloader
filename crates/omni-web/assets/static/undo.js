@@ -31,9 +31,9 @@
  * waiting at once, best effort. Nothing here builds HTML from a string.
  */
 
-import { el } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
-import { t } from '/static/text.js?v=26';
+import { el } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
+import { t } from '/static/text.js?v=27';
 
 export const UNDO_MS = 8000;
 /** A receipt whose time ended folds this long (app.css `.rc-fold`). */

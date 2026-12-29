@@ -4,11 +4,11 @@
  * Loaded when the section is first opened.
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
-import { runWizard } from '/static/wizard.js?v=40';
-import { sectionShown } from '/static/admin-common.js?v=30';
-import { confirmDialog } from '/static/dialog.js?v=28';
-import { t, has, language } from '/static/admin-text.js?v=29';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=11';
+import { runWizard } from '/static/wizard.js?v=41';
+import { sectionShown, probeText, probeError } from '/static/admin-common.js?v=31';
+import { confirmDialog } from '/static/dialog.js?v=29';
+import { t, language } from '/static/admin-text.js?v=30';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -357,6 +357,8 @@ document.getElementById('test-mail-btn').addEventListener('click', async () => {
 
 const wf = (id) => document.getElementById(id);
 let wfTested = null;
+/** The number of the last test, edit or save: an older test's answer is dropped (P27.2). */
+let wfAsked = 0;
 // The saved path and day-folder switch (P18.3): turning the switch alone saves
 // it with the saved path, which the server tests again.
 let wfSaved = { path: '', perDay: false };
@@ -372,46 +374,45 @@ function wfSavable() {
   wf('wf-save').disabled = wfTested === null && !switchOnly;
 }
 
-wf('wf-path').addEventListener('input', () => { wfTested = null; wfSavable(); });
+wf('wf-path').addEventListener('input', () => {
+  wfTested = null;
+  wfAsked += 1;
+  wf('wf-result').textContent = '';
+  wfSavable();
+});
 wf('wf-per-day').addEventListener('change', wfSavable);
 wf('wf-test').addEventListener('click', async () => {
   const path = wf('wf-path').value;
+  const mine = ++wfAsked;
   showWf(t('admin.wf.testing'), true);
   try {
     const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path, per_journalist_day: wf('wf-per-day').checked } });
-    showWf(r.message, r.ok === true);
+    if (mine !== wfAsked) return;
+    showWf([probeText(r), r.account ? t('admin.dalet.account', { account: r.account }) : ''].filter(Boolean).join('\n'), r.ok === true);
     wfTested = r.ok === true ? path : null;
-  } catch (e) { showWf(e.message, false); wfTested = null; }
+  } catch (e) {
+    if (mine !== wfAsked) return;
+    showWf(probeError(e), false);
+    wfTested = null;
+  }
   wfSavable();
 });
 wf('wf-save').addEventListener('click', async () => {
   const path = wfTested ?? wfSaved.path;
   const perDay = wf('wf-per-day').checked;
+  wfAsked += 1;
   try {
     const r = await api('/api/admin/settings/watchfolder', { method: 'POST', body: { path, per_journalist_day: perDay } });
-    showWf(r.message || (r.pending ? t('admin.wf.saved_pending') : t('admin.saved_in_use')), true);
+    showWf(t(r.pending ? 'admin.wf.saved_pending' : 'admin.saved_in_use'), true);
     wfSaved = { path: wf('wf-path').value, perDay };
     wfTested = null;
     wf('wf-save').disabled = true;
-  } catch (e) { showWf(e.message, false); }
+  } catch (e) { showWf(probeError(e), false); }
 });
 
 /* ------------------------------------------------------------------ *
  * «Ingest στο Dalet» with a copy (P27.1, experimental): test, then save
  * ------------------------------------------------------------------ */
-
-/** What a folder probe found, in the page's language: by its code and params, or in the server's
- *  own words for a code this page does not know. `r`: a test's answer, or a refused save's error. */
-function probeText(r) {
-  const params = r.params || {};
-  const key = r.code === 'MAPPED_DRIVE' && params.full && params.share ? 'admin.probe.MAPPED_DRIVE.full' : `admin.probe.${r.code}`;
-  if (!r.code || !has(key)) return r.message || t('admin.probe.unknown');
-  const words = t(key, params);
-  // A param the server did not send: its own sentence, never a bare {name}.
-  return /\{(path|account|letter|share|full|other|secs|detail)\}/.test(words) && r.message ? r.message : words;
-}
-/** The same for a refused call (api() keeps the whole answer in `body`). */
-const probeError = (e) => probeText({ code: e.code, message: e.message, params: e.body && (e.body.params || (e.body.error && e.body.error.params)) });
 
 /** The path a test passed for; another path needs its own. */
 let daletTested = null;

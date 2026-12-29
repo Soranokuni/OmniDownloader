@@ -344,7 +344,7 @@ English (§6). This guide quotes the English screens.
    - Click **Test**. The test runs in the service, as the service account. It
      makes the folder if it is missing. It writes a probe file, renames it and
      deletes it. It must finish in 15 seconds.
-   - If the result is "access denied", the screen gives the account that needs
+   - If the service cannot write there, the screen gives the account that needs
      **Modify** on the share and on the folder. It tells you the cause: the
      service does not run as an account that the share accepts. It tells you
      how to run the service as a named account. On an installation with Setup,

@@ -9,9 +9,9 @@
  * journalist names). They are text nodes, never HTML.
  */
 
-import { api, el, render, toast, logout } from '/static/app.js?v=10';
-import { runWizard } from '/static/wizard.js?v=40';
-import { t, mountLanguageSwitch } from '/static/admin-text.js?v=29';
+import { api, el, render, toast, logout } from '/static/app.js?v=11';
+import { runWizard } from '/static/wizard.js?v=41';
+import { t, mountLanguageSwitch } from '/static/admin-text.js?v=30';
 
 // P13.6: the page's words in the chosen language (Greek by default) before
 // anything reads them, the search index included.
@@ -89,11 +89,11 @@ document.getElementById('logout-btn').addEventListener('click', logout);
 
 // One URL per module; each is imported once, when its section is first opened.
 const MODULES = {
-  overview: () => import('/static/admin-overview.js?v=32'),
-  settings: () => import('/static/admin-settings.js?v=33'),
-  people: () => import('/static/admin-people.js?v=31'),
-  sites: () => import('/static/admin-sites.js?v=32'),
-  maintenance: () => import('/static/admin-maintenance.js?v=31'),
+  overview: () => import('/static/admin-overview.js?v=33'),
+  settings: () => import('/static/admin-settings.js?v=34'),
+  people: () => import('/static/admin-people.js?v=32'),
+  sites: () => import('/static/admin-sites.js?v=33'),
+  maintenance: () => import('/static/admin-maintenance.js?v=32'),
 };
 const SECTIONS = Object.keys(MODULES);
 const loaded = new Map();
@@ -135,6 +135,17 @@ function route() {
   showSection(name);
   if (holder && !SECTIONS.includes(wanted)) card.scrollIntoView({ block: 'start' });
 }
+
+/* A table wider (or longer) than its card scrolls inside it (P27.2); then, and only then, the card
+ * is a stop of the Tab key, so the arrows can scroll it. The column's height changes with every
+ * table that is filled, shown or added, so watching it is enough. */
+const column = document.querySelector('.admin-layout > div');
+new ResizeObserver(() => {
+  for (const card of column.querySelectorAll('.card.flush')) {
+    if (card.scrollWidth > card.clientWidth || card.scrollHeight > card.clientHeight) card.tabIndex = 0;
+    else card.removeAttribute('tabindex');
+  }
+}).observe(column);
 
 /* ------------------------------------------------------------------ *
  * Search over setting names: shows the matching cards of every section

@@ -8,8 +8,9 @@
  * English with the page's language switch, which redraws the open step.
  */
 
-import { api, el, render, toast } from '/static/app.js?v=10';
-import { t, onLanguageChange } from '/static/admin-text.js?v=29';
+import { api, el, render, toast } from '/static/app.js?v=11';
+import { t, onLanguageChange } from '/static/admin-text.js?v=30';
+import { probeText, probeError } from '/static/admin-common.js?v=31';
 
 // Each mode's name and summary are `wizard.mode.<id>` and `wizard.mode.<id>.about`.
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -77,7 +78,7 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
     cfg: null,
     step: 'welcome',
     // Per-screen state that must survive Back/Next.
-    watch: { tested: false, saved: false, message: '', ok: null },
+    watch: { tested: false, saved: false, answer: null, ok: null },
     mailDone: false,
     // The values the last passing «Δοκιμή σύνδεσης» was for (P13.4).
     mailPassed: null,
@@ -198,8 +199,9 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
       const advice = el('p', { class: 'note warn', hidden: true }, t('wizard.wf.denied'));
       const paint = () => {
         result.className = `note ${S.watch.ok === true ? 'ok' : (S.watch.ok === false ? 'bad' : '')}`;
-        result.textContent = S.watch.message;
-        advice.hidden = !/access denied/i.test(S.watch.message || '');
+        // Worded when it is drawn: the step is drawn again in the other language.
+        result.textContent = S.watch.answer ? probeText(S.watch.answer) : '';
+        advice.hidden = !/^DENIED/.test((S.watch.answer && S.watch.answer.code) || '');
       };
       const skipWarn = el('p', { class: 'note warn', hidden: true },
         t('wizard.wf.skip_warn', { path: S.cfg.watchfolder_resolved || S.cfg.watchfolder_path }));
@@ -210,16 +212,19 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
       paint();
       path.addEventListener('input', () => {
         // Any edit voids the last test: Save needs a pass for exactly this text.
-        S.watch.tested = false; S.watch.ok = null; S.watch.message = ''; paint(); refresh();
+        S.watch = { tested: false, ok: null, answer: null, saved: false }; paint(); refresh();
       });
       const test = el('button', { class: 'btn', type: 'button', onclick: async (e) => {
         const btn = e.currentTarget;
+        const text = path.value;
         btn.disabled = true; result.className = 'note'; result.textContent = t('wizard.wf.testing');
         try {
-          const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path: path.value } });
-          S.watch = { tested: r.ok === true, ok: r.ok === true, message: r.message, saved: false, text: path.value };
+          const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path: text } });
+          // The path was changed meanwhile: this answer is of another one.
+          S.watch = text === path.value ? { tested: r.ok === true, ok: r.ok === true, answer: r, saved: false, text }
+            : { tested: false, ok: null, answer: null, saved: false };
         } catch (err) {
-          S.watch = { tested: false, ok: false, message: err.message, saved: false };
+          S.watch = { tested: false, ok: false, answer: { message: probeError(err) }, saved: false };
         }
         btn.disabled = false; paint(); refresh();
       } }, t('wizard.test'));
@@ -234,10 +239,15 @@ export async function runWizard({ defaultAdmin = false, showPasswordCard = null 
         ],
         valid: () => S.watch.tested && S.watch.text === path.value,
         next: async () => {
-          const r = await api('/api/admin/settings/watchfolder', { method: 'POST', body: { path: path.value } });
+          let r;
+          try {
+            r = await api('/api/admin/settings/watchfolder', { method: 'POST', body: { path: path.value } });
+          } catch (err) {
+            throw new Error(probeError(err));
+          }
           if (r.restart_required) S.restart = true;
           // Jobs were running: the new folder is used once they finish (P13.2).
-          S.watchPending = r.pending ? r.message : '';
+          S.watchPending = r.pending ? t('admin.wf.saved_pending') : '';
           S.cfg.watchfolder_path = path.value.trim();
         },
       };

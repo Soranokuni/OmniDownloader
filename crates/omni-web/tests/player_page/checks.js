@@ -4,10 +4,10 @@
  * is ours. Each check is `[name, async () => …]`; a throw is a failure. */
 
 import * as tc from '/static/timecode.js?v=1';
-import { openPlayer } from '/static/player.js?v=3';
-import { eventText, eventClass } from '/static/desk.js?v=45';
-import { dialogOpen } from '/static/dialog.js?v=28';
-import { t } from '/static/text.js?v=26';
+import { openPlayer } from '/static/player.js?v=4';
+import { eventText, eventClass } from '/static/desk.js?v=46';
+import { dialogOpen } from '/static/dialog.js?v=29';
+import { t } from '/static/text.js?v=27';
 
 const same = (got, want, what = '') => {
   const [a, b] = [JSON.stringify(got), JSON.stringify(want)];
@@ -101,6 +101,8 @@ const pointer = (node, kind, frame) => {
 };
 const go = () => $('.pl-go');
 const words = () => $('.pl-words').textContent;
+/** A press and its click on what is behind the window (P27.2: a click alone closes nothing). */
+const outside = () => { $('.dlg-overlay').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); $('.dlg-overlay').click(); };
 
 export const checks = [
   ['times are read and printed in whole frames', () => {
@@ -184,11 +186,11 @@ export const checks = [
   ['what was marked is kept, and a click outside does not lose it', async () => {
     answer = { get: source() };
     await open({}, { ...JOB, id: 9 });
-    $('.dlg-overlay').click();
+    outside();
     ok(!dialogOpen(), 'with nothing marked a click outside closes');
     await open({}, { ...JOB, id: 9 });
     type(0, '2:00');
-    $('.dlg-overlay').click();
+    outside();
     ok(dialogOpen(), 'a click outside threw the piece away');
     await close();
     await open({}, { ...JOB, id: 9 });

@@ -91,8 +91,8 @@
 .toast.undo .btn { flex: 0 0 auto; }
 .toast.undo[hidden] { display: none; }
 .dlg { max-width: 480px; }
-.dlg-title { margin: 0 0 10px; font-size: 17px; font-weight: 700; color: var(--text); }
-.dlg-text { margin: 0 0 10px; font-size: 14px; line-height: 1.5; color: var(--text-dim); }
+.dlg-title { margin: 0 0 10px; font-size: 17px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.dlg-text { margin: 0 0 10px; font-size: 14px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
 .dlg-actions { justify-content: flex-end; margin-top: 16px; }
 .rename-form { display: flex; flex-direction: column; gap: 6px; }
 .rename-form label { margin: 0; }
@@ -179,7 +179,9 @@ body { font-size: 15px; }
  * the list shows through or beside it. Its layer: above the list (a row with an open menu is 30;
  * desk.js turns or shuts a menu before it reaches the strip), under the header (40, with its
  * panel), the side panel (55), the dialogs (60) and the messages (80); «Βοήθεια»'s menu is in it. */
-.desk-page main { padding-top: 12px; }
+/* Under the list, room for the messages at the bottom right, so its last row can always be scrolled
+ * clear of them (P27.2). */
+.desk-page main { padding-top: 12px; padding-bottom: 320px; }
 #offline-banner, #health-banner, #selfheal-lines { margin-bottom: 8px; }
 .desk-page .tabs {
   position: sticky; top: var(--header-h); z-index: 35;
@@ -289,6 +291,8 @@ select.auto, input.auto { width: auto; }
 .card.pager { padding: 10px 14px; }
 .pager-page { padding: 0 8px; }
 .offer-row { border-top: 1px solid var(--line); padding-top: 10px; }
+.day-bar.fold-bar.offers-bar { color: var(--warn); }
+.offers-body { padding: 0 18px 18px; }
 .row.head-row { gap: 10px; align-items: flex-start; }
 .under-name { margin: 2px 0 0; }
 .url-cell { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

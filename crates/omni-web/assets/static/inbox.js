@@ -16,8 +16,8 @@
  * half-typed link is never lost.
  */
 
-import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
+import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, overrideJob, queueOffer, canRename,
@@ -25,16 +25,18 @@ import {
   keepFocus, focusAddress, restoreFocus,
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder, pieceNote, linkTitleNode,
   ingestCopy, isCopying, copyTrouble, copySig, copyNote, startCopy, followCopies, modeChanged,
-} from '/static/desk.js?v=45';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=29';
+  offerUrl, waitsToday,
+} from '/static/desk.js?v=46';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=30';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=28';
-import { whyText } from '/static/worklist.js?v=27';
-import { t, tn } from '/static/text.js?v=26';
-import { navCard } from '/static/keys.js?v=26';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=28';
+} from '/static/status.js?v=29';
+import { whyText } from '/static/worklist.js?v=28';
+import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=41';
+import { t, tn } from '/static/text.js?v=27';
+import { navCard } from '/static/keys.js?v=27';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=29';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -1177,6 +1179,7 @@ function flipFold(key) {
 /** «Απόρριψη N προτεινόμενων»: exactly the sure mails on screen at the click. The server judges
  *  each again and leaves one that changed; one receipt says both, its «Αναίρεση» lists them again. */
 async function dismissAdvised(f) {
+  forgetOwn();
   if (f.act.getAttribute('aria-busy') === 'true') return;
   const keys = foldKeys(f);
   if (!keys.length) return;
@@ -2230,6 +2233,8 @@ async function archiveMail(button, key, rule = null, advised = false) {
   const row = actOn(button);
   button.disabled = true;
   slotBusy(button, true);
+  forgetOwn();
+  const waited = waitingNow();
   let r;
   try {
     r = await api('/api/mails/archive', { method: 'POST', body: { key, advised } });
@@ -2260,7 +2265,9 @@ async function archiveMail(button, key, rule = null, advised = false) {
   if (rule) text += ` ${t('mail.reject.done_rule', { who: rule.who })}`;
   undoToast(text, async () => {
     try {
-      await unarchiveWhenStopped(key);
+      const hidden = await jobsOfMail(key);
+      const back = await unarchiveWhenStopped(key);
+      expectOwn(waitsToday(broughtBack(hidden, back)), waited);
     } catch (e) {
       // Still archived, and a rule made with it still holds: both said.
       toast(rule ? `${e.message} ${t('mail.reject.rule_kept')}` : e.message, 'bad');
@@ -2378,6 +2385,18 @@ function ruleReceipt(rule, where = {}) {
   }, where);
 }
 
+/** The videos of a mail as the server has them now, for the alarm only (P27.2): none when it does not say. */
+async function jobsOfMail(key) {
+  try {
+    return (await api(`/api/mails/view?${new URLSearchParams({ kind: 'mail', key, parts: 'jobs' })}`)).jobs || [];
+  } catch {
+    return [];
+  }
+}
+
+/** Those of `jobs` that the unarchive's answer says it shows again. */
+const broughtBack = (jobs, answer) => jobs.filter((j) => (answer?.restored || []).includes(j.id));
+
 /** The undo's unarchive. A video that ran a moment ago may still be stopping
  *  (the server answers STILL_STOPPING): ask again every second, for up to 10 s,
  *  then give up with the server's message. */
@@ -2399,7 +2418,11 @@ async function unarchiveMail(button, key) {
   button.disabled = true;
   slotBusy(button, true);
   try {
-    await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    const hidden = await jobsOfMail(key);
+    const waited = waitingNow();
+    const r = await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    const n = waitsToday(broughtBack(hidden, r));
+    expectOwn(n, waited + n);
     markActed(row);
     toast(t('mail.unarchive.done'), 'ok');
   } catch (e) {
@@ -2947,7 +2970,7 @@ function offerCard(j, o) {
   // Keyed, so a focused «Λήψη και αυτού ως N» is found again after a redraw (P19.10).
   return el('div', { class: 'skipcard offer', 'data-key': `offer:${j.id}:${o.url}` },
     el('div', { class: 'why' }, t('mail.offer', { index: o.index_str })),
-    el('div', { class: 'u', title: o.url }, shortUrl(o.url)),
+    el('div', { class: 'u', title: o.url }, offerUrl(o.url)),
     el('div', { class: 'row tight' },
       href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer' }, icon('external-link'), t('mail.open')) : null,
       el('button', { class: 'btn btn-warn', type: 'button', onClick: () => queueOffer(j.id, o, afterAction) }, icon('plus'), t('mail.offer.queue', { index: o.index_str }))));

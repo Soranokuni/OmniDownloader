@@ -4,14 +4,17 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-t="admin.page.title">OmniDownloader</title>
-<link rel="stylesheet" href="/static/app.css?v=20">
+<link rel="stylesheet" href="/static/app.css?v=21">
 <link rel="icon" href="data:,">
 <style>
   .admin-layout { display:grid; grid-template-columns: 220px 1fr; gap:20px; align-items:start; }
-  .admin-nav { position:sticky; top:16px; display:flex; flex-direction:column; gap:6px; }
+  .admin-nav { position:sticky; top:calc(var(--sticky-top) + 16px); display:flex; flex-direction:column; gap:6px; }
   .admin-nav a { display:block; padding:8px 12px; border-radius:8px; text-decoration:none; color:inherit; }
   .admin-nav a.active { background:rgba(251,113,133,0.15); font-weight:600; }
+  /* A wide table scrolls inside its own card, never the page (P27.2). */
+  .admin-layout > * { min-width:0; }
   .admin-section { display:flex; flex-direction:column; gap:16px; min-width:0; }
+  .admin-section .card.flush { overflow-x:auto; }
   @media (max-width: 900px) { .admin-layout { grid-template-columns: 1fr; } .admin-nav { position:static; } }
 </style>
 </head>
@@ -859,6 +862,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=71"></script>
+<script type="module" src="/static/admin.js?v=72"></script>
 </body>
 </html>

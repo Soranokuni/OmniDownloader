@@ -18,10 +18,10 @@
  * on screen and where its search field is.
  */
 
-import { el } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=26';
-import { infoDialog, dialogOpen } from '/static/dialog.js?v=28';
-import { undoLast } from '/static/undo.js?v=29';
+import { el } from '/static/app.js?v=11';
+import { t } from '/static/text.js?v=27';
+import { infoDialog, dialogOpen } from '/static/dialog.js?v=29';
+import { undoLast } from '/static/undo.js?v=30';
 
 const actions = new WeakMap();
 let scope = () => null;

@@ -952,7 +952,7 @@ export default {
   'wizard.wf.path_default': 'the “watchfolder” folder next to the program',
   'wizard.wf.about': 'Test creates the folder if it is missing, writes a small probe file, renames it and deletes it. Next saves the path; Next is available only after a passing test.',
   'wizard.wf.testing': 'Testing (up to 15 seconds)…',
-  'wizard.wf.denied': 'Access denied usually means the service runs as an account the share does not accept (a NAS, or a share addressed by IP, does not know the computer account). Change the account the service runs as to a Windows account that has Modify on the share: in Windows open Settings → Apps → Installed apps → OmniIngest → Modify (or run OmniIngest-Setup.exe /change-account from the installation folder) and choose “A Windows account…”. Then test again. You can also skip this step for now and set the watchfolder later.',
+  'wizard.wf.denied': 'This usually means the service runs as an account the share does not accept (a NAS, or a share addressed by IP, does not know the computer account). Change the account the service runs as to a Windows account that has Modify on the share: in Windows open Settings → Apps → Installed apps → OmniIngest → Modify (or run OmniIngest-Setup.exe /change-account from the installation folder) and choose “A Windows account…”. Then test again. You can also skip this step for now and set the watchfolder later.',
   'wizard.wf.skip_warn': 'Finished videos then go to {path}, a folder on this computer that playout never reads: nothing reaches Dalet until you set the share. Set it later from the Setup card.',
 
   // ---- Wizard: mail ----
