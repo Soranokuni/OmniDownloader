@@ -157,6 +157,100 @@ async fn an_article_with_three_own_videos_queues_exactly_its_three() {
     assert_eq!(names(&repo, job.id), three);
 }
 
+/// One HLS video of `secs` as a server has it: the list of its levels, one level, and that level's
+/// two files (named `init.mp4` and `part0.mp4`, beside it).
+async fn hls(bin: &Path, dir: &Path, secs: u32, [master, level, init, part]: [&'static str; 4]) -> Vec<(&'static str, Vec<u8>)> {
+    let made = dir.join(format!("hls{secs}"));
+    std::fs::create_dir_all(&made).unwrap();
+    let input = format!("testsrc=duration={secs}:size=160x120:rate=10");
+    // With a backslash in the list's path ffmpeg writes `init.mp4` into the current folder.
+    let to = |name: &str| made.join(name).to_string_lossy().replace('\\', "/");
+    let args = [
+        "-loglevel", "error", "-f", "lavfi", "-i", &input, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "hls", "-hls_time", "60",
+        "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+        "-hls_segment_filename", &to("part%d.mp4"), &to("level.m3u8"),
+    ]
+    .map(str::to_string);
+    let run = omni_core::process::run_capture(&bin.join("ffmpeg.exe"), args, Duration::from_secs(60)).await.unwrap();
+    assert!(run.success, "{}", run.stderr_tail);
+    let file = |name: &str| std::fs::read(made.join(name)).unwrap();
+    let list = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=160x120\n{level}\n");
+    vec![(master, list.into_bytes()), (level, file("level.m3u8")), (init, file("init.mp4")), (part, file("part0.mp4"))]
+}
+
+/// A player that asks for the list of a video's levels and then for a level, as players do.
+fn hls_player([master, level, ..]: [&str; 4]) -> String {
+    format!("<video width=\"640\" height=\"360\" controls></video><script>(async () => {{ await fetch('{{{{BASE}}}}{master}'); await fetch('{{{{BASE}}}}{level}'); }})();</script>")
+}
+
+/// What a journalist's count makes of a page: the streams seen, the videos queued beside the job's
+/// own, and those offered.
+async fn counted(bin: &Path, dir: &Path, count: i64, body: &str, mut files: Vec<(&'static str, Vec<u8>)>) -> [Vec<String>; 3] {
+    omni_browser::adblock::UnifiedAdBlocker::init(dir.join("adblock"));
+    files.push(("/a/story", page(body, "")));
+    let port = site(files).await;
+    let repo = Repository::new(dir.join("omni.db")).unwrap();
+    let engine = engine(&repo, bin, dir);
+    let mut new = NewJob::new(format!("http://127.0.0.1:{port}/a/story"), "01_ANNA_GIORTI", "ANNA");
+    new.keyword = "GIORTI".into();
+    new.max_videos = Some(count);
+    repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+    let mut job = repo.lease_job(OWNER, 180).unwrap().unwrap();
+    let bundle = StreamSniffer::extract_media_bundle(&job.url, 5).await.unwrap();
+    let (streams, _) = split_other_stories(bundle.all_streams.clone(), &bundle.meta);
+    let (cancel, probes) = (CancellationToken::new(), omni_broadcast::downloader::ProbeCache::new());
+    let facts = article_facts(&engine, &probes, &job, &bundle.primary_stream, &streams, PageLook::of(&bundle), &cancel).await;
+    queue_article_siblings(&repo, OWNER, &mut job, &bundle.primary_stream, &streams, &facts);
+    let path = |u: &str| u.replace(&format!("http://127.0.0.1:{port}"), "");
+    let offers = repo.get_job(job.id).unwrap().unwrap().candidates_json.map(|c| serde_json::from_str::<Vec<Offered>>(&c).unwrap()).unwrap_or_default();
+    let queued = repo.get_all_jobs().unwrap().into_iter().filter(|j| j.id != job.id).map(|j| path(&j.url)).collect();
+    [streams.iter().map(|u| path(u)).collect(), queued, offers.iter().map(|o| path(&o.url)).collect()]
+}
+
+const POST: &str = "<blockquote class=\"twitter-tweet\"><p>Δοκιμή</p><a href=\"https://twitter.com/someone/status/1900000000000000001\">1 Δεκεμβρίου</a></blockquote>";
+
+/// "The first 2 videos" of an article with the site's own video and a post (P26.2): the post, never
+/// a level of the first, which went out twice. The names are a Wowza server's.
+#[tokio::test]
+async fn a_count_never_takes_a_level_of_the_same_video_for_the_next_one() {
+    let Some(bin) = tools(true) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let one = ["/mp4:web/one.mp4/playlist.m3u8", "/mp4:web/one.mp4/chunklist_w17.m3u8", "/mp4:web/one.mp4/init.mp4", "/mp4:web/one.mp4/part0.mp4"];
+    let files = hls(&bin, dir.path(), 4, one).await;
+    let [seen, queued, offered] = counted(&bin, dir.path(), 2, &format!("{}{POST}", hls_player(one)), files).await;
+    assert!(seen.iter().any(|u| u == one[1]), "the player asked for no level, so the test proves nothing: {seen:?}");
+    assert_eq!(queued, ["https://x.com/someone/status/1900000000000000001"]);
+    assert_eq!(offered, [one[1]]);
+}
+
+/// A player whose file is gone fills no count (P26.2): the next one of the article does. The job's
+/// own video is the post.
+#[tokio::test]
+async fn a_count_passes_over_an_address_that_is_gone() {
+    let Some(bin) = tools(true) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![("/media/one.mp4", clip(&bin, dir.path(), 4).await)];
+    let [seen, queued, offered] = counted(&bin, dir.path(), 2, &format!("{}{}{POST}", video("gone"), video("one")), files).await;
+    assert!(seen.iter().any(|u| u == "/media/gone.mp4"), "the dead file was not seen, so the test proves nothing: {seen:?}");
+    assert_eq!((queued, offered), (vec!["/media/one.mp4".to_string()], vec!["/media/gone.mp4".to_string()]));
+}
+
+/// Two videos of the site's own (P26.2): the second one, for a count of 2 and for one of 3.
+#[tokio::test]
+async fn a_count_takes_the_sites_second_hls_video() {
+    let Some(bin) = tools(true) else { return };
+    let one = ["/v/clip1/master.m3u8", "/v/clip1/720p/index.m3u8", "/v/clip1/720p/init.mp4", "/v/clip1/720p/part0.mp4"];
+    let two = ["/v/clip2/master.m3u8", "/v/clip2/720p/index.m3u8", "/v/clip2/720p/init.mp4", "/v/clip2/720p/part0.mp4"];
+    for count in [2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = hls(&bin, dir.path(), 4, one).await;
+        files.extend(hls(&bin, dir.path(), 7, two).await);
+        let [seen, queued, _] = counted(&bin, dir.path(), count, &format!("{}{}", hls_player(one), hls_player(two)), files).await;
+        assert!(seen.iter().any(|u| u == two[1]), "{seen:?}");
+        assert_eq!(queued, [two[0]], "count {count}");
+    }
+}
+
 /// A cancel while the lengths are asked ends the asking at once and queues nothing.
 #[tokio::test]
 async fn a_cancel_while_the_lengths_are_asked_queues_nothing() {
