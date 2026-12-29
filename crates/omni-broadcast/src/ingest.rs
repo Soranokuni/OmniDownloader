@@ -122,10 +122,10 @@ fn in_work() -> &'static Mutex<HashSet<ClaimKey>> {
 
 /// One job held in [`in_work`]; released on drop, so it lasts exactly as long
 /// as the blocking work that holds it, even after the caller stopped waiting.
-struct IngestClaim(ClaimKey);
+pub(crate) struct IngestClaim(ClaimKey);
 
 impl IngestClaim {
-    fn try_new(repo: &Repository, job_id: i64) -> Option<Self> {
+    pub(crate) fn try_new(repo: &Repository, job_id: i64) -> Option<Self> {
         let key = (repo.data_dir(), job_id);
         let mut set = in_work().lock().unwrap_or_else(|e| e.into_inner());
         // Lazily: a claim made and dropped here would re-lock the set and release another's.
@@ -137,6 +137,11 @@ impl Drop for IngestClaim {
     fn drop(&mut self) {
         in_work().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
+}
+
+/// Whether a press, a copy or an undo of this process is working on the job now.
+pub fn in_work_now(repo: &Repository, job_id: i64) -> bool {
+    in_work().lock().unwrap_or_else(|e| e.into_inner()).contains(&(repo.data_dir(), job_id))
 }
 
 /// How `run_blocking` ended within its limit.
@@ -262,7 +267,7 @@ where
 
 /// What the folder shows at a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
+pub(crate) enum Seen {
     File,
     Missing,
     /// Something that is not a file (a folder) has the name.
@@ -270,7 +275,7 @@ enum Seen {
 }
 
 /// [`Seen`] for `path`; `Err` when the folder could not be asked (share down).
-fn look(path: &Path) -> std::result::Result<Seen, String> {
+pub(crate) fn look(path: &Path) -> std::result::Result<Seen, String> {
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => Ok(Seen::File),
         Ok(_) => Ok(Seen::Other),
@@ -280,7 +285,7 @@ fn look(path: &Path) -> std::result::Result<Seen, String> {
 }
 
 /// Whether `path` is a readable real folder.
-fn is_folder(path: &Path) -> bool {
+pub(crate) fn is_folder(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
@@ -304,13 +309,13 @@ fn numbered(name: &str, n: u32) -> String {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Where a path lies, which says by which time its owner is weighed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     /// The watchfolder or a day folder: the time the file was delivered.
     Delivered,
     /// `Ingested\`: the time the job was marked; only a job still marked counts.
@@ -326,7 +331,7 @@ enum Place {
 /// a reused name must not stop the newest job); for `Ingested`, the other job
 /// counts as newer (a marked row always has its time; none means damage, so
 /// nothing is moved or adopted).
-fn newer_job_owns(repo: &Repository, id: i64, mine: Option<DateTime<Utc>>, path: &Path, place: Place) -> Result<bool> {
+pub(crate) fn newer_job_owns(repo: &Repository, id: i64, mine: Option<DateTime<Utc>>, path: &Path, place: Place) -> Result<bool> {
     let others = repo.other_jobs_files_named(id, &file_name(path), place == Place::Ingested)?;
     Ok(others.iter().filter(|o| same_folder(Path::new(&o.file_path), path)).any(|o| {
         let theirs = match place {
@@ -349,7 +354,7 @@ fn newer_job_owns(repo: &Repository, id: i64, mine: Option<DateTime<Utc>>, path:
 /// day folder of it or one mail folder of such a day folder (P21.1), with no
 /// link on the way (the file, its folder, and the day folder above a mail
 /// folder). Asks the share (links).
-fn movable(path: &Path, watchfolder: &Path) -> bool {
+pub(crate) fn movable(path: &Path, watchfolder: &Path) -> bool {
     if path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
         return false;
     }
@@ -370,7 +375,25 @@ fn in_use(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(32) | Some(5)) || e.kind() == io::ErrorKind::PermissionDenied
 }
 
-fn mark_blocking<F>(repo: &Repository, id: i64, actor: &str, watchfolder: &Path, mut hook: F) -> Result<IngestOutcome>
+/// Whether the move of `old` to its recorded intent `to` happened before a
+/// crash cut it, from what the folders show; `None` when one does not answer.
+/// Blocking file I/O.
+pub(crate) fn cut_move_happened(repo: &Repository, id: i64, old: &Path, to: &Path) -> Result<Option<bool>> {
+    let ours = to.parent().is_some_and(|p| old.parent().is_some_and(|dir| same_folder(p, &dir.join(INGESTED_DIR))))
+        && !to.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+    let old_seen = look(old).ok();
+    let to_seen = if ours { look(to).ok() } else { Some(Seen::Missing) };
+    Ok(match (old_seen, to_seen) {
+        // Only when no newer job records the file there: a name the press
+        // never took may hold another job's file (P18.28b). This job is
+        // not marked, so it has no ingest time: any marked job counts.
+        (Some(Seen::Missing), Some(Seen::File)) if !newer_job_owns(repo, id, None, to, Place::Ingested)? => Some(true),
+        (None, _) | (_, None) => None,
+        _ => Some(false),
+    })
+}
+
+pub(crate) fn mark_blocking<F>(repo: &Repository, id: i64, actor: &str, watchfolder: &Path, mut hook: F) -> Result<IngestOutcome>
 where
     F: FnMut(Step, &Path) -> Result<()>,
 {
@@ -397,22 +420,15 @@ where
     // A move a crash cut short after its rename: finished from what the folder shows.
     if let Some(intent) = row.ingest_to.as_deref() {
         let to = PathBuf::from(intent);
-        let ours = to.parent().is_some_and(|p| same_folder(p, &dest_dir))
-            && !to.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
-        let old_seen = look(&old).ok();
-        let to_seen = if ours { look(&to).ok() } else { Some(Seen::Missing) };
-        match (old_seen, to_seen) {
-            // Only when no newer job records the file there: a name the press
-            // never took may hold another job's file (P18.28b). This job is
-            // not marked, so it has no ingest time: any marked job counts.
-            (Some(Seen::Missing), Some(Seen::File)) if !newer_job_owns(repo, id, None, &to, Place::Ingested)? => {
+        match cut_move_happened(repo, id, &old, &to)? {
+            Some(true) => {
                 let suffixed = file_name(&to) != name;
                 return finish_moved(repo, id, actor, &old, &to, suffixed);
             }
-            (None, _) | (_, None) => {
+            None => {
                 return Ok(IngestOutcome::Unreachable("the delivery folder does not answer".into()));
             }
-            _ => {
+            Some(false) => {
                 // Not moved after all (or not ours): the intent goes; the press goes on.
                 repo.clear_ingest_intent(id, intent)?;
             }

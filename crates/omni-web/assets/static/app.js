@@ -148,16 +148,18 @@ export async function api(path, options = {}) {
         message = "Η αποθήκη κωδικών δεν ανοίγει, γι' αυτό δεν γράφτηκε τίποτα: μια εγγραφή τώρα θα έσβηνε όλους τους άλλους κωδικούς. Αν το αρχείο ήρθε από άλλο μηχάνημα ή έχει χαλάσει, σταματήστε την υπηρεσία, τρέξτε «omni-ingest secrets reset», ξεκινήστε την ξανά και καταχωρίστε τους κωδικούς από τον πίνακα διαχείρισης.";
       }
     }
-    throw new ApiError(err.code || String(response.status), message, response.status);
+    throw new ApiError(err.code || String(response.status), message, response.status, payload);
   }
   return payload;
 }
 
 export class ApiError extends Error {
-  constructor(code, message, status = 0) {
+  /** `body`: the whole answer, for what a refusal says beside its code and message (P27.1). */
+  constructor(code, message, status = 0, body = null) {
     super(message);
     this.code = code;
     this.status = status;
+    this.body = body;
   }
 }
 

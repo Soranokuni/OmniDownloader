@@ -1214,6 +1214,19 @@ impl LivePerformance {
     }
 }
 
+/// Features on trial (P27.1): each does nothing until it is switched on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentalConfig {
+    /// MCR's Ingest button first copies the delivered file into
+    /// `ingest_copy_path`, then does its usual move into `Ingested\`.
+    #[serde(default)]
+    pub ingest_copy_enabled: bool,
+    /// The full path of the Dalet folder the copy goes into. It is never
+    /// created; an empty or wrong path refuses the press, never the start.
+    #[serde(default)]
+    pub ingest_copy_path: String,
+}
+
 /// The delivered source archive (plan P1.7): after a video is in the
 /// watchfolder its downloaded source is kept under
 /// `{path}/YYYY/MM/DD/` for `retention_days`, with a JSON sidecar, instead
@@ -1464,6 +1477,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub archive: ArchiveConfig,
 
+    /// Features on trial, each off unless switched on (P27.1).
+    #[serde(default)]
+    pub experimental: ExperimentalConfig,
+
     /// The optional Prometheus endpoint (plan P6.5).
     #[serde(default)]
     pub metrics: MetricsConfig,
@@ -1592,6 +1609,7 @@ impl Default for AppConfig {
             pacing: PacingConfig::default(),
             performance: PerformanceConfig::default(),
             archive: ArchiveConfig::default(),
+            experimental: ExperimentalConfig::default(),
             metrics: MetricsConfig::default(),
             setup_completed: false,
             setup_mode: default_setup_mode(),
@@ -2462,6 +2480,26 @@ mod tests {
             (back.log.filter.as_str(), back.log.json, back.log.retention_days, back.log.max_total_mb),
             (defaults.log.filter.as_str(), defaults.log.json, defaults.log.retention_days, defaults.log.max_total_mb)
         );
+    }
+
+    /// P27.1: an old file loads with the feature off and nothing set; the
+    /// section survives a save, is a known one, and a wrong path never stops the start.
+    #[test]
+    fn experimental_section_is_off_by_default_and_round_trips() {
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.experimental, ExperimentalConfig { ingest_copy_enabled: false, ingest_copy_path: String::new() });
+        let doc = serde_json::json!({
+            "experimental": { "_comment": "x", "ingest_copy_enabled": true, "ingest_copy_path": r"\\dalet.example\ingest" }
+        });
+        assert!(crate::config_v2::unknown_keys(&doc).is_empty(), "the section is reported as unknown");
+        let on: AppConfig = serde_json::from_value(doc).unwrap();
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert_eq!(back.experimental, ExperimentalConfig { ingest_copy_enabled: true, ingest_copy_path: r"\\dalet.example\ingest".into() });
+        for path in ["", "relative\\x"] {
+            let mut c = on.clone();
+            c.experimental.ingest_copy_path = path.into();
+            assert!(crate::config_v2::fatal(&c).is_empty(), "{path:?} stops the daemon");
+        }
     }
 
     /// P11.4: one run per platform, 8 s apart, unless set; a config without

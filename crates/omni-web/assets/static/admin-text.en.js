@@ -160,6 +160,36 @@ export default {
   'admin.wf.pending': 'New watchfolder pending: {path}. It is used as soon as the videos being made now have finished; until then files go to {current}.',
   'admin.wf.current': 'the current one',
 
+  // ---- Settings: ingest into Dalet with a copy (P27.1, experimental) ----
+  'admin.dalet.title': 'Ingest into Dalet with a copy',
+  'admin.dalet.experimental': 'Experimental',
+  'admin.dalet.about': 'When this is on, the ingest button of MCR copies the delivered file into the folder below. Then it moves the original into the subfolder Ingested. When it is off, MCR puts the file into Dalet manually, as before.',
+  'admin.dalet.on': 'On',
+  'admin.dalet.path': 'Dalet folder (\\\\server\\share, never a mapped drive letter)',
+  'admin.dalet.note': 'The folder must exist: Test does not create it. It cannot be the delivery folder, the archive or the temporary folder, or be inside one of them. The subfolder for the originals is always Ingested. The system never deletes the copy in Dalet. The account of the service needs the Modify permission on the folder. Test shows that account.',
+  'admin.dalet.account': 'Account of the service: {account}',
+  'admin.dalet.saved_on': 'Saved. MCR now has the button that copies into Dalet. No restart is necessary.',
+  'admin.dalet.saved_off': 'Saved. The copy is off. MCR has the usual button again.',
+
+  // A folder test's answer, by its code (P27.1).
+  'admin.probe.OK': 'The folder is correct: the system wrote, renamed and deleted a test file.',
+  'admin.probe.EMPTY': 'Type the path of the folder.',
+  'admin.probe.RELATIVE': 'Type the full path of the folder, for example \\\\server\\share\\folder.',
+  'admin.probe.MAPPED_DRIVE': 'The drive {letter} is a mapped network drive. The service does not see it. Type the network path (\\\\server\\share).',
+  'admin.probe.MAPPED_DRIVE.full': 'The drive {letter} is a mapped network drive ({share}). The service does not see it. Type this path: {full}',
+  'admin.probe.NO_DRIVE': 'The service finds no drive {letter} on this server. If it is a network drive, type the network path (\\\\server\\share).',
+  'admin.probe.NO_FOLDER': 'The folder {path} does not exist. Create it first, or correct the path.',
+  'admin.probe.NOT_FOLDER': '{path} is a file, not a folder.',
+  'admin.probe.DENIED': 'The account {account} cannot write in {path}. Give it the Modify permission on the share and on the folder.',
+  'admin.probe.DENIED_FOLDERS': 'The account {account} can write files in {path}, but cannot make subfolders. Give it the Modify permission.',
+  'admin.probe.TIMEOUT': '{path} did not answer in {secs} seconds. Make sure that the server is on and that the network works.',
+  'admin.probe.BUSY': 'A different test runs now. Wait a few seconds and try again.',
+  'admin.probe.OVERLAP_DELIVERY': '{path} and the delivery folder {other} are the same, or one is inside the other. Select a different folder.',
+  'admin.probe.OVERLAP_ARCHIVE': '{path} and the archive folder {other} are the same, or one is inside the other. Select a different folder.',
+  'admin.probe.OVERLAP_TEMP': '{path} and the temporary folder {other} are the same, or one is inside the other. Select a different folder.',
+  'admin.probe.OTHER': 'The test failed: {detail}',
+  'admin.probe.unknown': 'The test failed.',
+
   // ---- Settings: mailbox ----
   'admin.mail.title': 'Mailbox',
   'admin.mail.tenant': 'Directory (tenant) ID',

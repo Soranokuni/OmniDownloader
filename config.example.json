@@ -119,6 +119,12 @@
     "path": "archive"
   },
 
+  "experimental": {
+    "_comment": "Functions on trial, off by default. ingest_copy_enabled: the desk's ingest button first copies the delivered file into ingest_copy_path (a network path that exists, never a mapped drive letter; not the watchfolder, the archive or temp), then moves the original into Ingested as before. Set it from the admin panel, which tests the folder first.",
+    "ingest_copy_enabled": false,
+    "ingest_copy_path": ""
+  },
+
   "locker": {
     "_comment": "File-locker links. direct_shares: a one-file share on Dropbox, Google Drive, OneDrive or SharePoint is downloaded from its direct address; off, every locker link waits for MCR. browser_capture: other lockers (WeTransfer and the like) are opened in the headless browser. max_file_gb: a larger file is not downloaded and waits for MCR (at least 1).",
     "max_file_gb": 20,

@@ -96,6 +96,12 @@ document.addEventListener('click', (ev) => {
   lastPress = { key: keyOf(row), keys: ev.detail === 0, at: Date.now() };
 }, true);
 
+/** The press was answered (work goes on in the background, P27.1): a receipt that comes later does
+ *  not pull the focus to itself, unless the focus is still in its row. */
+export function pressAnswered() {
+  if (lastPress) lastPress.late = true;
+}
+
 /** Receipts whose «Αναίρεση» failed: shown without the button for FAILED_MS, then folded. */
 const failedLines = new Set();
 
@@ -221,7 +227,8 @@ function watchHolds(line, node) {
 function toReceipt(line, row) {
   const key = keyOf(row);
   // From the keyboard: the acted control was in this row and pressed with Enter or Space.
-  const fromKeys = !!lastPress && lastPress.keys && lastPress.key === key && Date.now() - lastPress.at < PRESS_MS;
+  const fromKeys = !!lastPress && lastPress.keys && lastPress.key === key && Date.now() - lastPress.at < PRESS_MS
+    && (!lastPress.late || row.contains(document.activeElement));
   // The row's own kind of key, so the lists and the focus helper (desk.js) find it at the row's address.
   const node = el('div', { class: 'row-receipt', role: 'status', [row.dataset.key != null ? 'data-key' : 'data-job']: key },
     el('span', { class: 'rc-mark', 'aria-hidden': 'true' }, '✓'),

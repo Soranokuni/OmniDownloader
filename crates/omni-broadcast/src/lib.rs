@@ -6,6 +6,7 @@ pub mod delivery;
 pub mod errors;
 pub mod imagehash;
 pub mod ingest;
+pub mod ingest_copy;
 pub mod downloader;
 pub mod pacing;
 pub mod pipeline;

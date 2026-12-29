@@ -1471,6 +1471,54 @@ an entry.
 - A console run (`omni-ingest.exe run`) writes these lines only to its log
   file.
 
+### 5.3a Ingest into Dalet with a copy (`experimental`)
+
+This function is experimental. It is off by default. When it is off, MCR puts
+each file into Dalet manually and pushes «Έγινε ingest», as before.
+
+When it is on, the button of MCR is «Ingest στο Dalet». The service copies the
+delivered file into a folder that you set. Then it moves the original into the
+subfolder `Ingested`. The original moves only after the copy is complete.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `experimental.ingest_copy_enabled` | false | `true`: the button copies the file, then moves the original. |
+| `experimental.ingest_copy_path` | empty | The folder that gets the copies. |
+
+**Turn it on**
+
+1. Make the folder, or find the folder that Dalet reads. The service does not
+   make it.
+2. Give the account of the service the Modify permission on the share and on
+   the folder (§2.1a, §2.2a).
+3. Open **Admin → Settings → Ingest into Dalet with a copy**.
+4. Type the network path of the folder, for example `\\nas01\dalet-in`. Do not
+   use a mapped drive letter: the service does not see it.
+5. Click **Test**. The result also gives the account of the service.
+6. Set **On**, then click **Save**. No restart is necessary.
+
+The folder cannot be the delivery folder, the archive or the temporary folder,
+or be inside one of them.
+
+**Rules**
+
+- The service makes one copy at a time. The other copies wait for their turn.
+- It never replaces a file. A name that is taken gets `_2`.
+- It never deletes the copy in the folder, also when MCR pushes «Αναίρεση».
+- The subfolder for the originals is always `Ingested`, beside the delivered
+  file. You cannot change it.
+- If the service stops during a copy, the original stays in its folder. After
+  the start, the card of the video tells MCR that the copy stopped, or to look
+  in Dalet first. The service does not start the copy again by itself.
+- The history of the job and the audit log show each copy and who made it.
+
+**Turn it off.** Clear **On**, then click **Save**. No test is necessary. The
+desk gets «Έγινε ingest» again after some seconds. The files that the service
+copied stay in the folder.
+
+**CAUTION:** Tell MCR when you change this setting. With the function on, a
+person who also drags the file into Dalet makes a second clip.
+
 ### 5.4 LLM assist (optional)
 
 Use **Admin → Settings → LLM assist**. The parser makes the decision for each
@@ -1716,7 +1764,8 @@ The sections and their cards:
 
 - **Overview** (Επισκόπηση): Needs the administrator, Health, Autonomy, Repair
   in shadow.
-- **Settings** (Ρυθμίσεις): Setup, Watchfolder, Mailbox, Credentials, LLM
+- **Settings** (Ρυθμίσεις): Setup, Watchfolder, Ingest into Dalet with a copy,
+  Mailbox, Credentials, LLM
   assist, Network, TLS and archive, Operation, Performance.
 - **People** (Άνθρωποι): User accounts, Newsroom taxonomy (groups, people and
   backups).
@@ -1735,6 +1784,7 @@ The action button tells you what it does.
 | **Health** | Each health line (§8) with its detail. |
 | **Repair in shadow** | What the repair route can have done while `repair.mode` is `shadow`: the runs and the jobs that it can have fixed, for each site, and the latest such jobs. It shows **Switch repair to hold** when the condition is met (§5.5). |
 | **Watchfolder** | Test and save the watchfolder (the same rules as the wizard). The service applies it between jobs. The switch **A subfolder per journalist and day** puts each file into a day folder (§2.1a). |
+| **Ingest into Dalet with a copy** | Experimental, off by default. The folder where the button of MCR copies the delivered file: **Test**, **Save**, the switch **On** (§5.3a). |
 | **Network, TLS and archive** | Web port, MCR open networks, TLS certificate and passphrase, trusted proxies, allowed host names, archive on/off and days. |
 | **Operation** | Repair mode, downloads at the same time, how often the service reads the mailbox, Graph write access and its two folders, yt-dlp pacing, the retry, second-chance and late-strip windows, and the length from which MCR is asked about a video («Ask for videos longer than»). The card refuses a value outside its range, and gives the name and the range. The late strip, the question for long videos and the Graph settings apply immediately. The other settings apply after **Restart the service**. |
 | **Performance** | How much of the PC the encoder uses, the videos encoded at once, and the speed test (§5.3). |

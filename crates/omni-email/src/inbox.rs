@@ -96,6 +96,9 @@ pub struct EntryJob {
     pub done_at: Option<DateTime<Utc>>,
     /// MCR's «Έγινε ingest» (P18.28): COMPLETED, and taken into Dalet.
     pub ingested_at: Option<DateTime<Utc>>,
+    /// «Ingest στο Dalet» (P27.1): the state of the copy and its code.
+    pub ingest_copy_state: Option<String>,
+    pub ingest_copy_code: Option<String>,
 }
 
 /// The dismissal of an archived mail, as its row says it (P22.1).
@@ -762,6 +765,8 @@ fn entry_job(j: &InboxJobRow) -> EntryJob {
         error_code: j.error_code.clone(),
         done_at: j.done_at,
         ingested_at: j.ingested_at,
+        ingest_copy_state: j.ingest_copy_state.clone(),
+        ingest_copy_code: j.ingest_copy_code.clone(),
     }
 }
 

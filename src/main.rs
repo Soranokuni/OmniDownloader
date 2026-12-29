@@ -1857,6 +1857,9 @@ async fn run_daemon(
         health.set(omni_core::health::checks::EGRESS, omni_core::egress_proxy::check(chrono::Utc::now()));
         // Before the first request, so the `accounts` line and the setup window are right.
         omni_core::selftest::check_default_admin(&repo, &health);
+        // A copy into Dalet the last run was cut in the middle of (P27.1): settled before
+        // the web server takes a press, so the next press asks the folder first.
+        settle_interrupted_ingest_copies(&repo, Duration::from_secs(1)).await;
 
         // 1. Start Embedded Web Server
         // Before the self-tests (P18.25), so the desk is up while they run. Only the
@@ -2444,6 +2447,7 @@ async fn run_daemon(
                 None => warn!("The watchfolder staging sweep did not finish within 15 s; it goes on in the background"),
             }
         }
+        sweep_ingest_copy_folder(&config.experimental).await;
 
         // 6. Lease reaper: requeue jobs whose owner died without releasing them.
         {
@@ -4265,7 +4269,13 @@ async fn run_one_task(
             Ok(TaskOutcome::Ok)
         }
 
-        omni_core::scheduler::STAGING_SWEEP_TASK => Ok(sweep_watchfolder_staging(ctx.archive.watchfolder()).await),
+        omni_core::scheduler::STAGING_SWEEP_TASK => {
+            if let Some(state) = &ctx.performance {
+                let experimental = state.config.read().await.experimental.clone();
+                sweep_ingest_copy_folder(&experimental).await;
+            }
+            Ok(sweep_watchfolder_staging(ctx.archive.watchfolder()).await)
+        }
 
         omni_core::scheduler::PERFORMANCE_TASK => Ok(match &ctx.performance {
             Some(state) => omni_web::admin_performance::nightly(state, chrono::Local::now()).await,
@@ -4365,6 +4375,45 @@ async fn sweep_watchfolder_staging(watchfolder: PathBuf) -> omni_core::scheduler
             warn!("Maintenance [{}]: the watchfolder did not answer within 15 s; the sweep goes on in the background", omni_core::scheduler::STAGING_SWEEP_TASK);
             TaskOutcome::Skipped
         }
+    }
+}
+
+/// The copies to Dalet the last stop cut (P27.1), settled as failed: three
+/// tries, `wait` apart, for a database that is busy at start-up. One left
+/// `running` keeps its button off on the desk, so giving up is an error.
+async fn settle_interrupted_ingest_copies(repo: &Repository, wait: Duration) {
+    const TRIES: u32 = 3;
+    for left in (0..TRIES).rev() {
+        let once = repo.clone();
+        let settled = tokio::task::spawn_blocking(move || once.settle_interrupted_ingest_copies()).await;
+        match settled.map_err(anyhow::Error::from).and_then(|n| n) {
+            Ok(0) => return,
+            Ok(n) => return warn!("{n} copy(ies) to Dalet were cut by the last stop; the desk shows them as failed"),
+            Err(e) if left > 0 => {
+                warn!("Could not settle the copies to Dalet the last stop cut; trying again: {e:#}");
+                tokio::time::sleep(wait).await;
+            }
+            Err(e) => error!("Could not settle the copies to Dalet the last stop cut; they stay shown as running until the next start: {e:#}"),
+        }
+    }
+}
+
+/// The same sweep of the Dalet folder of «Ingest στο Dalet» (P27.1), at start-up
+/// and every night: only while the setting is on, its top level only, bounded
+/// the same way. It never fails anything.
+async fn sweep_ingest_copy_folder(experimental: &omni_core::config::ExperimentalConfig) {
+    let dir = PathBuf::from(experimental.ingest_copy_path.trim());
+    if !experimental.ingest_copy_enabled || !dir.is_absolute() {
+        return;
+    }
+    let swept = omni_core::selftest::on_blocking_thread(omni_core::selftest::WATCHFOLDER_PROBE_TIMEOUT, move || {
+        omni_broadcast::delivery::sweep_ingest_copy_target(&dir)
+    })
+    .await;
+    match swept {
+        Some(0) => {}
+        Some(n) => info!("Removed {n} stale staging file(s) from the Dalet folder."),
+        None => warn!("The Dalet folder did not answer within 15 s; its staging sweep goes on in the background"),
     }
 }
 
@@ -4903,6 +4952,37 @@ mod tests {
         pending_handle.abort();
     }
 
+    /// P27.1: a database that is busy at start-up does not leave a cut copy
+    /// `running`; one that never answers does not stop the start. Negative
+    /// control: `TRIES` 1 → the first case stays `running`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cut_copies_to_dalet_are_settled_after_a_busy_database() {
+        use omni_core::models::{JobStatus, NewJob};
+        const FILE: &str = "W:/watch/1_ANNA_INGEST.mxf";
+        for recovers in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = super::Repository::new(dir.path().join("omni.db")).unwrap();
+            let id = repo.enqueue(&NewJob::new("https://example.gr/in/1", "1_ANNA_INGEST", "ANNA"), 72).unwrap().job_id();
+            assert!(repo.lease_job_by_id(id, "host:1:0", 120).unwrap());
+            assert!(repo.finish(id, "host:1:0", JobStatus::Completed, None, None, Some(FILE)).unwrap());
+            assert!(repo.start_ingest_copy(id, FILE, false).unwrap());
+            repo.refuse_ingest_copy_ends(true).unwrap();
+            let freed = recovers.then(|| {
+                let repo = repo.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    repo.refuse_ingest_copy_ends(false).unwrap();
+                })
+            });
+            super::settle_interrupted_ingest_copies(&repo, std::time::Duration::from_millis(if recovers { 600 } else { 5 })).await;
+            if let Some(freed) = freed {
+                freed.await.unwrap();
+            }
+            let state = repo.ingest_candidate(id).unwrap().unwrap().copy_state;
+            assert_eq!(state.as_deref(), Some(if recovers { "failed" } else { "running" }));
+        }
+    }
+
     /// P17.20: start-up hears a Stop from the tool install to the worker loop,
     /// recovery still runs before any lease, and the start-up share calls run
     /// on the blocking pool (bounded where a timeout has a safe answer).
@@ -4941,6 +5021,8 @@ mod tests {
         }
         // (v) Nothing leases before recovery has run.
         assert!(at("recover_with_retries(") < at("let worker_loop = tokio::spawn("), "the worker loop starts before recovery");
+        // No press on «Ingest» before the copies the last stop cut are settled (P27.1).
+        assert!(at("settle_interrupted_ingest_copies(") < at("WebServer::run_until_stopped("), "a press comes before the cut copies are settled");
         // (v-b) The folder lockdown always completes: before the raced phase, so a Stop
         // cannot kill icacls between `/inheritance:r` and the grants (P17.20c).
         assert_eq!(daemon.matches("lock_down_install(").count(), 1, "run_daemon locks its folders more than once");

@@ -23,7 +23,7 @@ import {
   applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
-  pieceNote, linkTitleNode,
+  pieceNote, linkTitleNode, setIngestCopy, copySig, copyNote,
 } from '/static/desk.js?v=45';
 import { deferAction, visible, withReceipts } from '/static/undo.js?v=29';
 import { infoDialog } from '/static/dialog.js?v=28';
@@ -181,6 +181,9 @@ async function loadStatus() {
   }
 }
 
+// The server refused a press made in the other ingest mode (P27.1): the desk learns the mode at once.
+window.addEventListener('desk:ingest-mode', loadStatus);
+
 // Consecutive status loads that failed because the service is not answering
 // (no connection, or a 5xx). Two in a row (~10 s) raise the banner.
 const OUTAGE_AFTER = 2;
@@ -247,6 +250,8 @@ async function loadStatusOnce() {
     return;
   }
   noteStatusSuccess();
+  // «Ingest στο Dalet» switched on or off (P27.1): the open list is drawn with the other buttons.
+  if (setIngestCopy(data.ingest_copy === true)) refresh();
 
   paintHealth(data);
   // A problem for MCR also gets «Προσοχή» above the tabs, so it is not one
@@ -779,7 +784,7 @@ const isActive = (job) => job.status === 'PENDING' || job.status === 'RUNNING';
  *  changes with the clock (the countdown / minutes-in-step text and its warning
  *  colour), so a ticking card is redrawn and a still one is left alone. */
 function queueSig(job) {
-  if (!isActive(job)) return JSON.stringify(job);
+  if (!isActive(job)) return JSON.stringify([job, copySig(job)]);
   const step = job.status === 'RUNNING' ? stepTimeNode(job) : null;
   const wait = job.status === 'PENDING' ? waitLine(job) : '';
   return JSON.stringify([job, wait, step ? step.className : '', step ? step.textContent : '', groupGen, renameOpen.has(job.id)]);
@@ -864,6 +869,7 @@ function deliveredCard(job) {
       ),
     ),
     autoDeliveredNode(job, refresh),
+    copyNote(job),
     jobActions(job, { ctx: 'queue', after: refresh, live: liveJob('live', job.id) }),
   ));
 }
@@ -1488,7 +1494,7 @@ async function loadCompleted() {
   } else {
     syncKeyedList(completedList, document.getElementById('completed-body'), jobs, {
       build: completedRow,
-      sig: (job) => JSON.stringify([job, groupGen]),
+      sig: (job) => JSON.stringify([job, groupGen, copySig(job)]),
     });
   }
   pager('completed-pager', pages.completed, data.total || 0, loadCompleted);
@@ -1508,6 +1514,7 @@ function completedRow(job) {
       mailLink(job),
       pieceNote(job),
       autoDeliveredNode(job, refresh),
+      copyNote(job),
     ),
     el('td', {}, el('span', { class: 'badge info' }, job.journalist)),
     el('td', { title: job.group_code ? groupName(job.group_code) : '' }, job.group_code || '—'),

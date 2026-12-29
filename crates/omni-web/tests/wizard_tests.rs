@@ -234,6 +234,89 @@ async fn saving_the_watchfolder_needs_a_passing_test_and_reports_a_restart() -> 
     Ok(())
 }
 
+/// P27.1: the Dalet folder is tested as typed, never created, kept clear of
+/// this program's own folders, and switched on only with a passing test; it
+/// applies at once. Negative control: drop `test_target` from the save → the
+/// missing folder is saved as on.
+#[tokio::test]
+async fn the_dalet_folder_is_tested_and_saved_only_when_it_passes() -> Result<()> {
+    let (app, live) = live_app((5_000, 100, 5_000))?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let dir = app.dir.path();
+    let target = dir.join("dalet");
+    let show = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.join("arch").join("in"))?;
+    std::fs::create_dir_all(live.paths.watchfolder().join("in"))?;
+    let temp = AppConfig::default().temp_path;
+    std::fs::create_dir_all(dir.join(&temp).join("in"))?;
+    std::fs::write(dir.join("a-file"), b"x")?;
+    let test = |p: String| {
+        let (app, tok) = (&app, &tok);
+        async move { send(app, "POST", "/api/admin/settings/ingest-copy/test", Some(tok), Some(json!({ "path": p }))).await.json() }
+    };
+    for (path, code) in [
+        ("  ".to_string(), "EMPTY"),
+        ("dalet".to_string(), "RELATIVE"),
+        (show(&target), "NO_FOLDER"),
+        (show(&dir.join("a-file")), "NOT_FOLDER"),
+        (show(&live.paths.watchfolder().join("in")), "OVERLAP_DELIVERY"),
+        (show(&dir.join("arch").join("in")), "OVERLAP_ARCHIVE"),
+        (show(&dir.join(&temp).join("in")), "OVERLAP_TEMP"),
+    ] {
+        let r = test(path.clone()).await;
+        assert_eq!((r["ok"].as_bool(), r["code"].as_str()), (Some(false), Some(code)), "{path}: {r}");
+        assert!(r["params"].is_object() && !r["message"].as_str().unwrap().is_empty() && r["account"].is_string(), "{r}");
+        if !matches!(code, "EMPTY" | "RELATIVE") {
+            assert_eq!(r["params"]["path"], path, "{r}");
+        }
+        assert_eq!(r["params"]["other"].is_string(), code.starts_with("OVERLAP"), "{r}");
+    }
+    assert!(!target.exists(), "the test created the folder");
+    let save = |body: Value| {
+        let (app, tok) = (&app, &tok);
+        async move { send(app, "POST", "/api/admin/settings/ingest-copy", Some(tok), Some(body)).await }
+    };
+    let r = save(json!({ "enabled": true, "path": show(&target) })).await;
+    assert_eq!((r.status, r.json()["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("NO_FOLDER")), "{}", r.body);
+    assert_eq!(r.json()["params"]["path"], show(&target));
+    assert!(!app.state.config.read().await.experimental.ingest_copy_enabled);
+
+    std::fs::create_dir(&target)?;
+    assert_eq!(test(show(&target)).await["code"], "OK");
+    assert_eq!(std::fs::read_dir(&target)?.count(), 0, "the probe file was left");
+    let r = save(json!({ "enabled": true, "path": show(&target) })).await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, json!({ "status": "ok" })));
+    assert!(app.state.config.read().await.experimental.ingest_copy_enabled, "not in use at once");
+    assert_eq!(AppConfig::load_from_file(app.dir.path().join("config.json"))?.experimental.ingest_copy_path, show(&target));
+    let g = send(&app, "GET", "/api/admin/settings", Some(&tok), None).await.json();
+    assert_eq!(g["ingest_copy"], json!({ "enabled": true, "path": show(&target) }));
+    let answers = send(&app, "GET", "/api/admin/settings/answer-file", Some(&tok), None).await;
+    assert!(!answers.body.contains("ingest_copy"), "{}", answers.body);
+
+    let r = save(json!({ "enabled": false, "path": "not a folder yet" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let now = app.state.config.read().await.experimental.clone();
+    assert_eq!((now.ingest_copy_enabled, now.ingest_copy_path.as_str()), (false, "not a folder yet"));
+    Ok(())
+}
+
+/// P27.1: the watchfolder's own test and a refused save carry the code and
+/// its values beside the English message.
+#[tokio::test]
+async fn the_watchfolder_test_and_a_refused_save_carry_a_code() -> Result<()> {
+    let (app, _live) = live_app((5_000, 100, 5_000))?;
+    let tok = session_for(&app, "it@newsroom.local");
+    let good = app.dir.path().join("wf-ok").to_string_lossy().into_owned();
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder/test", Some(&tok), Some(json!({ "path": good }))).await.json();
+    assert_eq!((r["ok"].as_bool(), r["code"].as_str(), &r["params"]), (Some(true), Some("OK"), &json!({})), "{r}");
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder/test", Some(&tok), Some(json!({ "path": "Z:folder" }))).await.json();
+    assert_eq!(r["code"], "RELATIVE", "{r}");
+    let r = send(&app, "POST", "/api/admin/settings/watchfolder", Some(&tok), Some(json!({ "path": "Z:folder" }))).await;
+    assert_eq!((r.status, r.json()["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("RELATIVE")), "{}", r.body);
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("relative path") && r.json()["params"].is_object(), "{}", r.body);
+    Ok(())
+}
+
 // ---- mail ----
 
 #[tokio::test]

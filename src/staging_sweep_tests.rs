@@ -157,3 +157,27 @@ async fn an_existing_install_gets_the_nightly_sweep_scheduled_forward() {
     assert_eq!(spec.cadence, Cadence::DailyAt { hour: 4, minute: 15 });
     assert!(spec.jitter.is_zero());
 }
+
+/// P27.1: the nightly task sweeps the Dalet folder too, by the setting as it
+/// is now, and only while it is on. Negative control: drop the setting's check
+/// in `sweep_ingest_copy_folder` → the first run removes the file.
+#[tokio::test]
+async fn the_dalet_folder_is_swept_only_while_the_copy_is_on() {
+    let root = tempfile::tempdir().unwrap();
+    let (wf, dalet) = (root.path().join("watch"), root.path().join("dalet"));
+    std::fs::create_dir_all(&wf).unwrap();
+    std::fs::create_dir_all(&dalet).unwrap();
+    let ours = file(&dalet, ".1_ANNA_CLIP.mxf.tmp", 3600);
+    let landed = file(&dalet, "2_ANNA_CLIP.mxf", 3600);
+    let mut r = rig(wf, root);
+    let mut config = omni_core::config::AppConfig::default();
+    config.experimental.ingest_copy_path = dalet.to_string_lossy().into_owned();
+    let state = AppState::new(r.repo.clone(), config, r._root.path().join("config.json"));
+    r.ctx.performance = Some(state.clone());
+    r.run_sweep_task().await;
+    assert!(ours.exists(), "swept with the setting off");
+    state.config.write().await.experimental.ingest_copy_enabled = true;
+    r.run_sweep_task().await;
+    assert!(!ours.exists(), "not swept with the setting on");
+    assert!(landed.exists());
+}

@@ -5560,3 +5560,250 @@ fn the_video_window_is_offered_by_the_servers_word_and_lets_go_of_the_file() {
     assert!(inbox.contains("compact ? pieceNote(j) : null"), "a delivered piece looks like the whole video");
     assert!(desk.contains("note: cut ? null : pieceNote(j)"), "the preview does not say which piece went out");
 }
+
+/// The codes a failed copy into Dalet, or a move that did not follow it, can leave on a job (P27.1).
+const COPY_CODES: [&str; 12] = [
+    "NO_FOLDER", "UNREACHABLE", "DENIED", "NO_SPACE", "SIZE", "NAMES", "SOURCE", "CHECK_DALET", "INTERRUPTED", "INTERNAL",
+    "MOVE_IN_USE", "MOVE_FAILED",
+];
+
+/// P27.1 «Ingest στο Dalet» (experimental): with the switch off the button, its title and its request
+/// are the old ones; with it on they are the copy's, and the request says so (`mode=copy`), so the
+/// server can refuse a page whose mode is stale. A button acts in the mode it was drawn with. The mode
+/// comes from every status payload, and is in each signature that decides a redraw.
+/// Negative controls: `mode: 'copy'` dropped from the mail's body → fails; `copySig(j)` dropped from
+/// `jobSig` → fails.
+#[test]
+fn the_ingest_button_copies_into_dalet_only_in_copy_mode() {
+    let assets = all_assets();
+    let desk = &assets["static/desk.js"];
+    let inbox = &assets["static/inbox.js"];
+    let mcr = &assets["static/mcr.js"];
+    let words = desk_dictionary(&assets);
+
+    // The mode: off until the server says on.
+    assert!(desk.contains("let copyMode = false;"), "the desk starts in copy mode");
+    assert!(function_body(mcr, "loadStatusOnce").contains("if (setIngestCopy(data.ingest_copy === true)) refresh();"), "the mode is not read from the status");
+    assert!(mcr.contains("window.addEventListener('desk:ingest-mode', loadStatus);"), "a refused mode does not load the status");
+    assert!(function_body(desk, "modeChanged").contains("if (code === 'MODE_CHANGED') window.dispatchEvent(new CustomEvent('desk:ingest-mode'));"));
+    assert!(function_body(desk, "ingestJob").contains("modeChanged(e.code);") && function_body(inbox, "ingestMail").contains("modeChanged(err.code);"), "a stale page keeps its old mode");
+
+    // A video: its button's words, title and request.
+    let builder = function_body(desk, "jobActions");
+    assert!(builder.contains("const copy = ingestCopy();\n  if (copy) RUN.ingest = (j, anchor) => copyJob(j, after, anchor);"), "the press does not act in the mode the card was drawn with:\n{builder}");
+    let on = builder.find("else if (next === 'ingest' && copy) first = button('ingest', 'btn btn-state', t('action.ingest_copy'), t('desk.dalet.title'));").expect("no button in copy mode");
+    let off = builder.find("else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));").expect("no button with the copy off");
+    assert!(on < off, "copy mode is never reached");
+    assert!(function_body(desk, "startCopy").contains("api(`/api/jobs/${id}/ingested?mode=copy${again ? '&again=1' : ''}`, { method: 'POST' })"), "a copy's request does not say its mode");
+    let old = function_body(desk, "ingestJob");
+    assert!(old.contains("api(`/api/jobs/${job.id}/ingested`, { method: 'POST' })") && !old.contains("mode="), "the old press says a mode:\n{old}");
+
+    // A mail: the same.
+    let line = function_body(inbox, "ingestMailButton");
+    assert!(line.contains("if (ingestCopy()) {") && line.contains("title: t('desk.dalet.title'), 'data-act': 'ingest',") && line.contains("ingestMail(ev.currentTarget, live(), true)"), "{line}");
+    assert!(line.contains("}, t('mail.dalet.button', { n: e.to_ingest - copying }));") && line.contains("}, t('mail.ingest.button', { n: e.to_ingest }));"), "{line}");
+    let mail = function_body(inbox, "ingestMail");
+    assert!(mail.starts_with("button, e, copy = false) {"), "a mail's press copies unless told not to");
+    assert!(mail.contains("? await api('/api/mails/ingested', { method: 'POST', body: { key: e.key, mode: 'copy' } })\n        : await api('/api/mails/ingested', { method: 'POST', body: { key: e.key } });"), "{mail}");
+    assert!(mail.contains("api(`/api/jobs/${j.id}/ingested`, { method: 'POST' })"), "a link added by hand asks in another way with the copy off");
+
+    // A change of the mode, or of a copy, redraws what is on screen.
+    let sig = inbox.split("const jobSig = (j) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("jobSig");
+    assert!(sig.contains("copySig(j)"), "the open mail's cards miss the copy: {sig}");
+    assert!(desk.contains("export const copySig = (job) => [copyMode, isCopying(job), job.ingest_copy_state, job.ingest_copy_code];"));
+    assert_eq!(function_body(inbox, "paintHead").matches("ingestCopy(), copyingOf(e)]);").count(), 2, "the row or its buttons miss the copy");
+    assert!(function_body(mcr, "queueSig").contains("JSON.stringify([job, copySig(job)])") && function_body(mcr, "loadCompleted").contains("JSON.stringify([job, groupGen, copySig(job)])"), "the other tabs miss the copy");
+
+    for (key, text) in [
+        ("action.ingest", "Έγινε ingest"),
+        ("mail.ingest.button", "Έγινε ingest ({n})"),
+        ("desk.ingest.title", "Το MCR πέρασε το βίντεο στο Dalet. Το αρχείο μετακινείται στον υποφάκελο Ingested."),
+        ("action.ingest_copy", "Ingest στο Dalet"),
+        ("mail.dalet.button", "Ingest στο Dalet ({n})"),
+        ("mail.dalet.running", "Αντιγράφεται στο Dalet… ({n})"),
+        ("desk.dalet.running", "Αντιγράφεται στο Dalet…"),
+        ("desk.dalet.title", "Αντιγράφει το βίντεο στον φάκελο του Dalet και μετά μετακινεί το αρχικό στον υποφάκελο Ingested. Μην το περάσετε και με το χέρι."),
+    ] {
+        assert_eq!(words.get(key).map(String::as_str), Some(text), "`{key}`");
+    }
+}
+
+/// P27.1: a running copy closes the gate (no second press) and shows a disabled button in the same
+/// place, whichever desk started it; a failed copy, or a move that did not follow, says its reason on
+/// all three tabs and opens a one-line card out; every code has its sentence, which says that the
+/// original stayed, or that the video is in Dalet and the next press only moves.
+/// Negative controls: `!isCopying(job)` dropped from `canIngest` → fails; `copyNote(job)` dropped from
+/// `completedRow` → fails; one `desk.dalet.why.…` line removed → fails.
+#[test]
+fn a_running_copy_closes_the_gate_and_a_failed_one_says_why() {
+    let assets = all_assets();
+    let desk = &assets["static/desk.js"];
+    let inbox = &assets["static/inbox.js"];
+    let mcr = &assets["static/mcr.js"];
+    let words = desk_dictionary(&assets);
+
+    let can = desk.split("export const canIngest = (job) =>").nth(1).and_then(|s| s.split(";\n").next()).expect("canIngest");
+    assert!(can.contains("&& !isCopying(job)"), "a running copy can be pressed again: {can}");
+    assert!(function_body(desk, "isCopying").contains("!job.ingested_at && (job.ingest_copy_state === 'running' || startedHere.has(job.id))"), "a copy another desk started is not seen");
+    let builder = function_body(desk, "jobActions");
+    assert!(builder.contains("isCopying(job)) first = el('button', { class: 'btn btn-state', type: 'button', disabled: true, 'data-act': 'ingest' }, t('desk.dalet.running'));"), "no busy button:\n{builder}");
+    let line = function_body(inbox, "ingestMailButton");
+    assert!(line.contains("if (copying && copying >= e.to_ingest) {") && line.contains("disabled: true, 'data-act': 'ingest' }, t('mail.dalet.running', { n: copying }));"), "{line}");
+    assert!(function_body(inbox, "ingestMail").contains("&& !x.ingested_at && !isCopying(x))"), "a link's running copy is asked again");
+
+    // The reason: never on an ingested, a taken back (`undone`) or a running one, nor with the switch off.
+    let trouble = function_body(desk, "copyTrouble");
+    assert!(trouble.contains("if (!copyMode || job.status !== 'COMPLETED' || job.ingested_at || isCopying(job)) return null;") && !trouble.contains("undone"), "{trouble}");
+    assert!(function_body(desk, "copyNote").contains("trouble === 'failed' ? 'jc-hint bad' : 'jc-hint'"));
+    assert!(function_body(inbox, "moreNode").contains("const note = copyNote(j);\n  if (note) box.append(note);"), "the open mail's card has no reason");
+    for card in ["deliveredCard", "completedRow"] {
+        assert!(function_body(mcr, card).contains("copyNote(job),"), "{card} has no reason");
+    }
+    let paint = function_body(inbox, "paintJob");
+    let compact = paint.split("const compact = ").nth(1).and_then(|s| s.split(";\n").next()).expect("compact");
+    assert!(compact.contains("&& !note"), "a failed copy hides in a one-line card: {compact}");
+    // The mail's row says it too, before what may be cut off its dim line.
+    let status = function_body(inbox, "rowStatus");
+    assert_eq!(status.matches("joined([...copies,").count() + status.matches("...need.slice(1), ...copies,").count(), 4, "a branch of the row's status leaves a failed copy unsaid:\n{status}");
+    assert_eq!(words["mail.dalet.sum.failed.one"], "1 δεν αντιγράφηκε στο Dalet");
+
+    for code in COPY_CODES {
+        let text = words.get(&format!("desk.dalet.why.{code}")).unwrap_or_else(|| panic!("no words for {code}"));
+        if code.starts_with("MOVE_") {
+            assert!(text.starts_with("Το βίντεο είναι στο Dalet.") && text.contains("επόμενο πάτημα μόνο το μετακινεί"), "{code}: {text}");
+        } else {
+            assert!(text.contains("έμεινε στη θέση του") && !text.contains("είναι στο Dalet"), "{code} does not say where the original is: {text}");
+        }
+    }
+    assert!(words["desk.dalet.why.other"].contains("έμεινε στη θέση του"));
+    assert!(function_body(desk, "copyWhy").contains("t(code && has(key) ? key : 'desk.dalet.why.other')"), "an unknown code shows as its key");
+
+    // The history: the three new lines and the two old ones, in the server's exact prefixes.
+    let told = function_body(desk, "eventText");
+    for (prefix, key) in [
+        ("/^Copied to Dalet by ", "event.dalet_copied"),
+        ("/^Copy to Dalet failed ", "event.dalet_failed"),
+        ("/^Copied to Dalet but not moved ", "event.dalet_not_moved"),
+        ("/^Ingest done by ", "event.ingest_done"),
+        ("/^Ingest undone by ", "event.ingest_undone"),
+    ] {
+        assert!(told.lines().any(|l| l.contains(prefix) && l.contains(&format!("t('{key}'"))), "the history does not tell {prefix}");
+        assert!(words.contains_key(key), "no words for {key}");
+    }
+}
+
+/// P27.1: nothing is told as done before it is. One watcher per desk asks for the copies this page
+/// started; a press is told once, when all of its copies ended; a part is told as a part, and each
+/// file that did not get there is named with its reason. A second copy is asked first, never in red,
+/// and the undo says that the copy stayed in Dalet.
+/// Negative controls: the `done_some` line of `tellCopies` removed → fails; `asks` sent with no
+/// `confirmDialog` → fails.
+#[test]
+fn a_copy_into_dalet_is_told_when_it_ended_and_a_part_as_a_part() {
+    let assets = all_assets();
+    let desk = &assets["static/desk.js"];
+    let inbox = &assets["static/inbox.js"];
+    let words = desk_dictionary(&assets);
+
+    let follow = function_body(desk, "followCopies");
+    assert!(follow.contains("watchCopies(started, after, (rows) => tellCopies(rows, jobs.length, answer));"), "the result does not wait for the copies:\n{follow}");
+    assert!(!follow.contains("undoToast(") && !follow.contains("'ok'") && !follow.contains("answer("), "a press is told as done before its copy ended:\n{follow}");
+
+    let tell = function_body(desk, "tellCopies");
+    assert!(tell.contains("const ok = rows.filter((r) => r.ingested);"), "a copy with no move counts as done");
+    assert!(tell.contains("if (ok.length < pressed) words = tn('desk.dalet.done_some', ok.length, { total: pressed });"), "a part is told as all:\n{tell}");
+    assert!(tell.contains("if (rest.length) toast(rest.map((r) => `${r.name}: ${why(r)}`).join(' · '), 'bad');"), "a failed file is not named with its reason:\n{tell}");
+    for key in ["desk.dalet.done_some.one", "desk.dalet.done_some.other"] {
+        assert!(words[key].starts_with("Μόνο ") && words[key].contains("από τα {total} βίντεο"), "`{key}` reads as a full success: {}", words[key]);
+    }
+
+    // The watcher: first at 700 ms, then every 2 s, one question at a time, on through a lost answer.
+    let ask = function_body(desk, "askCopies");
+    assert!(desk.contains("const COPY_FIRST_MS = 700;") && desk.contains("const COPY_POLL_MS = 2000;") && desk.contains("const COPY_ASK_MAX = 200;"));
+    assert!(ask.contains("`/api/jobs/ingest-state?ids=${") && ask.contains("} catch { told = null;") && !ask.contains("toast("), "{ask}");
+    assert!(ask.contains("if (copyPresses.length) copyTimer = setTimeout(askCopies, COPY_POLL_MS);"), "the watcher does not go on, or never stops:\n{ask}");
+    assert!(function_body(desk, "watchCopies").contains("if (copyAsking) return;\n  clearTimeout(copyTimer);"), "two questions at once");
+    assert_eq!(desk.matches("setTimeout(askCopies").count(), 2, "a second watcher");
+    let settle = function_body(desk, "settleCopies");
+    assert!(settle.contains("row.state === 'running') continue;") && settle.contains("copyPresses.filter((p) => !p.left.size)"), "a press is told before all of its copies ended:\n{settle}");
+
+    // A second copy: asked first, for one video or for a mail, and never as a red button.
+    let asked = follow.find("await confirmDialog({").expect("a second copy is not asked");
+    assert!(asked < follow.find("startCopy(j.id, true)").expect("no second copy"), "a second copy goes before the question");
+    assert!(!follow.contains("danger"), "the question is red");
+    assert!(follow.contains("j.code === 'ALREADY_COPIED' || j.code === 'CHECK_DALET'"));
+    assert_eq!(words["desk.dalet.again.title"], "Νέα αντιγραφή στο Dalet;");
+    assert_eq!(words["desk.dalet.again.button"], "Αντιγραφή ξανά");
+    assert!(words["desk.dalet.again.look"].contains("δεύτερο κλιπ"));
+    // The refusal's `name` and `at` stand beside its error: api() keeps the whole answer.
+    assert!(assets["static/app.js"].contains("response.status, payload);") && assets["static/app.js"].contains("this.body = body;"), "the refusal's name and time are lost");
+
+    // The undo: the copy stays, and the words say so.
+    assert!(function_body(desk, "uningestJob").contains("r.copied ? 'desk.dalet.undone' : 'desk.ingest.undone'"));
+    assert!(function_body(inbox, "ingestMail").contains("kept ? tn('mail.dalet.kept', kept) : '',"));
+    assert_eq!(words["desk.dalet.undone"], "Το {name} επέστρεψε στον φάκελό του. Το αντίγραφο έμεινε στον φάκελο του Dalet.");
+    assert!(function_body(desk, "jobActions").contains("act === 'undo-ingest' && j.ingest_copy_state === 'done'") && words["card.note.undo_ingest_copied"].contains("Το αντίγραφο μένει"));
+}
+
+/// P27.1: the admin card stands right after the watchfolder's, says it is experimental, and is found
+/// by the search (which reads the keywords of what is in a card, not the card's own). Save needs a
+/// passing test of the path as typed, unless the switch goes off or alone changed. Every answer of a
+/// folder probe has words in both languages; an unknown code shows the server's own.
+/// Negative control: one `admin.probe.…` line removed from a dictionary → fails.
+#[test]
+fn the_dalet_copy_card_tests_its_folder_and_has_words_for_every_answer() {
+    let assets = all_assets();
+    let html = &assets["admin.html"];
+    let settings = &assets["static/admin-settings.js"];
+    let at = |id: &str| html.find(&format!("id=\"{id}\"")).unwrap_or_else(|| panic!("no {id}"));
+    assert!(at("wf-result") < at("ingest-copy") && at("ingest-copy") < at("test-mail-tenant"), "the card is not right after the watchfolder's");
+    let card = html.split("id=\"ingest-copy\"").nth(1).and_then(|s| s.split("</section>").next()).unwrap();
+    assert!(card.contains("<span class=\"badge\" data-t=\"admin.dalet.experimental\"></span>"), "the card does not say it is experimental");
+    let title = card.lines().find(|l| l.contains("data-t=\"admin.dalet.title\"")).expect("a title");
+    for word in ["dalet", "ingest", "watchfolder", "πειραματικό"] {
+        assert!(title.contains("data-keywords=") && title.contains(word), "the search does not find the card by {word}");
+    }
+    assert!(card.contains("id=\"dalet-save\" disabled"), "Save is open before anything changed");
+
+    let savable = function_body(settings, "daletSavable");
+    for needle in [
+        "const goesOff = daletSaved.enabled && !on;",
+        "const switchOnly = !!daletSaved.path && path === daletSaved.path && on !== daletSaved.enabled;",
+        "disabled = !(daletTested !== null && daletTested === path) && !goesOff && !switchOnly;",
+    ] {
+        assert!(savable.contains(needle), "Save lacks {needle}:\n{savable}");
+    }
+    assert!(settings.contains("api('/api/admin/settings/ingest-copy/test', { method: 'POST', body: { path } })"));
+    assert!(settings.contains("api('/api/admin/settings/ingest-copy', { method: 'POST', body: { enabled, path } })"));
+    assert_eq!(settings.matches("if (mine !== daletAsked) return;").count(), 2, "an older test's answer covers a newer path");
+    let probe = function_body(settings, "probeText");
+    assert!(probe.contains("if (!r.code || !has(key)) return r.message"), "an unknown code hides the server's message:\n{probe}");
+
+    for dict in ["static/admin-text.el.js", "static/admin-text.en.js"] {
+        let words = dictionary(&assets, dict);
+        let answers: [(&str, &[&str]); 16] = [
+            ("OK", &[]),
+            ("EMPTY", &[]),
+            ("RELATIVE", &[]),
+            ("MAPPED_DRIVE", &["letter"]),
+            ("MAPPED_DRIVE.full", &["letter", "share", "full"]),
+            ("NO_DRIVE", &["letter"]),
+            ("NO_FOLDER", &["path"]),
+            ("NOT_FOLDER", &["path"]),
+            ("DENIED", &["path", "account"]),
+            ("DENIED_FOLDERS", &["path", "account"]),
+            ("TIMEOUT", &["path", "secs"]),
+            ("BUSY", &[]),
+            ("OVERLAP_DELIVERY", &["path", "other"]),
+            ("OVERLAP_ARCHIVE", &["path", "other"]),
+            ("OVERLAP_TEMP", &["path", "other"]),
+            ("OTHER", &["detail"]),
+        ];
+        for (code, params) in answers {
+            let text = words.get(&format!("admin.probe.{code}")).unwrap_or_else(|| panic!("{dict} has no words for {code}"));
+            for p in params {
+                assert!(text.contains(&format!("{{{p}}}")), "{dict}: {code} does not say {p}: {text}");
+            }
+        }
+    }
+}

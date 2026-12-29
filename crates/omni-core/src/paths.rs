@@ -372,15 +372,85 @@ pub fn watchfolder_problem(path: &str) -> Option<String> {
 }
 
 pub fn watchfolder_problem_with(path: &str, drives: &dyn DriveLookup) -> Option<String> {
-    const HINT: &str = r"a full path such as \\server\share\folder or D:\folder";
+    folder_problem_with(path, drives).map(|p| p.message())
+}
+
+/// Why a path cannot name a folder the service writes into: the reason of
+/// [`watchfolder_problem`] with a stable code for the panels (P27.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderProblem {
+    Empty,
+    Relative { path: String },
+    /// `share` and `full` (the path to use instead) when Windows names them.
+    /// `on_desktop`: seen in the registry of the user who runs this, not as a drive.
+    MappedDrive { letter: char, share: Option<String>, full: Option<String>, on_desktop: bool },
+    NoDrive { letter: char },
+}
+
+impl FolderProblem {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Empty => "EMPTY",
+            Self::Relative { .. } => "RELATIVE",
+            Self::MappedDrive { .. } => "MAPPED_DRIVE",
+            Self::NoDrive { .. } => "NO_DRIVE",
+        }
+    }
+
+    /// The values the panel's own text for [`Self::code`] needs.
+    pub fn params(&self) -> serde_json::Value {
+        match self {
+            Self::Empty | Self::Relative { .. } => serde_json::json!({}),
+            Self::MappedDrive { letter, share, full, .. } => {
+                let mut v = serde_json::json!({ "letter": letter });
+                if let Some(share) = share {
+                    v["share"] = serde_json::json!(share);
+                }
+                if let Some(full) = full {
+                    v["full"] = serde_json::json!(full);
+                }
+                v
+            }
+            Self::NoDrive { letter } => serde_json::json!({ "letter": letter }),
+        }
+    }
+
+    /// Plain English.
+    pub fn message(&self) -> String {
+        const HINT: &str = r"a full path such as \\server\share\folder or D:\folder";
+        match self {
+            Self::Empty => format!("No watchfolder was given. Enter {HINT}."),
+            Self::Relative { path } => format!("\"{path}\" is a relative path. Enter {HINT}."),
+            Self::MappedDrive { letter, share: Some(share), full: Some(full), on_desktop: false } => format!(
+                "{letter}: is a mapped network drive ({share}). The service cannot see drive mappings; use {full} instead."
+            ),
+            Self::MappedDrive { letter, share: Some(share), full: Some(full), on_desktop: true } => format!(
+                "{letter}: is a mapped network drive on your desktop ({share}); the service cannot see drive mappings; use {full} instead."
+            ),
+            Self::MappedDrive { letter, .. } => format!(
+                r"{letter}: is a mapped network drive. The service cannot see drive mappings; use the \\server\share path of that drive instead."
+            ),
+            Self::NoDrive { letter } => format!(
+                r"Drive {letter}: does not exist for this process. If it is a mapped drive on your desktop, use its \\server\share path instead."
+            ),
+        }
+    }
+}
+
+/// [`watchfolder_problem`] as a [`FolderProblem`].
+pub fn folder_problem(path: &str) -> Option<FolderProblem> {
+    folder_problem_with(path, &SystemDrives)
+}
+
+pub fn folder_problem_with(path: &str, drives: &dyn DriveLookup) -> Option<FolderProblem> {
     let p = strip_device_prefix(path.trim());
     if p.is_empty() {
-        return Some(format!("No watchfolder was given. Enter {HINT}."));
+        return Some(FolderProblem::Empty);
     }
     if is_unc(p) {
         return None;
     }
-    let relative = || Some(format!("\"{p}\" is a relative path. Enter {HINT}."));
+    let relative = || Some(FolderProblem::Relative { path: p.to_string() });
     let Some(letter) = drive_letter(p) else {
         return relative();
     };
@@ -390,35 +460,24 @@ pub fn watchfolder_problem_with(path: &str, drives: &dyn DriveLookup) -> Option<
         return relative();
     }
     // The share a drive letter points at, as a UNC path with the rest of the path.
-    let suggestion = |share: String| {
-        let rest = rest.trim_start_matches(['\\', '/']).replace('/', r"\");
-        let share = share.trim_end_matches('\\').to_string();
-        let full = if rest.is_empty() { share.clone() } else { format!(r"{share}\{rest}") };
-        (share, full)
+    let mapped = |share: Option<String>, on_desktop: bool| {
+        let (share, full) = match share {
+            Some(share) => {
+                let rest = rest.trim_start_matches(['\\', '/']).replace('/', r"\");
+                let share = share.trim_end_matches('\\').to_string();
+                let full = if rest.is_empty() { share.clone() } else { format!(r"{share}\{rest}") };
+                (Some(share), Some(full))
+            }
+            None => (None, None),
+        };
+        Some(FolderProblem::MappedDrive { letter, share, full, on_desktop })
     };
     match drives.drive_kind(letter) {
-        DriveKind::Remote => Some(match drives.connection(letter) {
-            Some(share) => {
-                let (share, full) = suggestion(share);
-                format!(
-                    "{letter}: is a mapped network drive ({share}). The service cannot see drive mappings; use {full} instead."
-                )
-            }
-            None => format!(
-                r"{letter}: is a mapped network drive. The service cannot see drive mappings; use the \\server\share path of that drive instead."
-            ),
-        }),
-        DriveKind::NoRootDir => Some(match drives.persistent_mapping(letter) {
-            Some(share) => {
-                let (share, full) = suggestion(share);
-                format!(
-                    "{letter}: is a mapped network drive on your desktop ({share}); the service cannot see drive mappings; use {full} instead."
-                )
-            }
-            None => format!(
-                r"Drive {letter}: does not exist for this process. If it is a mapped drive on your desktop, use its \\server\share path instead."
-            ),
-        }),
+        DriveKind::Remote => mapped(drives.connection(letter), false),
+        DriveKind::NoRootDir => match drives.persistent_mapping(letter) {
+            Some(share) => mapped(Some(share), true),
+            None => Some(FolderProblem::NoDrive { letter }),
+        },
         // A bare `D:` is the drive's current directory, not its root.
         DriveKind::Other if rest.is_empty() => relative(),
         DriveKind::Other => None,
@@ -600,5 +659,25 @@ mod tests {
         assert_eq!(watchfolder_problem_with(r"D:\x", &MAPPED), None);
         assert_eq!(watchfolder_problem_with(r"\\dalet\ingest", &MAPPED), None);
         assert_eq!(watchfolder_problem_with("//dalet/ingest", &MAPPED), None);
+    }
+
+    /// P27.1: each reason has its stable code and the values its text needs.
+    #[test]
+    fn a_folder_problem_has_a_code_and_its_values() {
+        let of = |p: &str, d: &Fake| folder_problem_with(p, d).map(|p| (p.code(), p.params()));
+        assert_eq!(of("  ", &MAPPED), Some(("EMPTY", serde_json::json!({}))));
+        assert_eq!(of("Dalet", &MAPPED), Some(("RELATIVE", serde_json::json!({}))));
+        assert_eq!(
+            of(r"Z:\Dalet", &MAPPED),
+            Some((
+                "MAPPED_DRIVE",
+                serde_json::json!({ "letter": "Z", "share": r"\\192.168.4.42\FileIngest", "full": r"\\192.168.4.42\FileIngest\Dalet" })
+            ))
+        );
+        let unnamed = Fake { kind: DriveKind::Remote, share: None, persistent: None };
+        assert_eq!(of(r"Z:\Dalet", &unnamed), Some(("MAPPED_DRIVE", serde_json::json!({ "letter": "Z" }))));
+        let none = Fake { kind: DriveKind::NoRootDir, share: None, persistent: None };
+        assert_eq!(of(r"Y:\x", &none), Some(("NO_DRIVE", serde_json::json!({ "letter": "Y" }))));
+        assert_eq!(of(r"\\dalet\ingest", &MAPPED), None);
     }
 }

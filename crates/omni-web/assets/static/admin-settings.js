@@ -8,7 +8,7 @@ import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
 import { runWizard } from '/static/wizard.js?v=40';
 import { sectionShown } from '/static/admin-common.js?v=30';
 import { confirmDialog } from '/static/dialog.js?v=28';
-import { t, language } from '/static/admin-text.js?v=29';
+import { t, has, language } from '/static/admin-text.js?v=29';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -397,6 +397,90 @@ wf('wf-save').addEventListener('click', async () => {
 });
 
 /* ------------------------------------------------------------------ *
+ * «Ingest στο Dalet» with a copy (P27.1, experimental): test, then save
+ * ------------------------------------------------------------------ */
+
+/** What a folder probe found, in the page's language: by its code and params, or in the server's
+ *  own words for a code this page does not know. `r`: a test's answer, or a refused save's error. */
+function probeText(r) {
+  const params = r.params || {};
+  const key = r.code === 'MAPPED_DRIVE' && params.full && params.share ? 'admin.probe.MAPPED_DRIVE.full' : `admin.probe.${r.code}`;
+  if (!r.code || !has(key)) return r.message || t('admin.probe.unknown');
+  const words = t(key, params);
+  // A param the server did not send: its own sentence, never a bare {name}.
+  return /\{(path|account|letter|share|full|other|secs|detail)\}/.test(words) && r.message ? r.message : words;
+}
+/** The same for a refused call (api() keeps the whole answer in `body`). */
+const probeError = (e) => probeText({ code: e.code, message: e.message, params: e.body && (e.body.params || (e.body.error && e.body.error.params)) });
+
+/** The path a test passed for; another path needs its own. */
+let daletTested = null;
+let daletSaved = { enabled: false, path: '' };
+/** The number of the last test or edit: an older test's answer is dropped. */
+let daletAsked = 0;
+
+function showDalet(message, ok) {
+  wf('dalet-result').textContent = message;
+  wf('dalet-result').className = ok ? 'note ok' : 'note bad';
+}
+
+/** Save is open after a passing test of the path as typed, when the switch goes off, or when only
+ *  the switch changed and a path is saved (the server tests it again). */
+function daletSavable() {
+  const path = wf('dalet-path').value;
+  const on = wf('dalet-on').checked;
+  const goesOff = daletSaved.enabled && !on;
+  const switchOnly = !!daletSaved.path && path === daletSaved.path && on !== daletSaved.enabled;
+  wf('dalet-save').disabled = !(daletTested !== null && daletTested === path) && !goesOff && !switchOnly;
+}
+
+function fillDalet(s) {
+  daletSaved = { enabled: !!(s && s.enabled), path: (s && s.path) || '' };
+  wf('dalet-on').checked = daletSaved.enabled;
+  wf('dalet-path').value = daletSaved.path;
+  daletSavable();
+}
+
+wf('dalet-path').addEventListener('input', () => {
+  daletTested = null;
+  daletAsked += 1;
+  wf('dalet-result').textContent = '';
+  daletSavable();
+});
+wf('dalet-on').addEventListener('change', daletSavable);
+wf('dalet-test').addEventListener('click', async () => {
+  const path = wf('dalet-path').value;
+  const mine = ++daletAsked;
+  daletTested = null;
+  daletSavable();
+  wf('dalet-result').className = 'note';
+  wf('dalet-result').textContent = t('admin.wf.testing');
+  try {
+    const r = await api('/api/admin/settings/ingest-copy/test', { method: 'POST', body: { path } });
+    if (mine !== daletAsked) return;
+    showDalet([probeText(r), r.account ? t('admin.dalet.account', { account: r.account }) : ''].filter(Boolean).join('\n'), r.ok === true);
+    daletTested = r.ok === true ? path : null;
+  } catch (e) {
+    if (mine !== daletAsked) return;
+    showDalet(probeError(e), false);
+  }
+  daletSavable();
+});
+wf('dalet-save').addEventListener('click', async () => {
+  const enabled = wf('dalet-on').checked;
+  const path = wf('dalet-path').value;
+  daletAsked += 1;
+  wf('dalet-save').disabled = true;
+  try {
+    await api('/api/admin/settings/ingest-copy', { method: 'POST', body: { enabled, path } });
+    daletSaved = { enabled, path };
+    daletTested = null;
+    showDalet(t(enabled ? 'admin.dalet.saved_on' : 'admin.dalet.saved_off'), true);
+  } catch (e) { showDalet(probeError(e), false); }
+  daletSavable();
+});
+
+/* ------------------------------------------------------------------ *
  * Network, TLS and archive (P13.5)
  * ------------------------------------------------------------------ */
 
@@ -659,6 +743,7 @@ export function init() {
     wf('wf-per-day').checked = !!setupState.watchfolder_per_journalist_day;
     wfSaved = { path: wf('wf-path').value, perDay: wf('wf-per-day').checked };
     wf('wf-in-use').textContent = setupState.watchfolder_in_use ? t('admin.wf.in_use', { path: setupState.watchfolder_in_use }) : '';
+    fillDalet(setupState.ingest_copy);
     fillNetwork(setupState);
     if (setupState.operation) {
       fillOperation(setupState.operation);

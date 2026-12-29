@@ -11,11 +11,11 @@
 import { api, el, render, safeHref, icon } from '/static/app.js?v=10';
 import { toast } from '/static/toast.js?v=28';
 import { STATUS, isPhoto } from '/static/status.js?v=28';
-import { undoToast } from '/static/undo.js?v=29';
+import { undoToast, pressAnswered } from '/static/undo.js?v=29';
 import { confirmDialog } from '/static/dialog.js?v=28';
 import { openPlayer } from '/static/player.js?v=3';
 import { rangeText, toFrames } from '/static/timecode.js?v=1';
-import { t, tn } from '/static/text.js?v=26';
+import { t, tn, has } from '/static/text.js?v=26';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -813,8 +813,8 @@ export async function archiveJob(job, after, anchor = null) {
  * folder shows only what still waits. Acts at once, with «Αναίρεση» (the file
  * goes back to its old name when that is free). */
 
-/** Only a video the system delivered, not yet marked. */
-export const canIngest = (job) => job.status === 'COMPLETED' && !!job.file_path && !job.ingested_at;
+/** Only a video the system delivered, not yet marked, and with no copy of it running (P27.1). */
+export const canIngest = (job) => job.status === 'COMPLETED' && !!job.file_path && !job.ingested_at && !isCopying(job);
 
 /** The words for what the server did. */
 function ingestWords(r, job) {
@@ -827,7 +827,7 @@ export async function ingestJob(job, after, anchor = null) {
   let r;
   try {
     r = await api(`/api/jobs/${job.id}/ingested`, { method: 'POST' });
-  } catch (e) { toast(e.message, 'bad'); after(); return; }
+  } catch (e) { toast(e.message, 'bad'); after(); modeChanged(e.code); return; }
   after();
   if (r && r.status === 'pending') {
     toast(r.message || t('desk.ingest.pending'), 'warn');
@@ -843,9 +843,204 @@ export async function uningestJob(job, after) {
     r = await api(`/api/jobs/${job.id}/uningested`, { method: 'POST' });
   } catch (e) { toast(e.message, 'bad'); after(); return false; }
   if (r && r.status === 'pending') toast(r.message || t('desk.ingest.pending'), 'warn');
-  else if (r && r.kind === 'moved_back') toast(t('desk.ingest.undone', { name: r.at || deliveredName(job) }), 'ok');
-  else toast(t('desk.ingest.left', { at: (r && r.at) || '' }), 'warn');
+  // A copy of it that reached Dalet stays there (P27.1), and the answer says so.
+  else if (r && r.kind === 'moved_back') toast(t(r.copied ? 'desk.dalet.undone' : 'desk.ingest.undone', { name: r.at || deliveredName(job) }), 'ok');
+  else toast([t('desk.ingest.left', { at: (r && r.at) || '' }), r && r.copied ? t('desk.dalet.kept') : ''].filter(Boolean).join(' '), 'warn');
   after();
+}
+
+/* «Ingest στο Dalet» (P27.1, experimental): with the administrator's switch on, the press copies
+ * the delivered file into the set Dalet folder first, and only then moves the original into
+ * `Ingested`. The server answers at once and works on; the desk asks `/api/jobs/ingest-state` until
+ * the copies this page started have ended, and tells each press's result as one. With the switch
+ * off none of this is reached: ingestJob above, as it always was. */
+
+let copyMode = false;
+
+/** Whether the press copies into Dalet (the status payload's `ingest_copy`). */
+export const ingestCopy = () => copyMode;
+
+/** From every status payload; `true` when the mode changed and the lists must be drawn again. */
+export function setIngestCopy(on) {
+  if (copyMode === on) return false;
+  copyMode = on;
+  return true;
+}
+
+/** The copies this page started and has not heard the end of: busy at once, before a list says so. */
+const startedHere = new Set();
+
+/** The copy of a delivered video runs now, whichever desk started it. */
+export function isCopying(job) {
+  return job.status === 'COMPLETED' && !job.ingested_at && (job.ingest_copy_state === 'running' || startedHere.has(job.id));
+}
+
+/** What the last copy of a video left undone: 'failed' (nothing in Dalet), 'move' (in Dalet, the
+ *  original not moved), or null. */
+export function copyTrouble(job) {
+  if (!copyMode || job.status !== 'COMPLETED' || job.ingested_at || isCopying(job)) return null;
+  if (job.ingest_copy_state === 'failed') return 'failed';
+  return job.ingest_copy_state === 'done' && /^MOVE_/.test(job.ingest_copy_code || '') ? 'move' : null;
+}
+
+/** What of all this a card shows, for the signatures that decide a redraw. */
+export const copySig = (job) => [copyMode, isCopying(job), job.ingest_copy_state, job.ingest_copy_code];
+
+/** Why a copy failed, or why the original was not moved, and what to do. */
+export function copyWhy(code) {
+  const key = `desk.dalet.why.${code}`;
+  return t(code && has(key) ? key : 'desk.dalet.why.other');
+}
+
+/** The reason on a video's card, with its button beside it to try again; null when there is none. */
+export function copyNote(job) {
+  const trouble = copyTrouble(job);
+  if (!trouble || job.removed_at) return null;
+  return el('div', { class: trouble === 'failed' ? 'jc-hint bad' : 'jc-hint' }, el('strong', {}, copyWhy(job.ingest_copy_code)));
+}
+
+/** A desk whose mode is not the server's: mcr.js loads the status at once. */
+export function modeChanged(code) {
+  if (code === 'MODE_CHANGED') window.dispatchEvent(new CustomEvent('desk:ingest-mode'));
+}
+
+/** One video's copy asked for: its answer in the shape the mail's route gives for each of its own. */
+export async function startCopy(id, again = false) {
+  try {
+    const r = await api(`/api/jobs/${id}/ingested?mode=copy${again ? '&again=1' : ''}`, { method: 'POST' });
+    return r && r.status === 'pending' ? { id, kind: 'pending', message: r.message } : { id, kind: 'started', name: r && r.name };
+  } catch (e) {
+    return { id, code: e.code, message: e.message, name: e.body && e.body.name, at: e.body && e.body.at };
+  }
+}
+
+/** «Ingest στο Dalet» of one video. */
+export async function copyJob(job, after, anchor = null) {
+  await followCopies([await startCopy(job.id)], {
+    nameOf: () => deliveredName(job),
+    after,
+    answer: (words) => undoToast(words, () => uningestJob(job, after), { anchor }),
+  });
+}
+
+/**
+ * What a press's answers lead to: the refused ones are told now, the started ones when they have
+ * all ended, and a second copy of what may be in Dalet already is asked first. `nameOf(id)`: the
+ * file's name when the answer has none; `answer(words, ids)`: the «Αναίρεση» of what succeeded.
+ */
+export async function followCopies(jobs, { nameOf, after, answer }, asked = false) {
+  const asks = asked ? [] : jobs.filter((j) => j.code === 'ALREADY_COPIED' || j.code === 'CHECK_DALET');
+  const refused = jobs.filter((j) => (j.code || j.kind === 'pending') && !asks.includes(j));
+  const started = jobs.filter((j) => j.kind === 'started').map((j) => ({ id: j.id, name: j.name || nameOf(j.id) }));
+  if (started.length) {
+    pressAnswered();
+    watchCopies(started, after, (rows) => tellCopies(rows, jobs.length, answer));
+  }
+  after();
+  const stale = refused.find((j) => j.code === 'MODE_CHANGED');
+  if (stale) {
+    toast(stale.message, 'bad');
+    modeChanged(stale.code);
+  }
+  const told = refused.filter((j) => j.code !== 'MODE_CHANGED');
+  if (told.length) {
+    const words = told.map((j) => `${j.name || nameOf(j.id)}: ${j.message || t('desk.ingest.pending')}`).join(' · ');
+    toast(words, told.some((j) => j.code) ? 'bad' : 'warn');
+  }
+  if (!asks.length) return;
+  const line = (j) => {
+    const at = clock(j.at);
+    const key = j.code === 'CHECK_DALET' ? 'desk.dalet.again.unknown' : 'desk.dalet.again.copied';
+    return t(at === '—' ? key : `${key}_at`, { name: j.name || nameOf(j.id), at });
+  };
+  if (!(await confirmDialog({
+    title: t('desk.dalet.again.title'),
+    body: [...asks.map(line), t('desk.dalet.again.look')],
+    confirm: t('desk.dalet.again.button'),
+  }))) return;
+  const answers = [];
+  for (const j of asks) {
+    const r = await startCopy(j.id, true);
+    answers.push({ ...r, name: r.name || j.name });
+  }
+  await followCopies(answers, { nameOf, after, answer }, true);
+}
+
+/** How the copies of one press ended: what succeeded with its «Αναίρεση», and each file that did
+ *  not with its reason. `pressed`: how many videos the press was for, so a part is never told as all. */
+function tellCopies(rows, pressed, answer) {
+  const ok = rows.filter((r) => r.ingested);
+  // Taken back meanwhile on another desk: neither a success nor a failure.
+  const rest = rows.filter((r) => !r.ingested && r.state !== 'undone');
+  if (ok.length) {
+    let words = tn('desk.dalet.done', ok.length, { name: ok[0].name });
+    if (ok.length < pressed) words = tn('desk.dalet.done_some', ok.length, { total: pressed });
+    answer(words, ok.map((r) => r.id));
+  }
+  const why = (r) => {
+    if (r.state === 'failed') return copyWhy(r.code);
+    return r.state === 'done' ? copyWhy(r.code || 'MOVE_FAILED') : t('desk.dalet.unknown');
+  };
+  if (rest.length) toast(rest.map((r) => `${r.name}: ${why(r)}`).join(' · '), 'bad');
+}
+
+/* One watcher per desk, for every copy this page started: the first question soon after the press,
+ * then one every two seconds while any runs. A question that got no answer is asked again, quietly. */
+const COPY_FIRST_MS = 700;
+const COPY_POLL_MS = 2000;
+/** The server answers for this many ids at most. */
+const COPY_ASK_MAX = 200;
+/** A copy that landed and is still without its move or its reason after this many answers is told as not moved. */
+const COPY_LANDED_ASKS = 30;
+/** The presses still going: { left: id -> { name, landed }, rows, after, onSettled }. */
+let copyPresses = [];
+let copyTimer = null;
+let copyAsking = false;
+
+function watchCopies(jobs, after, onSettled) {
+  for (const j of jobs) startedHere.add(j.id);
+  copyPresses.push({ left: new Map(jobs.map((j) => [j.id, { name: j.name, landed: 0 }])), rows: [], after, onSettled });
+  if (copyAsking) return;
+  clearTimeout(copyTimer);
+  copyTimer = setTimeout(askCopies, COPY_FIRST_MS);
+}
+
+async function askCopies() {
+  copyAsking = true;
+  const ids = [...new Set(copyPresses.flatMap((p) => [...p.left.keys()]))];
+  let told = new Map();
+  try {
+    for (let i = 0; i < ids.length; i += COPY_ASK_MAX) {
+      const r = await api(`/api/jobs/ingest-state?ids=${ids.slice(i, i + COPY_ASK_MAX).join(',')}`);
+      for (const row of r.jobs) told.set(row.id, row);
+    }
+  } catch { told = null; /* the server works on without us */ }
+  copyAsking = false;
+  const ended = told ? settleCopies(ids, told) : [];
+  if (copyPresses.length) copyTimer = setTimeout(askCopies, COPY_POLL_MS);
+  for (const tell of ended) tell();
+}
+
+/** Take the answers in; returns what there is to tell, one function for each press that ended. */
+function settleCopies(ids, told) {
+  const redraw = new Set();
+  for (const p of copyPresses) {
+    for (const [id, was] of [...p.left]) {
+      // Started after the question was sent: the next answer has it.
+      if (!ids.includes(id)) continue;
+      const row = told.get(id);
+      if (row && !row.ingested && row.state === 'running') continue;
+      if (row && !row.ingested && row.state === 'done' && !row.code && ++was.landed < COPY_LANDED_ASKS) continue;
+      p.left.delete(id);
+      startedHere.delete(id);
+      p.rows.push({ id, state: null, ...row, name: (row && row.name) || was.name });
+      redraw.add(p.after);
+    }
+  }
+  const ended = copyPresses.filter((p) => !p.left.size);
+  copyPresses = copyPresses.filter((p) => p.left.size);
+  for (const after of redraw) after();
+  return ended.map((p) => () => p.onSettled(p.rows));
 }
 
 /** «Ίδιο βίντεο με #N» (P18.18): the same video queued before for another
@@ -1194,6 +1389,10 @@ export function jobActions(job, opts) {
     rename: (j) => opts.rename(j),
     history: () => opts.history(),
   };
+  // The mode the card was drawn with (P27.1): what the button says is what it asks for; the server
+  // refuses a mode that is no longer its own.
+  const copy = ingestCopy();
+  if (copy) RUN.ingest = (j, anchor) => copyJob(j, after, anchor);
   const button = (act, cls, label, title = null) => el('button', {
     class: cls, type: 'button', title, 'data-act': act,
     onClick: (ev) => perform(act, ev.currentTarget, RUN[act]),
@@ -1205,7 +1404,10 @@ export function jobActions(job, opts) {
   if (next === 'cut') first = button('cut', 'btn btn-state warn', t('action.cut'), t('card.note.cut'));
   else if (next === 'retry') first = button('retry', 'btn btn-state warn', t('action.retry'));
   else if (next === 'finish') first = button('finish', 'btn btn-state warn', t('action.done'), finishTitle(job));
+  else if (next === 'ingest' && copy) first = button('ingest', 'btn btn-state', t('action.ingest_copy'), t('desk.dalet.title'));
   else if (next === 'ingest') first = button('ingest', 'btn btn-state', t('action.ingest'), t('desk.ingest.title'));
+  // Its copy to Dalet runs (P27.1): the same button, off, in its place.
+  else if (opts.ctx !== 'review' && !isGone(job) && isCopying(job)) first = el('button', { class: 'btn btn-state', type: 'button', disabled: true, 'data-act': 'ingest' }, t('desk.dalet.running'));
 
   // 2. The helpers: quiet text buttons. In the opened mail's rail they are also the first lines of
   // «Περισσότερα ▾» (`narrow`), shown there instead of on the card when the rail is narrow (app.css
@@ -1248,6 +1450,8 @@ export function jobActions(job, opts) {
       if (danger && lines.length && !lines.some((l) => l !== 'sep' && l.danger)) lines.push('sep');
       const [label, note] = ACT_WORDS[act](j, opts);
       lines.push({ act, label, note, danger, run: (b) => perform(act, b, RUN[act]) });
+      // Its copy in Dalet stays (P27.1).
+      if (act === 'undo-ingest' && j.ingest_copy_state === 'done') lines.at(-1).note = t('card.note.undo_ingest_copied');
     }
     // The rail's helpers first, then a line, then the rest; all three only while the rail is narrow.
     return narrow.length ? [...narrow, ...(lines.length ? ['sep-narrow', ...lines] : [])] : lines;
@@ -1291,6 +1495,9 @@ export function clock(at) {
   return d.toLocaleTimeString(t('locale'), { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+/** Who did it, from the audit's «name (#3)» or «open-mcr 10.0.0.5»: the name alone. */
+const actorName = (who) => (/^open-mcr\b/.test(who) ? 'MCR' : who.replace(/ \(#\d+\)$/, ''));
+
 /** One event in words, or null when it is only for engineers. The server's
  *  messages are English; a Greek ERROR line is already for MCR. */
 export function eventText(ev) {
@@ -1315,6 +1522,12 @@ export function eventText(ev) {
   if (/^Sniffer found no stream/.test(m)) return t('event.sniff_none');
   if ((x = /^The source has a hole: no picture and no sound for (\d+\.\d) s at (\d+(?::\d\d){1,2})(?: \(and \d+ more\))?$/.exec(m))) return t('event.source_hole', { secs: x[1], at: x[2] });
   if (/^The source has no sound:/.test(m)) return t('event.source_silent');
+  // «Έγινε ingest» and the copy to Dalet (P27.1).
+  if ((x = /^Copied to Dalet by (.+?): (.+) -> /.exec(m))) return t('event.dalet_copied', { who: actorName(x[1]), name: x[2] });
+  if ((x = /^Copy to Dalet failed \((\w+)\)/.exec(m))) return t('event.dalet_failed', { why: copyWhy(x[1]) });
+  if ((x = /^Copied to Dalet but not moved \((\w+)\)/.exec(m))) return t('event.dalet_not_moved', { why: copyWhy(x[1]) });
+  if ((x = /^Ingest done by (.+?): /.exec(m))) return t('event.ingest_done', { who: actorName(x[1]) });
+  if ((x = /^Ingest undone by (.+?): /.exec(m))) return t('event.ingest_undone', { who: actorName(x[1]) });
   if (ev.level === 'ERROR' && [...m].some((c) => c.charCodeAt(0) >= 0x370 && c.charCodeAt(0) <= 0x3ff)) return m;
   return null;
 }

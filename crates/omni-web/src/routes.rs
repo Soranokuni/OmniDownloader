@@ -24,6 +24,7 @@ use crate::auth::{
     internal_error, LimiterIp, resolve_principal, ApiError, MaybePrincipal, Principal,
     RequireAdmin, RequireAdminAllowDefault, RequireMcr, RequireUser, RequireUserAllowDefault,
 };
+use crate::ingest_copy;
 use crate::mail_advice;
 use crate::ratelimit::Decision;
 use crate::state::AppState;
@@ -1774,7 +1775,7 @@ pub async fn api_archive_job(
 // ==========================================
 
 /// The watchfolder configured now: the live delivery paths, else the config.
-async fn current_watchfolder(state: &AppState) -> std::path::PathBuf {
+pub(crate) async fn current_watchfolder(state: &AppState) -> std::path::PathBuf {
     match &state.delivery {
         Some(live) => live.paths.watchfolder(),
         None => {
@@ -1784,7 +1785,7 @@ async fn current_watchfolder(state: &AppState) -> std::path::PathBuf {
     }
 }
 
-fn file_name_of(path: &std::path::Path) -> String {
+pub(crate) fn file_name_of(path: &std::path::Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
@@ -1803,7 +1804,7 @@ const INGEST_PENDING: &str = "Η μεταφορά συνεχίζεται. Ανα
 /// What one «Έγινε ingest» answers: `Ok((kind, name))` when the job was
 /// marked, `Err` with the refusal, `Ok(("pending", ""))` when the share did
 /// not answer in time (the move finishes by itself).
-fn ingest_answer(outcome: omni_broadcast::ingest::IngestOutcome, job_id: i64) -> Result<(&'static str, String), ApiError> {
+pub(crate) fn ingest_answer(outcome: omni_broadcast::ingest::IngestOutcome, job_id: i64) -> Result<(&'static str, String), ApiError> {
     use omni_broadcast::ingest::IngestOutcome as O;
     match outcome {
         O::Moved { to, .. } => Ok(("moved", file_name_of(&to))),
@@ -1871,13 +1872,13 @@ fn ingest_unreachable(job_id: i64, why: &str) -> ApiError {
 }
 
 /// After a job was marked or unmarked: audit, the Email tab, the desk.
-fn after_ingest_change(state: &AppState, principal: &Principal, job_id: i64, what: &str) {
+pub(crate) fn after_ingest_change(state: &AppState, principal: &Principal, job_id: i64, what: &str) {
     audit_action(state, principal, &format!("Job #{job_id}: {what}"));
     refresh_after_ingest(state, job_id);
 }
 
 /// The Email tab's cache and the desk's live event for job `job_id`.
-fn refresh_after_ingest(state: &AppState, job_id: i64) {
+pub(crate) fn refresh_after_ingest(state: &AppState, job_id: i64) {
     state.inbox.invalidate();
     state.broadcast_job_event("job_updated", job_id);
 }
@@ -1907,11 +1908,18 @@ fn late_uningest(state: &AppState, principal: &Principal, job_id: i64) -> impl F
 /// and its file moves into `Ingested\` beside it. Only the job's own recorded
 /// file, only inside the current watchfolder, never over another file. The
 /// job's status does not change.
+/// With «Ingest στο Dalet» on (P27.1) the file is copied there first, in the background: [`ingest_copy`].
 pub async fn api_ingested_job(
     RequireMcr(principal): RequireMcr,
     AxumPath(job_id): AxumPath<i64>,
     State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let mode = query.get("mode").map(String::as_str);
+    if let Some(target) = ingest_copy::target_for(&state, mode).await? {
+        let again = query.get("again").is_some_and(|v| v == "1");
+        return ingest_copy::press(&state, &principal, job_id, &target, again).await;
+    }
     let watchfolder = current_watchfolder(&state).await;
     let late = late_ingest(&state, &principal, job_id);
     let outcome = omni_broadcast::ingest::mark_ingested(&state.repo, job_id, &principal.audit_label(), &watchfolder, late)
@@ -1983,7 +1991,19 @@ pub async fn api_uningested_job(
         U::Unreachable(why) => return Err(ingest_unreachable(job_id, &why)),
     };
     after_ingest_change(&state, &principal, job_id, "ingest undone");
-    Ok((StatusCode::OK, Json(serde_json::json!({ "status": "ok", "kind": kind, "at": at }))))
+    let mut answer = serde_json::json!({ "status": "ok", "kind": kind, "at": at });
+    if ingest_copy::copy_stays(&state, job_id) {
+        answer["copied"] = serde_json::json!(true);
+    }
+    Ok((StatusCode::OK, Json(answer)))
+}
+
+#[derive(Deserialize)]
+pub struct MailIngestPayload {
+    key: String,
+    /// `copy`: the desk knows that «Ingest στο Dalet» is on (P27.1).
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// «Έγινε ingest (n)» on a mail: every shown video of it the system
@@ -1992,8 +2012,9 @@ pub async fn api_uningested_job(
 pub async fn api_mail_ingested(
     RequireMcr(principal): RequireMcr,
     State(state): State<AppState>,
-    Json(payload): Json<MailKeyPayload>,
+    Json(payload): Json<MailIngestPayload>,
 ) -> JsonResult {
+    let target = ingest_copy::target_for(&state, payload.mode.as_deref()).await?;
     let key = payload.key.trim();
     state
         .repo
@@ -2001,6 +2022,10 @@ pub async fn api_mail_ingested(
         .map_err(internal_error("Could not read the mail."))?
         .ok_or_else(ApiError::not_found)?;
     let ids = state.repo.mail_ingest_jobs(key).map_err(internal_error("Could not read the mail's videos."))?;
+    if let Some(target) = target {
+        let jobs = ingest_copy::press_mail(&state, &principal, ids, &target).await;
+        return Ok(Json(serde_json::json!({ "status": "ok", "jobs": jobs })));
+    }
     let watchfolder = current_watchfolder(&state).await;
     let mut jobs = Vec::with_capacity(ids.len());
     for id in ids {
@@ -3043,12 +3068,13 @@ pub async fn api_system_status(
     use omni_core::disk_watch::Volume;
     use omni_core::selftest::BYTES_PER_GB;
 
-    let (watchfolder, bin_dir, llm_model) = {
+    let (watchfolder, bin_dir, llm_model, ingest_copy) = {
         let cfg = state.config.read().await;
         (
             cfg.watchfolder_path.clone(),
             cfg.bin_dir.clone(),
             cfg.llm.model.clone(),
+            cfg.experimental.ingest_copy_enabled,
         )
     };
 
@@ -3103,6 +3129,8 @@ pub async fn api_system_status(
         "queue": queue,
         "sites": sites,
         "selfheal": selfheal,
+        // MCR's Ingest button copies into Dalet first (P27.1).
+        "ingest_copy": ingest_copy,
         "disk": {
             "watchfolder": disk_of(Volume::Watchfolder),
             "temp": disk_of(Volume::Temp),

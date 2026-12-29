@@ -114,6 +114,22 @@
       <p class="note" data-t="admin.wf.about"></p>
       <p id="wf-result" class="note" style="white-space:pre-line"></p>
     </section>
+    <section class="card stack" id="ingest-copy">
+      <div class="section-head">
+        <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.dalet.title" data-keywords="dalet ingest watchfolder copy αντιγραφή πειραματικό experimental"></h2>
+        <span class="badge" data-t="admin.dalet.experimental"></span>
+      </div>
+      <p class="note" data-t="admin.dalet.about"></p>
+      <label class="row tight" style="margin:0"><input type="checkbox" id="dalet-on" style="width:auto"><span data-t="admin.dalet.on"></span></label>
+      <label for="dalet-path" data-t="admin.dalet.path"></label>
+      <input type="text" id="dalet-path" autocomplete="off" spellcheck="false">
+      <div class="row">
+        <button class="btn" type="button" id="dalet-test" data-t="admin.test"></button>
+        <button class="btn btn-primary" type="button" id="dalet-save" disabled data-t="admin.save"></button>
+      </div>
+      <p class="note" data-t="admin.dalet.note"></p>
+      <p id="dalet-result" class="note" style="white-space:pre-line" role="status"></p>
+    </section>
     <section class="card" data-keywords="mailbox graph entra tenant client secret">
       <h2 class="card-title" data-t="admin.mail.title"></h2>
       <div>

@@ -1217,6 +1217,23 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         CREATE INDEX idx_queue_own_video ON queue(own_video);
         "#,
     ),
+    (
+        58,
+        // P27.1: «Ingest στο Dalet», the copy of a delivered file into a set folder before its move
+        // into `Ingested\`. `ingest_copy_state`: NULL (no copy asked), 'running', 'failed', 'done' or
+        // 'undone' (the ingest was taken back; the copy stays). `ingest_copy_to`: the final path there,
+        // written right before the rename (the marker) and kept after, with `ingest_copy_bytes`.
+        // A negative size: the path is of an earlier copy, while or after a confirmed second one is
+        // tried and has no marker of its own yet (`IngestRow::copy_earlier`).
+        // `ingest_copy_code`: why it is 'failed', or why the move after a 'done' copy did not happen.
+        r#"
+        ALTER TABLE queue ADD COLUMN ingest_copy_state TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_copy_to TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_copy_bytes INTEGER;
+        ALTER TABLE queue ADD COLUMN ingest_copy_at TEXT;
+        ALTER TABLE queue ADD COLUMN ingest_copy_code TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2906,5 +2923,43 @@ mod tests {
         assert_eq!(row, ("https://site.example/v/".into(), "https://site.example/v".into(), "COMPLETED".into(), None));
         let on: String = conn.query_row("SELECT tbl_name FROM sqlite_master WHERE name = 'idx_queue_own_video'", [], |r| r.get(0)).unwrap();
         assert_eq!(on, "queue");
+    }
+
+    /// P27.1: an older queue gets the five `ingest_copy_*` columns empty, its jobs as they were.
+    #[test]
+    fn migration_ingest_copy_starts_empty_and_keeps_the_jobs() {
+        let this = MIGRATIONS
+            .iter()
+            .find(|(_, sql)| sql.contains("ALTER TABLE queue ADD COLUMN ingest_copy_state"))
+            .map(|(v, _)| *v)
+            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        current_version(&conn).unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < this) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v]).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO queue (url, slug, journalist, keyword, status, file_path, ingested_at, ingest_from)
+                VALUES ('https://site.example/v', '1_ANNA_X', 'ANNA', 'X', 'COMPLETED', 'W:/w/Ingested/1.mxf', '2026-12-01T10:00:00Z', 'W:/w/1.mxf');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        let kept: (String, String, String, String) = conn
+            .query_row("SELECT status, file_path, ingested_at, ingest_from FROM queue", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        assert_eq!(
+            kept,
+            ("COMPLETED".into(), "W:/w/Ingested/1.mxf".into(), "2026-12-01T10:00:00Z".into(), "W:/w/1.mxf".into())
+        );
+        let empty: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM queue WHERE ingest_copy_state IS NULL AND ingest_copy_to IS NULL
+                   AND ingest_copy_bytes IS NULL AND ingest_copy_at IS NULL AND ingest_copy_code IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(empty, 1);
     }
 }

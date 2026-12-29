@@ -192,7 +192,8 @@ macro_rules! inbox_job_select {
             parent_job_id, submitted_by_user_id, group_code, created_at, error_code,
             removed_at IS NOT NULL AS removed, done_at,
             (removed_at IS NOT NULL AND removed_kind = 'archive') AS archived,
-            ingested_at, (file_path IS NOT NULL AND file_path <> '') AS has_file, retry_from
+            ingested_at, ingest_copy_state, ingest_copy_code,
+            (file_path IS NOT NULL AND file_path <> '') AS has_file, retry_from
      FROM queue"
     };
 }
@@ -824,6 +825,35 @@ pub enum DoneOutcome {
     NotMarkable,
 }
 
+/// The states of a job's copy into the Dalet folder («Ingest στο Dalet», P27.1).
+/// Stable strings: the panels read them.
+pub mod ingest_copy {
+    pub const RUNNING: &str = "running";
+    pub const FAILED: &str = "failed";
+    pub const DONE: &str = "done";
+    /// The ingest was taken back; the copy stays in the folder.
+    pub const UNDONE: &str = "undone";
+}
+
+/// What a copy that failed leaves of its marker (P27.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyMarker<'a> {
+    /// Nobody knows whether it landed: the marker stays.
+    Keep,
+    /// It did not land: back to the marker (path, size) an earlier copy left, if one did.
+    Earlier(Option<(&'a str, Option<i64>)>),
+}
+
+/// One job's line for the desk that follows a running copy (P27.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestCopyState {
+    pub id: i64,
+    pub state: Option<String>,
+    pub code: Option<String>,
+    pub ingested: bool,
+    pub file_path: Option<String>,
+}
+
 /// One job as MCR's «Έγινε ingest» (P18.28, `omni_broadcast::ingest`) reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestRow {
@@ -842,6 +872,16 @@ pub struct IngestRow {
     pub delivered_at: Option<DateTime<Utc>>,
     /// When the job was marked ingested; `None` when not marked or unreadable.
     pub ingested_at: Option<DateTime<Utc>>,
+    /// The copy into the Dalet folder (P27.1, [`ingest_copy`]); `None`: none was asked.
+    pub copy_state: Option<String>,
+    /// Its final path there and its size, written right before its rename.
+    pub copy_to: Option<String>,
+    pub copy_bytes: Option<i64>,
+    /// `copy_to` is of an earlier copy, kept while a confirmed second one is not
+    /// yet at its own marker: a staging file there says nothing of the earlier one.
+    pub copy_earlier: bool,
+    /// The last change of `copy_state`.
+    pub copy_at: Option<DateTime<Utc>>,
 }
 
 /// Another job's recorded file, as «Έγινε ingest» weighs which job owns a
@@ -5144,6 +5184,8 @@ impl Repository {
                 file_path = NULL, delivered_at = NULL, completed_at = NULL, cleared_at = NULL, removed_at = NULL, removed_kind = NULL,
                 -- The ingested file stays in `Ingested\`; the new run's file is not ingested (P18.28).
                 ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL,
+                -- Nor is it copied to Dalet: the copy there is of the old file (P27.1).
+                ingest_copy_state = NULL, ingest_copy_to = NULL, ingest_copy_bytes = NULL, ingest_copy_at = NULL, ingest_copy_code = NULL,
                 -- The new run is not reset to untouched: the re-download is itself a person's
                 -- act, so its own outcome row counts as touched (P11.0).
                 human_touched = 1, touch_reason = COALESCE(touch_reason, 'redownload'),
@@ -5783,7 +5825,8 @@ impl Repository {
         Ok(conn
             .query_row(
                 "SELECT status, file_path, delivered_at IS NOT NULL, COALESCE(delivery_wait, 0) <> 0,
-                        ingested_at IS NOT NULL, ingest_from, ingest_to, delivered_at, ingested_at
+                        ingested_at IS NOT NULL, ingest_from, ingest_to, delivered_at, ingested_at,
+                        ingest_copy_state, ingest_copy_to, ingest_copy_bytes, ingest_copy_at
                  FROM queue WHERE id = ?",
                 params![id],
                 |r| {
@@ -5797,6 +5840,11 @@ impl Repository {
                         ingest_to: r.get(6)?,
                         delivered_at: timestamps::parse_opt(r.get(7)?),
                         ingested_at: timestamps::parse_opt(r.get(8)?),
+                        copy_state: r.get(9)?,
+                        copy_to: r.get(10)?,
+                        copy_bytes: r.get::<_, Option<i64>>(11)?.map(i64::abs),
+                        copy_earlier: r.get::<_, Option<i64>>(11)?.is_some_and(|b| b < 0),
+                        copy_at: timestamps::parse_opt(r.get(12)?),
                     })
                 },
             )
@@ -5848,7 +5896,7 @@ impl Repository {
         let n = tx.execute(
             "UPDATE queue SET file_path = COALESCE(?1, file_path),
                     ingest_from = CASE WHEN ?1 IS NULL THEN NULL ELSE file_path END,
-                    ingested_at = ?2, ingested_by = ?3, ingest_to = NULL, updated_at = ?2
+                    ingested_at = ?2, ingested_by = ?3, ingest_to = NULL, ingest_copy_code = NULL, updated_at = ?2
              WHERE id = ?4 AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?5",
             params![moved_to, now, actor, id, current],
         )?;
@@ -5879,7 +5927,11 @@ impl Repository {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n = tx.execute(
             "UPDATE queue SET file_path = COALESCE(?1, file_path),
-                    ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL, updated_at = ?2
+                    ingested_at = NULL, ingested_by = NULL, ingest_from = NULL, ingest_to = NULL, updated_at = ?2,
+                    -- The copy in Dalet stays; only the record says the ingest was taken back (P27.1).
+                    ingest_copy_at = CASE WHEN ingest_copy_state = 'done' THEN ?2 ELSE ingest_copy_at END,
+                    ingest_copy_state = CASE WHEN ingest_copy_state = 'done' THEN 'undone' ELSE ingest_copy_state END,
+                    ingest_copy_code = NULL
              WHERE id = ?3 AND ingested_at IS NOT NULL AND file_path = ?4",
             params![back, now, id, current],
         )?;
@@ -5952,6 +6004,232 @@ impl Repository {
         )?;
         let ids = stmt.query_map(params![key], |r| r.get(0))?;
         Ok(ids.collect::<rusqlite::Result<Vec<i64>>>()?)
+    }
+
+    // ==========================================
+    // «Ingest στο Dalet» (P27.1): the copies are `omni_broadcast::ingest_copy`'s.
+    // Each write only on a delivered job not yet ingested whose file is still
+    // `current`; `false` when nothing was written.
+    // ==========================================
+
+    /// A copy was asked for: `running`. `keep_marker`: an earlier one landed or
+    /// may have, and its marker stays until this one has its own. Its size is
+    /// then stored negative ([`IngestRow::copy_earlier`]), so no staging file
+    /// this copy leaves is ever read as "the earlier one did not land".
+    pub fn start_ingest_copy(&self, id: i64, current: &str, keep_marker: bool) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_copy_state = 'running',
+                    ingest_copy_to = CASE WHEN ?4 THEN ingest_copy_to END,
+                    ingest_copy_bytes = CASE WHEN ?4 THEN -abs(ingest_copy_bytes) END,
+                    ingest_copy_code = NULL, ingest_copy_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?3",
+            params![timestamps::now_string(), id, current, keep_marker],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The marker: the running copy is complete and is about to be renamed to
+    /// `to`. A crash after the rename is settled from it, never by a second copy.
+    pub fn set_ingest_copy_marker(&self, id: i64, current: &str, to: &str, bytes: u64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_copy_to = ?1, ingest_copy_bytes = ?2
+             WHERE id = ?3 AND ingest_copy_state = 'running'
+               AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?4",
+            params![to, bytes as i64, id, current],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The running copy landed at its marker `to`: `done`, with its job event,
+    /// in one IMMEDIATE transaction, and an audit row.
+    pub fn finish_ingest_copy(&self, id: i64, actor: &str, current: &str, to: &str, event: &str) -> Result<bool> {
+        self.ingest_copy_landed(id, actor, current, to, event, true)
+    }
+
+    /// The copy an earlier press marked `to` was found there: `done` as in
+    /// [`Self::finish_ingest_copy`], whatever its state was.
+    pub fn adopt_ingest_copy(&self, id: i64, actor: &str, current: &str, to: &str, event: &str) -> Result<bool> {
+        self.ingest_copy_landed(id, actor, current, to, event, false)
+    }
+
+    fn ingest_copy_landed(&self, id: i64, actor: &str, current: &str, to: &str, event: &str, running_only: bool) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET ingest_copy_state = 'done', ingest_copy_bytes = abs(ingest_copy_bytes),
+                    ingest_copy_code = NULL, ingest_copy_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND ingest_copy_to = ?3 AND (?4 = 0 OR ingest_copy_state = 'running')
+               AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?5",
+            params![now, id, to, running_only, current],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'INFO', ?)",
+            params![id, now, event],
+        )?;
+        tx.commit()?;
+        // Written by now: an error here would read as "nothing was written".
+        if let Err(e) = self.log_audit("INFO", "QUEUE", &format!("Copied to Dalet Job #{id} by {actor}: {current} -> {to}")) {
+            error!("Job #{id}: copied to Dalet by {actor}, but its audit row could not be written: {e:#}");
+        }
+        Ok(true)
+    }
+
+    /// The running copy did not land, or nobody knows (`marker`): `failed`
+    /// with `code` and its WARN event, in one IMMEDIATE transaction.
+    pub fn fail_ingest_copy(&self, id: i64, current: &str, code: &str, event: &str, marker: CopyMarker<'_>) -> Result<bool> {
+        let (keep, earlier) = match marker {
+            CopyMarker::Keep => (true, None),
+            CopyMarker::Earlier(earlier) => (false, earlier),
+        };
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET ingest_copy_state = 'failed', ingest_copy_code = ?1, ingest_copy_at = ?2, updated_at = ?2,
+                    ingest_copy_to = CASE WHEN ?3 THEN ingest_copy_to ELSE ?6 END,
+                    ingest_copy_bytes = CASE WHEN ?3 THEN ingest_copy_bytes ELSE -abs(?7) END
+             WHERE id = ?4 AND ingest_copy_state = 'running'
+               AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?5",
+            params![code, now, keep, id, current, earlier.map(|(to, _)| to), earlier.and_then(|(_, bytes)| bytes)],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
+            params![id, now, event],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The copy is in Dalet but the original did not move into `Ingested\`:
+    /// it stays `done`, with `code` and its WARN event.
+    pub fn ingest_copy_not_moved(&self, id: i64, current: &str, code: &str, event: &str) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE queue SET ingest_copy_code = ?1, ingest_copy_at = ?2, updated_at = ?2
+             WHERE id = ?3 AND ingest_copy_state = 'done'
+               AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?4",
+            params![code, now, id, current],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
+            params![id, now, event],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The move of a `done` copy is tried again: the code of the last try goes.
+    pub fn retry_ingest_copy_move(&self, id: i64, current: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET ingest_copy_code = NULL
+             WHERE id = ?1 AND ingest_copy_state = 'done'
+               AND status = 'COMPLETED' AND ingested_at IS NULL AND file_path = ?2",
+            params![id, current],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The marker paths of every job but `id` whose file name is `name` (ASCII
+    /// case-insensitive). A longer name ending in `name` may be listed: the
+    /// caller compares full paths.
+    pub fn other_ingest_copies_named(&self, id: i64, name: &str) -> Result<Vec<String>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT ingest_copy_to FROM queue
+             WHERE id <> ?1 AND ingest_copy_to IS NOT NULL AND length(ingest_copy_to) >= length(?2)
+               AND lower(substr(ingest_copy_to, -length(?2))) = lower(?2)",
+        )?;
+        let rows = stmt.query_map(params![id, name], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// Whether a job but `id` that was ever delivered has a file named exactly
+    /// `name` (any folder, ASCII case-insensitive), now or before its move into
+    /// `Ingested\`: an operator may have dragged that file into Dalet by hand.
+    /// Archived and removed rows count too.
+    pub fn another_delivered_job_named(&self, id: i64, name: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        // `/name` against the end of `/path`, so a longer name is no match. Not `LIKE`: `_` is a wildcard there.
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM queue
+             WHERE id <> ?1 AND (delivered_at IS NOT NULL OR ingested_at IS NOT NULL OR status IN ('COMPLETED', 'COMPLETED_MANUAL'))
+               AND (lower(substr('/' || replace(file_path, '\\', '/'), -length(?2) - 1)) = lower('/' || ?2)
+                 OR lower(substr('/' || replace(ingest_from, '\\', '/'), -length(?2) - 1)) = lower('/' || ?2)))",
+            params![id, name],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// At start-up, before any press: a copy recorded as `running` was cut by
+    /// the last stop. It becomes `failed` (`INTERRUPTED`) with one event; its
+    /// marker stays, so the next press asks the folder before it copies again.
+    /// Returns how many.
+    pub fn settle_interrupted_ingest_copies(&self) -> Result<usize> {
+        let mut conn = self.pool.get()?;
+        let now = timestamps::now_string();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cut: Vec<(i64, Option<String>)> = tx
+            .prepare("SELECT id, file_path FROM queue WHERE ingest_copy_state = 'running' ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, file) in &cut {
+            tx.execute(
+                "UPDATE queue SET ingest_copy_state = 'failed', ingest_copy_code = 'INTERRUPTED', ingest_copy_at = ?1, updated_at = ?1
+                 WHERE id = ?2",
+                params![now, id],
+            )?;
+            let name = file.as_deref().and_then(|f| f.rsplit(['\\', '/']).next()).unwrap_or_default();
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
+                params![id, now, format!("Copy to Dalet failed (INTERRUPTED) for system: {name}: the program stopped during the copy")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(cut.len())
+    }
+
+    /// Tests: the database refuses to write how a copy ended (`done`, `failed`
+    /// or a code), as a full or locked one would, until `on` is false again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_ingest_copy_ends(&self, on: bool) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute_batch(if on {
+            "CREATE TRIGGER test_refuse_copy_ends BEFORE UPDATE ON queue
+             WHEN NEW.ingest_copy_state IN ('done', 'failed')
+               AND (NEW.ingest_copy_state IS NOT OLD.ingest_copy_state OR NEW.ingest_copy_code IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT, 'a test refuses the end of a copy'); END;"
+        } else {
+            "DROP TRIGGER test_refuse_copy_ends;"
+        })?;
+        Ok(())
+    }
+
+    /// The copy states of `ids`, for the desk that follows them; an unknown id is left out.
+    pub fn ingest_copy_states(&self, ids: &[i64]) -> Result<Vec<IngestCopyState>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ingest_copy_state, ingest_copy_code, ingested_at IS NOT NULL, file_path FROM queue
+             WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![serde_json::to_string(ids)?], |r| {
+            Ok(IngestCopyState { id: r.get(0)?, state: r.get(1)?, code: r.get(2)?, ingested: r.get(3)?, file_path: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// MCR's «Αρχειοθέτηση» of one job (P18.17): hidden from the lists like
@@ -6794,6 +7072,9 @@ impl Repository {
             ingested_by: row.get("ingested_by").ok().flatten(),
             ingest_from: row.get("ingest_from").ok().flatten(),
             ingest_to: row.get("ingest_to").ok().flatten(),
+            ingest_copy_state: row.get("ingest_copy_state").ok().flatten(),
+            ingest_copy_code: row.get("ingest_copy_code").ok().flatten(),
+            ingest_copy_at: timestamps::parse_opt(row.get("ingest_copy_at").ok().flatten()),
             delivery_wait: row.get::<_, Option<i64>>("delivery_wait").ok().flatten().unwrap_or(0) != 0,
             ready_path: row.get("ready_path").ok().flatten(),
             ready_bytes: row.get("ready_bytes").ok().flatten(),
@@ -8962,6 +9243,8 @@ impl Repository {
             done_at: timestamps::parse_opt(r.get("done_at").ok().flatten()),
             archived: r.get::<_, Option<bool>>("archived")?.unwrap_or(false),
             ingested_at: timestamps::parse_opt(r.get("ingested_at").ok().flatten()),
+            ingest_copy_state: r.get("ingest_copy_state").ok().flatten(),
+            ingest_copy_code: r.get("ingest_copy_code").ok().flatten(),
             has_file: r.get::<_, Option<bool>>("has_file")?.unwrap_or(false),
             retry_from: timestamps::parse_opt(r.get("retry_from").ok().flatten()),
         })

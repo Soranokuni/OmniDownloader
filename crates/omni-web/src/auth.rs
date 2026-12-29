@@ -326,6 +326,8 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// What a refusal says beside its code and message (P27.1): at the top level of the answer.
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ApiError {
@@ -334,7 +336,14 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            extra: serde_json::Map::new(),
         }
+    }
+
+    /// One more key at the top level of the answer.
+    pub fn with(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.extra.insert(key.to_string(), value.into());
+        self
     }
 
     pub fn unauthorized() -> Self {
@@ -392,13 +401,9 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(serde_json::json!({
-                "error": { "code": self.code, "message": self.message }
-            })),
-        )
-            .into_response()
+        let mut body = self.extra;
+        body.insert("error".into(), serde_json::json!({ "code": self.code, "message": self.message }));
+        (self.status, Json(serde_json::Value::Object(body))).into_response()
     }
 }
 

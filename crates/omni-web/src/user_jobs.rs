@@ -260,6 +260,10 @@ const SERVER_ONLY_KEYS: &[&str] = &[
     "ingested_by",
     "ingest_from",
     "ingest_to",
+    // The copy of it into the Dalet folder (P27.1).
+    "ingest_copy_state",
+    "ingest_copy_code",
+    "ingest_copy_at",
 ];
 
 fn job_for_user(job: &omni_core::models::Job) -> serde_json::Value {
