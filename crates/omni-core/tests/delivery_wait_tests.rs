@@ -581,3 +581,39 @@ fn a_journalists_own_cancel_leaves_a_job_whose_delivery_result_is_unknown() {
     assert_eq!(f.repo.cancel_own_pending(plain, user).unwrap(), OwnCancelOutcome::Cancelled);
     assert_eq!(f.repo.get_job(plain).unwrap().unwrap().status, JobStatus::Cancelled);
 }
+
+/// P26.1: the worker passes over the jobs of a platform that refuses us. Their rows are untouched
+/// and keep their place; a job with nothing to download is never passed over.
+#[test]
+fn a_job_passed_over_is_untouched_and_one_with_nothing_to_download_never_is() {
+    let f = Fixture::new();
+    let parked = f.parked_pending(1);
+    let (approved, decided, passed, other) = (f.queue(2), f.queue(3), f.queue(4), f.queue(5));
+    assert!(f.repo.lease_job_by_id(approved, OWNER, 3600).unwrap());
+    assert!(f.repo.hold_output(approved, OWNER, "temp/held/2/x.mxf", 10, SHA, Some(1.0), Utc::now() + Duration::hours(24)).unwrap());
+    let sql = |q: &str| rusqlite::Connection::open(f.dir.path().join("omni.db")).unwrap().execute_batch(q).unwrap();
+    sql(&format!(
+        "UPDATE held_outputs SET decision = 'approved' WHERE job_id = {approved};
+         UPDATE queue SET status = 'PENDING', lease_owner = NULL, lease_expires_at = NULL WHERE id = {approved};
+         UPDATE queue SET clip_state = 'cut' WHERE id = {decided};"
+    ));
+    let row = |id: i64| {
+        let j = f.repo.get_job(id).unwrap().unwrap();
+        (j.status, j.stage, j.attempts, j.not_before, j.updated_at, f.events(id))
+    };
+    let before = row(passed);
+
+    // Every link but number 5 is on the platform that refuses us.
+    let skip = |u: &str| !u.ends_with("/v5");
+    let lease = |skip: &dyn Fn(&str) -> bool| f.repo.lease_job_skipping(OTHER, 3600, true, skip).unwrap().map(|j| j.id);
+    assert_eq!(lease(&skip), Some(parked), "a finished video that waits for the share");
+    assert_eq!(lease(&skip), Some(approved), "a video MCR approved");
+    assert_eq!(lease(&skip), Some(decided), "a long video the desk decided on");
+    assert_eq!(lease(&skip), Some(other), "the other site's job, though it is younger");
+    assert_eq!(lease(&skip), None);
+    assert_eq!(row(passed), before, "the job passed over was touched");
+
+    // Nothing is named any more: it goes before a younger one.
+    f.queue(6);
+    assert_eq!(lease(&|_| false), Some(passed));
+}
