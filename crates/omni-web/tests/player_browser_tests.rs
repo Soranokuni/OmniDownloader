@@ -1,12 +1,15 @@
 //! P23.4: the video window's own behaviour, in a real browser on the shipped
 //! modules (`player_page/checks.js`): the arithmetic of the times, one seek at
-//! a time, the keyboard, what is sent, and what closing frees. The video and
-//! the server are faked in the page, so no ffmpeg, network or service is
-//! needed; without Chrome or Edge the test is skipped with a warning.
+//! a time, the keyboard, what is sent, and what closing frees. P27.2: the
+//! desk's, the panel's and the journalist's page (`desk_page/checks.js`): what
+//! sticks, folds, scrolls and rings. The video and the server are faked in the
+//! page, so no ffmpeg, network or service is needed; without Chrome or Edge the
+//! tests are skipped with a warning.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use axum::extract::Path as AxumPath;
+use axum::extract::{Path as AxumPath, Query};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -44,20 +47,47 @@ async fn asset(AxumPath(name): AxumPath<String>) -> Response {
     }
 }
 
+/// A shipped page for a frame: its requests go to the server faked by the page around it, and
+/// `still=1` leaves its module out.
+async fn page_in_frame(AxumPath(name): AxumPath<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(&name);
+    let Ok(html) = std::fs::read_to_string(file) else { return StatusCode::NOT_FOUND.into_response() };
+    let html = html.replacen("<head>", "<head><script src=\"/fake.js\"></script>", 1);
+    let html = if query.contains_key("still") { html.replace("<script type=\"module\"", "<script type=\"text/plain\"") } else { html };
+    Html(html).into_response()
+}
+
+/// What a framed page gets before its module: the faked server, no event stream, and a
+/// ResizeObserver by the clock, as a browser that only dumps the page draws no frames to run its own.
+const FAKE_SERVER: &str = "window.fetch = (...args) => parent.fakeFetch(...args);
+window.EventSource = class { close() {} };
+window.ResizeObserver = class {
+  constructor(changed) { this.changed = changed; }
+  observe(node) {
+    let was = '';
+    setInterval(() => {
+      const now = `${node.offsetWidth}/${node.offsetHeight}`;
+      if (now !== was) { was = now; this.changed([]); }
+    }, 20);
+  }
+};";
+
 fn unescaped(html: &str) -> String {
     html.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_video_window_does_what_the_operator_expects() {
+/// Run `checks` in the installed browser and fail with what the page says.
+async fn passes_in_a_browser(what: &str, checks: &'static str) {
     let Some(browser) = HeadlessBrowserManager::installed_browsers().into_iter().next() else {
-        eprintln!("WARNING: skipping the video window test -- no Chrome/Edge installed");
+        eprintln!("WARNING: skipping {what} -- no Chrome/Edge installed");
         return;
     };
     let js = |body: &'static str| get(move || async move { ([(header::CONTENT_TYPE, "text/javascript")], body) });
     let app = axum::Router::new()
         .route("/", get(|| async { Html(PAGE) }))
-        .route("/checks.js", js(include_str!("player_page/checks.js")))
+        .route("/checks.js", js(checks))
+        .route("/fake.js", js(FAKE_SERVER))
+        .route("/page/:name", get(page_in_frame))
         .route("/static/:name", get(asset))
         .route("/api/jobs/:id/source/strip", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], strip()) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -76,4 +106,15 @@ async fn the_video_window_does_what_the_operator_expects() {
     let said = out.stdout.split("<pre id=\"result\">").nth(1).and_then(|s| s.split("</pre>").next()).map(unescaped);
     let said = said.unwrap_or_else(|| panic!("the browser gave no page: {}", out.stderr_tail));
     assert!(said.starts_with("ALL ") && said.ends_with(" PASSED"), "\n{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_video_window_does_what_the_operator_expects() {
+    passes_in_a_browser("the video window test", include_str!("player_page/checks.js")).await;
+}
+
+/// P27.2: the ten fixes of the browser audit, each on the page or the module it is in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pages_do_what_the_audit_asked() {
+    passes_in_a_browser("the desk page test", include_str!("desk_page/checks.js")).await;
 }

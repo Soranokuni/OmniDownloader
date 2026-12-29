@@ -4,11 +4,11 @@
  * Loaded when the section is first opened.
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
-import { runWizard } from '/static/wizard.js?v=40';
-import { sectionShown } from '/static/admin-common.js?v=30';
-import { confirmDialog } from '/static/dialog.js?v=28';
-import { t, language } from '/static/admin-text.js?v=29';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=11';
+import { runWizard } from '/static/wizard.js?v=41';
+import { sectionShown, probeText, probeError } from '/static/admin-common.js?v=31';
+import { confirmDialog } from '/static/dialog.js?v=29';
+import { t, language } from '/static/admin-text.js?v=30';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];
@@ -357,6 +357,8 @@ document.getElementById('test-mail-btn').addEventListener('click', async () => {
 
 const wf = (id) => document.getElementById(id);
 let wfTested = null;
+/** The number of the last test, edit or save: an older test's answer is dropped (P27.2). */
+let wfAsked = 0;
 // The saved path and day-folder switch (P18.3): turning the switch alone saves
 // it with the saved path, which the server tests again.
 let wfSaved = { path: '', perDay: false };
@@ -372,28 +374,111 @@ function wfSavable() {
   wf('wf-save').disabled = wfTested === null && !switchOnly;
 }
 
-wf('wf-path').addEventListener('input', () => { wfTested = null; wfSavable(); });
+wf('wf-path').addEventListener('input', () => {
+  wfTested = null;
+  wfAsked += 1;
+  wf('wf-result').textContent = '';
+  wfSavable();
+});
 wf('wf-per-day').addEventListener('change', wfSavable);
 wf('wf-test').addEventListener('click', async () => {
   const path = wf('wf-path').value;
+  const mine = ++wfAsked;
   showWf(t('admin.wf.testing'), true);
   try {
     const r = await api('/api/admin/settings/watchfolder/test', { method: 'POST', body: { path, per_journalist_day: wf('wf-per-day').checked } });
-    showWf(r.message, r.ok === true);
+    if (mine !== wfAsked) return;
+    showWf([probeText(r), r.account ? t('admin.dalet.account', { account: r.account }) : ''].filter(Boolean).join('\n'), r.ok === true);
     wfTested = r.ok === true ? path : null;
-  } catch (e) { showWf(e.message, false); wfTested = null; }
+  } catch (e) {
+    if (mine !== wfAsked) return;
+    showWf(probeError(e), false);
+    wfTested = null;
+  }
   wfSavable();
 });
 wf('wf-save').addEventListener('click', async () => {
   const path = wfTested ?? wfSaved.path;
   const perDay = wf('wf-per-day').checked;
+  wfAsked += 1;
   try {
     const r = await api('/api/admin/settings/watchfolder', { method: 'POST', body: { path, per_journalist_day: perDay } });
-    showWf(r.message || (r.pending ? t('admin.wf.saved_pending') : t('admin.saved_in_use')), true);
+    showWf(t(r.pending ? 'admin.wf.saved_pending' : 'admin.saved_in_use'), true);
     wfSaved = { path: wf('wf-path').value, perDay };
     wfTested = null;
     wf('wf-save').disabled = true;
-  } catch (e) { showWf(e.message, false); }
+  } catch (e) { showWf(probeError(e), false); }
+});
+
+/* ------------------------------------------------------------------ *
+ * «Ingest στο Dalet» with a copy (P27.1, experimental): test, then save
+ * ------------------------------------------------------------------ */
+
+/** The path a test passed for; another path needs its own. */
+let daletTested = null;
+let daletSaved = { enabled: false, path: '' };
+/** The number of the last test or edit: an older test's answer is dropped. */
+let daletAsked = 0;
+
+function showDalet(message, ok) {
+  wf('dalet-result').textContent = message;
+  wf('dalet-result').className = ok ? 'note ok' : 'note bad';
+}
+
+/** Save is open after a passing test of the path as typed, when the switch goes off, or when only
+ *  the switch changed and a path is saved (the server tests it again). */
+function daletSavable() {
+  const path = wf('dalet-path').value;
+  const on = wf('dalet-on').checked;
+  const goesOff = daletSaved.enabled && !on;
+  const switchOnly = !!daletSaved.path && path === daletSaved.path && on !== daletSaved.enabled;
+  wf('dalet-save').disabled = !(daletTested !== null && daletTested === path) && !goesOff && !switchOnly;
+}
+
+function fillDalet(s) {
+  daletSaved = { enabled: !!(s && s.enabled), path: (s && s.path) || '' };
+  wf('dalet-on').checked = daletSaved.enabled;
+  wf('dalet-path').value = daletSaved.path;
+  daletSavable();
+}
+
+wf('dalet-path').addEventListener('input', () => {
+  daletTested = null;
+  daletAsked += 1;
+  wf('dalet-result').textContent = '';
+  daletSavable();
+});
+wf('dalet-on').addEventListener('change', daletSavable);
+wf('dalet-test').addEventListener('click', async () => {
+  const path = wf('dalet-path').value;
+  const mine = ++daletAsked;
+  daletTested = null;
+  daletSavable();
+  wf('dalet-result').className = 'note';
+  wf('dalet-result').textContent = t('admin.wf.testing');
+  try {
+    const r = await api('/api/admin/settings/ingest-copy/test', { method: 'POST', body: { path } });
+    if (mine !== daletAsked) return;
+    showDalet([probeText(r), r.account ? t('admin.dalet.account', { account: r.account }) : ''].filter(Boolean).join('\n'), r.ok === true);
+    daletTested = r.ok === true ? path : null;
+  } catch (e) {
+    if (mine !== daletAsked) return;
+    showDalet(probeError(e), false);
+  }
+  daletSavable();
+});
+wf('dalet-save').addEventListener('click', async () => {
+  const enabled = wf('dalet-on').checked;
+  const path = wf('dalet-path').value;
+  daletAsked += 1;
+  wf('dalet-save').disabled = true;
+  try {
+    await api('/api/admin/settings/ingest-copy', { method: 'POST', body: { enabled, path } });
+    daletSaved = { enabled, path };
+    daletTested = null;
+    showDalet(t(enabled ? 'admin.dalet.saved_on' : 'admin.dalet.saved_off'), true);
+  } catch (e) { showDalet(probeError(e), false); }
+  daletSavable();
 });
 
 /* ------------------------------------------------------------------ *
@@ -659,6 +744,7 @@ export function init() {
     wf('wf-per-day').checked = !!setupState.watchfolder_per_journalist_day;
     wfSaved = { path: wf('wf-path').value, perDay: wf('wf-per-day').checked };
     wf('wf-in-use').textContent = setupState.watchfolder_in_use ? t('admin.wf.in_use', { path: setupState.watchfolder_in_use }) : '';
+    fillDalet(setupState.ingest_copy);
     fillNetwork(setupState);
     if (setupState.operation) {
       fillOperation(setupState.operation);

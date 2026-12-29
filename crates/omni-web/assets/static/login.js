@@ -1,6 +1,6 @@
 /* Sign-in page (plan P2.2, P2.5). */
 
-import { api, toast } from '/static/app.js?v=10';
+import { api, toast } from '/static/app.js?v=11';
 
 const errorLine = document.getElementById('error');
 const submitButton = document.getElementById('submit-btn');

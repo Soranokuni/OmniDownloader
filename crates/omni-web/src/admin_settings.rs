@@ -19,7 +19,6 @@
 //! `metrics.enabled`: the listener reads them when it starts.
 
 use std::path::Path;
-use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::header::SET_COOKIE;
@@ -38,6 +37,7 @@ use omni_core::secrets::keys;
 use crate::auth::{
     build_session_cookie, internal_error, ApiError, LimiterIp, RequireAdmin, RequireAdminAllowDefault,
 };
+use crate::folder_probe::{probe_watchfolder_blocking, process_account, run_probe, ProbeRefusal};
 use crate::routes::{save_secret, validate_password};
 use crate::state::AppState;
 
@@ -45,13 +45,6 @@ type JsonResult = Result<Json<serde_json::Value>, ApiError>;
 
 /// The wizard modes, as stored in `setup_mode`.
 const MODES: &[&str] = &["beginner", "intermediate", "it"];
-
-/// A UNC path can hang for a long time on a dead server; the answer must not.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// At most one watchfolder probe thread alive.
-static PROBE_SLOT: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
 
 // ==========================================
 // Step 1: the administrator account
@@ -307,6 +300,11 @@ pub async fn api_admin_get_settings(RequireAdmin(_): RequireAdmin, State(state):
         doc["repair_mode"] = serde_json::json!(cfg.repair.mode);
         // The watchfolder card's day-folder switch (P18.3): not part of the answer file.
         doc["watchfolder_per_journalist_day"] = serde_json::json!(cfg.watchfolder_per_journalist_day);
+        // «Ingest στο Dalet» (P27.1): not part of the answer file.
+        doc["ingest_copy"] = serde_json::json!({
+            "enabled": cfg.experimental.ingest_copy_enabled,
+            "path": cfg.experimental.ingest_copy_path,
+        });
         // The Settings section's operation form (P13.5).
         doc["operation"] = crate::admin_operation::operation_json(&cfg);
         // What this PC has, for the performance card (P22.6).
@@ -364,80 +362,9 @@ pub struct WatchfolderPayload {
     per_journalist_day: Option<bool>,
 }
 
-/// The account this process runs as, for the operator to grant access to.
-fn process_account() -> String {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-    match (domain.is_empty(), user.is_empty()) {
-        (_, true) => "the account the OmniIngest service runs as".to_string(),
-        (true, false) => user,
-        (false, false) => format!("{domain}\\{user}"),
-    }
-}
-
-/// Create the folder if missing, then write, rename and remove one probe file,
-/// in this process (so the answer is about the service's own account). The
-/// probe name is unique and dot-prefixed; nothing else in the folder is touched.
-/// With `day_folders` (P18.3b) a probe subfolder is also created and removed:
-/// each delivery then makes its day folder, which needs the right to create
-/// folders, not only files.
-fn probe_watchfolder_blocking(path: &Path, day_folders: bool) -> Result<(), String> {
-    probe_watchfolder_with(path, day_folders, |p| std::fs::create_dir(p))
-}
-
-/// [`probe_watchfolder_blocking`] with the subfolder creation given, so a
-/// share that refuses folders can be tested.
-fn probe_watchfolder_with(path: &Path, day_folders: bool, make_dir: impl Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
-    let account = process_account();
-    let denied = |what: &str, e: &std::io::Error| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            format!(
-                "Access denied while {what} {}. Grant {account} Modify permission on the share (Sharing tab) \
-                 and on the folder (Security tab), then test again.",
-                path.display()
-            )
-        } else {
-            format!("Could not {what} {}: {e}", path.display())
-        }
-    };
-    if !path.exists() {
-        std::fs::create_dir_all(path).map_err(|e| denied("create", &e))?;
-    }
-    if !path.is_dir() {
-        return Err(format!("{} is not a folder.", path.display()));
-    }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let stem = format!(".omni-probe-{}-{nonce}", std::process::id());
-    let tmp = path.join(format!("{stem}.tmp"));
-    let done = path.join(format!("{stem}.ok"));
-    std::fs::write(&tmp, b"omni").map_err(|e| denied("write in", &e))?;
-    if let Err(e) = std::fs::rename(&tmp, &done) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(denied("rename a file in", &e));
-    }
-    std::fs::remove_file(&done).map_err(|e| denied("remove a file from", &e))?;
-    if day_folders {
-        let dir = path.join(format!("{stem}.dir"));
-        make_dir(&dir).map_err(|e| {
-            let why = if e.kind() == std::io::ErrorKind::PermissionDenied { "access denied".to_string() } else { e.to_string() };
-            format!(
-                "Could not create a folder in {} ({why}). A folder per journalist and day needs {account} to have the \
-                 right to create folders there: grant Modify permission on the share (Sharing tab) and on the folder \
-                 (Security tab), or turn the day folders off, then test again.",
-                path.display()
-            )
-        })?;
-        std::fs::remove_dir(&dir).map_err(|e| denied("remove a folder from", &e))?;
-    }
-    Ok(())
-}
-
 /// The trimmed path as the watchfolder rules read it: judged after it is
 /// resolved against the install folder, so the default `watchfolder` passes.
-async fn judged_watchfolder(state: &AppState, raw: &str) -> Result<(String, std::path::PathBuf), String> {
+async fn judged_watchfolder(state: &AppState, raw: &str) -> Result<(String, std::path::PathBuf), ProbeRefusal> {
     let watch = raw.trim().to_string();
     let resolved = if watch.is_empty() {
         std::path::PathBuf::new()
@@ -447,38 +374,18 @@ async fn judged_watchfolder(state: &AppState, raw: &str) -> Result<(String, std:
     } else {
         state.config.read().await.resolve_path(&watch)
     };
-    match omni_core::paths::watchfolder_problem(&resolved.to_string_lossy()) {
-        Some(problem) => Err(problem),
+    match omni_core::paths::folder_problem(&resolved.to_string_lossy()) {
+        Some(problem) => Err(ProbeRefusal::Path(problem)),
         None => Ok((watch, resolved)),
     }
 }
 
-/// `Ok(trimmed path)` or the operator-facing reason.
-async fn test_watchfolder(state: &AppState, raw: &str, day_folders: bool) -> Result<String, String> {
+/// `Ok(trimmed path)` or the reason.
+async fn test_watchfolder(state: &AppState, raw: &str, day_folders: bool) -> Result<String, ProbeRefusal> {
     let (watch, resolved) = judged_watchfolder(state, raw).await?;
     let shown = resolved.clone();
-    // One probe at a time: a probe on a dead share keeps its thread until the OS gives up, so
-    // another one is refused instead of piling threads up. The permit travels with the thread.
-    // A short wait covers a probe that is just finishing; a stuck one is not waited for.
-    let permit = tokio::time::timeout(Duration::from_secs(2), PROBE_SLOT.clone().acquire_owned())
-        .await
-        .ok()
-        .and_then(|p| p.ok())
-        .ok_or_else(|| "A watchfolder test is still running (a slow share can take a while). Wait for it, then test again.".to_string())?;
-    let probe = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        probe_watchfolder_blocking(&resolved, day_folders)
-    });
-    match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
-        Err(_) => Err(format!(
-            "{} did not answer within {} seconds. Check that the server is up and the share name is right.",
-            shown.display(),
-            PROBE_TIMEOUT.as_secs()
-        )),
-        Ok(Err(e)) => Err(format!("The folder test failed: {e}")),
-        Ok(Ok(Err(msg))) => Err(msg),
-        Ok(Ok(Ok(()))) => Ok(watch),
-    }
+    run_probe(&shown, move || probe_watchfolder_blocking(&resolved, day_folders)).await?;
+    Ok(watch)
 }
 
 /// Whether the Test probes a subfolder too (P18.3b): the switch as sent, else as saved.
@@ -505,8 +412,12 @@ pub async fn api_admin_test_watchfolder(
                 format!("OK: this service ({account}) can create, rename and delete files there.")
             },
             "account": account,
+            "code": "OK",
+            "params": {},
         }),
-        Err(message) => serde_json::json!({ "ok": false, "message": message, "account": account }),
+        Err(why) => serde_json::json!({
+            "ok": false, "message": why.message(), "account": account, "code": why.code(), "params": why.params(),
+        }),
     }))
 }
 
@@ -524,7 +435,7 @@ pub async fn api_admin_save_watchfolder(
     // sets the workers' view of it from that (P18.25): no swap under it.
     crate::admin_tools::refuse_during_startup_checks(&state)?;
     let day_folders = day_folders_wanted(&state, &payload).await;
-    let watch = test_watchfolder(&state, &payload.path, day_folders).await.map_err(ApiError::bad_request)?;
+    let watch = test_watchfolder(&state, &payload.path, day_folders).await.map_err(ProbeRefusal::into_error)?;
     let (changed, resolved) = {
         let mut cfg = state.config.write().await;
         let resolved = match &state.delivery {
@@ -532,7 +443,13 @@ pub async fn api_admin_save_watchfolder(
             None => cfg.resolve_path(&watch),
         };
         if archive_overlaps(&state, &cfg, &resolved) {
-            return Err(archive_overlap_refusal(&cfg, &resolved));
+            let mut refusal = archive_overlap_refusal(&cfg, &resolved);
+            let why = ProbeRefusal::OverlapArchive {
+                path: resolved.display().to_string(),
+                other: cfg.resolve_path(&cfg.archive.path).display().to_string(),
+            };
+            refusal.code = why.code();
+            return Err(refusal.with("params", why.params()));
         }
         let changed = cfg.watchfolder_path != watch;
         let mut next = cfg.clone();
@@ -939,6 +856,7 @@ pub async fn api_admin_complete_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder_probe::{probe_watchfolder_with, PROBE_SLOT};
 
     #[test]
     fn cidr_lists_are_trimmed_and_checked() {
@@ -1069,7 +987,7 @@ mod tests {
         let target = dir.path().join("wf");
         let held = PROBE_SLOT.clone().try_acquire_owned().unwrap();
         let busy = test_watchfolder(&state, &target.to_string_lossy(), false).await;
-        assert!(busy.unwrap_err().contains("still running"));
+        assert!(busy.unwrap_err().message().contains("still running"));
         assert!(!target.exists(), "no probe may start while another is alive");
         drop(held);
         assert!(test_watchfolder(&state, &target.to_string_lossy(), false).await.is_ok());
@@ -1105,7 +1023,7 @@ mod tests {
 
         // Files allowed, folders refused: a clear failure.
         let refused = probe_watchfolder_with(&wf, true, |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
-        let msg = refused.expect_err("a share that refuses folders tested green");
+        let msg = refused.expect_err("a share that refuses folders tested green").message();
         assert!(msg.contains("right to create folders") && msg.contains("access denied"), "{msg}");
         assert_eq!(listing(&wf), vec!["1_ANNA_CLIP.mxf".to_string()], "the failed probe left something behind");
     }

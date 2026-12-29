@@ -15,10 +15,10 @@
  * until the page loads again.
  */
 
-import { api, el, icon, render } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=26';
-import { toast } from '/static/toast.js?v=28';
-import { panelDialog, dialogOpen } from '/static/dialog.js?v=28';
+import { api, el, icon, render } from '/static/app.js?v=11';
+import { t } from '/static/text.js?v=27';
+import { toast } from '/static/toast.js?v=29';
+import { panelDialog, dialogOpen } from '/static/dialog.js?v=29';
 import {
   FPS, dragged, firstPiece, fits, lengthFrames, parseTime, rangeText, refitted, refusal, shortTime, timecode, toFrames, toMs, withIn, withOut,
 } from '/static/timecode.js?v=1';

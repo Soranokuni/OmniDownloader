@@ -25,8 +25,8 @@
  * and /user use this one. Nothing here builds HTML from a string.
  */
 
-import { el } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=26';
+import { el } from '/static/app.js?v=11';
+import { t } from '/static/text.js?v=27';
 
 export const MAX_ERRORS = 3;
 const PASSING_MS = 6000;
@@ -210,9 +210,15 @@ export function clearNews(topic) {
   if (node) drop(node);
 }
 
+/** Take an error's line away (from `toast`): its action is tried again. Nothing when it is gone already. */
+export function clearError(node) {
+  if (node && node.isConnected) drop(node);
+}
+
 /**
  * A message. `kind` is 'ok' | 'warn' | 'bad' | 'news' | ''; `sub`: a quiet second line (P19.7),
  * or null. News takes its options as the third argument: `{ topic, action: { label, run }, sub, stay }`.
+ * An error's line is returned, for `clearError`.
  */
 export function toast(message, kind = '', sub = null) {
   regions();
@@ -231,7 +237,7 @@ export function toast(message, kind = '', sub = null) {
     close.addEventListener('click', () => node.remove());
     errors.append(node);
     while (errors.children.length > MAX_ERRORS) errors.firstElementChild.remove();
-    return;
+    return node;
   }
   // A note may carry one action too (an email all delivered: «Προβολή»).
   const node = el('div', { class: `toast ${kind}${opts.action ? ' with-act' : ''}`.trim() });

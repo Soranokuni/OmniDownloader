@@ -23,8 +23,8 @@
  * promptDialog resolves the text, or null when cancelled.
  */
 
-import { el } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=26';
+import { el } from '/static/app.js?v=11';
+import { t } from '/static/text.js?v=27';
 
 let openNow = false;
 let seq = 0;
@@ -85,10 +85,13 @@ function present(box, onAnswer, { onKey: other = null, mayLeave = () => true, re
       other(ev);
     }
   };
-  // A press that began in the box and ended outside (a dragged handle) closes nothing.
+  // Only a press that began outside closes: not a dragged handle let go there, nor the second click
+  // of a double click on the button that opened the window (P27.2).
   let pressed = null;
   overlay.addEventListener('pointerdown', (ev) => { pressed = ev.target; });
-  overlay.addEventListener('click', (ev) => { if (ev.target === overlay && pressed !== box && !box.contains(pressed) && mayLeave()) close(false); });
+  // A press beside the box, as that second click, leaves the focus in it.
+  overlay.addEventListener('mousedown', (ev) => { if (ev.target === overlay) ev.preventDefault(); });
+  overlay.addEventListener('click', (ev) => { if (ev.target === overlay && pressed === overlay && ev.detail <= 1 && mayLeave()) close(false); });
   document.addEventListener('keydown', onKey, true);
   document.body.append(overlay);
   return close;

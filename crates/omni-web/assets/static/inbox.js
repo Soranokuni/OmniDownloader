@@ -16,24 +16,27 @@
  * half-typed link is never lost.
  */
 
-import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
+import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, overrideJob, queueOffer, canRename,
   renameForm, renameOpen, autoDeliveredNode, sameVideoNode, jobActions,
   keepFocus, focusAddress, restoreFocus,
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder, pieceNote, linkTitleNode,
-} from '/static/desk.js?v=45';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=29';
+  ingestCopy, isCopying, copyTrouble, copySig, copyNote, startCopy, followCopies, modeChanged,
+  offerUrl, waitsToday,
+} from '/static/desk.js?v=46';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=30';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=28';
-import { whyText } from '/static/worklist.js?v=27';
-import { t, tn } from '/static/text.js?v=26';
-import { navCard } from '/static/keys.js?v=26';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=28';
+} from '/static/status.js?v=29';
+import { whyText } from '/static/worklist.js?v=28';
+import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=41';
+import { t, tn } from '/static/text.js?v=27';
+import { navCard } from '/static/keys.js?v=27';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=29';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -1176,6 +1179,7 @@ function flipFold(key) {
 /** «Απόρριψη N προτεινόμενων»: exactly the sure mails on screen at the click. The server judges
  *  each again and leaves one that changed; one receipt says both, its «Αναίρεση» lists them again. */
 async function dismissAdvised(f) {
+  forgetOwn();
   if (f.act.getAttribute('aria-busy') === 'true') return;
   const keys = foldKeys(f);
   if (!keys.length) return;
@@ -1428,13 +1432,13 @@ function paintHead(c) {
   const sig = JSON.stringify([e.subject, e.from_name, e.from_address, e.journalist, e.how, e.group_code, e.urgent,
     e.state, e.outcome, e.preview, e.video_name, e.attachments, e.added_by_name, e.jobs, unread, time, e.ignored_rule,
     isOpen, titled, e.mail_archived, e.archived_jobs, e.to_ingest, e.ingested, e.open_links, e.other_links,
-    e.section, e.advice, e.dismissed]);
+    e.section, e.advice, e.dismissed, ingestCopy(), copyingOf(e)]);
   if (sig === c.sig) return;
   c.sig = sig;
   // The quick buttons are rebuilt only when the set of them changes, never on
   // a video's progress, and a focused one keeps the focus (P19.10). Their open
   // menu stays across every other redraw; a rebuild shuts it first (P19.4).
-  const quickSig = JSON.stringify([e.kind, e.key, e.state, e.mail_archived, e.to_ingest, e.advice]);
+  const quickSig = JSON.stringify([e.kind, e.key, e.state, e.mail_archived, e.to_ingest, e.advice, ingestCopy(), copyingOf(e)]);
   if (quickSig !== c.quickSig) {
     c.quickSig = quickSig;
     closeMenuIn(c.quick);
@@ -1500,6 +1504,9 @@ function subjectLine(e) {
 /** Delivered videos of it wait for «Έγινε ingest», and nothing else does. */
 const isReady = (e) => (e.section ? e.section === 'ready' : e.state === 'done' && e.to_ingest > 0);
 
+/** How many of a mail's videos are being copied to Dalet now (P27.1); `to_ingest` counts them too. */
+const copyingOf = (e) => (e.jobs || []).filter(isCopying).length;
+
 /** On pointing at the row's status: each video and its state, or the line the row may cut. */
 function statusTitle(e) {
   if (e.state === 'archived') return archivedText(e);
@@ -1534,10 +1541,19 @@ function rowStatus(e, titled) {
     return { main: titled || e.section === 'ask' ? null : [t('mail.no_video')] };
   }
   const c = { ok: 0, run: 0, wait: 0, off: 0, photo: 0, ingested: 0 };
-  for (const j of js) if (tone(j) in c) c[tone(j)] += 1;
+  // One on its way to Dalet is said by `onWay` below, never among the delivered too.
+  for (const j of js) if (tone(j) in c && !isCopying(j)) c[tone(j)] += 1;
   const part = (name, key) => (c[name] ? [sumPart(name, tn(key, c[name]))] : []);
   const working = [...part('run', 'mail.sum.run'), ...part('wait', 'mail.sum.wait')];
   const rest = [...part('ingested', 'mail.sum.ingested'), ...part('off', 'mail.sum.cancelled'), ...part('photo', 'mail.sum.photo')];
+  // Their copies to Dalet (P27.1), first in the dim line: a video that did not get there is never left unsaid.
+  const troubles = js.map(copyTrouble);
+  const copies = [['failed', 'bad'], ['move', 'warn']].flatMap(([kind, name]) => {
+    const n = troubles.filter((x) => x === kind).length;
+    return n ? [sumPart(name, tn(`mail.dalet.sum.${kind}`, n))] : [];
+  });
+  const copying = copyingOf(e);
+  const onWay = copying ? [sumPart('run', tn('mail.dalet.sum.running', copying))] : [];
   const joined = (parts) => parts.flatMap((p, i) => (i ? [' · ', p] : [p]));
 
   if (NEEDS_MCR.has(e.state)) {
@@ -1545,16 +1561,19 @@ function rowStatus(e, titled) {
       .map(([name, key, n]) => sumPart(name, total === 1 ? t(key) : tn(`${key}.some`, n, { total })));
     // None of its videos: its links past the limit wait for MCR.
     if (!need.length) need.push(sumPart('warn', t('mail.need.check')));
-    return { main: [need[0]], more: joined([...need.slice(1), ...working, ...part('ok', 'mail.sum.done'), ...rest]) };
+    return { main: [need[0]], more: joined([...need.slice(1), ...copies, ...onWay, ...working, ...part('ok', 'mail.sum.done'), ...rest]) };
   }
   if (e.state === 'active') {
     const words = c.run ? `${Math.round(js.reduce((sum, j) => sum + progressOf(j), 0) / total)}%` : t('status.PENDING.phrase');
-    return { main: [el('span', { class: 'mail-progress' }, segbar(e), words)], more: joined([...part('ok', 'mail.sum.done'), ...rest]) };
+    return { main: [el('span', { class: 'mail-progress' }, segbar(e), words)], more: joined([...copies, ...onWay, ...part('ok', 'mail.sum.done'), ...rest]) };
   }
   if (e.to_ingest > 0) {
-    const other = c.ok - e.to_ingest;
+    const ready = e.to_ingest - copying;
+    const other = c.ok - ready;
     const closed = other > 0 ? [sumPart('ok', tn('mail.sum.settled', other))] : [];
-    return { main: [sumPart('ok', t('mail.sum.ready', { n: e.to_ingest, total }))], more: joined([...closed, ...rest]) };
+    // Every one of them is on its way to Dalet: that is the one thing to read.
+    if (ready <= 0) return { main: onWay, more: joined([...copies, ...closed, ...rest]) };
+    return { main: [sumPart('ok', t('mail.sum.ready', { n: ready, total }))], more: joined([...copies, ...onWay, ...closed, ...rest]) };
   }
   // Finished: nothing waits.
   if (c.ingested === total) return { main: [sumPart('ingested', t('mail.sum.in_dalet'))] };
@@ -2017,10 +2036,23 @@ async function ruleFromRow(button, e) {
 /** «Έγινε ingest (n)» of a list line (P18.28): the row's next step, in its done colour as an
  *  outline (P19.4), never filled. */
 function ingestMailButton(e) {
+  const copying = copyingOf(e);
+  const live = () => cards.get(entryId(e))?.entry || e;
+  // Every one of them is being copied to Dalet (P27.1): the same button, off, in its place.
+  if (copying && copying >= e.to_ingest) {
+    return el('button', { class: 'btn btn-state', type: 'button', disabled: true, 'data-act': 'ingest' }, t('mail.dalet.running', { n: copying }));
+  }
+  // «Ingest στο Dalet (n)»: the mode it was drawn with goes with the press.
+  if (ingestCopy()) {
+    return el('button', {
+      class: 'btn btn-state', type: 'button', title: t('desk.dalet.title'), 'data-act': 'ingest',
+      onClick: (ev) => ingestMail(ev.currentTarget, live(), true),
+    }, t('mail.dalet.button', { n: e.to_ingest - copying }));
+  }
   return el('button', {
     class: 'btn btn-state', type: 'button', title: t('desk.ingest.title'), 'data-act': 'ingest',
     // The row's entry as it is now: the button outlives refreshes that change only progress (P19.10).
-    onClick: (ev) => ingestMail(ev.currentTarget, cards.get(entryId(e))?.entry || e),
+    onClick: (ev) => ingestMail(ev.currentTarget, live()),
   }, t('mail.ingest.button', { n: e.to_ingest }));
 }
 
@@ -2028,43 +2060,46 @@ function ingestMailButton(e) {
  *  route (the server picks the videos), a link added by hand through its
  *  video's. One toast for what was done, one for what was refused, and
  *  «Αναίρεση» for each video that was marked. */
-async function ingestMail(button, e) {
+async function ingestMail(button, e, copy = false) {
   const row = actOn(button);
   button.disabled = true;
   slotBusy(button, true);
+  // Where the focus was (actOn), before the button went off: for «Άκυρο» of a second copy.
+  const addr = actedFocus;
   let jobs = [];
   try {
     if (e.kind === 'manual') {
-      for (const j of (e.jobs || []).filter((x) => x.status === 'COMPLETED' && !x.ingested_at)) {
+      for (const j of (e.jobs || []).filter((x) => x.status === 'COMPLETED' && !x.ingested_at && !isCopying(x))) {
+        if (copy) {
+          jobs.push(await startCopy(j.id));
+          continue;
+        }
         try {
           const r = await api(`/api/jobs/${j.id}/ingested`, { method: 'POST' });
           jobs.push(r.status === 'pending' ? { id: j.id, kind: 'pending', message: r.message } : { id: j.id, kind: r.kind });
         } catch (err) { jobs.push({ id: j.id, code: err.code, message: err.message }); }
       }
     } else {
-      const r = await api('/api/mails/ingested', { method: 'POST', body: { key: e.key } });
+      const r = copy
+        ? await api('/api/mails/ingested', { method: 'POST', body: { key: e.key, mode: 'copy' } })
+        : await api('/api/mails/ingested', { method: 'POST', body: { key: e.key } });
       jobs = (r && r.jobs) || [];
     }
   } catch (err) {
     toast(err.message, 'bad');
+    modeChanged(err.code);
     button.disabled = false;
     slotBusy(button, false);
     return;
   }
   markActed(row);
-  afterAction();
-  const moved = jobs.filter((j) => j.kind === 'moved').length;
-  const missing = jobs.filter((j) => j.kind === 'missing').length;
-  const refused = jobs.filter((j) => j.code || j.kind === 'pending');
-  if (refused.length) toast(refused.map((j) => `#${j.id}: ${j.message}`).join(' · '), refused.some((j) => j.code) ? 'bad' : 'warn');
-  const marked = jobs.filter((j) => j.kind === 'moved' || j.kind === 'missing').map((j) => j.id);
-  if (!marked.length) return;
-  const words = [moved ? tn('mail.ingest.done', moved) : '', missing ? tn('mail.ingest.missing', missing) : ''].filter(Boolean).join(' ');
   // «Αναίρεση»: as the press, how many went back, how many lost only the
   // mark, and each one that stayed (its file kept in Ingested, in words).
-  undoToast(words, async () => {
+  // `row`: where it answers; null: in the strip.
+  const answer = (words, marked, row) => undoToast(words, async () => {
     let back = 0;
     let cleared = 0;
+    let kept = 0;
     const stayed = [];
     for (const id of marked) {
       try {
@@ -2072,15 +2107,45 @@ async function ingestMail(button, e) {
         if (r && r.kind === 'moved_back') back += 1;
         else if (r && r.kind === 'left') cleared += 1;
         else stayed.push(`#${id}: ${(r && r.message) || t('desk.ingest.pending')}`);
+        if (r && r.copied) kept += 1;
       } catch (err) { stayed.push(`#${id}: ${err.message}`); }
     }
-    const done = [back ? tn('mail.ingest.undone.back', back) : '', cleared ? tn('mail.ingest.undone.cleared', cleared) : ''].filter(Boolean).join(' ');
+    const done = [
+      back ? tn('mail.ingest.undone.back', back) : '',
+      cleared ? tn('mail.ingest.undone.cleared', cleared) : '',
+      // Their copies in Dalet are not taken back (P27.1).
+      kept ? tn('mail.dalet.kept', kept) : '',
+    ].filter(Boolean).join(' ');
     if (done) toast(done, 'ok');
     if (stayed.length) toast(stayed.join(' · '), 'warn');
     afterAction();
     // Not one mark taken back: the row is not shown as restored (undo.js, P19.3).
     return back + cleared > 0;
   }, answerAt(row));
+  if (copy) {
+    // The slot is built again: a press that started nothing leaves the same buttons, on.
+    freshSlot(row);
+    const nameOf = (id) => {
+      const j = index && index.jobById.get(id);
+      return j ? deliveredName(j) : `#${id}`;
+    };
+    // The answer comes when the copies ended: never over a field being typed in meanwhile.
+    const typing = () => !!document.activeElement?.matches('input, textarea, select') && !!cards.get(row)?.card.contains(document.activeElement);
+    await followCopies(jobs, {
+      nameOf, after: afterAction, answer: (words, ids) => answer(words, ids, typing() ? null : row), refocus: () => restoreFocus(listHost(), addr),
+    });
+    return;
+  }
+  afterAction();
+  for (const j of jobs) modeChanged(j.code);
+  const moved = jobs.filter((j) => j.kind === 'moved').length;
+  const missing = jobs.filter((j) => j.kind === 'missing').length;
+  const refused = jobs.filter((j) => j.code || j.kind === 'pending');
+  if (refused.length) toast(refused.map((j) => `#${j.id}: ${j.message}`).join(' · '), refused.some((j) => j.code) ? 'bad' : 'warn');
+  const marked = jobs.filter((j) => j.kind === 'moved' || j.kind === 'missing').map((j) => j.id);
+  if (!marked.length) return;
+  const words = [moved ? tn('mail.ingest.done', moved) : '', missing ? tn('mail.ingest.missing', missing) : ''].filter(Boolean).join(' ');
+  answer(words, marked, row);
 }
 
 /** An act taken back: the slot of row `id`, switched off when it was pressed, is built again with
@@ -2173,6 +2238,8 @@ async function archiveMail(button, key, rule = null, advised = false) {
   const row = actOn(button);
   button.disabled = true;
   slotBusy(button, true);
+  forgetOwn();
+  const waited = waitingNow();
   let r;
   try {
     r = await api('/api/mails/archive', { method: 'POST', body: { key, advised } });
@@ -2203,7 +2270,9 @@ async function archiveMail(button, key, rule = null, advised = false) {
   if (rule) text += ` ${t('mail.reject.done_rule', { who: rule.who })}`;
   undoToast(text, async () => {
     try {
-      await unarchiveWhenStopped(key);
+      const hidden = await jobsOfMail(key);
+      const back = await unarchiveWhenStopped(key);
+      expectOwn(waitsToday(broughtBack(hidden, back)), waited);
     } catch (e) {
       // Still archived, and a rule made with it still holds: both said.
       toast(rule ? `${e.message} ${t('mail.reject.rule_kept')}` : e.message, 'bad');
@@ -2321,6 +2390,18 @@ function ruleReceipt(rule, where = {}) {
   }, where);
 }
 
+/** The videos of a mail as the server has them now, for the alarm only (P27.2): none when it does not say. */
+async function jobsOfMail(key) {
+  try {
+    return (await api(`/api/mails/view?${new URLSearchParams({ kind: 'mail', key, parts: 'jobs' })}`)).jobs || [];
+  } catch {
+    return [];
+  }
+}
+
+/** Those of `jobs` that the unarchive's answer says it shows again. */
+const broughtBack = (jobs, answer) => jobs.filter((j) => (answer?.restored || []).includes(j.id));
+
 /** The undo's unarchive. A video that ran a moment ago may still be stopping
  *  (the server answers STILL_STOPPING): ask again every second, for up to 10 s,
  *  then give up with the server's message. */
@@ -2342,7 +2423,11 @@ async function unarchiveMail(button, key) {
   button.disabled = true;
   slotBusy(button, true);
   try {
-    await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    const hidden = await jobsOfMail(key);
+    const waited = waitingNow();
+    const r = await api('/api/mails/unarchive', { method: 'POST', body: { key } });
+    const n = waitsToday(broughtBack(hidden, r));
+    expectOwn(n, waited + n);
     markActed(row);
     toast(t('mail.unarchive.done'), 'ok');
   } catch (e) {
@@ -2695,16 +2780,18 @@ function jobCard(j) {
 const jobSig = (j) => JSON.stringify([j.status, j.stage, pct(j), j.speed, j.eta, j.error_code, j.hint, j.file_path,
   j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair,
   j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late, j.ingested_at, j.ingested_by,
-  j.clip_state, j.clip_in_ms, j.clip_out_ms, j.can_choose_piece, j.has_source, j.link_title]);
+  j.clip_state, j.clip_in_ms, j.clip_out_ms, j.can_choose_piece, j.has_source, j.link_title, copySig(j)]);
 
 function paintJob(card, j, force) {
   const sel = !!selected && selected.job === j.id;
   const state = rowState(j);
   const auto = autoDeliveredNode(j, afterAction);
+  // Its copy to Dalet failed, or left the original where it is (P27.1): the reason is seen at once.
+  const note = copyNote(j);
   // A finished video is one line (P18.17) until it is opened, selected or has
   // something to decide (a pending «Λάθος βίντεο», an open field).
   const compact = isCompactState(state) && !sel && !auto && !expandedJobs.has(j.id)
-    && !overrideOpen.has(j.id) && !renameOpen.has(j.id);
+    && !overrideOpen.has(j.id) && !renameOpen.has(j.id) && !note;
   const sig = `${jobSig(j)}|${sel}|${compact}|${overrideOpen.has(j.id)}|${renameOpen.has(j.id)}|${sel ? (timelines.get(j.id) || []).length : ''}`;
   if (!force && card.dataset.sig === sig) return;
   // Never rebuild a card under a field being typed in.
@@ -2841,6 +2928,8 @@ function moreNode(j, sel, compact) {
       // A question, not a failure: no code to report (P23.4).
       j.error_code && j.clip_state !== 'wait' ? el('span', { class: 'note mono' }, t('card.code', { code: j.error_code })) : null));
   }
+  const note = copyNote(j);
+  if (note) box.append(note);
   const actions = jobActions(j, {
     ctx: 'mail',
     after: afterAction,
@@ -2886,7 +2975,7 @@ function offerCard(j, o) {
   // Keyed, so a focused «Λήψη και αυτού ως N» is found again after a redraw (P19.10).
   return el('div', { class: 'skipcard offer', 'data-key': `offer:${j.id}:${o.url}` },
     el('div', { class: 'why' }, t('mail.offer', { index: o.index_str })),
-    el('div', { class: 'u', title: o.url }, shortUrl(o.url)),
+    el('div', { class: 'u', title: o.url }, offerUrl(o.url)),
     el('div', { class: 'row tight' },
       href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer' }, icon('external-link'), t('mail.open')) : null,
       el('button', { class: 'btn btn-warn', type: 'button', onClick: () => queueOffer(j.id, o, afterAction) }, icon('plus'), t('mail.offer.queue', { index: o.index_str }))));

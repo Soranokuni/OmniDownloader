@@ -31,9 +31,9 @@
  * waiting at once, best effort. Nothing here builds HTML from a string.
  */
 
-import { el } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
-import { t } from '/static/text.js?v=26';
+import { el } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
+import { t } from '/static/text.js?v=27';
 
 export const UNDO_MS = 8000;
 /** A receipt whose time ended folds this long (app.css `.rc-fold`). */
@@ -95,6 +95,12 @@ document.addEventListener('click', (ev) => {
   const row = ev.target instanceof Element ? ev.target.closest(ROWS) : null;
   lastPress = { key: keyOf(row), keys: ev.detail === 0, at: Date.now() };
 }, true);
+
+/** The press was answered (work goes on in the background, P27.1): a receipt that comes later does
+ *  not pull the focus to itself, unless the focus is still in its row. */
+export function pressAnswered() {
+  if (lastPress) lastPress.late = true;
+}
 
 /** Receipts whose «Αναίρεση» failed: shown without the button for FAILED_MS, then folded. */
 const failedLines = new Set();
@@ -221,7 +227,8 @@ function watchHolds(line, node) {
 function toReceipt(line, row) {
   const key = keyOf(row);
   // From the keyboard: the acted control was in this row and pressed with Enter or Space.
-  const fromKeys = !!lastPress && lastPress.keys && lastPress.key === key && Date.now() - lastPress.at < PRESS_MS;
+  const fromKeys = !!lastPress && lastPress.keys && lastPress.key === key && Date.now() - lastPress.at < PRESS_MS
+    && (!lastPress.late || row.contains(document.activeElement));
   // The row's own kind of key, so the lists and the focus helper (desk.js) find it at the row's address.
   const node = el('div', { class: 'row-receipt', role: 'status', [row.dataset.key != null ? 'data-key' : 'data-job']: key },
     el('span', { class: 'rc-mark', 'aria-hidden': 'true' }, '✓'),

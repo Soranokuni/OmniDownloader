@@ -477,6 +477,12 @@ const MATRIX: &[Row] = &[
         "/api/jobs/1/archive",
         &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Reached)],
     ),
+    // How the copies into Dalet go (P27.1).
+    (
+        "GET",
+        "/api/jobs/ingest-state",
+        &[(Anonymous, Denied), (Caller::User, Denied), (AllowlistedIp, Reached), (Mcr, Reached), (Admin, Reached)],
+    ),
     // «Έγινε ingest» and its «Αναίρεση» (P18.28).
     (
         "POST",
@@ -807,6 +813,8 @@ const MATRIX: &[Row] = &[
     ("GET", "/api/admin/settings/answer-file", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     ("POST", "/api/admin/settings/watchfolder/test", &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     ("POST", "/api/admin/settings/watchfolder", &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
+    ("POST", "/api/admin/settings/ingest-copy/test", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
+    ("POST", "/api/admin/settings/ingest-copy", &[(Anonymous, Denied), (AllowlistedIp, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     ("POST", "/api/admin/settings/mail", &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     ("POST", "/api/admin/settings/advanced", &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),
     ("POST", "/api/admin/settings/complete", &[(Anonymous, Denied), (Caller::User, Denied), (Mcr, Denied), (Admin, Reached)]),

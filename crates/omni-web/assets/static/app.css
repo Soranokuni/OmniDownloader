@@ -49,12 +49,17 @@
  * `hidden` property, so it has to win. */
 [hidden] { display: none !important; }
 
-html, body { height: 100%; }
+/* Never on the body: what sticks (the header, the tabs) sticks only inside its parent, so a body one
+ * screen high let go of them after one screen (P27.2). Its `min-height` below fills the window. */
+html { height: 100%; }
 /* What the focus or a scroll brings into view stops under the sticky header, never behind it (P19.9).
  * One variable, `--sticky-top`, for everything that sticks. */
 /* It holds for every card (a mail, a video, a queue or review card, an approval card), with 12 px
  * under the header: no card adds a `scroll-margin-top` of its own, which would count it twice. */
 html { scroll-padding-top: calc(var(--sticky-top) + 12px); }
+/* What is in the header and the tabs is in view already: the focus on it (a dialog closed, the Tab key)
+ * must not scroll the page to clear it of itself (P27.2). */
+.topbar :is(a, button, input), .desk-page .tabs :is(a, button, input) { scroll-margin-top: calc(-1 * var(--sticky-top) - 12px); }
 
 body {
   margin: 0;
@@ -1196,7 +1201,10 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
 .jc-override { margin-top: 8px; display: flex; gap: 6px; }
 /* A finished video on one line (P18.17): its actions stay on it, small (a touch screen has no hover). */
 .jcard.compact { padding: 5px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.jcard.compact .jc-top { flex: 1 1 220px; }
+/* The name keeps 16 letters; without room for them the actions go to the next line, then the notes
+ * beside the name (P27.2: it shrank to «0.»). */
+.jcard.compact .jc-top { flex: 1 1 auto; flex-wrap: wrap; gap: 4px 8px; }
+.jcard.compact .jc-name { width: 16ch; min-width: 16ch; flex: 1 1 16ch; }
 .jcard.compact .jc-when { font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
 .jc-top .same-video { flex: 0 0 auto; }
 .jc-override input { font-size: 11.5px; padding: 6px 8px; }

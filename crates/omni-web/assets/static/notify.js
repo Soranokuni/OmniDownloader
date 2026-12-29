@@ -23,13 +23,13 @@
  * Every word is in text.el.js (P12.7): `notify.*` and `health.*`.
  */
 
-import { api, el } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
-import { clearNews } from '/static/toast.js?v=28';
-import { t, tn, has } from '/static/text.js?v=26';
+import { api, el } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
+import { clearNews } from '/static/toast.js?v=29';
+import { t, tn, has } from '/static/text.js?v=27';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=25';
+} from '/static/sound.js?v=26';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;
@@ -232,6 +232,47 @@ export function diffStatus(prev, next) {
 }
 
 let lastStatus = null;
+
+/* The videos this page itself brought back (P27.2): the «Αναίρεση» of a removal, an archive or a
+ * mail's «Απόρριψη», and «Επαναφορά». The operator has just done it, so the rise they make is not
+ * news. A small allowance covers it: used up by the next rise, and gone after OWN_ANSWERS status
+ * answers (the second was certainly asked for after the act) or OWN_MS, whichever is first, so what
+ * is left of it never hides another video. When in doubt it is too small, never too large. */
+const OWN_MS = 30000;
+const OWN_ANSWERS = 2;
+let own = { n: 0, until: 0, answers: 0 };
+
+/** How many videos need a person by the last status answer; null when it did not say. */
+export function waitingNow() {
+  return lastStatus && lastStatus.queue ? personCount(lastStatus.queue) : null;
+}
+
+/** Pure: a rise less what `allowance` covers of it at `now`, and what is left of the allowance. */
+export function afterOwn(allowance, rise, now) {
+  const has = allowance.answers > 0 && now < allowance.until ? allowance.n : 0;
+  const covered = Math.min(has, rise);
+  return { rise: rise - covered, own: { n: has - covered, until: allowance.until, answers: allowance.answers - 1 } };
+}
+
+/**
+ * This page has just brought back `n` videos that need a person. `upTo`: the number that waited
+ * (`waitingNow()`) before they went, or before a restore plus `n`. Above it a rise is another
+ * video's; and nothing is expected when the desk never saw them go, or has seen them back already.
+ */
+export function expectOwn(n, upTo) {
+  const level = waitingNow();
+  const more = level === null ? 0 : Math.max(0, Math.min(n, upTo - level));
+  if (!more) return;
+  const now = Date.now();
+  own = { n: afterOwn(own, 0, now).own.n + more, until: now + OWN_MS, answers: OWN_ANSWERS };
+}
+
+/** The operator now takes a video away from those that wait (a retry, an archive, …): it may be one
+ *  just brought back, and then no rise is coming. What was left of the allowance would hide another. */
+export function forgetOwn() {
+  own = { n: 0, until: 0, answers: 0 };
+}
+
 // The review alert and the settled-mail announcement often report the same
 // failed video a few seconds apart, in either order: whichever comes second
 // within this window keeps its toast but makes no sound and no title count.
@@ -260,6 +301,9 @@ function plainNotification(title, tag, onClick = () => onOpenReview()) {
 export function watchStatus(data) {
   const diff = diffStatus(lastStatus, data);
   lastStatus = data;
+  const rest = afterOwn(own, diff.needsPerson, Date.now());
+  diff.needsPerson = rest.rise;
+  own = rest.own;
   if (diff.needsPerson > 0) {
     const n = diff.needsPerson;
     const text = tn('notify.needs', n);

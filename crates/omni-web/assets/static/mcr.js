@@ -14,29 +14,29 @@
 
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
-} from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
-import { clearNews } from '/static/toast.js?v=28';
+} from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
+import { clearNews } from '/static/toast.js?v=29';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride,
   applyJobEvent, finishJob as deskFinish, queueOffer as deskQueueOffer,
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
-  pieceNote, linkTitleNode,
-} from '/static/desk.js?v=45';
-import { deferAction, visible, withReceipts } from '/static/undo.js?v=29';
-import { infoDialog } from '/static/dialog.js?v=28';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=28';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=27';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=54';
+  pieceNote, linkTitleNode, setIngestCopy, copySig, copyNote, offerUrl, setToday,
+} from '/static/desk.js?v=46';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=30';
+import { infoDialog } from '/static/dialog.js?v=29';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=29';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=28';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=55';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
-  checkTexts, siteSentence, WHO, forMcr, stopsVideos,
-} from '/static/notify.js?v=40';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=40';
-import { t, tn, applyText } from '/static/text.js?v=26';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=26';
+  checkTexts, siteSentence, WHO, forMcr, stopsVideos, forgetOwn,
+} from '/static/notify.js?v=41';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=41';
+import { t, tn, applyText } from '/static/text.js?v=27';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=27';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -181,6 +181,9 @@ async function loadStatus() {
   }
 }
 
+// The server refused a press made in the other ingest mode (P27.1): the desk learns the mode at once.
+window.addEventListener('desk:ingest-mode', loadStatus);
+
 // Consecutive status loads that failed because the service is not answering
 // (no connection, or a 5xx). Two in a row (~10 s) raise the banner.
 const OUTAGE_AFTER = 2;
@@ -247,12 +250,15 @@ async function loadStatusOnce() {
     return;
   }
   noteStatusSuccess();
+  // «Ingest στο Dalet» switched on or off (P27.1): the open list is drawn with the other buttons.
+  if (setIngestCopy(data.ingest_copy === true)) refresh();
 
   paintHealth(data);
   // A problem for MCR also gets «Προσοχή» above the tabs, so it is not one
   // click away while it stops videos (P19.11: one line each).
   paintAttention(data);
   renderSelfheal(data.selfheal);
+  setToday(data.queue);
   watchStatus(data);
 }
 
@@ -691,6 +697,10 @@ function offersOf(job) {
   }
 }
 
+/** The offers opened by the operator, by tab: kept as long as the page is (P27.2). */
+const offersOpen = new Set();
+
+/** One line with their number, above a list that is the tab's work: the offers open under it. */
 function renderOffers(targetId, jobs) {
   const withOffers = jobs.filter((j) => offersOf(j).length > 0);
   const target = document.getElementById(targetId);
@@ -705,8 +715,8 @@ function renderOffers(targetId, jobs) {
     render(target);
     return;
   }
-  render(target, el('div', { class: 'card stack' },
-    el('h3', { class: 'job-name' }, t('offers.title')),
+  const n = withOffers.reduce((sum, j) => sum + offersOf(j).length, 0);
+  const body = el('div', { class: 'stack offers-body', id: `${targetId}-body`, hidden: !offersOpen.has(targetId) },
     el('p', { class: 'note flat' }, t('offers.note')),
     ...withOffers.flatMap((job) => offersOf(job).map((offer) => {
       const href = safeHref(offer.url);
@@ -715,7 +725,7 @@ function renderOffers(targetId, jobs) {
           el('p', { class: 'job-meta' },
             // The name the server's compose gives it (P12.11), sent with the job.
             t('offers.from', { id: job.id, name: fileName(job), becomes: `${(job.offer_slugs || {})[offer.index_str] || offer.index_str}.mxf` })),
-          el('p', { class: 'job-url', title: offer.url }, offer.url),
+          el('p', { class: 'job-url', title: offer.url }, offerUrl(offer.url)),
         ),
         el('div', { class: 'row tight' },
           href ? el('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer' }, t('mail.open')) : null,
@@ -727,7 +737,18 @@ function renderOffers(targetId, jobs) {
         ),
       );
     })),
-  ));
+  );
+  // The desk's fold line (P22.2), in the colour of what asks for a look.
+  const bar = el('button', {
+    class: 'day-bar fold-bar offers-bar', type: 'button', 'data-act': 'offers',
+    'aria-expanded': String(!body.hidden), 'aria-controls': body.id,
+    onClick: () => {
+      body.hidden = !body.hidden;
+      bar.setAttribute('aria-expanded', String(!body.hidden));
+      if (body.hidden) offersOpen.delete(targetId); else offersOpen.add(targetId);
+    },
+  }, el('span', { class: 'db-chev', 'aria-hidden': 'true' }, '▸'), el('span', {}, t('offers.title', { n })));
+  keepFocus(target, () => render(target, el('div', { class: 'card flush attention' }, el('div', { class: 'fold-line' }, bar), body)));
 }
 
 const queueOffer = (id, offer) => deskQueueOffer(id, offer, refresh);
@@ -779,7 +800,7 @@ const isActive = (job) => job.status === 'PENDING' || job.status === 'RUNNING';
  *  changes with the clock (the countdown / minutes-in-step text and its warning
  *  colour), so a ticking card is redrawn and a still one is left alone. */
 function queueSig(job) {
-  if (!isActive(job)) return JSON.stringify(job);
+  if (!isActive(job)) return JSON.stringify([job, copySig(job)]);
   const step = job.status === 'RUNNING' ? stepTimeNode(job) : null;
   const wait = job.status === 'PENDING' ? waitLine(job) : '';
   return JSON.stringify([job, wait, step ? step.className : '', step ? step.textContent : '', groupGen, renameOpen.has(job.id)]);
@@ -864,6 +885,7 @@ function deliveredCard(job) {
       ),
     ),
     autoDeliveredNode(job, refresh),
+    copyNote(job),
     jobActions(job, { ctx: 'queue', after: refresh, live: liveJob('live', job.id) }),
   ));
 }
@@ -925,7 +947,7 @@ document.getElementById('hide-old-review').addEventListener('click', async () =>
   deferAction({
     text: hidden === null ? t('review.hide_old.some') : tn('review.hide_old.done', hidden),
     hides: (view, job) => view === 'review' && isOld(job),
-    run: () => api('/api/jobs/review/hide-old', { method: 'POST', body: { hours: HIDE_OLD_HOURS } }),
+    run: () => api('/api/jobs/review/hide-old', { method: 'POST', body: { hours: HIDE_OLD_HOURS } }).finally(forgetOwn),
     after: refresh,
   });
 });
@@ -1488,7 +1510,7 @@ async function loadCompleted() {
   } else {
     syncKeyedList(completedList, document.getElementById('completed-body'), jobs, {
       build: completedRow,
-      sig: (job) => JSON.stringify([job, groupGen]),
+      sig: (job) => JSON.stringify([job, groupGen, copySig(job)]),
     });
   }
   pager('completed-pager', pages.completed, data.total || 0, loadCompleted);
@@ -1508,6 +1530,7 @@ function completedRow(job) {
       mailLink(job),
       pieceNote(job),
       autoDeliveredNode(job, refresh),
+      copyNote(job),
     ),
     el('td', {}, el('span', { class: 'badge info' }, job.journalist)),
     el('td', { title: job.group_code ? groupName(job.group_code) : '' }, job.group_code || '—'),

@@ -4,10 +4,10 @@
  * reports in its own words (details, verdicts, outcomes) is shown as it comes.
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
-import { copyText, saveJson } from '/static/admin-common.js?v=30';
-import { confirmDialog } from '/static/dialog.js?v=28';
-import { t } from '/static/admin-text.js?v=29';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=11';
+import { copyText, saveJson } from '/static/admin-common.js?v=31';
+import { confirmDialog } from '/static/dialog.js?v=29';
+import { t } from '/static/admin-text.js?v=30';
 
 /** A word for a server code: `prefix.<code>` when `codes` has it, else the code itself. */
 const word = (prefix, codes, code) => (codes.includes(code) ? t(`${prefix}.${code}`) : code);

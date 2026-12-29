@@ -9,13 +9,13 @@
  * Nothing here builds HTML from a string: see app.js.
  */
 
-import { api, el, fmtDuration, safeHref } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=28';
-import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=45';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=28';
-import { navCard } from '/static/keys.js?v=26';
-import { statusBadge } from '/static/status.js?v=28';
-import { t, tn } from '/static/text.js?v=26';
+import { api, el, fmtDuration, safeHref } from '/static/app.js?v=11';
+import { toast } from '/static/toast.js?v=29';
+import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=46';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=29';
+import { navCard } from '/static/keys.js?v=27';
+import { statusBadge } from '/static/status.js?v=29';
+import { t, tn } from '/static/text.js?v=27';
 
 const cards = new Map(); // job id -> { node, job, expiry }
 let wantedFocus = null;
@@ -172,13 +172,18 @@ function buildCard(job, ctx) {
   };
   // One request at a time per card: the buttons are off until it answers. After
   // a success they stay off, with the card marked, until the sync removes the
-  // card; a failure or a cancelled confirm turns them back on.
+  // card; a failure or a cancelled confirm turns them back on, and the pressed one takes the focus
+  // again: a closing question cannot give it to a button that is still off (P27.2).
   const status = el('span', { class: 'note' });
-  const guarded = (fn) => async () => {
+  const guarded = (fn) => async (ev) => {
+    const pressed = ev.currentTarget;
     for (const b of buttons) b.disabled = true;
     let sent = false;
     try { sent = (await fn()) === true; } finally {
-      if (!sent) for (const b of buttons) b.disabled = false;
+      if (!sent) {
+        for (const b of buttons) b.disabled = false;
+        if (!document.activeElement || document.activeElement === document.body) pressed.focus();
+      }
     }
   };
   const done = (okText, mark) => {

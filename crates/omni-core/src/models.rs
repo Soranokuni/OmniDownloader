@@ -261,6 +261,16 @@ pub struct Job {
     /// The delivered path before the move; `None` when nothing was moved.
     #[serde(default)]
     pub ingest_from: Option<String>,
+    /// «Ingest στο Dalet» (P27.1): `running`, `failed`, `done` or `undone`
+    /// ([`crate::repository::ingest_copy`]); `None`: no copy was asked.
+    #[serde(default)]
+    pub ingest_copy_state: Option<String>,
+    /// Why the copy failed, or why the move after a `done` copy did not happen.
+    #[serde(default)]
+    pub ingest_copy_code: Option<String>,
+    /// When the copy landed, once it did; before that, the last change of `ingest_copy_state`.
+    #[serde(default)]
+    pub ingest_copy_at: Option<DateTime<Utc>>,
     /// The move under way (written right before the rename, cleared after it).
     #[serde(default)]
     pub ingest_to: Option<String>,
@@ -1126,6 +1136,9 @@ pub struct InboxJobRow {
     pub archived: bool,
     /// MCR's «Έγινε ingest» (P18.28).
     pub ingested_at: Option<DateTime<Utc>>,
+    /// «Ingest στο Dalet» (P27.1): the state of the copy and its code.
+    pub ingest_copy_state: Option<String>,
+    pub ingest_copy_code: Option<String>,
     /// The job records a delivered file (`file_path` set and not empty).
     pub has_file: bool,
     /// When MCR last restarted it; with `created_at`, decides the desk's "today" (P19.7a).

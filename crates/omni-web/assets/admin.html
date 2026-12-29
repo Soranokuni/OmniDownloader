@@ -4,14 +4,17 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-t="admin.page.title">OmniDownloader</title>
-<link rel="stylesheet" href="/static/app.css?v=20">
+<link rel="stylesheet" href="/static/app.css?v=21">
 <link rel="icon" href="data:,">
 <style>
   .admin-layout { display:grid; grid-template-columns: 220px 1fr; gap:20px; align-items:start; }
-  .admin-nav { position:sticky; top:16px; display:flex; flex-direction:column; gap:6px; }
+  .admin-nav { position:sticky; top:calc(var(--sticky-top) + 16px); display:flex; flex-direction:column; gap:6px; }
   .admin-nav a { display:block; padding:8px 12px; border-radius:8px; text-decoration:none; color:inherit; }
   .admin-nav a.active { background:rgba(251,113,133,0.15); font-weight:600; }
+  /* A wide table scrolls inside its own card, never the page (P27.2). */
+  .admin-layout > * { min-width:0; }
   .admin-section { display:flex; flex-direction:column; gap:16px; min-width:0; }
+  .admin-section .card.flush { overflow-x:auto; }
   @media (max-width: 900px) { .admin-layout { grid-template-columns: 1fr; } .admin-nav { position:static; } }
 </style>
 </head>
@@ -113,6 +116,22 @@
       </div>
       <p class="note" data-t="admin.wf.about"></p>
       <p id="wf-result" class="note" style="white-space:pre-line"></p>
+    </section>
+    <section class="card stack" id="ingest-copy">
+      <div class="section-head">
+        <h2 class="card-title" style="border:none;margin:0;padding:0" data-t="admin.dalet.title" data-keywords="dalet ingest watchfolder copy αντιγραφή πειραματικό experimental"></h2>
+        <span class="badge" data-t="admin.dalet.experimental"></span>
+      </div>
+      <p class="note" data-t="admin.dalet.about"></p>
+      <label class="row tight" style="margin:0"><input type="checkbox" id="dalet-on" style="width:auto"><span data-t="admin.dalet.on"></span></label>
+      <label for="dalet-path" data-t="admin.dalet.path"></label>
+      <input type="text" id="dalet-path" autocomplete="off" spellcheck="false">
+      <div class="row">
+        <button class="btn" type="button" id="dalet-test" data-t="admin.test"></button>
+        <button class="btn btn-primary" type="button" id="dalet-save" disabled data-t="admin.save"></button>
+      </div>
+      <p class="note" data-t="admin.dalet.note"></p>
+      <p id="dalet-result" class="note" style="white-space:pre-line" role="status"></p>
     </section>
     <section class="card" data-keywords="mailbox graph entra tenant client secret">
       <h2 class="card-title" data-t="admin.mail.title"></h2>
@@ -843,6 +862,6 @@
   </div>
 </div>
 
-<script type="module" src="/static/admin.js?v=71"></script>
+<script type="module" src="/static/admin.js?v=72"></script>
 </body>
 </html>

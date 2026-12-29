@@ -103,6 +103,29 @@ impl std::fmt::Display for DeliveryError {
 
 impl std::error::Error for DeliveryError {}
 
+/// Why [`WatchfolderDelivery::deliver_into`] did not deliver, and what is known
+/// of the last name its hook was told (P27.1).
+#[derive(Debug)]
+pub(crate) struct Undelivered {
+    pub(crate) error: anyhow::Error,
+    /// No rename to a name the hook was told can have happened. `false` whenever
+    /// that is not certain, so a failure of a new kind is a doubt, never a "no".
+    pub(crate) nothing_landed: bool,
+}
+
+impl Undelivered {
+    /// The delivery was given up without a rename, or the name was found taken.
+    fn nothing_landed(error: anyhow::Error) -> Self {
+        Self { error, nothing_landed: true }
+    }
+}
+
+impl From<anyhow::Error> for Undelivered {
+    fn from(error: anyhow::Error) -> Self {
+        Self { error, nothing_landed: false }
+    }
+}
+
 pub use omni_core::slug::{day_folder_name, is_day_folder_name, is_mail_folder_name};
 
 /// The folder a finished video is delivered into (P18.3, P21.1): the
@@ -170,6 +193,17 @@ pub fn reclaim_own_staging(dir: &Path, filename: &str, run_started: SystemTime) 
         info!("Removed the staging file {filename} left by the interrupted delivery");
     }
     removed
+}
+
+/// Whether the complete staging file of a delivery cut right before its rename
+/// is in `dir`: `.{filename}.tmp` with exactly `bytes`, and not one this
+/// process is writing now. Blocking file I/O.
+pub(crate) fn staging_left(dir: &Path, filename: &str, bytes: u64) -> bool {
+    let path = dir.join(format!(".{filename}.tmp"));
+    if in_flight().lock().unwrap_or_else(|e| e.into_inner()).contains(&path) {
+        return false;
+    }
+    std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes)
 }
 
 /// Nothing anywhere has `path` open: an exclusive open succeeds (closed again at once).
@@ -325,6 +359,17 @@ fn sweep_stale_staging_as_of(watchfolder: &Path, today: chrono::NaiveDate) -> us
     removed
 }
 
+/// Remove the leftovers of interrupted copies from the Dalet folder of
+/// «Ingest στο Dalet» (P27.1): its top level only (none of its folders is
+/// ours), with the names and the rules of [`sweep_stale_staging`]. A finished
+/// file and every other file are never touched. Returns how many were removed.
+pub fn sweep_ingest_copy_target(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries.flatten().map(|entry| sweep_entry(&entry, &entry.file_name().to_string_lossy())).sum()
+}
+
 /// One entry of a swept folder: 1 when it was our stale staging or probe file
 /// and was removed.
 fn sweep_entry(entry: &std::fs::DirEntry, name: &str) -> usize {
@@ -368,6 +413,8 @@ async fn copy_durably(source: &Path, dest: &Path) -> Result<u64> {
     let (source, dest) = (source.to_path_buf(), dest.to_path_buf());
     tokio::task::spawn_blocking(move || -> Result<u64> {
         std::fs::copy(&source, &dest).with_context(|| format!("Failed copying {source:?} to {dest:?}"))?;
+        #[cfg(test)]
+        short_writes::apply(&source, &dest);
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(&dest)
@@ -382,6 +429,25 @@ async fn copy_durably(source: &Path, dest: &Path) -> Result<u64> {
     })
     .await
     .context("delivery copy task")?
+}
+
+/// Tests: sources whose copy arrives one byte short.
+#[cfg(test)]
+pub(crate) mod short_writes {
+    use super::*;
+
+    static SOURCES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn of(source: &Path) {
+        SOURCES.lock().unwrap().push(source.to_path_buf());
+    }
+
+    pub(super) fn apply(source: &Path, dest: &Path) {
+        if SOURCES.lock().unwrap().iter().any(|s| s == source) {
+            let f = std::fs::OpenOptions::new().write(true).open(dest).unwrap();
+            f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+        }
+    }
 }
 
 pub struct WatchfolderDelivery;
@@ -414,7 +480,7 @@ impl WatchfolderDelivery {
         source_file: &Path,
         watchfolder_dir: &Path,
         slug: &str,
-        mut before_rename: F,
+        before_rename: F,
     ) -> Result<Delivered>
     where
         F: FnMut(&Path, u64) -> Result<bool>,
@@ -429,16 +495,30 @@ impl WatchfolderDelivery {
             .await
             .with_context(|| format!("Failed creating watchfolder {watchfolder_dir:?}"))
             .map_err(DeliveryError::unreachable)?;
+        Self::deliver_into(source_file, watchfolder_dir, slug, before_rename).await.map_err(|e| e.error)
+    }
 
+    /// [`Self::deliver_with`] into a folder that must exist: it is never
+    /// created (P27.1: the Dalet folder of «Ingest στο Dalet» is not ours).
+    /// The error also says whether a file may have its final name all the same.
+    pub(crate) async fn deliver_into<F>(
+        source_file: &Path,
+        watchfolder_dir: &Path,
+        slug: &str,
+        mut before_rename: F,
+    ) -> std::result::Result<Delivered, Undelivered>
+    where
+        F: FnMut(&Path, u64) -> Result<bool>,
+    {
         let source_bytes = tokio::fs::metadata(source_file)
             .await
             .with_context(|| format!("Delivery source {source_file:?} is not readable"))
             .map_err(DeliveryError::refused)?
             .len();
         if source_bytes == 0 {
-            return Err(DeliveryError::refused(anyhow!(
+            return Err(Undelivered::from(DeliveryError::refused(anyhow!(
                 "Refusing to deliver a zero-byte file for slug {slug}"
-            )));
+            ))));
         }
 
         // The name lookups touch the share (up to 999 `exists()` calls): on the
@@ -452,10 +532,10 @@ impl WatchfolderDelivery {
         let (mut final_dest, mut filename, mut n, staged) = match picked {
             Some(pick) => pick.map_err(DeliveryError::refused)?,
             None => {
-                return Err(anyhow::Error::new(DeliveryError::Unreachable(format!(
+                return Err(Undelivered::from(anyhow::Error::new(DeliveryError::Unreachable(format!(
                     "The watchfolder did not answer within {} s while a name was chosen for {slug}",
                     limit.as_secs()
-                ))))
+                )))))
             }
         };
 
@@ -474,14 +554,14 @@ impl WatchfolderDelivery {
             Ok(n) => n,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&temp_dest).await;
-                return Err(DeliveryError::unreachable(e));
+                return Err(DeliveryError::unreachable(e).into());
             }
         };
         if written != source_bytes {
             let _ = tokio::fs::remove_file(&temp_dest).await;
-            return Err(DeliveryError::unreachable(anyhow!(
+            return Err(Undelivered::from(DeliveryError::unreachable(anyhow!(
                 "Short write delivering {slug}: {written} bytes written, {source_bytes} expected"
-            )));
+            ))));
         }
 
         // The last moment before the file can be seen under its final name: the
@@ -492,11 +572,11 @@ impl WatchfolderDelivery {
                 Ok(true) => {}
                 Ok(false) => {
                     let _ = tokio::fs::remove_file(&temp_dest).await;
-                    return Err(anyhow::Error::new(LeaseLostBeforeRename));
+                    return Err(Undelivered::nothing_landed(anyhow::Error::new(LeaseLostBeforeRename)));
                 }
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&temp_dest).await;
-                    return Err(e);
+                    return Err(Undelivered::nothing_landed(e));
                 }
             }
 
@@ -517,16 +597,16 @@ impl WatchfolderDelivery {
                     let next = on_blocking_thread(limit, move || Self::next_free_after(&dir, &owned_slug, n)).await;
                     let Some(next) = next else {
                         let _ = tokio::fs::remove_file(&temp_dest).await;
-                        return Err(anyhow::Error::new(DeliveryError::Unreachable(format!(
+                        return Err(Undelivered::nothing_landed(anyhow::Error::new(DeliveryError::Unreachable(format!(
                             "The watchfolder did not answer within {} s after {taken} was found taken",
                             limit.as_secs()
-                        ))));
+                        )))));
                     };
                     let Some((next_n, next_name)) = next else {
                         let _ = tokio::fs::remove_file(&temp_dest).await;
-                        return Err(DeliveryError::refused(anyhow!(
+                        return Err(Undelivered::nothing_landed(DeliveryError::refused(anyhow!(
                             "Refusing to deliver {slug}: 999 files with that slug already exist in the watchfolder"
-                        )));
+                        ))));
                     };
                     warn!("{taken} appeared in the watchfolder during the copy; delivering as {next_name}");
                     (n, filename) = (next_n, next_name);
@@ -545,9 +625,9 @@ impl WatchfolderDelivery {
                         warn!("The rename to {filename} reported an error ({e}) but the file arrived complete; treating it as delivered");
                         break;
                     }
-                    return Err(DeliveryError::unreachable(
+                    return Err(Undelivered::from(DeliveryError::unreachable(
                         anyhow::Error::new(e).context(format!("Failed atomic rename to {final_dest:?}")),
-                    ));
+                    )));
                 }
             }
         }
@@ -1214,6 +1294,27 @@ mod tests {
         assert_eq!(kind(&err), "other", "{err:#}");
     }
 
+    /// P27.1: the delivery says "nothing landed" only when it gave up before a
+    /// rename or the name was taken; a rename that gave an error, and a failure
+    /// of any other kind, is a doubt. Negative control: `nothing_landed: true`
+    /// in `From<anyhow::Error>` → the last two fail.
+    #[tokio::test]
+    async fn only_a_delivery_given_up_before_its_rename_says_nothing_landed() {
+        let (_d, watchfolder, work) = scratch().await;
+        let src = source(&work, "out.mxf", b"VIDEO").await;
+        let refused = WatchfolderDelivery::deliver_into(&src, &watchfolder, "1_ANNA_CLIP", |_, _| Ok(false)).await.unwrap_err();
+        assert!(refused.nothing_landed && refused.error.is::<LeaseLostBeforeRename>());
+        let failed = WatchfolderDelivery::deliver_into(&src, &watchfolder, "1_ANNA_CLIP", |_, _| Err(anyhow!("db down"))).await.unwrap_err();
+        assert!(failed.nothing_landed, "{:#}", failed.error);
+
+        let staging = watchfolder.join(".1_ANNA_CLIP.mxf.tmp");
+        let renamed = WatchfolderDelivery::deliver_into(&src, &watchfolder, "1_ANNA_CLIP", |_, _| Ok(std::fs::remove_file(&staging).map(|()| true)?))
+            .await
+            .unwrap_err();
+        assert!(!renamed.nothing_landed, "{:#}", renamed.error);
+        assert!(!Undelivered::from(anyhow!("a failure of a new kind")).nothing_landed);
+    }
+
     /// The copy itself failing (the source held open with no sharing, as a
     /// share that dropped mid-copy fails it): unreachable, nothing left behind.
     #[cfg(windows)]
@@ -1264,7 +1365,9 @@ mod tests {
         let src = include_str!("delivery.rs");
         // Built in two parts so this test's own text is never the match.
         let start = src.find(concat!("\n    pub async fn ", "deliver_with")).expect("deliver_with");
-        let len = src[start..].find("\n    }\n").expect("the end of deliver_with");
+        // The work itself is in `deliver_into`, right after it (P27.1).
+        let into = src[start..].find(concat!("\n    pub(crate) async fn ", "deliver_into")).expect("deliver_into");
+        let len = into + src[start + into..].find("\n    }\n").expect("the end of deliver_into");
         let body = &src[start..start + len];
         assert!(!body.contains("std::fs::"), "deliver_with calls std::fs:: inline");
         assert!(!body.contains(".exists()"), "deliver_with calls .exists() inline");

@@ -701,7 +701,7 @@ away («Αφαίρεση», «Ακύρωση»).
 | «Δοκιμή ξανά» | try again: the job goes back into the queue |
 | «Ολόκληρο ή κομμάτι…», «Άλλο κομμάτι ή ολόκληρο…» | on a long video: opens the window where you send the whole video or a piece (see *Long videos* below) |
 | «Προεπισκόπηση» | opens the downloaded video in a window (see *Preview* below). It sends nothing |
-| «Έγινε ingest» | on a delivered video: you put the file into Dalet. The system moves the file into the subfolder `Ingested` in its own folder (for example `PAPADAKI_2026-12-11\Ingested\`). It never replaces a file there: a name that is taken gets `_2`. The card stays as a blue line. «Αναίρεση» moves the file back if its old name is free. If the name is taken, or the watchfolder setting changed, the file and the mark stay, and a message tells you where the file is. If the file is open in another program, nothing changes: close it and push again. If the file is not in its folder, the system only sets the mark. Not for a video that you put into Dalet manually |
+| «Έγινε ingest» | on a delivered video: you put the file into Dalet. The system moves the file into the subfolder `Ingested` in its own folder (for example `PAPADAKI_2026-12-11\Ingested\`). It never replaces a file there: a name that is taken gets `_2`. The card stays as a blue line. «Αναίρεση» moves the file back if its old name is free. If the name is taken, or the watchfolder setting changed, the file and the mark stay, and a message tells you where the file is. If the file is open in another program, nothing changes: close it and push again. If the file is not in its folder, the system only sets the mark. Not for a video that you put into Dalet manually. When the administrator turned on the copy into Dalet, the button is «Ingest στο Dalet» (see below) |
 | «Νέα λήψη…» | download again; if the file is already in Dalet, the new file is `…_2.mxf` (the system overwrites nothing) |
 | «Μετονομασία…» | opens a field on the card: type the keyword (Greek or Latin) and the card shows the new file name; Enter saves, Escape closes |
 | «Ακύρωση» | cancel immediately: the system does not send the video to Dalet. «Αναίρεση» for 8 seconds puts it back in the queue |
@@ -712,6 +712,36 @@ away («Αφαίρεση», «Ακύρωση»).
 | «Χρήση αυτού του συνδέσμου» («Χρήση» after «Άλλος σύνδεσμος…» on the «Εισερχόμενα» tab) | uses a link that you pasted instead of the link that the system found |
 | «Ιστορικό» | on a card in «Χρειάζονται έλεγχο»: the history of the job, step by step, with «Αυτόματη επανάληψη» (§4.10). On the «Εισερχόμενα» tab, the history shows below a selected card |
 | «Τώρα» | in the «Καθυστερούν» strip: try now, without a wait for the next retry (§4.9) |
+
+**«Ingest στο Dalet» (experimental).** The administrator can set the system to
+copy the file into Dalet for you. The button «Έγινε ingest» then changes to
+«Ingest στο Dalet», and on a mail to «Ingest στο Dalet (n)». If you do not see
+this name, the function is off and this part does not apply.
+
+When you push the button:
+
+1. The system copies the file into the folder of Dalet. The button shows
+   «Αντιγράφεται στο Dalet…» (the copy is in progress). You can do other work.
+2. When the copy is complete, the system moves the original into the subfolder
+   `Ingested`. The card becomes a blue line.
+3. A message tells you the result. If only some videos of a mail are complete,
+   the message gives their number, and a different message gives the name of
+   each other file and the reason.
+
+**CAUTION:** Do not also drag the file into Dalet manually. Dalet then gets the
+same video two times.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| «Αντιγράφεται στο Dalet…» | the copy is in progress | wait |
+| a red reason on the card | the copy failed. The original did not move | read the reason. Push the button again, or tell the administrator if the reason tells you to |
+| a yellow reason on the card: «Το βίντεο είναι στο Dalet…» | the video is in Dalet, but the original did not move | push the button again: the system only moves the original |
+| «Νέα αντιγραφή στο Dalet;» | the system copied this file before, or it does not know if the copy arrived | look in Dalet first. If the video is there, push «Άκυρο». «Αντιγραφή ξανά» makes a second clip in Dalet |
+| «Η ρύθμιση του ingest άλλαξε…» | the administrator changed the setting. The system did nothing | look at the new name of the button, then push it again |
+
+«Αναίρεση» and «Αναίρεση ingest» move the original back into its folder. They
+do not delete the copy: it stays in the folder of Dalet. If you do not want the
+video there, remove it in Dalet.
 
 **A hole in the source.** The history can show «Προσοχή: η πηγή έχει κενό 6.0
 δευτ. στο 0:24 (χωρίς εικόνα και ήχο)» (Caution: the source has a hole). A part

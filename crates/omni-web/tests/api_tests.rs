@@ -3336,6 +3336,210 @@ async fn the_journalist_sees_no_ingest_fields() -> Result<()> {
     Ok(())
 }
 
+// ---- «Ingest στο Dalet» (P27.1): the copy first, then the move ----
+
+/// The App of [`ingest_app`] with the copy on, into a `dalet` folder beside the watchfolder.
+fn copy_app() -> Result<(App, TempDir, std::path::PathBuf, std::path::PathBuf)> {
+    let dir = TempDir::new()?;
+    let (wf, target) = (dir.path().join("watch"), dir.path().join("dalet"));
+    std::fs::create_dir_all(&wf)?;
+    std::fs::create_dir_all(&target)?;
+    let (w, t) = (wf.to_string_lossy().into_owned(), target.to_string_lossy().into_owned());
+    let app = App::with_config(|c| {
+        c.watchfolder_path = w;
+        c.experimental.ingest_copy_enabled = true;
+        c.experimental.ingest_copy_path = t;
+    })?;
+    Ok((app, dir, wf, target))
+}
+
+/// Ask `/api/jobs/ingest-state` as the desk does, until none of `ids` runs.
+async fn copies_ended(app: &App, ids: &[i64]) -> Result<Vec<Value>> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    for _ in 0..400 {
+        let (status, json) = app.send("GET", &format!("/api/jobs/ingest-state?ids={list}"), &app.mcr_token, None).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let jobs = json["jobs"].as_array().unwrap().clone();
+        if jobs.iter().all(|j| j["state"] != "running") {
+            return Ok(jobs);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("a copy never ended");
+}
+
+fn file_names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// A page whose mode is not the setting's moves and copies nothing, either
+/// way round, for one video and for a mail. Negative control: return
+/// `Ok(None)` for a missing mode in `target_for` → the original moves.
+#[tokio::test]
+async fn a_page_of_the_other_ingest_mode_is_refused_and_nothing_is_touched() -> Result<()> {
+    let refused = |s: StatusCode, j: &Value| assert_eq!((s, j["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("MODE_CHANGED")), "{j}");
+    let (app, _dir, wf, target) = copy_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested"), &app.mcr_token, None).await?;
+    refused(status, &json);
+    let (status, json) = app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": "<x@example.gr>" }))).await?;
+    refused(status, &json);
+    assert!(file.exists() && file_names(&target).is_empty());
+    let (_, json) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    assert_eq!(json["ingest_copy"], json!(true));
+
+    let (app, _dir, wf) = ingest_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested?mode=copy"), &app.mcr_token, None).await?;
+    refused(status, &json);
+    let (status, json) =
+        app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": "<x@example.gr>", "mode": "copy" }))).await?;
+    refused(status, &json);
+    assert!(file.exists() && app.repo.get_job(id)?.unwrap().ingested_at.is_none());
+    let (_, json) = app.send("GET", "/api/system/status", &app.mcr_token, None).await?;
+    assert_eq!(json["ingest_copy"], json!(false));
+    Ok(())
+}
+
+/// One video: 202, the copy lands, the original moves; the undo says a copy
+/// stays; the next presses make no second one until the operator confirms.
+#[tokio::test]
+async fn the_copy_press_answers_at_once_and_a_second_copy_needs_a_yes() -> Result<()> {
+    let (app, _dir, wf, target) = copy_app()?;
+    let (id, file) = delivered_job(&app, &wf, 1, None, None)?;
+    const NAME: &str = "1_ANNA_INGEST.mxf";
+    let press = |again: &'static str| {
+        let uri = format!("/api/jobs/{id}/ingested?mode=copy{again}");
+        let app = &app;
+        async move { app.send("POST", &uri, &app.mcr_token, None).await }
+    };
+    let (status, json) = press("").await?;
+    assert_eq!((status, json), (StatusCode::ACCEPTED, json!({ "status": "started", "kind": "started", "name": NAME })));
+    assert_eq!(
+        copies_ended(&app, &[id]).await?,
+        [json!({ "id": id, "state": "done", "code": null, "ingested": true, "name": NAME, "copied_as": NAME })]
+    );
+    assert_eq!((file_names(&target), std::fs::read(target.join(NAME))?), (vec![NAME.to_string()], b"MXF 1".to_vec()));
+    assert!(!file.exists() && file.parent().unwrap().join("Ingested").join(NAME).exists());
+    let (_, one) = app.send("GET", &format!("/api/jobs/{id}"), &app.mcr_token, None).await?;
+    assert!(one.to_string().contains("\"ingest_copy_state\":\"done\"") && !one.to_string().contains("ingest_copy_to"), "{one}");
+    let (status, json) = press("").await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("ALREADY")), "{json}");
+
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!((status, json), (StatusCode::OK, json!({ "status": "ok", "kind": "moved_back", "at": NAME, "copied": true })));
+    std::fs::remove_file(target.join(NAME))?;
+    let (status, json) = press("").await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("ALREADY_COPIED")), "{json}");
+    assert_eq!(json["name"], NAME, "not at the top level: {json}");
+    assert!(json["at"].as_str().is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()), "{json}");
+    assert!(file_names(&target).is_empty());
+    let (status, _) = press("&again=1").await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    copies_ended(&app, &[id]).await?;
+    assert_eq!(file_names(&target), [NAME]);
+
+    let (status, _) = app.send("GET", "/api/jobs/ingest-state?ids=1,x", &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let many = vec!["1"; 201].join(",");
+    let (status, _) = app.send("GET", &format!("/api/jobs/ingest-state?ids={many}"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// A mail of three videos with one gone from its folder: two are copied, the
+/// third is told, with its file's name, and stays unmarked. Negative controls:
+/// answer `Missing` with a mark in `ingest_copy::check` → the third is marked;
+/// drop the look-up of the name in `press_mail` → it has none.
+#[tokio::test]
+async fn a_mail_copies_what_is_there_and_says_what_is_missing() -> Result<()> {
+    let (app, _dir, wf, target) = copy_app()?;
+    let key = "<copy@example.gr>";
+    let mut jobs = Vec::new();
+    for n in 1..=3 {
+        jobs.push(delivered_job(&app, &wf, n, Some(key), None)?);
+    }
+    std::fs::remove_file(&jobs[1].1)?;
+    app.repo.record_processed_mail(&omni_core::models::ProcessedMail {
+        internet_message_id: key.into(),
+        outcome: "JOBS".into(),
+        from_address: Some("a.annou@example.gr".into()),
+        subject: Some("ΘΕΜΑΤΑ".into()),
+        received_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    })?;
+    let ids: Vec<i64> = jobs.iter().map(|j| j.0).collect();
+    let (status, json) =
+        app.send("POST", "/api/mails/ingested", &app.mcr_token, Some(json!({ "key": key, "mode": "copy" }))).await?;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let kinds: Vec<_> = json["jobs"].as_array().unwrap().iter().map(|j| (j["id"].as_i64(), j["kind"].as_str(), j["code"].as_str())).collect();
+    assert_eq!(kinds, [(Some(ids[0]), Some("started"), None), (Some(ids[1]), None, Some("MISSING")), (Some(ids[2]), Some("started"), None)]);
+    assert_eq!(json["jobs"][1]["name"], "2_ANNA_INGEST.mxf", "a refused video without its name: {json}");
+    copies_ended(&app, &ids).await?;
+    assert_eq!(file_names(&target), ["1_ANNA_INGEST.mxf", "3_ANNA_INGEST.mxf"]);
+    let marked: Vec<bool> = ids.iter().map(|id| app.repo.get_job(*id).unwrap().unwrap().ingested_at.is_some()).collect();
+    assert_eq!(marked, [true, false, true]);
+    let (_, list) = app.send("GET", "/api/mails?filter=all", &app.mcr_token, None).await?;
+    let entry = list["entries"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap().clone();
+    assert_eq!(entry["jobs"][0]["ingest_copy_state"], "done", "{entry}");
+    Ok(())
+}
+
+/// The name was taken in Dalet: the desk is told the one the copy got, as a
+/// name and never as a path, and only while the copy counts as done.
+#[tokio::test]
+async fn the_desk_is_told_the_name_the_copy_got() -> Result<()> {
+    let (app, _dir, wf, target) = copy_app()?;
+    let (id, _) = delivered_job(&app, &wf, 1, None, None)?;
+    std::fs::write(target.join("1_ANNA_INGEST.mxf"), b"another clip")?;
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/ingested?mode=copy"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let ended = copies_ended(&app, &[id]).await?;
+    assert_eq!(
+        ended,
+        [json!({ "id": id, "state": "done", "code": null, "ingested": true, "name": "1_ANNA_INGEST.mxf", "copied_as": "1_ANNA_INGEST_2.mxf" })]
+    );
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/uningested"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let ended = copies_ended(&app, &[id]).await?;
+    assert_eq!((ended[0]["state"].as_str(), &ended[0]["copied_as"]), (Some("undone"), &Value::Null));
+    Ok(())
+}
+
+/// A failed copy is told to the desk with its code; a folder that is wrong
+/// in the settings refuses the press; the journalist sees none of it.
+#[tokio::test]
+async fn a_failed_copy_and_a_wrong_folder_are_told_and_the_journalist_sees_nothing() -> Result<()> {
+    let (app, _dir, wf, target) = copy_app()?;
+    let reporter = app.repo.get_user_by_email("reporter@example.gr")?.unwrap();
+    let (id, file) = delivered_job(&app, &wf, 1, None, Some(reporter.id))?;
+    std::fs::remove_dir(&target)?;
+    let (status, _) = app.send("POST", &format!("/api/jobs/{id}/ingested?mode=copy"), &app.mcr_token, None).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let ended = copies_ended(&app, &[id]).await?;
+    assert_eq!((ended[0]["state"].as_str(), ended[0]["code"].as_str(), ended[0]["ingested"].as_bool()), (Some("failed"), Some("NO_FOLDER"), Some(false)));
+    assert!(ended[0]["copied_as"].is_null(), "{ended:?}");
+    assert!(file.exists() && !target.exists());
+    let (_, json) = app.send("GET", "/api/jobs/mine", &app.user_token, None).await?;
+    let job = json["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).unwrap().clone();
+    assert!(!job.to_string().contains("ingest_copy"), "the journalist sees the copy: {job}");
+
+    let inside = wf.join("dalet").to_string_lossy().into_owned();
+    let watch = wf.to_string_lossy().into_owned();
+    let app = App::with_config(|c| {
+        c.watchfolder_path = watch;
+        c.experimental.ingest_copy_enabled = true;
+        c.experimental.ingest_copy_path = inside;
+    })?;
+    let (id, file) = delivered_job(&app, &wf, 2, None, None)?;
+    let (status, json) = app.send("POST", &format!("/api/jobs/{id}/ingested?mode=copy"), &app.mcr_token, None).await?;
+    assert_eq!((status, json["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("COPY_FOLDER")), "{json}");
+    assert!(file.exists());
+    Ok(())
+}
+
 // ---- P22.1: recommended dismissals and suggested ignore rules ----
 
 /// A mail the watcher read, from outside, with nothing to download.

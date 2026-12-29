@@ -5,10 +5,10 @@
  * descriptions, audit messages, error codes) is shown as it comes.
  */
 
-import { api, el, render, toast, fmtTime } from '/static/app.js?v=10';
-import { sectionShown } from '/static/admin-common.js?v=30';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=28';
-import { t } from '/static/admin-text.js?v=29';
+import { api, el, render, toast, fmtTime } from '/static/app.js?v=11';
+import { sectionShown } from '/static/admin-common.js?v=31';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=29';
+import { t } from '/static/admin-text.js?v=30';
 
 /* ------------------------------------------------------------------ *
  * Dependencies
