@@ -591,6 +591,28 @@ async fn a_source_with_a_hole_is_delivered_and_the_history_says_so() {
     assert_eq!(told, ["The source has a hole: no picture and no sound for 6.0 s at 0:06"]);
 }
 
+/// P26.3: a source without a sound track is delivered with eight silent tracks (D-07), and its
+/// history says so, once, as a warning. One with sound has no such line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_without_sound_is_delivered_and_the_history_says_so() {
+    let Some(t) = tools("the silent-source test") else { return };
+    for (extra, told) in [(&["-an"][..], 1), (&[], 0)] {
+        let r = rig(&t, PathBuf::from("no-such-yt-dlp.exe"), true);
+        let source = r.root.join("attachments").join("1").join("clip.mp4");
+        clip(&t, &source, 4, extra).await;
+        let probed = omni_broadcast::probe::probe(&t.ffprobe, &source).await.unwrap();
+        assert_eq!(probed.audio.is_none(), told == 1, "the clip is not what the test needs");
+        let job = r.attachment(&source);
+        let id = job.id;
+        r.engine.process_job(job, OWNER).await.unwrap();
+        assert_eq!(r.delivered(), [format!("{SLUG}.mxf")]);
+        let events = r.repo.get_job_events(id, 500).unwrap();
+        let said: Vec<_> = events.iter().filter(|e| e.message == "The source has no sound: the file is delivered silent").collect();
+        assert_eq!(said.len(), told, "{:?}", events.iter().map(|e| (&e.level, &e.message)).collect::<Vec<_>>());
+        assert!(said.iter().all(|e| e.level == "WARN" && e.stage.as_deref() == Some("TRANSCODE")));
+    }
+}
+
 /// P25.9: a slideshow, one picture every 5 s (and one at the very end, where the
 /// MP4 would otherwise stop) and sound throughout, has gaps in
 /// its picture and no hole.

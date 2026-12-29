@@ -24,7 +24,7 @@
  */
 
 import { el } from '/static/app.js?v=10';
-import { t } from '/static/text.js?v=25';
+import { t } from '/static/text.js?v=26';
 
 let openNow = false;
 let seq = 0;

@@ -731,6 +731,9 @@ pub enum WatchfolderSwitch {
     Superseded,
 }
 
+/// What the history says about a source without a sound track (P26.3): its file has eight silent ones.
+const NO_SOUND: &str = "The source has no sound: the file is delivered silent";
+
 /// What the history says about the holes of a source (P25.9): the longest one by
 /// name, and how many more. `None` without a hole.
 fn source_hole_text(holes: &[SourceHole]) -> Option<String> {
@@ -2213,6 +2216,11 @@ impl BroadcastEngine {
                 if let Some(text) = source_hole_text(&measured.holes) {
                     warn!("Job #{job_id}: {text}");
                     let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &text);
+                }
+                // No sound track: delivered silent all the same (D-07), but never without a word.
+                if probe.audio.is_none() {
+                    warn!("Job #{job_id}: {NO_SOUND}");
+                    let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), NO_SOUND);
                 }
                 let _ = self.repo.update_job_progress(job_id, owner, 0.0, "Transcoding", "--:--");
 

@@ -32,8 +32,8 @@
  */
 
 import { el } from '/static/app.js?v=10';
-import { toast } from '/static/toast.js?v=27';
-import { t } from '/static/text.js?v=25';
+import { toast } from '/static/toast.js?v=28';
+import { t } from '/static/text.js?v=26';
 
 export const UNDO_MS = 8000;
 /** A receipt whose time ended folds this long (app.css `.rc-fold`). */

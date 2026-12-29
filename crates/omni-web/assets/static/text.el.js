@@ -400,6 +400,7 @@ export default {
   'event.sniffed': 'Βρέθηκε το βίντεο στη σελίδα',
   'event.sniff_none': 'Δεν βρέθηκε βίντεο στη σελίδα',
   'event.source_hole': 'Προσοχή: η πηγή έχει κενό {secs} δευτ. στο {at} (χωρίς εικόνα και ήχο)',
+  'event.source_silent': 'Προσοχή: η πηγή δεν έχει ήχο· το αρχείο βγαίνει χωρίς ήχο',
 
   // ---- Videos held for approval (approval.js) ----
   'approval.title': 'Για έγκριση ({n})',

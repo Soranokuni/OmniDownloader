@@ -4,10 +4,10 @@
  * is ours. Each check is `[name, async () => …]`; a throw is a failure. */
 
 import * as tc from '/static/timecode.js?v=1';
-import { openPlayer } from '/static/player.js?v=2';
-import { eventText, eventClass } from '/static/desk.js?v=44';
-import { dialogOpen } from '/static/dialog.js?v=27';
-import { t } from '/static/text.js?v=25';
+import { openPlayer } from '/static/player.js?v=3';
+import { eventText, eventClass } from '/static/desk.js?v=45';
+import { dialogOpen } from '/static/dialog.js?v=28';
+import { t } from '/static/text.js?v=26';
 
 const same = (got, want, what = '') => {
   const [a, b] = [JSON.stringify(got), JSON.stringify(want)];
@@ -396,6 +396,11 @@ export const checks = [
     same(said(`${hole} 12.3 s at 1:02:03 (and 2 more)`), 'Προσοχή: η πηγή έχει κενό 12.3 δευτ. στο 1:02:03 (χωρίς εικόνα και ήχο)');
     same(said(`${hole} ages`), null);
     same(eventClass({ level: 'WARN', message: `${hole} 6.0 s at 0:24` }), 'warn');
+  }],
+  ['a source without sound is told in Greek, as a warning (P26.3)', async () => {
+    const silent = { level: 'WARN', message: 'The source has no sound: the file is delivered silent' };
+    same(eventText(silent), 'Προσοχή: η πηγή δεν έχει ήχο· το αρχείο βγαίνει χωρίς ήχο');
+    same(eventClass(silent), 'warn');
   }],
 ];
 
