@@ -2,7 +2,7 @@
 //! worst thing an article's automatic siblings could do, so every doubt here
 //! is "the same". Pure: addresses and lengths only, nothing is fetched.
 
-use crate::downloader::{is_plain_file, is_video_platform};
+use crate::downloader::{is_manifest, is_plain_file, is_video_platform};
 
 /// Two lengths this close (seconds, inclusive) are one video's.
 pub const SAME_LENGTH_SECS: f64 = 1.0;
@@ -295,6 +295,14 @@ fn same_folder(a: &str, b: &str) -> bool {
 /// queries name different things.
 pub fn one_file(a: &str, b: &str) -> bool {
     naming_query(a) == naming_query(b) && (same_address(a, b).is_some() || (!is_video_platform(a) && same_name(a, b)))
+}
+
+/// Whether both addresses are playlists (HLS, DASH) of one site (P26.2). A player asks for the list
+/// of a video's levels and then for a level, and servers name the two in ways no rule on names can
+/// tell from two videos (`one.mp4/playlist.m3u8`, `one.mp4/chunklist_w17.m3u8`): only lengths can.
+pub fn two_playlists_of_one_site(a: &str, b: &str) -> bool {
+    use omni_core::urlnorm::registrable_domain;
+    is_manifest(a) && is_manifest(b) && registrable_domain(a).is_some() && registrable_domain(a) == registrable_domain(b)
 }
 
 /// Which of `streams` are the video at `queued`, an address an earlier look

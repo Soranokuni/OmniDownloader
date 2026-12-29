@@ -1,7 +1,7 @@
 /* Helpers shared by the admin panel's section modules (P13.5). */
 
 import { el, toast } from '/static/app.js?v=10';
-import { t } from '/static/admin-text.js?v=28';
+import { t } from '/static/admin-text.js?v=29';
 
 /** Put `text` on the clipboard; plain HTTP on the LAN has no clipboard API. */
 export function copyText(text, button) {

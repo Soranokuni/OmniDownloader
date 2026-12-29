@@ -332,3 +332,32 @@ fn a_retry_never_queues_a_stream_again_under_a_new_address() {
         assert_eq!(repo.get_all_jobs().unwrap().len(), 3);
     }
 }
+
+/// "The first 2 videos" is asked of the article, not of each run (P26.2): a job that runs again,
+/// because its own download dropped, queues no further one, and the offers keep their names. The
+/// calls are the worker's own.
+#[test]
+fn a_retry_does_not_fill_the_count_again() {
+    use omni_broadcast::article::{facts_key, queued_children, remaining_after_queued, Facts, VideoFacts};
+    let posts: Vec<String> = (1..=4).map(|i| format!("https://x.com/i/status/190000000000000000{i}")).collect();
+    // Two videos of the site's own, each with the address of one of its levels.
+    let streams = ["one/master", "one/720p/index", "two/master", "two/720p/index"].map(|p| format!("https://cdn.portal.example/{p}.m3u8")).to_vec();
+    let secs = |d: f64| VideoFacts { duration_secs: Some(d), ..Default::default() };
+    let lengths: Facts = streams.iter().zip([40.0, 40.0, 75.0, 75.0]).map(|(u, d)| (facts_key(u), secs(d))).collect();
+    for (all, facts, count, queued, offered) in
+        [(&posts, Facts::new(), 2, &posts[1], [&posts[2], &posts[3]]), (&streams, lengths, 3, &streams[2], [&streams[1], &streams[3]])]
+    {
+        let (_dir, repo, mut run) = leased_article_job();
+        run.max_videos = Some(count);
+        let id = run.id;
+        let children = || queued_children(&repo.jobs_with_children(id).unwrap(), id);
+        for n in 1..=3 {
+            let (left, _) = remaining_after_queued(all, &children());
+            let took = queue_article_siblings(&repo, "host:1:1", &mut run, &all[0], &left, &facts);
+            assert_eq!(took.first(), (n == 1).then_some(queued), "run {n}");
+            assert_eq!(children(), std::slice::from_ref(queued), "run {n}");
+            let names: Vec<(String, String)> = offers(&repo, id).into_iter().map(|o| (o.url, o.index_str)).collect();
+            assert_eq!(names, [(offered[0].clone(), "1C".to_string()), (offered[1].clone(), "1D".to_string())], "run {n}");
+        }
+    }
+}

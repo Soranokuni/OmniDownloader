@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::downloader::is_video_platform;
-use crate::same_video::{different_length, equal_length, matches_of, same_address, same_length, two_files_of_one_site};
+use crate::same_video::{different_length, equal_length, matches_of, one_file, same_address, same_length, two_files_of_one_site, two_playlists_of_one_site};
 
 /// More than this and the article is a listicle: the rest are offered, not
 /// all poured into Dalet.
@@ -71,6 +71,9 @@ pub struct VideoFacts {
     pub duration_secs: Option<f64>,
     /// A live stream: no length, and never ends.
     pub live: bool,
+    /// Its server says that the video is not there (404, removed). Asked only for a journalist's
+    /// count, which it does not fill (P26.2).
+    pub gone: bool,
 }
 
 impl VideoFacts {
@@ -192,6 +195,21 @@ pub fn confidence(url: &str, f: &VideoFacts, peers: &[Peer<'_>]) -> Confidence {
     }
 }
 
+/// Whether `url` may be the video of `p` under another address, so that it does not fill a
+/// journalist's count (P26.2). Their lengths tell when both are known; without them one address, one
+/// file name or two playlists of one site are doubt enough. A post is another video than any but its
+/// own address, as always.
+fn may_be_same(url: &str, f: &VideoFacts, p: &Peer<'_>) -> bool {
+    if is_video_platform(url) {
+        return false;
+    }
+    if f.duration_secs.is_some() && p.duration_secs.is_some() {
+        let same = if two_files_of_one_site(url, p.url) { equal_length } else { same_length };
+        return same(f.duration_secs, p.duration_secs);
+    }
+    same_address(url, p.url).is_some() || one_file(url, p.url) || two_playlists_of_one_site(url, p.url)
+}
+
 /// A [`Confidence`] code in words, for the job's timeline.
 fn why_text(why: &str) -> &'static str {
     match why {
@@ -209,17 +227,20 @@ fn why_text(why: &str) -> &'static str {
 
 /// The page's own-player videos whose length decides whether they are queued
 /// (P22.3), in page order: inside the article, a player, not held, each once,
-/// at most [`MAX_AUTO_SIBLINGS_IN_ARTICLE`]. None when the journalist gave a
-/// count, and none on a platform's own page.
+/// at most [`MAX_AUTO_SIBLINGS_IN_ARTICLE`]. When the journalist asked for the
+/// first N videos, every stream that may be one of them (P26.2). None for "the
+/// first" alone, and none on a platform's own page.
 pub fn players_to_ask(page: &str, primary: &str, all: &[String], max_videos: Option<usize>, facts: &Facts) -> Vec<String> {
-    if max_videos.is_some_and(|n| n > 0) || is_video_platform(page) {
+    let count = max_videos.filter(|n| *n > 0);
+    if count == Some(1) || is_video_platform(page) {
         return Vec::new();
     }
     let mut seen = vec![facts_key(primary)];
     let mut out = Vec::new();
     for u in all.iter().filter(|u| !is_video_platform(u)) {
         let key = facts_key(u);
-        let own = facts.get(&key).is_some_and(|f| f.own_player() && f.hold_reason().is_none());
+        let f = facts.get(&key).copied().unwrap_or_default();
+        let own = if count.is_some() { f.placement_hold().is_none() } else { f.own_player() && f.hold_reason().is_none() };
         if own && !seen.contains(&key) && out.len() < MAX_AUTO_SIBLINGS_IN_ARTICLE {
             seen.push(key);
             out.push(u.clone());
@@ -366,7 +387,8 @@ pub struct Offered {
     #[serde(default)]
     pub queued_job_id: Option<i64>,
     /// How sure the program was ([`confidence`]), and the code of why (P22.3);
-    /// `None` on an offer from before, or when the journalist gave a count.
+    /// `None` on an offer from before, or on one more video than the
+    /// journalist's count.
     #[serde(default)]
     pub confidence: Option<u8>,
     #[serde(default)]
@@ -432,7 +454,8 @@ pub fn plan_article_videos_limited(
 /// `max_videos` ("ΓΙΑ ΠΛΑΝΑ: 2 ΠΡΩΤΑ ΒΙΝΤΕΟ", plan P4.33): this job is the
 /// first, the next `max_videos - 1` in page order are queued whatever
 /// kind they are (the journalist chose them), and the rest are offered to
-/// MCR rather than dropped, in case the count was off.
+/// MCR rather than dropped, in case the count was off. Another address of a
+/// video already taken is no further video: it is offered too (P26.2).
 ///
 /// `facts` says which of `all` are outside the article, contextual, live or
 /// long (see [`VideoFacts::hold_reason`]); those are offered rather than
@@ -469,25 +492,34 @@ pub fn plan_article_videos_facts(
     if let Some(max) = max_videos {
         // Stable: page order within each group; the page's own fill the count.
         let (own, foreign): (Vec<String>, Vec<String>) =
-            others.into_iter().partition(|u| facts_of(u).placement_hold().is_none());
-        let others: Vec<String> = own.into_iter().chain(foreign).collect();
-        let own_count = others.iter().take_while(|u| facts_of(u).placement_hold().is_none()).count();
-        let wanted = (max.max(1) - 1).min(own_count);
-        let mut next = 1usize;
-        let mut siblings = Vec::new();
-        let mut offered = Vec::new();
-        // Sibling slug numbering: kept as written (P17.40).
-        #[allow(clippy::explicit_counter_loop)]
-        for (i, url) in others.into_iter().enumerate() {
-            if i < wanted {
-                siblings.push((url, name(next)));
-            } else if offered.len() < MAX_OFFERED {
-                offered.push(Offered { url, index_str: name(next), queued_job_id: None, confidence: None, why: None });
+            others.into_iter().partition(|u| facts_of(u).placement_hold().is_none() && !facts_of(u).gone);
+        // The videos taken, this job's own first; the rest, and whether each may be one of those.
+        let mut taken = vec![(primary.to_string(), facts_of(primary))];
+        let mut rest: Vec<(String, bool)> = Vec::new();
+        for url in own {
+            let f = facts_of(&url);
+            let again = taken.iter().any(|(u, t)| may_be_same(&url, &f, &Peer::of(u, t)));
+            if again || taken.len() >= max.max(1) {
+                rest.push((url, again));
             } else {
-                break;
+                taken.push((url, f));
             }
-            next += 1;
         }
+        rest.extend(foreign.into_iter().map(|u| (u, false)));
+        let siblings: Vec<(String, String)> = taken.into_iter().enumerate().skip(1).map(|(i, (u, _))| (u, name(i))).collect();
+        let first_offer = siblings.len() + 1;
+        let offered = rest
+            .into_iter()
+            .take(MAX_OFFERED)
+            .enumerate()
+            .map(|(i, (url, again))| Offered {
+                url,
+                index_str: name(first_offer + i),
+                queued_job_id: None,
+                confidence: again.then_some(0),
+                why: again.then(|| "same_video".to_string()),
+            })
+            .collect();
         let primary_index = if !siblings.is_empty() && numeric { name(0) } else { index.to_string() };
         return ArticlePlan { primary_index, siblings, offered, same: Vec::new() };
     }
@@ -593,6 +625,7 @@ fn sibling_event(url: &str, index: &str, r: &omni_core::models::Enqueued) -> Str
 /// The article behind a job held more than one video (policy C above): queue the other platform posts as sibling jobs
 /// (those `facts` do not hold back),
 /// offer the rest to MCR, and rename this job `1` → `1A` when it has siblings.
+/// Returns the videos queued now, which this job must not take as its own.
 ///
 /// Best effort: a failure here is logged and never stops this job's own video.
 pub fn queue_article_siblings(
@@ -602,28 +635,30 @@ pub fn queue_article_siblings(
     primary: &str,
     all_streams: &[String],
     facts: &Facts,
-) {
+) -> Vec<String> {
     // A job MCR cancelled (or another worker took) while its page was being
     // resolved must not put the article's other videos on air (plan P7.20).
     match repo.owns_lease(job.id, owner) {
         Ok(true) => {}
         Ok(false) => {
             tracing::warn!("Job #{}: no longer ours; not queuing the article's other videos", job.id);
-            return;
+            return Vec::new();
         }
         Err(e) => {
             tracing::warn!("Job #{}: lease check failed, not queuing the article's other videos: {e:#}", job.id);
-            return;
+            return Vec::new();
         }
     }
-    let max = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
+    let asked = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
+    let children = repo.jobs_with_children(job.id).map(|jobs| queued_children(&jobs, job.id)).ok();
     // A retry whose article already gave a stream: the page may name it by an
     // address that cannot be matched to the queued one, so no other stream is
     // queued by itself now, only offered (P22.3). Nor in a job that is itself
     // one video of an article. If that cannot be read, the same.
-    let gave_a_stream = repo.jobs_with_children(job.id).map_or(true, |jobs| {
-        queued_children(&jobs, job.id).iter().any(|u| !is_video_platform(u))
-    });
+    let gave_a_stream = children.as_ref().is_none_or(|c| c.iter().any(|u| !is_video_platform(u)));
+    let before = children.map_or(0, |c| c.len());
+    // The count is of the article, not of each run: what an earlier run queued is part of it (P26.2).
+    let max = asked.map(|n| if gave_a_stream { 1 } else { n.saturating_sub(before).max(1) });
     let mut facts = facts.clone();
     if gave_a_stream || job.parent_job_id.is_some() {
         for f in facts.values_mut() {
@@ -637,8 +672,8 @@ pub fn queue_article_siblings(
     drop_offers(repo, job.id, &taken);
     let used_now: Vec<String> = std::iter::once(plan.primary_index.clone()).chain(plan.siblings.iter().map(|(_, i)| i.clone())).collect();
     renumber_offers(repo, job.id, &job.index_str, &used_now);
-    if let Some(n) = max {
-        let found = 1 + plan.siblings.len() + plan.offered.len();
+    if let Some(n) = asked {
+        let found = 1 + before + plan.siblings.len() + plan.offered.len();
         if found > n {
             let line = format!(
                 "The journalist asked for the first {n} video(s); {found} found. The other {} are offered to MCR.",
@@ -654,7 +689,7 @@ pub fn queue_article_siblings(
         let _ = repo.record_event(job.id, "INFO", Some(omni_core::models::JobStage::Extract), &line(u));
     }
     if plan.siblings.is_empty() && plan.offered.is_empty() {
-        return;
+        return Vec::new();
     }
     let job_id = job.id;
 
@@ -731,6 +766,7 @@ pub fn queue_article_siblings(
             );
         }
     }
+    plan.siblings.into_iter().map(|(u, _)| u).collect()
 }
 
 /// The other videos of a post that holds several (P18.29).
@@ -1268,6 +1304,47 @@ mod tests {
         assert!(p.offered.is_empty());
     }
 
+    /// One video often has two addresses on its page (the list of its levels and one level, a stream
+    /// and a file). The second never fills a journalist's count: the video would air twice (P26.2).
+    #[test]
+    fn a_count_is_never_filled_with_another_address_of_a_chosen_video() {
+        let (one, level) = ("https://cdn.portal.gr/one.mp4/playlist.m3u8", "https://cdn.portal.gr/one.mp4/chunklist_w17.m3u8");
+        let (two, file) = ("https://cdn.portal.gr/two.mp4/playlist.m3u8", "https://cdn.portal.gr/files/ab12.mp4");
+        let secs = |d: f64| VideoFacts { duration_secs: Some(d), ..Default::default() };
+        let known = facts(&[(one, secs(40.0)), (level, secs(40.0)), (two, secs(75.0)), (file, secs(40.4))]);
+        let plan = |all: &[&str], count: usize, f: &Facts| plan_article_videos_facts(ARTICLE, all[0], &s(all), "1", Some(count), f);
+
+        // Their lengths tell a second address from a second video.
+        for (again, count) in [(level, 2), (level, 3), (level, 9), (file, 2)] {
+            let p = plan(&[one, again, two], count, &known);
+            assert_eq!(p.siblings, vec![(two.to_string(), "1B".to_string())], "{again} {count}");
+            assert_eq!(p.offered, vec![offer(again, "1C", 0, "same_video")], "{again} {count}");
+        }
+        // No length could be read: one more list of the same site is offered, a post is still another video.
+        let p = plan(&[one, level, X2], 2, &Facts::new());
+        assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())]);
+        assert_eq!(p.offered, vec![offer(level, "1C", 0, "same_video")]);
+        // Nor does an address that is gone.
+        let p = plan(&[one, file, X2], 2, &facts(&[(file, VideoFacts { gone: true, ..Default::default() })]));
+        assert_eq!(p.siblings, vec![(X2.to_string(), "1B".to_string())]);
+        assert_eq!(p.offered.iter().map(|o| o.url.as_str()).collect::<Vec<_>>(), [file]);
+        // Two files of one site with names of their own are two videos, as before.
+        let p = plan(&["https://cdn.portal.gr/v/one.mp4", "https://cdn.portal.gr/v/two.mp4"], 2, &Facts::new());
+        assert_eq!((p.siblings.len(), p.offered.len()), (1, 0));
+    }
+
+    /// With a count the lengths of the page's own streams are asked, not for "the first" alone and
+    /// not of one outside the article (P26.2).
+    #[test]
+    fn a_count_asks_the_lengths_of_the_pages_streams() {
+        let (one, two, rail) = ("https://cdn.portal.gr/one/master.m3u8", "https://cdn.portal.gr/two/master.m3u8", "https://cdn.portal.gr/rail/master.m3u8");
+        let f = facts(&[(rail, VideoFacts { in_article: Some(false), ..Default::default() })]);
+        let ask = |count| players_to_ask(ARTICLE, one, &s(&[one, X2, two, rail]), count, &f);
+        assert_eq!(ask(Some(2)), s(&[two]));
+        assert!(ask(Some(1)).is_empty());
+        assert!(ask(None).is_empty(), "without a count only a player of the article is asked");
+    }
+
     fn offer(url: &str, index: &str, score: u8, why: &str) -> Offered {
         Offered { url: url.into(), index_str: index.into(), queued_job_id: None, confidence: Some(score), why: Some(why.into()) }
     }
@@ -1387,7 +1464,7 @@ mod tests {
         (1..=n).map(|i| format!("https://x.com/i/status/{i}")).collect()
     }
 
-    const INSIDE: VideoFacts = VideoFacts { in_article: Some(true), contextual: false, link: false, embedded: true, elsewhere: false, near_ads: false, duration_secs: None, live: false };
+    const INSIDE: VideoFacts = VideoFacts { in_article: Some(true), contextual: false, link: false, embedded: true, elsewhere: false, near_ads: false, duration_secs: None, live: false, gone: false };
 
     fn all_inside(urls: &[String]) -> Facts {
         urls.iter().map(|u| (facts_key(u), INSIDE)).collect()

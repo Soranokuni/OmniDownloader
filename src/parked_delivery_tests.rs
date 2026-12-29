@@ -458,19 +458,44 @@ fn a_red_disk_check_leases_only_waiting_deliveries() {
     assert!(repo.approve_held(held, "00", "desk").unwrap());
 
     // Disk red, share down: nothing at all.
-    assert!(crate::lease_now(&repo, OWNER, false, true, false).unwrap().is_none());
+    assert!(crate::lease_now(&repo, &Default::default(), OWNER, false, true, false).unwrap().is_none());
     // Disk red, share up: the waiting delivery, with or without a download slot.
-    let got = crate::lease_now(&repo, OWNER, false, true, true).unwrap().expect("the waiting delivery");
+    let got = crate::lease_now(&repo, &Default::default(), OWNER, false, true, true).unwrap().expect("the waiting delivery");
     assert_eq!((got.id, got.stage), (parked, JobStage::Deliver));
     // ... and nothing else, however many download slots are free.
-    assert!(crate::lease_now(&repo, OWNER, false, true, true).unwrap().is_none(), "an ordinary or held job was leased on a red disk");
-    assert!(crate::lease_now(&repo, OWNER, false, false, true).unwrap().is_none());
+    assert!(crate::lease_now(&repo, &Default::default(), OWNER, false, true, true).unwrap().is_none(), "an ordinary or held job was leased on a red disk");
+    assert!(crate::lease_now(&repo, &Default::default(), OWNER, false, false, true).unwrap().is_none());
     assert_eq!(repo.get_job(ordinary).unwrap().unwrap().status, JobStatus::Pending);
     assert_eq!(repo.get_job(held).unwrap().unwrap().status, JobStatus::Pending);
 
     // Room again: the others go as before (held without a slot, ordinary with one).
-    assert_eq!(crate::lease_now(&repo, OWNER, true, false, true).unwrap().map(|j| j.id), Some(held));
-    assert_eq!(crate::lease_now(&repo, OWNER, true, true, true).unwrap().map(|j| j.id), Some(ordinary));
+    assert_eq!(crate::lease_now(&repo, &Default::default(), OWNER, true, false, true).unwrap().map(|j| j.id), Some(held));
+    assert_eq!(crate::lease_now(&repo, &Default::default(), OWNER, true, true, true).unwrap().map(|j| j.id), Some(ordinary));
+}
+
+/// P26.4: a job of a platform that cools down after a rate limit (P11.4) waits in the queue, not in a
+/// download slot where it would hold up another site's job. Its row is untouched, and it is taken
+/// when the cool-down is over.
+#[test]
+fn a_cooling_platforms_job_holds_no_download_slot() {
+    use omni_broadcast::pacing::HostPacer;
+    let dir = Scratch::new();
+    let repo = Repository::new(dir.0.join("omni.db")).unwrap();
+    let queue = |url: &str, slug: &str| repo.enqueue(&NewJob::new(url, slug, "ELENI"), omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    let video = queue("https://www.youtube.com/watch?v=aaaaaaaaaaa", "1_ELENI_TEST");
+    let other = queue("https://news.example.invalid/story", "2_ELENI_TEST");
+    let lease = |pacer: &HostPacer| crate::lease_now(&repo, pacer, OWNER, true, true, true).unwrap().map(|j| j.id);
+
+    let refused = HostPacer::default();
+    refused.penalize("youtube", std::time::Duration::from_secs(120));
+    assert_eq!(lease(&refused), Some(other), "the other site's job waits for YouTube's cool-down");
+    assert_eq!(lease(&refused), None);
+    let row = repo.get_job(video).unwrap().unwrap();
+    assert_eq!((row.status, row.attempts), (JobStatus::Pending, 0));
+    assert_eq!(lease(&HostPacer::default()), Some(video), "the cool-down is over");
+
+    // Both places in the worker loop that lease with a download slot go through `lease_now`.
+    assert!(!include_str!("main.rs").contains(".lease_job_when("), "the worker loop leases past the cool-down");
 }
 
 /// A scratch database, an engine whose watchfolder is `root/watch` (no tools:

@@ -2844,6 +2844,43 @@ impl Repository {
         self.lease_next(owner, lease_secs, LeaseScope::Any, None, deliver_ok)
     }
 
+    /// [`Self::lease_job_when`] that passes over the jobs whose link `skip` names (P26.1): the
+    /// first ready one that is left, in the usual order. A job passed over is not touched: no
+    /// attempt, no event, its place kept. A job with nothing to download (an approved or a waiting
+    /// video, a long video the desk decided on) is never passed over.
+    pub fn lease_job_skipping(&self, owner: &str, lease_secs: i64, deliver_ok: bool, skip: &dyn Fn(&str) -> bool) -> Result<Option<Job>> {
+        let next = {
+            let conn = self.pool.get()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, url,
+                       delivery_wait = 1 OR COALESCE(clip_state, '') IN ('cut', 'whole')
+                         OR id IN (SELECT job_id FROM held_outputs WHERE decision = 'approved')
+                FROM queue
+                WHERE status = 'PENDING'
+                  AND (not_before IS NULL OR not_before <= ?)
+                  AND (delivery_wait = 0 OR ?)
+                ORDER BY priority DESC, created_at ASC, id ASC
+                "#,
+            )?;
+            let mut rows = stmt.query(params![timestamps::now_string(), deliver_ok])?;
+            let mut next = None;
+            while let Some(r) = rows.next()? {
+                let (id, url, no_download): (i64, String, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                if no_download || !skip(&url) {
+                    next = Some(id);
+                    break;
+                }
+            }
+            next
+        };
+        // Exactly that one, and only while it is still ready: `None` when another worker took it.
+        match next {
+            Some(id) => self.lease_next(owner, lease_secs, LeaseScope::Any, Some(id), deliver_ok),
+            None => Ok(None),
+        }
+    }
+
     /// Only a job whose finished video waits for the watchfolder (P11.2a), and
     /// only while `deliver_ok`: what the worker loop may still start when the
     /// `disk` check is red. It needs no temp space, and delivering it frees some.

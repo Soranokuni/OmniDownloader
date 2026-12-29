@@ -2787,14 +2787,14 @@ async fn run_daemon(
                 // A video that waits for the watchfolder is leased only while it answers (P11.2a).
                 let deliver_ok = worker_watchfolder_state.reachable();
 
-                let leased = match lease_now(&repo_worker, &owner, disk_ok, permit.1.is_some(), deliver_ok) {
+                let leased = match lease_now(&repo_worker, &engine_worker.pacer(), &owner, disk_ok, permit.1.is_some(), deliver_ok) {
                     // Every download slot is busy and nothing deliver-only is ready:
                     // anything else waits briefly for a slot.
                     Ok(None) if disk_ok && permit.1.is_none() => {
                         match tokio::time::timeout(Duration::from_secs(1), semaphore.clone().acquire_owned()).await {
                             Ok(Ok(slot)) => {
                                 permit.1 = Some(slot);
-                                repo_worker.lease_job_when(&owner, LEASE_SECS, worker_watchfolder_state.reachable())
+                                lease_now(&repo_worker, &engine_worker.pacer(), &owner, true, true, worker_watchfolder_state.reachable())
                             }
                             Ok(Err(_)) => break,
                             Err(_) => {
@@ -4373,9 +4373,12 @@ async fn sweep_watchfolder_staging(watchfolder: PathBuf) -> omni_core::scheduler
 /// temp space and delivering it frees some; ordinary jobs and approved held
 /// videos wait for room as before. Otherwise any job with a download slot,
 /// and without one only a deliver-only job (approved held, or waiting). A
-/// waiting video only while the watchfolder answers (`deliver_ok`).
+/// waiting video only while the watchfolder answers (`deliver_ok`). A job of a
+/// platform that cools down after a rate limit (P11.4) waits in the queue, not in
+/// a download slot, so that it holds up no other site's job (P26.4).
 fn lease_now(
     repo: &Repository,
+    pacer: &omni_broadcast::pacing::HostPacer,
     owner: &str,
     disk_ok: bool,
     has_download_slot: bool,
@@ -4384,7 +4387,9 @@ fn lease_now(
     if !disk_ok {
         repo.lease_waiting_delivery_when(owner, LEASE_SECS, deliver_ok)
     } else if has_download_slot {
-        repo.lease_job_when(owner, LEASE_SECS, deliver_ok)
+        use omni_broadcast::pacing::{platform_key, FAIL_FAST_COOL_DOWN_OVER};
+        let cooling = |url: &str| platform_key(url).and_then(|k| pacer.cooling_down(k)).is_some_and(|left| left > FAIL_FAST_COOL_DOWN_OVER);
+        repo.lease_job_skipping(owner, LEASE_SECS, deliver_ok, &cooling)
     } else {
         repo.lease_approved_held_job_when(owner, LEASE_SECS, deliver_ok)
     }

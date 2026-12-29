@@ -719,6 +719,12 @@ of the source video is missing. The system delivers the video all the same.
 Look at that point of the video before you put it on air. The system does not do
 this check for a piece that you select, or for a video without sound.
 
+**A source without sound.** The history can show «Προσοχή: η πηγή δεν έχει ήχο·
+το αρχείο βγαίνει χωρίς ήχο» (Caution: the source has no sound; the file has no
+sound). The system delivers the video all the same. Play the video on the page
+of the source before you put the file on air. If you hear sound there, the file
+is not complete: download the video manually.
+
 **NOTE:** «Δοκιμή ξανά», «Νέα λήψη» and «Χρήση αυτού του συνδέσμου» do not
 work when a different job has the same link and that job:
 

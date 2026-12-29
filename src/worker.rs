@@ -2859,14 +2859,7 @@ async fn ytdlp_attempt(
                 if cancel.is_cancelled() {
                     return Ok(None);
                 }
-                let count = job.max_videos.filter(|n| *n > 0).map(|n| n as usize);
-                scan_siblings =
-                    omni_broadcast::article::plan_article_videos_facts(&job.url, &first, &videos, &job.index_str, count, &facts)
-                        .siblings
-                        .into_iter()
-                        .map(|(u, _)| u)
-                        .collect();
-                omni_broadcast::article::queue_article_siblings(repo, owner, job, &first, &videos, &facts);
+                scan_siblings = omni_broadcast::article::queue_article_siblings(repo, owner, job, &first, &videos, &facts);
                 job.url = first;
                 page_referer = Some(orig_url.to_string());
             }
@@ -3399,8 +3392,10 @@ impl<'a> PageLook<'a> {
 /// pacer, the site's own players three at a time with the sniffer's session,
 /// and the job's own video, which they are compared with. All within
 /// [`LENGTHS_LIMIT`]. A post whose length is not had is queued as before; an
-/// own player's is offered. Nothing is asked when the journalist gave a
-/// count: they chose those videos.
+/// own player's is offered. When the journalist gave a count, only the page's
+/// streams are asked, to tell a second address of one video from a second video,
+/// and an address that is gone from a video (P26.2): no length holds back a video
+/// they chose.
 async fn article_facts(
     engine: &BroadcastEngine,
     probes: &omni_broadcast::downloader::ProbeCache,
@@ -3411,7 +3406,7 @@ async fn article_facts(
     cancel: &CancellationToken,
 ) -> omni_broadcast::article::Facts {
     use omni_broadcast::article::{ask_lengths, facts_from_placement, facts_key, players_to_ask, probe_siblings, Probed};
-    use omni_broadcast::downloader::{is_video_platform, PlatformInfo, ProbeSession};
+    use omni_broadcast::downloader::{is_video_platform, PlatformInfo, Probe, ProbeSession};
     let meta = look.meta;
     let mut facts = facts_from_placement(
         streams.iter().filter_map(|u| meta.get(u).map(|m| (u.as_str(), m.in_article, m.contextual))),
@@ -3437,6 +3432,7 @@ async fn article_facts(
             _ = cancel.cancelled() => None,
         }
     };
+    let gone = &std::sync::Mutex::new(Vec::new());
     let ask_player = |url: String| async move {
         let session = look.session.map_or(ProbeSession::default(), |s| ProbeSession {
             referer: Some(stream_referer(s, &url)),
@@ -3444,15 +3440,27 @@ async fn article_facts(
             // Only a length is asked: a video that needs the page's cookies is offered.
             cookie_header: None,
         });
+        let ask = async {
+            let info = engine.stream_length(probes, job.id, &url, session).await;
+            if info.is_none() && count.is_some() {
+                // Mostly answered from the probe just made.
+                let state = engine.probe_candidate(probes, job.id, &url, session.referer, session.user_agent, None).await;
+                if matches!(state, Probe::Dead(ErrorCode::PageNotFound | ErrorCode::PrivateOrRemoved)) {
+                    gone.lock().unwrap_or_else(|p| p.into_inner()).push(facts_key(&url));
+                }
+            }
+            info.map(probed)
+        };
         tokio::select! {
-            i = engine.stream_length(probes, job.id, &url, session) => i.map(probed),
+            i = ask => i,
             _ = cancel.cancelled() => None,
         }
     };
     let mut players = players_to_ask(&job.url, primary, streams, count, &facts);
     // The job's own video, when another one is compared with it by length.
     let own_post = is_video_platform(primary) && !players.is_empty();
-    if !is_video_platform(primary) && count.is_none() && streams.iter().any(|u| facts_key(u) != facts_key(primary)) {
+    let compared = count.is_none() || !players.is_empty();
+    if !is_video_platform(primary) && compared && streams.iter().any(|u| facts_key(u) != facts_key(primary)) {
         players.insert(0, primary.to_string());
     }
     let until = tokio::time::Instant::now() + LENGTHS_LIMIT;
@@ -3478,6 +3486,9 @@ async fn article_facts(
         let f = facts.entry(facts_key(&url)).or_default();
         f.duration_secs = p.duration_secs;
         f.live = p.live;
+    }
+    for key in gone.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        facts.entry(key).or_default().gone = true;
     }
     facts
 }
