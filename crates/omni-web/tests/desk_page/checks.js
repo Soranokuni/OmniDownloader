@@ -3,12 +3,12 @@
  * modules. The server is faked (`server`, below), also for the pages opened in
  * a frame. Each check is `[name, async () => …]`; a throw is a failure. */
 
-import * as desk from '/static/desk.js?v=46';
-import * as notify from '/static/notify.js?v=41';
-import { syncApproval } from '/static/approval.js?v=41';
-import { confirmDialog, dialogOpen } from '/static/dialog.js?v=29';
-import { clearNews, toast } from '/static/toast.js?v=29';
-import { t, tn } from '/static/text.js?v=27';
+import * as desk from '/static/desk.js?v=47';
+import * as notify from '/static/notify.js?v=42';
+import { syncApproval } from '/static/approval.js?v=42';
+import { confirmDialog, dialogOpen } from '/static/dialog.js?v=30';
+import { clearNews, toast } from '/static/toast.js?v=30';
+import { t, tn } from '/static/text.js?v=28';
 
 const same = (got, want, what = '') => {
   const [a, b] = [JSON.stringify(got), JSON.stringify(want)];
@@ -60,6 +60,27 @@ const mailOf = (jobs, more = {}) => ({
   ingested: 0, open_links: 0, other_links: 0, advice: null, dismissed: null, today: true, ...more,
 });
 const status = (n, more = {}) => ({ checks: {}, queue: { waiting_today: n, waiting_older: 0, oldest_today_at: null, today_since: SINCE, ...more } });
+/** A video that waits for approval, in its mail: `held` is its file. */
+const heldFile = (sha256, more = {}) => ({ sha256, bytes: 1, duration: 60, created_at: SINCE, expires_at: null, preview: { video: true, contact: true }, ...more });
+const heldJob = (id, more = {}) => job(id, { status: 'AWAITING_APPROVAL', stage: 'DONE', held: heldFile('a1'), repair: null, place: { link: null, parent: null, shared: false }, ...more });
+/** The desk with one mail opened, whose videos are `jobsOf()`; `mailsOf()`: how many mails the list has. */
+async function heldMail(jobsOf, mailsOf = () => 1) {
+  const mails = [mailOf([]), mailOf([], { key: '<m2@news.example>', at: new Date(Date.now() + 60000).toISOString(), urgent: true })].map((m) => ({ ...m, state: 'approval', section: 'needs' }));
+  server = {
+    'GET /api/system/status': status(0),
+    'GET /api/mails': () => ({ entries: mails.slice(0, mailsOf()).reverse().map((m) => ({ ...m, jobs: jobsOf() })), counts: { all: 1 }, total: 1, page: 1, pages: 1, per_page: 25 }),
+    'GET /api/mails/view': () => ({ ...mails[0], links: [], attachments: [], offers: [], notes: [], text: [], next_index: '9', received_at: SINCE, jobs: jobsOf() }),
+    'GET /api/jobs': ({ query }) => ({ jobs: query.get('view') === 'approval' ? jobsOf() : [], total: 0, counts: {} }),
+  };
+  for (const j of jobsOf()) server[`GET /api/jobs/${j.id}`] = { job: j, events: [] };
+  const p = await page('mcr.html', { hash: '#email' });
+  await until(() => p.$('.mail-head'), 'the mail');
+  p.$('.mail-head').click();
+  await until(() => p.$('.rail .jcard'), 'its videos');
+  p.card = (id) => p.$(`.rail .jcard[data-job="${id}"]`);
+  p.act = (id, act) => p.card(id).querySelector(`[data-act="${act}"]`);
+  return p;
+}
 /** What the desk said of videos that need a person, since it was last asked. */
 const told = () => {
   const said = [...document.querySelectorAll('.toast.news .toast-text')].map((n) => n.firstChild.textContent);
@@ -205,7 +226,7 @@ export const checks = [
     await until(() => p.$('#wf-test'), 'the settings');
     await sleep(500);
     const [path, test, result] = ['#wf-path', '#wf-test', '#wf-result'].map(p.$);
-    const greek = await p.win.eval("import('/static/admin-text.js?v=30')");
+    const greek = await p.win.eval("import('/static/admin-text.js?v=31')");
     const type = (text) => { path.value = text; path.dispatchEvent(new p.win.Event('input', { bubbles: true })); };
     type('D:\\none');
     test.click();
@@ -437,6 +458,150 @@ export const checks = [
       if (name === 'ready') ok(p.$('#inbox-list .mail .mail-sum').textContent.includes(t('mail.sum.ready', { n: 2, total: 6 })), 'the ready ones');
       p.close();
     }
+  }],
+  // P28.3, a held video in the opened mail.
+  ['a held video opens its preview in the mail, one at a time, and nothing is loaded before', async () => {
+    const jobs = [heldJob(51, { held: heldFile('a1', { why: 'no_sound' }) }), heldJob(52, { held: heldFile('b1', { why: 'not_known_here' }) })];
+    const p = await heldMail(() => jobs);
+    const loads = () => p.win.performance.getEntriesByType('resource').filter((r) => r.name.includes('/preview/')).length;
+    ok(!p.$('.rail video, .rail audio, .rail img') && loads() === 0, 'a closed card loads its preview');
+    ok(p.card(51).textContent.includes(t('approval.why.no_sound')), 'the card does not say why');
+    ok(!p.card(52).textContent.includes('approval.why') && !p.card(52).querySelector('.jc-hint'), 'an unknown reason is a line');
+    same([...p.card(51).querySelectorAll('.held-panel button')].map((b) => b.textContent), [t('action.preview'), t('approval.approve'), t('desk.wrong.button')], 'the buttons');
+    p.act(51, 'held-preview').click();
+    const [video, sheet] = ['video', '.ap-sheet'].map((s) => p.card(51).querySelector(s));
+    ok(video.getAttribute('src') === '/api/jobs/51/preview/video' && sheet.getAttribute('src') === '/api/jobs/51/preview/contact', 'not its preview');
+    ok(box(sheet).top >= box(video).bottom && box(video).width > 200, 'the sheet is not under the video');
+    same(p.act(51, 'held-preview').getAttribute('aria-expanded'), 'true');
+    video.muted = true;
+    await video.play();
+    // The other card, by its name: the first one stops and lets go of its file.
+    p.card(52).querySelector('.jc-name').click();
+    ok(video.paused && !video.isConnected && !video.hasAttribute('src'), 'the first preview goes on');
+    same(p.doc.querySelectorAll('.rail video').length, 1, 'previews open');
+    const other = p.card(52).querySelector('video');
+    other.muted = true;
+    await other.play();
+    p.$('.tab[data-tab="queue"]').click();
+    ok(other.paused, 'it plays behind another tab');
+    p.$('.tab[data-tab="email"]').click();
+    await other.play();
+  p.$('.mail-head').click();
+    ok(other.paused && !other.hasAttribute('src'), 'it plays in a closed mail');
+    p.close();
+  }],
+  ['a redraw leaves a video that plays alone; another file takes its place', async () => {
+    const mine = heldJob(51, { place: { link: null, parent: null, shared: false } });
+    let jobs = [mine];
+    let mails = 1;
+    const p = await heldMail(() => jobs, () => mails);
+    p.act(51, 'held-preview').click();
+    const video = p.card(51).querySelector('video');
+    let pauses = 0;
+    video.addEventListener('pause', () => { pauses += 1; });
+    // Out of the page, even for a moment: a full screen would end and the focus on it would go.
+    let taken = 0;
+    new p.win.MutationObserver((all) => { taken += all.flatMap((m) => [...m.removedNodes]).filter((n) => n.contains(video)).length; })
+      .observe(p.$('#inbox-list'), { childList: true, subtree: true });
+    video.muted = true;
+    await video.play();
+    video.currentTime = 20;
+    await until(() => !video.seeking && video.currentTime >= 20, 'the seek');
+    const goesOn = (what) => {
+      ok(p.card(51).querySelector('video') === video, `${what}: another video`);
+      ok(!video.paused && pauses === 0, `${what}: it stopped`);
+      same(taken, 0, `${what}: taken out of the page`);
+      ok(video.currentTime >= 20, `${what}: it jumped to ${video.currentTime}`);
+    };
+    // Its own card is drawn again, a video is added before it, and a newer mail comes above; the operator is elsewhere.
+    p.doc.activeElement.blur();
+    mails = 2;
+    jobs = [heldJob(50), { ...mine, slug: '51_ALLO_ONOMA' }, job(53, { status: 'RUNNING', stage: 'DOWNLOAD', progress: 10, place: mine.place })];
+    await sleep(5500);
+    await until(() => p.card(53) && p.card(51).textContent.includes('ALLO_ONOMA') && p.doc.querySelectorAll('.mail').length === 2, 'the new data');
+    goesOn('new data');
+    // The focus on one of its buttons stays there.
+    p.act(51, 'approve').focus();
+    jobs = [{ ...jobs[1], slug: '51_TRITO_ONOMA' }, jobs[2]];
+    await sleep(5500);
+    await until(() => !p.card(50) && p.card(51).textContent.includes('TRITO_ONOMA'), 'the next data');
+    goesOn('the next data');
+    ok(p.doc.activeElement === p.act(51, 'approve'), 'the focus moved');
+    // The repair made another file: the old one is not what «Κατέβασμα» would send, nor what was seen.
+    jobs = [{ ...jobs[0], held: heldFile('a2') }, jobs[1]];
+    await sleep(5500);
+    await until(() => p.card(51).querySelector('video') !== video, 'the new file');
+    ok(p.card(51).querySelector('video') && !video.hasAttribute('src'), 'the new file is not shown, or the old one is kept');
+    p.act(51, 'approve').click();
+    await until(() => p.$('.dlg'), 'the question about a file that took the place of the one seen');
+    p.close();
+  }],
+  ['«Κατέβασμα» in the mail sends the file\'s sha once, asks only with the preview shut, and a 409 is told', async () => {
+    const sent = [];
+    let answer = () => ({});
+    let jobs = [heldJob(51)];
+    const p = await heldMail(() => jobs);
+    server['POST /api/jobs/51/approve'] = async ({ body }) => { sent.push(body); await sleep(100); return answer(); };
+    const approve = () => p.act(51, 'approve');
+    approve().click();
+    await sleep(50);
+    ok(p.$('.dlg') && sent.length === 0, 'with the preview shut it does not ask');
+    ok(!p.$('.dlg').textContent.includes('Dalet'), 'the question speaks of Dalet');
+    p.$('.dlg-actions button').click();
+    await sleep(50);
+    ok(p.doc.activeElement === approve() && !approve().disabled && sent.length === 0, 'after «Άκυρο»');
+    p.act(51, 'held-preview').click();
+    answer = () => ({ status: 409, error: { code: 'CONFLICT', message: 'x' } });
+    approve().click();
+    approve().click();
+    ok(!p.$('.dlg') && approve().disabled, 'with the preview open it asks, or takes a second press');
+    await until(() => [...p.doc.querySelectorAll('.toast.bad .toast-text')].some((n) => n.textContent === t('approval.changed')), 'the 409');
+    await until(() => !approve().disabled, 'the button back on');
+    same(sent, [{ sha256: 'a1' }], 'the first press');
+    answer = () => { jobs = [{ ...jobs[0], status: 'RUNNING', stage: 'DELIVER', held: null }]; return {}; };
+    approve().click();
+    await until(() => p.card(51) && !p.card(51).querySelector('.held-panel'), 'the panel gone');
+    same(sent, [{ sha256: 'a1' }, { sha256: 'a1' }], 'the second press');
+    ok(!p.card(51).querySelector('video'), 'a video that was sent is still shown');
+    ok(p.doc.activeElement === p.card(51).querySelector('.jc-name'), `the focus is on ${p.doc.activeElement.outerHTML.slice(0, 80)}`);
+    p.close();
+  }],
+  ['the chip and «Όλα τα στοιχεία» lead to the approval card, which says why too', async () => {
+    for (const from of ['.badge.approval[type="button"]', '[data-act="details"]']) {
+      const jobs = [heldJob(51, { held: heldFile('a1', { why: 'picture_only' }) })];
+      const p = await heldMail(() => jobs);
+      if (from.includes('details')) p.act(51, 'held-preview').click();
+      p.card(51).querySelector(from).click();
+      await until(() => p.$('#approval-section .ap-card') && p.doc.activeElement === p.$('#approval-section .ap-card'), `${from}: the card`);
+      ok(p.$('.ap-card .ap-why').textContent === t('approval.why.picture_only'), 'the approval card does not say why');
+      p.close();
+    }
+  }],
+  ['a video from a new player says so where it is opened, and never forces its card open', async () => {
+    const auto = (more, repair) => delivered(61, { repair: { auto_delivered: true, by: 'player', source_host: 'player.example', recipe_approvals: 0, wrong_video: false, ...repair }, ...more });
+    const words = (j) => { const n = desk.autoDeliveredNode(j, () => {}); return n && n.firstChild.textContent; };
+    same(words(auto()), t('desk.auto.player', { host: 'player.example' }));
+    same([words(auto({ ingested_at: SINCE })), words(auto({ done_at: SINCE }))], [null, null], 'after ingest or done');
+    const wrong = desk.autoDeliveredNode(auto({ done_at: SINCE }, { wrong_video: true }), () => {});
+    ok(wrong && wrong.querySelector('.badge.bad').textContent === t('desk.auto.player_wrong') && !wrong.querySelector('button'), 'a wrong video does not say so');
+    same(words(auto({}, { by: 'recipe' })), t('desk.auto.note_none'), 'no approvals');
+    same(words(auto({}, { by: 'recipe', recipe_approvals: 5 })), t('desk.auto.note', { n: 5 }));
+    same(words(auto({}, { by: undefined, recipe_approvals: 5, wrong_video: true })), t('desk.auto.note', { n: 5 }), 'an older server');
+    let jobs = [{ ...auto(), place: heldJob(1).place }];
+    let presses = 0;
+    const p = await heldMail(() => jobs);
+    server['POST /api/jobs/61/wrong-video'] = () => { presses += 1; jobs = [{ ...jobs[0], repair: { ...jobs[0].repair, wrong_video: true } }]; return {}; };
+    ok(p.card(61).classList.contains('compact') && !p.card(61).querySelector('.auto-delivered'), 'it is not one line');
+    p.card(61).querySelector('.jc-name').click();
+    const note = p.card(61).querySelector('.auto-delivered');
+    ok(note && [...note.children].every((n) => box(n).right <= box(note).right + 1), 'the open card has no note, or cuts it');
+    note.querySelector('button').click();
+    await until(() => p.$('.dlg'), 'the question');
+    ok(p.$('.dlg').textContent.includes(t('desk.wrong.player.body1')) && !p.$('.dlg').textContent.includes('Dalet'), p.$('.dlg').textContent);
+    p.$('.dlg .btn-danger').click();
+    await until(() => p.card(61).querySelector('.auto-delivered .badge.bad') && !p.card(61).querySelector('.auto-delivered button'), 'the note says it is wrong');
+    same(presses, 1);
+    p.close();
   }],
 ];
 

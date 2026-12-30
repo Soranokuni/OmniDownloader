@@ -15,8 +15,8 @@
 import {
   api, el, render, fmtTime, fmtDuration, logout, safeHref, icon,
 } from '/static/app.js?v=11';
-import { toast } from '/static/toast.js?v=29';
-import { clearNews } from '/static/toast.js?v=29';
+import { toast } from '/static/toast.js?v=30';
+import { clearNews } from '/static/toast.js?v=30';
 import {
   stageLine, waitLine, stepTimeNode, limitNote, fileName, deliveredName, pager,
   retryJob as deskRetry, overrideJob as deskOverride,
@@ -24,19 +24,19 @@ import {
   canRename, renameForm, renameOpen, timelineNode, autoDeliveredNode, lateReason, arrivedAgo, slugPreview,
   sameVideoNode, keepFocus, focusAddress, restoreFocus, closeMenu, menuOpenIn, reapMenu, showOlder, jobActions,
   pieceNote, linkTitleNode, setIngestCopy, copySig, copyNote, offerUrl, setToday,
-} from '/static/desk.js?v=46';
-import { deferAction, visible, withReceipts } from '/static/undo.js?v=30';
-import { infoDialog } from '/static/dialog.js?v=29';
-import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=29';
-import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=28';
-import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=55';
+} from '/static/desk.js?v=47';
+import { deferAction, visible, withReceipts } from '/static/undo.js?v=31';
+import { infoDialog } from '/static/dialog.js?v=30';
+import { STATUS, statusBadge, rowState, rowClass } from '/static/status.js?v=30';
+import { inGroupOrder, groupOf, groupLabel, primaryOf, whyText } from '/static/worklist.js?v=29';
+import { initInbox, loadInbox, openMail } from '/static/inbox.js?v=56';
 import {
   initNotify, watchStatus, serviceDown, serviceBack, CHECK_INFO, healthSummary, healthProblems,
   checkTexts, siteSentence, WHO, forMcr, stopsVideos, forgetOwn,
-} from '/static/notify.js?v=41';
-import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=41';
-import { t, tn, applyText } from '/static/text.js?v=27';
-import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=27';
+} from '/static/notify.js?v=42';
+import { syncApproval, approvalIds, focusApproval } from '/static/approval.js?v=42';
+import { t, tn, applyText } from '/static/text.js?v=28';
+import { initKeys, navCard, showShortcuts } from '/static/keys.js?v=28';
 
 // The page's fixed words (header, tabs, the broadcast specification) come
 // from the same dictionary as everything else (P12.7).
@@ -78,9 +78,10 @@ function switchTab(name) {
     }
     if (section) section.hidden = tab !== name;
   }
-  // A held video keeps playing behind a hidden tab otherwise.
-  if (name !== 'review') {
-    for (const m of document.querySelectorAll('#approval-section video, #approval-section audio')) m.pause();
+  // A held video keeps playing behind a hidden tab otherwise: on its approval card, and in the opened mail (P28.3).
+  for (const [tab, place] of [['review', '#approval-section'], ['email', '#inbox-list']]) {
+    if (name === tab) continue;
+    for (const m of document.querySelectorAll(`${place} video, ${place} audio`)) m.pause();
   }
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
   refresh();

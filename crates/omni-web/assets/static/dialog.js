@@ -1,9 +1,9 @@
 /* The one in-page dialog (plan P12.4), for what cannot be taken back: a video
- * sent to Dalet, a job closed for good, a wrong video recorded. It replaces
+ * put into the delivery folder, a job closed for good, a wrong video recorded. It replaces
  * the browser's own confirm(), which blocks the page, cannot be styled or
  * read aloud well, and looks different in every browser.
  *
- *   if (!(await confirmDialog({ title, body, confirm: 'Έγκριση → Dalet' }))) return;
+ *   if (!(await confirmDialog({ title, body, confirm: 'Κατέβασμα' }))) return;
  *
  * Focus starts on «Άκυρο», so Enter alone never sends anything on air. Tab
  * stays inside the dialog, the page behind it is inert, Escape or a click
@@ -24,7 +24,7 @@
  */
 
 import { el } from '/static/app.js?v=11';
-import { t } from '/static/text.js?v=27';
+import { t } from '/static/text.js?v=28';
 
 let openNow = false;
 let seq = 0;

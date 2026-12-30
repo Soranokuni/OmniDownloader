@@ -17,7 +17,7 @@
  */
 
 import { api, el, render, fmtTime, fmtDuration, safeHref, icon } from '/static/app.js?v=11';
-import { toast } from '/static/toast.js?v=29';
+import { toast } from '/static/toast.js?v=30';
 import {
   STAGE_TEXT, STAGE_ORDER, clock, timelineNode, limitNote, fileName, deliveredName,
   waitLine, stepTimeNode, stepIsLong, overrideJob, queueOffer, canRename,
@@ -26,17 +26,18 @@ import {
   menuButton, menuOpenIn, closeMenuIn, reapMenu, showOlder, pieceNote, linkTitleNode,
   ingestCopy, isCopying, copyTrouble, copySig, copyNote, startCopy, followCopies, modeChanged,
   offerUrl, waitsToday,
-} from '/static/desk.js?v=46';
-import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=30';
+} from '/static/desk.js?v=47';
+import { visible, undoToast, receiptFor, keptInPlace, withReceipts } from '/static/undo.js?v=31';
 import {
   STATUS, jobInfo, tone, needsAttention, isDone, statusBadge, statusTag, legendNode, markNode,
   rowState, mostUrgent, rowClass, isCompactState, ROW_STATES,
-} from '/static/status.js?v=29';
-import { whyText } from '/static/worklist.js?v=28';
-import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=41';
-import { t, tn } from '/static/text.js?v=27';
-import { navCard } from '/static/keys.js?v=27';
-import { confirmDialog, formDialog } from '/static/dialog.js?v=29';
+} from '/static/status.js?v=30';
+import { whyText } from '/static/worklist.js?v=29';
+import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=42';
+import { t, tn } from '/static/text.js?v=28';
+import { navCard } from '/static/keys.js?v=28';
+import { confirmDialog, formDialog } from '/static/dialog.js?v=30';
+import { heldPanel, heldWhy } from '/static/approval.js?v=42';
 
 /* ------------------------------------------------------------------ *
  * State
@@ -1306,21 +1307,19 @@ async function declineTip(s, node) {
   dropTip(s);
 }
 
-/** Put `wanted` in `host` in that order, moving only what is out of place:
- *  a node that is not moved keeps its focus, scroll and hover. */
+/** Put exactly `wanted` in `host`, in that order. A node that stays is never taken out: a video
+ *  playing in it goes on (P28.3). One that changes place is moved whole where the browser can. */
 function reconcile(host, wanted) {
+  const stay = new Set(wanted);
+  for (const node of [...host.childNodes]) if (!stay.has(node)) node.remove();
   let cur = host.firstChild;
   for (const node of wanted) {
     if (node === cur) {
       cur = cur.nextSibling;
       continue;
     }
-    host.insertBefore(node, cur);
-  }
-  while (cur) {
-    const next = cur.nextSibling;
-    cur.remove();
-    cur = next;
+    if (host.moveBefore && host.isConnected && node.isConnected) host.moveBefore(node, cur);
+    else host.insertBefore(node, cur);
   }
 }
 
@@ -1684,6 +1683,7 @@ function close({ keepDay = true } = {}) {
   overrideOpen.clear();
   removedShown = false;
   archivedShown = false;
+  for (const id of [...heldPanels.keys()]) dropPanel(id);
   if (!c) return;
   c.card.classList.remove('open');
   c.head.setAttribute('aria-expanded', 'false');
@@ -2705,6 +2705,8 @@ function paintRail(rail) {
   const shown = d.jobs.filter((j) => !j.removed_at || kept(j));
   const removed = d.jobs.filter((j) => j.removed_at && !kept(j) && j.removed_kind !== 'archive');
   const archived = d.jobs.filter((j) => j.removed_at && !kept(j) && j.removed_kind === 'archive');
+  // The preview of a video that is gone from here, or was decided, is let go.
+  for (const id of [...heldPanels.keys()]) if (!isHeld(index.jobById.get(id))) dropPanel(id);
   const nodes = [el('div', { class: 'pane-title' }, el('span', {},
     t(d.kind === 'manual' ? 'mail.rail.link' : 'mail.rail.mail', { n: shown.length })))];
   if (!shown.length) nodes.push(el('p', { class: 'empty-mail' }, t('mail.rail.none')));
@@ -2741,7 +2743,7 @@ function paintRail(rail) {
   // A card with a live receipt is drawn as its receipt (P19.3): kept, never rebuilt.
   // A card's open menu shuts first (focus back to its button, which the keeper finds again, P19.6).
   closeMenuIn(rail);
-  keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));
+  keepFocus(rail, () => reconcile(rail, withReceipts(nodes)));
   reapMenu();
   rail.dataset.shape = railShape();
 }
@@ -2758,17 +2760,64 @@ function railShape() {
   ]);
 }
 
+/** The buttons and the preview of the opened mail's held videos (approval.js, P28.3), by job id: kept
+ *  across redraws while the file is the same, so a video being watched goes on. */
+const heldPanels = new Map();
+
+const isHeld = (j) => !!j && j.status === 'AWAITING_APPROVAL' && !j.removed_at && !!j.held;
+
+/** To the review tab, with this video's card in view (mcr.js listens). */
+const toApprovalCard = (id) => window.dispatchEvent(new CustomEvent('desk:approval', { detail: { id } }));
+
+function dropPanel(id) {
+  const p = heldPanels.get(id);
+  if (!p) return;
+  p.show(false);
+  heldPanels.delete(id);
+}
+
+/** The panel of a held video, its preview open while the card is selected (so one at a time); null
+ *  for any other video. Another file under the same job gets a panel of its own. */
+function heldPart(j, sel) {
+  const id = j.id;
+  let p = heldPanels.get(id);
+  const other = !!p && (!isHeld(j) || p.sha !== j.held.sha256);
+  if (other) {
+    dropPanel(id);
+    p = null;
+  }
+  if (!isHeld(j)) return null;
+  if (!p) {
+    p = heldPanel(j, {
+      refresh: afterAction,
+      toggle: () => select({ job: id }, 'rail'),
+      details: () => toApprovalCard(id),
+      sent: () => openRoot()?.querySelector(`.jcard[data-job="${id}"] .jc-name`)?.focus({ preventScroll: true }),
+    });
+    heldPanels.set(id, p);
+  }
+  // A file that took the place of the one being watched: «Κατέβασμα» asks, it may not have been seen.
+  p.show(sel, !other);
+  return p;
+}
+
 /* A video's card beside the text. Not a button itself (it holds buttons,
  * P12.8): its name is the button that selects it; a click anywhere else on
  * the card does the same, for the mouse. */
 function jobCard(j) {
+  // The card that holds a held video's panel is kept, and so is its place in the page.
+  const kept = heldPanels.get(j.id)?.node.closest('.jcard');
+  if (kept) {
+    paintJob(kept, j, true);
+    return kept;
+  }
   const card = el('div', { class: 'jcard', 'data-job': String(j.id) });
   const id = j.id;
   card.addEventListener('mouseenter', () => hover({ job: id }, true));
   card.addEventListener('mouseleave', () => hover({ job: id }, false));
   card.addEventListener('click', (ev) => {
-    // A press in its open menu (a separator too) is not a press on the card.
-    if (ev.target.closest('button, input, a, summary, details, .menu')) return;
+    // A press in its open menu (a separator too), or on its preview, is not a press on the card.
+    if (ev.target.closest('button, input, a, summary, details, .menu, .held-view')) return;
     // A one-line card opens out and stays open across polls (P18.17).
     if (card.classList.contains('compact')) expandedJobs.add(id);
     select({ job: id }, 'rail');
@@ -2780,7 +2829,7 @@ function jobCard(j) {
 const jobSig = (j) => JSON.stringify([j.status, j.stage, pct(j), j.speed, j.eta, j.error_code, j.hint, j.file_path,
   j.completed_at, j.slug, j.index_str, j.attempts, j.url, j.place, j.max_videos, waitLine(j), j.status === 'RUNNING' && stepIsLong(j), j.repair,
   j.removed_at, j.done_at, j.done_by, j.removed_kind, j.same_video_as, j.late, j.ingested_at, j.ingested_by,
-  j.clip_state, j.clip_in_ms, j.clip_out_ms, j.can_choose_piece, j.has_source, j.link_title, copySig(j)]);
+  j.clip_state, j.clip_in_ms, j.clip_out_ms, j.can_choose_piece, j.has_source, j.link_title, copySig(j), j.held && [j.held.sha256, j.held.why]]);
 
 function paintJob(card, j, force) {
   const sel = !!selected && selected.job === j.id;
@@ -2789,8 +2838,10 @@ function paintJob(card, j, force) {
   // Its copy to Dalet failed, or left the original where it is (P27.1): the reason is seen at once.
   const note = copyNote(j);
   // A finished video is one line (P18.17) until it is opened, selected or has
-  // something to decide (a pending «Λάθος βίντεο», an open field).
-  const compact = isCompactState(state) && !sel && !auto && !expandedJobs.has(j.id)
+  // something to decide (a pending «Λάθος βίντεο», an open field). A new player's note does not open it (P28.3),
+  // unless MCR called the video wrong: whoever comes next must see that.
+  const asks = !!auto && (j.repair.by !== 'player' || j.repair.wrong_video);
+  const compact = isCompactState(state) && !sel && !asks && !expandedJobs.has(j.id)
     && !overrideOpen.has(j.id) && !renameOpen.has(j.id) && !note;
   const sig = `${jobSig(j)}|${sel}|${compact}|${overrideOpen.has(j.id)}|${renameOpen.has(j.id)}|${sel ? (timelines.get(j.id) || []).length : ''}`;
   if (!force && card.dataset.sig === sig) return;
@@ -2809,14 +2860,15 @@ function paintJob(card, j, force) {
 
   const done = j.status === 'COMPLETED' || j.status === 'COMPLETED_MANUAL';
   const name = done ? deliveredName(j) : fileName(j);
-  let badge = railBadge(j);
+  // A held video's chip, on its next line, says it: its name has the room (P28.3).
+  let badge = isHeld(j) ? null : railBadge(j);
   if (j.removed_at) badge = el('span', { class: 'badge' }, t(j.removed_kind === 'archive' ? 'mail.archived.badge' : 'mail.removed.tag'));
   const top = el('div', { class: 'jc-top' },
     statusTag(j, j.index_str),
     // The card's own button (P12.8): selects it, with its history and the link in the text;
     // on a one-line card it opens it out (P18.17).
     el('button', {
-      class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel), 'aria-expanded': String(!compact), 'data-head': true,
+      class: 'jc-name', type: 'button', title: name, 'aria-pressed': String(sel), 'aria-expanded': String(isHeld(j) ? sel : !compact), 'data-head': true,
       onClick: () => {
         if (compact) expandedJobs.add(j.id);
         else if (sel) expandedJobs.delete(j.id);
@@ -2850,9 +2902,16 @@ function paintJob(card, j, force) {
   const piece = pieceNote(j);
   if (piece) parts.push(el('div', { class: 'jc-found' }, piece));
   if (auto) parts.push(auto);
+  const held = heldPart(j, sel);
+  if (held) {
+    const why = heldWhy(j.held);
+    if (why) parts.push(el('div', { class: 'jc-hint' }, el('strong', {}, why)));
+    parts.push(held.node);
+  }
   const more = moreNode(j, sel, false);
   if (more) parts.push(more);
-  keepFocus(card, () => card.replaceChildren(...parts));
+  // Around the held video's panel, never through it: its video goes on.
+  keepFocus(card, () => reconcile(card, parts));
 }
 
 function subLine(j) {
@@ -2888,9 +2947,10 @@ function subLine(j) {
         class: 'badge approval', type: 'button', title: t('mail.job.to_review'),
         onClick: (ev) => {
           ev.stopPropagation();
-          window.dispatchEvent(new CustomEvent('desk:approval', { detail: { id: j.id } }));
+          toApprovalCard(j.id);
         },
       }, markNode('approval'), STATUS.AWAITING_APPROVAL.label)];
+      right = j.held ? fmtDuration(j.held.duration) : '';
       break;
     default:
       left = [el('span', { class: 'st' }, t(j.clip_state === 'wait' ? 'mail.job.waits_choice' : 'mail.job.not_auto'))];
@@ -2918,7 +2978,7 @@ function originLine(j) {
 /* A video's actions: desk.js's jobActions, the same three groups as on every tab (P19.6), on the
  * card without selecting it first (P12.4). Here they have «Άλλος σύνδεσμος…» (a review video or a
  * photo link, P15.12a), «Μετονομασία…» and «Αναίρεση ingest»; the history shows on selection. A held
- * video has none: its chip leads to its approval card. A one-line card keeps the same groups. */
+ * video has its own (`heldPart`), and its chip leads to its approval card. A one-line card keeps the same groups. */
 function moreNode(j, sel, compact) {
   const box = el('div', { class: compact ? 'jc-more jc-compact' : 'jc-more' });
   // A video that waits for MCR says why, in the review tab's sentence: by state as well as code (P12.2).
@@ -3096,7 +3156,8 @@ function select(target, from) {
   const chip = chipId ? root.querySelector(`[data-chip="${chipId}"]`) : null;
   const fold = chip && chip.closest('.skipped');
   if (fold && fold.querySelector('.blk').hidden) setFold(fold, true);
-  if (from === 'rail') {
+  // A held video opened its preview: stay with it, not with its link in the text.
+  if (from === 'rail' && !heldPanels.has(selected.job)) {
     if (chip) {
       chip.scrollIntoView({ block: 'center', behavior: smooth() });
       pulse(chip);

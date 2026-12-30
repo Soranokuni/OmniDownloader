@@ -272,7 +272,7 @@ groups). The desk does not show the roster.
 | arrow keys | the same as J / K, when a card has the focus |
 | **Enter** | open the card («Περισσότερα», or the history of a held video) |
 | **R** | «Δοκιμή ξανά» (Try again) |
-| **A** | «Έγκριση → Dalet» (Approve → Dalet); the desk asks first |
+| **A** | «Κατέβασμα» (Download) of the held video that has the focus; the desk asks first |
 | **E** | «Απόρριψη» (Discard) of the mail that has the focus, on the «Εισερχόμενα» tab |
 | **Z** | «Αναίρεση» (Undo) of the last action, on all tabs; push again for the action before it, while its «Αναίρεση» shows |
 | **/** | go to the search field of the tab |
@@ -692,7 +692,8 @@ job. The buttons of a video are in the same places on each tab:
 «Αφαίρεση» are red, after a line. The focus never starts on them. When the
 column of the open mail is narrow, the helpers also move into this menu.
 
-Colours: only «+ Προσθήκη συνδέσμου» is a filled cyan button. The next step
+Colours: only «+ Προσθήκη συνδέσμου», and «Κατέβασμα» on a video that waits for
+your approval, are filled cyan buttons. The next step
 has the colour of the state. Red is only for an action that throws work
 away («Αφαίρεση», «Ακύρωση»).
 
@@ -779,8 +780,8 @@ does not change. This prevents a second copy on air. Look at job #N first.
   day), or the action is for many items, the answer shows at the bottom
   centre. A maximum of three lines show there.
 - The key **Z** does the «Αναίρεση» of the last action.
-- These actions send a video to Dalet or close a job permanently. The desk
-  asks first, in a window on the page: «Έγκριση → Dalet», «Ολοκληρώθηκε» (on
+- These actions deliver a video or close a job permanently. The desk
+  asks first, in a window on the page: «Κατέβασμα» (§4.5), «Ολοκληρώθηκε» (on
   a job that needs you), «Λάθος βίντεο», «Επόμενη επιλογή» and «Νέα λήψη…».
 - The window opens with the focus on «Άκυρο» (Cancel). Escape also closes it.
 
@@ -863,19 +864,47 @@ window sends nothing and changes nothing.
 ### 4.5 Approvals
 
 When the normal procedure fails on a news page, the system can find the video
-with a different procedure (the "repair" procedure). **The system does not
-deliver such a video automatically** (one exception follows). The video shows
-under «Για έγκριση» on the «Χρειάζονται έλεγχο» tab.
+with a different procedure (the "repair" procedure). It also can find the video
+in a player that it does not know. When the system is not sure that the video is
+correct, it does not deliver the video. The video waits for you («Για έγκριση»).
 
-- **«Έγκριση → Dalet»** (Approve → Dalet) — it is the correct video. The
-  system delivers it.
-- **«Απόρριψη…»** (Reject…) — it is the incorrect video. Give a short reason
-  and push **«Απόρριψη»** to confirm. The system uses the reason to learn
-  what not to select again.
+You can decide in two places. The buttons are the same.
 
-A video from a player that the system does not know also waits under «Για
-έγκριση». When you approve it, the next videos from the same player do not
-wait. When you reject it, they wait again.
+- **In the mail, on the «Εισερχόμενα» tab.** Open the mail. The card of the
+  video gives the reason for the wait, for example «Δεν έχει ήχο» (It has no
+  sound).
+  1. Push **«Προεπισκόπηση»** (Preview), or click the card. The video and a sheet
+     of its frames open on the card. Click a frame to go to it. Only one
+     preview is open at a time.
+  2. Push «Κατέβασμα» or «Λάθος βίντεο».
+  3. For more data, push the mark «Για έγκριση» or «Όλα τα στοιχεία» (All the
+     data). The full card opens.
+- **On the «Χρειάζονται έλεγχο» tab, under «Για έγκριση».** The full card also
+  shows the picture of the article, the checks and the other buttons.
+
+The buttons:
+
+- **«Κατέβασμα»** (Download) — it is the correct video. The system puts the file
+  into the delivery folder. If the preview is open in the mail, the desk does not
+  ask. In all other cases, the desk asks first.
+- **«Λάθος βίντεο»** (Wrong video) — it is the incorrect video. The desk asks
+  first. Then the system deletes the file, and the job goes to «Χρειάζονται
+  έλεγχο».
+- **«Απόρριψη…»** (Reject…), only on the full card — you do not want the video
+  for a different reason. Give a short reason and push **«Απόρριψη»** to confirm.
+  The system uses the reason to learn what not to select again.
+
+When you approve a video from a player that the system does not know, the next
+videos from the same player do not wait. When you reject it, they wait again.
+
+**A video from a new player, delivered without approval.** When the checks show
+that the video is correct, the system can deliver it by itself. The card then
+shows «Κατέβηκε μόνο του από νέο player (…)» (It downloaded by itself from a new
+player) and the button **«Λάθος βίντεο»**. In the mail, click the line of the
+video to see them. The mark goes away when you push «Έγινε ingest». If the video is
+incorrect, push «Λάθος βίντεο»: the next videos from that player wait for you.
+The card then shows «Λάθος βίντεο: μην το περάσετε» (Wrong video: do not use
+it), so that your colleagues see it too.
 
 **Exception: a trusted recipe.** MCR approved a recipe five times on a site
 and never rejected it there. That recipe can then deliver automatically. Its
@@ -894,8 +923,10 @@ the card. The result:
   approval again.
 - A second push of the button does nothing more.
 
-**CAUTION:** The file is already in Dalet. «Λάθος βίντεο» never touches it.
-Remove the file from Dalet yourself.
+**CAUTION:** The file is in the delivery folder. «Λάθος βίντεο» never touches it.
+Delete the file from the folder yourself. If you put the video into Dalet, remove
+it from Dalet also. This applies to a video from a new player and to a trusted
+recipe.
 
 ### 4.6 Add a link manually
 
@@ -935,7 +966,7 @@ answers again («Η υπηρεσία λήψης απαντά ξανά»).
   2. an item needs you: a review or a late video (falling);
   3. a problem with the health of the system or the service (three low
      notes);
-  4. a video waits for «Έγκριση → Dalet» (two notes, up).
+  4. a video waits for approval (two notes, up).
 - **«Υπενθύμιση»** (Reminder): it plays again every N minutes while a video
   waited for you for more than N minutes. N is 10 by default; you can set 1
   to 120. It also shows a message that tells how many videos wait for you,
@@ -965,7 +996,7 @@ The settings apply only to this computer and this browser. Thus a wall screen
 can stay silent while the screen of the operator plays sounds. The pop-up
 messages always show, with or without sound.
 
-While a video waits for «Έγκριση → Dalet», the desk gives a reminder 15
+While a video waits for approval, the desk gives a reminder 15
 minutes after the oldest video was held, and then every 30 minutes: «N βίντεο
 περιμένουν έγκριση». The sound is «Ένα βίντεο περιμένει έγκριση». It uses the
 same settings: if «Υπενθύμιση» is off, there is no reminder; if that sound is
@@ -1129,7 +1160,7 @@ Its history then shows «Αυτόματη επανάληψη: …» and the reas
 letters. It only shows data; it changes nothing.
 
 - **«Περιμένουν εσάς»** (Waiting for you) — three numbers: the videos that
-  need a check, the videos that wait for «Έγκριση → Dalet» (with the time of
+  need a check, the videos that wait for approval (with the time of
   the oldest), and the late videos. A number that is not zero is amber. If
   the system could not count a number, the board shows it blank, never as 0.
 - **«Σε εξέλιξη τώρα»** (In progress now) — each video in progress, with its
@@ -1223,7 +1254,7 @@ there only when it is complete.
 | English | Ελληνικά | Meaning |
 |---|---|---|
 | administrator | διαχειριστής | the person who installs and configures the system (role `admin`) |
-| approval | έγκριση | the decision of MCR that a held video is correct («Έγκριση → Dalet») |
+| approval | έγκριση | the decision of MCR that a held video is correct («Κατέβασμα») |
 | card | κάρτα | one job on the desk |
 | cookies | cookies | the sign-in data of the station for a site |
 | day folder | υποφάκελος ημέρας | a subfolder `<JOURNALIST>_<YYYY-MM-DD>` in the watchfolder (§1) |

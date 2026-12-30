@@ -13,7 +13,7 @@
  */
 
 import { el } from '/static/app.js?v=11';
-import { t } from '/static/text.js?v=27';
+import { t } from '/static/text.js?v=28';
 
 /** The colour families and their marks (a text glyph: no sprite needed, so a
  *  tag keeps it at any size). The badge classes are the tone names. */

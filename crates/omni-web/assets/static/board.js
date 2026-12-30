@@ -15,9 +15,9 @@
  */
 
 import { api, el, render } from '/static/app.js?v=11';
-import { stageLine, fileName } from '/static/desk.js?v=46';
-import { healthProblems, healthSummary, checkTexts } from '/static/notify.js?v=41';
-import { t, tn, applyText } from '/static/text.js?v=27';
+import { stageLine, fileName } from '/static/desk.js?v=47';
+import { healthProblems, healthSummary, checkTexts } from '/static/notify.js?v=42';
+import { t, tn, applyText } from '/static/text.js?v=28';
 
 applyText();
 

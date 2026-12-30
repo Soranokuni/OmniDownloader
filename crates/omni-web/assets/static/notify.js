@@ -24,12 +24,12 @@
  */
 
 import { api, el } from '/static/app.js?v=11';
-import { toast } from '/static/toast.js?v=29';
-import { clearNews } from '/static/toast.js?v=29';
-import { t, tn, has } from '/static/text.js?v=27';
+import { toast } from '/static/toast.js?v=30';
+import { clearNews } from '/static/toast.js?v=30';
+import { t, tn, has } from '/static/text.js?v=28';
 import {
   play, unlock, soundPrefs, soundLocked, onSoundChange, openSoundSettings,
-} from '/static/sound.js?v=26';
+} from '/static/sound.js?v=27';
 
 const POLL_MS = 8000;
 const BASE_TITLE = document.title;
@@ -404,7 +404,7 @@ export function remindText(n, oldestAt, now) {
 
 /* ------------------------------------------------------------------ *
  * The held videos' reminder (P11.10, P12.14): while a video waits for
- * «Έγκριση → Dalet», a message and the «held video» sound 15 minutes after
+ * approval, a message and the «held video» sound 15 minutes after
  * the oldest was held, then every `remind_every_mins` the server says (30).
  * Read from `/api/held/waiting` once a minute. It follows the sound
  * settings (P12.9): nothing at all with the reminder switched off; no sound
