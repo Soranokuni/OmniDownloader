@@ -660,6 +660,8 @@ pub struct HeldOutput {
     /// with the job's `file_path` right after the copy, so a restart can tell
     /// that THIS file was delivered.
     pub delivered_path: Option<String>,
+    /// Why it waits (`auto_decision::Why`, P28.2); `None`: not recorded.
+    pub why: Option<String>,
 }
 
 /// Longest e-mail address stored in `login_attempts` (RFC 5321 path limit).
@@ -1456,6 +1458,18 @@ pub struct DeskExtras {
     pub can_choose_piece: std::collections::HashSet<i64>,
     /// Where the archive kept each job's source, as [`Repository::archived_source`] gives it (P23.4).
     pub archived: HashMap<i64, String>,
+    /// The completed jobs whose video an unnamed player gave without approval (P28.2).
+    pub players: HashMap<i64, PlayerDelivery>,
+}
+
+/// A video that an unnamed player gave and nobody approved before its delivery (P28.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerDelivery {
+    pub host: String,
+    /// MCR called it a wrong video.
+    pub wrong_video: bool,
+    /// MCR's last decision on the player's host is an approval.
+    pub approved: bool,
 }
 
 impl DeskExtras {
@@ -3042,6 +3056,8 @@ impl Repository {
                 delivering_bytes = CASE WHEN delivery_wait = 1 THEN delivering_bytes ELSE NULL END,
                 -- A new run may be of another link: what the last one was made from is not its (P22.4).
                 archived_source = NULL,
+                -- Nor has it delivered a player's video yet (P28.2).
+                auto_player_host = CASE WHEN delivery_wait = 1 THEN auto_player_host ELSE NULL END,
                 updated_at = ?
             WHERE id = ?
             "#,
@@ -3536,6 +3552,19 @@ impl Repository {
             let mut stmt = conn.prepare(&format!("SELECT id FROM queue WHERE id IN ({marks}) AND {CAN_CHOOSE_PIECE}"))?;
             extras.can_choose_piece = stmt.query_map(rusqlite::params_from_iter(long.iter()), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         }
+        if !completed.is_empty() {
+            let marks = vec!["?"; completed.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, auto_player_host, auto_player_wrong = 1,
+                        EXISTS (SELECT 1 FROM player_hosts p WHERE p.host = auto_player_host AND p.last_decision = 'approved' AND p.approvals >= 1)
+                   FROM queue WHERE id IN ({marks}) AND auto_player_host IS NOT NULL"
+            ))?;
+            extras.players = stmt
+                .query_map(rusqlite::params_from_iter(completed.iter()), |r| {
+                    Ok((r.get(0)?, PlayerDelivery { host: r.get(1)?, wrong_video: r.get(2)?, approved: r.get(3)? }))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
         extras.held_attempts = Self::latest_attempts_of(&conn, &waiting, true)?;
         extras.attempts = Self::latest_attempts_of(&conn, &completed, false)?;
         let recipes: Vec<(i64, Option<String>)> = extras
@@ -3646,6 +3675,41 @@ impl Repository {
             Some(steps) => Ok(!self.recipe_steps_barred(&steps, domain)?),
             None => Ok(false),
         }
+    }
+
+    /// What MCR and the store say of a recipe that is not trusted yet (P28.2), for
+    /// [`Self::recipe_trusted_on`]'s exact recipe on `domain`: its rejections are
+    /// looked for in the same three places. `None`: gone, retired or another recipe.
+    pub fn recipe_record_on(&self, recipe_id: i64, recipe_hash: &str, domain: &str) -> Result<Option<RecipeRecord>> {
+        let row: Option<(String, bool, bool)> = {
+            let conn = self.pool.get()?;
+            conn.query_row(
+                "SELECT r.steps_hash, r.origin = 'llm',
+                        EXISTS (SELECT 1 FROM recipe_sites s WHERE s.recipe_id = r.id AND s.domain = ?1 AND s.rejections > 0)
+                        OR EXISTS (SELECT 1 FROM repair_attempts a WHERE a.recipe_id = r.id AND a.recipe_hash = r.hash
+                                   AND a.domain = ?1 AND a.mcr_decision = 'rejected')
+                        OR EXISTS (SELECT 1 FROM recipe_site_rejections x WHERE x.steps_hash = r.steps_hash AND x.domain = ?1)
+                 FROM recipes r WHERE r.id = ?2 AND r.hash = ?3 AND r.state <> 'retired'",
+                params![domain, recipe_id, recipe_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        };
+        let Some((steps, by_model, rejected)) = row else { return Ok(None) };
+        Ok(Some(RecipeRecord { by_model, rejected: rejected || self.recipe_steps_barred(&steps, domain)? }))
+    }
+
+    /// Whether MCR ever refused a video of this job (P28.2): a held one, or one
+    /// that was delivered without approval.
+    pub fn job_had_wrong_video(&self, job_id: i64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM repair_attempts WHERE job_id = ?1 AND mcr_decision = 'rejected')
+                 OR EXISTS (SELECT 1 FROM held_outputs WHERE job_id = ?1 AND decision = 'rejected')
+                 OR EXISTS (SELECT 1 FROM queue WHERE id = ?1 AND (auto_player_wrong = 1 OR first_error_code = 'REJECTED_BY_MCR'))",
+            params![job_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// The recipe's own full hash, or `None` when it is gone.
@@ -4478,11 +4542,11 @@ impl Repository {
             if marked == 1 {
                 conn.execute(
                     "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, 'DONE', 'WARN', ?)",
-                    params![id, now, "Παραδόθηκε χωρίς έγκριση: έμπιστη συνταγή (ανάκτηση μετά από διακοπή)"],
+                    params![id, now, "Παραδόθηκε χωρίς έγκριση: αυτόματη επισκευή (ανάκτηση μετά από διακοπή)"],
                 )?;
                 conn.execute(
                     "INSERT INTO audit_logs (level, category, message, timestamp) VALUES ('WARN', 'REPAIR', ?, ?)",
-                    params![format!("Job {id}: delivered without approval by a trusted recipe; recovered after an interruption"), now],
+                    params![format!("Job {id}: delivered without approval by the repair; recovered after an interruption"), now],
                 )?;
             }
         }
@@ -9546,6 +9610,7 @@ impl Repository {
             decided_at: timestamps::parse_opt(r.get("decided_at")?),
             reason: r.get("reason")?,
             delivered_path: r.get("delivered_path")?,
+            why: r.get("why")?,
         })
     }
 
@@ -9910,9 +9975,36 @@ impl Repository {
     /// recipe suspended there, steps barred) and the address is skipped for 30
     /// days, exactly as for a held video, plus a job event. Never touches the
     /// watchfolder. The attempt's `mcr_decision` makes it once-only. One transaction.
+    ///
+    /// When an unnamed player gave the video (P28.2: `auto_player_host`, which a run
+    /// that delivers a repaired video never leaves set), its host learns the
+    /// rejection instead, once: its next videos wait for MCR.
     pub fn wrong_video_after_auto_delivery(&self, job_id: i64, by: &str, now: chrono::DateTime<Utc>) -> Result<WrongVideoOutcome> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let player: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT auto_player_host, auto_player_wrong = 1 FROM queue
+                 WHERE id = ? AND status = 'COMPLETED' AND auto_player_host IS NOT NULL",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((host, pressed)) = player {
+            if pressed {
+                return Ok(WrongVideoOutcome::AlreadyDone);
+            }
+            let at = timestamps::format(now);
+            tx.execute("UPDATE queue SET auto_player_wrong = 1 WHERE id = ?", params![job_id])?;
+            learn_player_host(&tx, job_id, &host, false, &at)?;
+            touch_wrong_video(&tx, job_id)?;
+            tx.execute(
+                "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, 'WARN', ?)",
+                params![job_id, at, format!("Λάθος βίντεο (από {by}): τα επόμενα βίντεο αυτού του player περιμένουν έγκριση· το αρχείο είναι ήδη στον φάκελο παράδοσης")],
+            )?;
+            tx.commit()?;
+            return Ok(WrongVideoOutcome::Recorded);
+        }
         type Attempt = Option<(i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>;
         let attempt: Attempt = tx
             .query_row(
@@ -9944,20 +10036,7 @@ impl Repository {
             "UPDATE repair_attempts SET mcr_decision = 'rejected', mcr_reason = 'wrong_video' WHERE id = ?",
             params![id],
         )?;
-        // A person had to act on the job (P11.0). A wrong video on air is no success: the
-        // delivery's outcome row counts as touched too. The only rewrite of an outcome row.
-        tx.execute(
-            "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'wrong_video') WHERE id = ?",
-            params![job_id],
-        )?;
-        best_effort_outcome_write(&tx, job_id, "wrong_video", || {
-            tx.execute(
-                "UPDATE job_outcomes SET touched = 1, touch_reason = COALESCE(touch_reason, 'wrong_video')
-                 WHERE id = (SELECT id FROM job_outcomes WHERE job_id = ? AND outcome = 'delivered' ORDER BY id DESC LIMIT 1)",
-                params![job_id],
-            )?;
-            Ok(())
-        });
+        touch_wrong_video(&tx, job_id)?;
         if let Some(domain) = domain.as_deref() {
             recipe_sql::record_rejection(&tx, recipe_hash.as_deref(), domain, now)?;
         }
@@ -9972,7 +10051,7 @@ impl Repository {
             params![
                 job_id,
                 timestamps::format(now),
-                format!("Λάθος βίντεο (από {by}): η συνταγή χάνει την εμπιστοσύνη της στο site· το αρχείο είναι ήδη στο Dalet")
+                format!("Λάθος βίντεο (από {by}): η συνταγή χάνει την εμπιστοσύνη της στο site· το αρχείο είναι ήδη στον φάκελο παράδοσης")
             ],
         )?;
         tx.commit()?;
@@ -10706,21 +10785,61 @@ impl Repository {
         Ok(n == 1)
     }
 
-    /// Whether MCR's last decision on a video from the player at `host` was an
-    /// approval. Never for an IP literal or an empty host.
-    pub fn player_host_trusted(&self, host: &str) -> Result<bool> {
+    /// Why the held video of a job this worker still leases waits
+    /// (`auto_decision::Why`, P28.2). `false` (nothing written) when the lease is
+    /// gone or the job has no waiting hold.
+    pub fn set_held_why(&self, job_id: i64, owner: &str, why: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE held_outputs SET why = ? WHERE job_id = ? AND decision IS NULL
+               AND EXISTS (SELECT 1 FROM queue WHERE id = ? AND lease_owner = ? AND status = 'RUNNING')",
+            params![why, job_id, job_id, owner],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// MCR's last decision on a video from the player at `host`: `Some(true)` an
+    /// approval, `Some(false)` a rejection, `None` none. An IP literal or an
+    /// empty host is never learned.
+    pub fn player_host_approved(&self, host: &str) -> Result<Option<bool>> {
         if host.is_empty() || crate::urlnorm::is_ip_host(host) {
-            return Ok(false);
+            return Ok(None);
         }
         let conn = self.pool.get()?;
         Ok(conn
             .query_row(
-                "SELECT 1 FROM player_hosts WHERE host = ? AND last_decision = 'approved' AND approvals >= 1",
+                "SELECT last_decision = 'approved' AND approvals >= 1 FROM player_hosts WHERE host = ?",
                 params![host],
-                |r| r.get::<_, i64>(0),
+                |r| r.get(0),
             )
-            .optional()?
-            .is_some())
+            .optional()?)
+    }
+
+    /// The run that holds the lease is about to deliver the video of the unnamed
+    /// player at `host` without approval (P28.2): recorded before the pipeline
+    /// runs, so a crash after the watchfolder rename still leaves it for «Λάθος
+    /// βίντεο». `false`: the lease is gone, nothing may be delivered. An earlier
+    /// «Λάθος βίντεο» of the job stays ([`Self::job_had_wrong_video`]).
+    pub fn set_auto_player(&self, job_id: i64, owner: &str, host: &str) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE queue SET auto_player_host = ?, updated_at = ?
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING'",
+            params![host, timestamps::now_string(), job_id, owner],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// That run delivered nothing. A finished video that waits for the
+    /// watchfolder (P11.2a) keeps the mark: its delivery is not over.
+    pub fn clear_auto_player(&self, job_id: i64, owner: &str) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "UPDATE queue SET auto_player_host = NULL
+             WHERE id = ? AND lease_owner = ? AND status = 'RUNNING' AND delivery_wait = 0 AND auto_player_host IS NOT NULL",
+            params![job_id, owner],
+        )?;
+        Ok(())
     }
 
     /// The learned players, the most recently decided first (at most 500).
@@ -10744,13 +10863,31 @@ impl Repository {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Admin's «Forget»: the host is removed; its next video waits again.
+    /// Admin's «Forget»: the host is removed; its next video is judged as an unknown player's.
     /// `false` when it was not there.
     pub fn forget_player_host(&self, host: &str) -> Result<bool> {
         let conn = self.pool.get()?;
         let n = conn.execute("DELETE FROM player_hosts WHERE host = ?", params![host])?;
         Ok(n == 1)
     }
+}
+
+/// A person had to act on the job (P11.0). A wrong video on air is no success: the
+/// delivery's outcome row counts as touched too. The only rewrite of an outcome row.
+fn touch_wrong_video(tx: &rusqlite::Transaction<'_>, job_id: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE queue SET human_touched = 1, touch_reason = COALESCE(touch_reason, 'wrong_video') WHERE id = ?",
+        params![job_id],
+    )?;
+    best_effort_outcome_write(tx, job_id, "wrong_video", || {
+        tx.execute(
+            "UPDATE job_outcomes SET touched = 1, touch_reason = COALESCE(touch_reason, 'wrong_video')
+             WHERE id = (SELECT id FROM job_outcomes WHERE job_id = ? AND outcome = 'delivered' ORDER BY id DESC LIMIT 1)",
+            params![job_id],
+        )?;
+        Ok(())
+    });
+    Ok(())
 }
 
 /// MCR decided on a held video: when it came from an unnamed player
@@ -10764,8 +10901,15 @@ fn learn_player(tx: &rusqlite::Transaction<'_>, job_id: i64, approved: bool, now
         .optional()?
         .flatten();
     let Some(host) = host else { return Ok(false) };
-    if crate::urlnorm::is_ip_host(&host) {
-        return Ok(true);
+    learn_player_host(tx, job_id, &host, approved, now)?;
+    Ok(true)
+}
+
+/// [`learn_player`] for a host already read; also «Λάθος βίντεο» on a video a player
+/// delivered without approval (P28.2). Nothing for an IP literal.
+fn learn_player_host(tx: &rusqlite::Transaction<'_>, job_id: i64, host: &str, approved: bool, now: &str) -> Result<()> {
+    if crate::urlnorm::is_ip_host(host) {
+        return Ok(());
     }
     let (approvals, rejections, decision) = if approved { (1_i64, 0_i64, "approved") } else { (0, 1, "rejected") };
     tx.execute(
@@ -10788,7 +10932,7 @@ fn learn_player(tx: &rusqlite::Transaction<'_>, job_id: i64, approved: bool, now
         "INSERT INTO job_events (job_id, at, stage, level, message) VALUES (?, ?, NULL, ?, ?)",
         params![job_id, now, level, message],
     )?;
-    Ok(true)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -14456,6 +14600,15 @@ fn rejected_urls_in(conn: &rusqlite::Connection, job_id: i64) -> Result<Vec<Stri
     )?;
     let rows = stmt.query_map(params![job_id], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// [`Repository::recipe_record_on`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecipeRecord {
+    /// The language model wrote it.
+    pub by_model: bool,
+    /// MCR rejected a video of it on that site.
+    pub rejected: bool,
 }
 
 /// What «Λάθος βίντεο» on an auto-delivered video did (P10.16a).

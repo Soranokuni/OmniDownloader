@@ -74,6 +74,8 @@ struct Fake {
     diagnose_hangs: bool,
     probe: Mutex<HashMap<String, std::result::Result<ProbeInfo, String>>>,
     probe_delay: Duration,
+    /// Every probe answers only after this, the deadline or not.
+    probe_blocks: Mutex<Duration>,
     probe_calls: AtomicUsize,
     resolves_to: Mutex<HashMap<String, IpAddr>>,
     host_public: AtomicBool,
@@ -187,6 +189,7 @@ impl Fake {
             diagnose_hangs: false,
             probe: Mutex::new(HashMap::new()),
             probe_delay: Duration::ZERO,
+            probe_blocks: Mutex::new(Duration::ZERO),
             probe_calls: AtomicUsize::new(0),
             resolves_to: Mutex::new(HashMap::new()),
             host_public: AtomicBool::new(true),
@@ -232,6 +235,7 @@ impl Prober for Fake {
         if !self.probe_delay.is_zero() {
             tokio::time::sleep(self.probe_delay).await;
         }
+        std::thread::sleep(*self.probe_blocks.lock().unwrap());
         self.probe.lock().unwrap().get(&cand.url).cloned().unwrap_or_else(|| Ok(info(120.0)))
     }
 }
@@ -376,7 +380,7 @@ struct Rig {
 }
 
 fn cfg(mode: RepairMode, budget: Duration) -> RepairCfg {
-    RepairCfg { mode, live: None, budget, hold_hours: 24, held_max_bytes: 20 << 30, auto_deliver_after_approvals: 5, llm: LlmCfg::default(), egress_allow: Default::default() }
+    RepairCfg { mode, live: None, budget, hold_hours: 24, held_max_bytes: 20 << 30, auto_deliver_after_approvals: 5, auto_approve: true, llm: LlmCfg::default(), egress_allow: Default::default() }
 }
 
 fn leased_job(repo: &Repository) -> Job {
@@ -1429,7 +1433,8 @@ async fn a_repaired_video_goes_through_the_real_pipeline_and_waits_for_mcr() {
     };
     // The clip is served on this machine: the probes' and the pipeline's yt-dlp
     // egress proxies (P18.9) admit loopback for it.
-    let loopback = omni_core::net::CidrSet::parse(&["127.0.0.1/32".to_string()]).unwrap();
+    // `[::1]` for `player_job_tests`: the allowance is the whole process's.
+    let loopback = omni_core::net::CidrSet::parse(&["127.0.0.1/32".to_string(), "::1/128".to_string()]).unwrap();
     omni_core::egress_proxy::set_allow(loopback.clone());
     let dir = Scratch::new();
     let root = dir.0.clone();
@@ -3210,4 +3215,273 @@ async fn the_ladders_yt_dlp_runs_start_the_live_build() {
         let e = prober.probe(&cand).await.unwrap_err();
         assert!(e.contains(&format!("{folder:?}")), "the {name} kept the start-up yt-dlp: {e}");
     }
+}
+
+// ---------------------------------------------------------------- P28.2: the evidence in place of the approvals
+
+/// `A` in a player of the article body, found by a recipe MCR has not approved yet.
+fn in_article_page(url: &str) -> PageSnapshot {
+    let mut s = page(&next_data(url));
+    s.players.push(omni_browser::evidence::PlayerBlock { tag: "video".into(), html: format!("<video src=\"{url}\"></video>"), index: 0, in_article: true });
+    s
+}
+
+fn judged_as(min_secs: u32) -> DeliveryMode {
+    DeliveryMode::Judged { min_secs, hold_hours: 24, held_max_bytes: 20 << 30 }
+}
+
+fn why_held(r: &Rig) -> Option<String> {
+    r.repo.get_held(r.job.id).unwrap().and_then(|h| h.why)
+}
+
+/// The next run holds a file, as the engine does.
+fn will_hold(r: &Rig) {
+    let (repo, id) = (r.repo.clone(), r.job.id);
+    *r.fake.at_download.lock().unwrap() = Some(Box::new(move || {
+        assert!(repo.hold_output(id, OWNER, "temp/held/x/clip.mxf", 10, "ab", Some(9.0), Utc::now() + chrono::Duration::hours(24)).unwrap());
+    }));
+    r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::Held));
+}
+
+/// KEY: the marker is there while the pipeline runs, and the note claims no approvals.
+#[tokio::test]
+async fn good_evidence_delivers_a_repaired_video_no_recipe_is_trusted_for() {
+    let (r, id) = trusted_rig(0, 5);
+    let (db, job_id) = (r._dir.0.join("omni.db"), r.job.id);
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen2 = seen.clone();
+    // The normal path of this run took a player's video first.
+    assert!(r.repo.set_auto_player(job_id, OWNER, "player.example-video.test").unwrap());
+    let db2 = db.clone();
+    *r.fake.at_download.lock().unwrap() = Some(Box::new(move || seen2.lock().unwrap().push(attempt_outcome(&db2, job_id))));
+    r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::Delivered));
+    let res = go(&r, Some(in_article_page(A)), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::Delivered { .. }), "{res:?}");
+    assert_eq!(r.fake.downloads()[0].2, judged_as(32), "the only video, no length on the page: longer than an ad");
+    assert_eq!(*seen.lock().unwrap(), [Some("auto_delivering".to_string())]);
+    assert_eq!(attempt_outcome(&db, job_id).as_deref(), Some("auto_delivered"));
+    let player: Option<String> = rusqlite::Connection::open(&db).unwrap().query_row("SELECT auto_player_host FROM queue WHERE id = ?", [job_id], |x| x.get(0)).unwrap();
+    assert_eq!(player, None, "«Λάθος βίντεο» would reject a player that gave nothing");
+    let ev = events(&r);
+    assert!(ev.iter().any(|m| m.starts_with("Παραδόθηκε χωρίς έγκριση: τα στοιχεία της σελίδας συμφωνούν")), "{ev:?}");
+    assert!(!ev.iter().any(|m| m.contains("έμπιστη συνταγή")), "{ev:?}");
+    assert_eq!(site_counts(&r, id).0, 0, "a delivery is no approval");
+}
+
+/// The page's own length, when it is told, is the better proof.
+#[tokio::test]
+async fn a_repaired_video_of_the_page_s_own_length_may_be_short() {
+    let (r, _) = trusted_rig(0, 5);
+    let mut snap = in_article_page(A);
+    snap.ld_json.push(r#"{"@type":"VideoObject","duration":"PT12S"}"#.into());
+    r.fake.probe.lock().unwrap().insert(A.into(), Ok(info(12.0)));
+    r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::Delivered));
+    let res = go(&r, Some(snap), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::Delivered { .. }), "{res:?}");
+    assert_eq!(r.fake.downloads()[0].2, judged_as(5));
+}
+
+/// KEY: every doubt is held, with its reason, and never marked as delivering.
+#[tokio::test]
+async fn a_doubt_about_a_repaired_video_holds_it() {
+    type Change = fn(&mut Rig, i64, &mut PageSnapshot, &mut Prior);
+    let cases: [(&str, Change, &str); 14] = [
+        ("another candidate that refused us", another_refused, "recipe"),
+        ("an address the normal path had tried", another_tried, "recipe"),
+        ("a search cut by its budget", cut_short, "recipe"),
+        ("a recipe with no budget left for its page load", no_live_load, "recipe"),
+        ("a video queued as a sibling", |r, _, _, _| queue_sibling(r, A), "recipe"),
+        ("switched off", |r, _, _, _| r.ctx.cfg.auto_approve = false, "recipe"),
+        ("no automatic delivery", |r, _, _, _| r.ctx.cfg.auto_deliver_after_approvals = 0, "recipe"),
+        ("not in the article", |_, _, s, _| s.players.clear(), "recipe"),
+        ("an advertisement on the page", |_, _, s, _| s.ad_media.push("https://ads.example/spot.mp4".into()), "recipe"),
+        ("no longer than one", |r, _, _, _| drop(r.fake.probe.lock().unwrap().insert(A.into(), Ok(info(30.0)))), "recipe"),
+        ("a second verified video", |_, _, s, _| s.ld_json.push(format!(r#"{{"@type":"VideoObject","contentUrl":"{C}"}}"#)), "recipe"),
+        (
+            "another candidate nobody could look at",
+            |r, _, s, _| {
+                s.ld_json.push(format!(r#"{{"@type":"VideoObject","contentUrl":"{C}"}}"#));
+                r.fake.probe.lock().unwrap().insert(C.into(), Err("HTTP Error 429: Too Many Requests".into()));
+            },
+            "recipe",
+        ),
+        (
+            "a recipe the model wrote",
+            |r, id, _, _| {
+                rusqlite::Connection::open(r._dir.0.join("omni.db")).unwrap().execute("UPDATE recipes SET origin = 'llm' WHERE id = ?", [id]).unwrap();
+            },
+            "llm",
+        ),
+        (
+            "MCR refused a video of the job",
+            |r, _, _, _| {
+                rusqlite::Connection::open(r._dir.0.join("omni.db")).unwrap().execute("UPDATE queue SET auto_player_wrong = 1", []).unwrap();
+            },
+            "wrong_before",
+        ),
+    ];
+    for (name, change, why) in cases {
+        let (mut r, id) = trusted_rig(0, 5);
+        let mut snap = in_article_page(A);
+        let mut prior = Prior::default();
+        change(&mut r, id, &mut snap, &mut prior);
+        will_hold(&r);
+        let res = go(&r, Some(snap), &prior).await;
+        assert!(matches!(res, LadderResult::Held { .. }), "{name}: {res:?}");
+        assert_eq!(r.fake.downloads()[0].2, hold_mode(), "{name}");
+        assert_eq!(why_held(&r).as_deref(), Some(why), "{name}");
+        assert_eq!(attempt_outcome(&r._dir.0.join("omni.db"), r.job.id).as_deref(), Some("held"), "{name}");
+    }
+}
+
+/// A second video on the page, at `C`.
+fn beside(s: &mut PageSnapshot) {
+    s.ld_json.push(format!(r#"{{"@type":"VideoObject","contentUrl":"{C}"}}"#));
+}
+
+fn another_refused(r: &mut Rig, _: i64, s: &mut PageSnapshot, _: &mut Prior) {
+    beside(s);
+    r.fake.probe.lock().unwrap().insert(C.into(), Err("Server returned 403 Forbidden (access denied)".into()));
+}
+
+fn another_tried(_: &mut Rig, _: i64, s: &mut PageSnapshot, p: &mut Prior) {
+    beside(s);
+    p.tried.push(Tried { url: C.into(), referer: Some(PAGE.into()) });
+}
+
+/// The video verified just after the deadline.
+fn cut_short(r: &mut Rig, _: i64, _: &mut PageSnapshot, _: &mut Prior) {
+    r.ctx.cfg.budget = Duration::from_secs(4);
+    *r.fake.probe_blocks.lock().unwrap() = Duration::from_millis(4100);
+}
+
+fn no_live_load(r: &mut Rig, _: i64, _: &mut PageSnapshot, _: &mut Prior) {
+    r.ctx.cfg.budget = Duration::from_secs(40);
+    add_live_recipe(r, "site", "#load", "a[.]m3u8");
+}
+
+/// `url` has a job of its own already, found in the same article.
+fn queue_sibling(r: &Rig, url: &str) {
+    let mut new = NewJob::new(url, "1B_ANNA_TEST", "ANNA");
+    new.parent_job_id = Some(r.job.id);
+    r.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
+}
+
+/// KEY: what was not looked at says nothing against a video of the page's own length; a video
+/// queued as a sibling is held even so, and even when its recipe is trusted: it would air twice.
+#[tokio::test]
+async fn only_a_queued_sibling_holds_a_video_of_the_pages_own_length() {
+    for change in [another_refused, another_tried, cut_short, no_live_load] {
+        let (mut r, id) = trusted_rig(0, 5);
+        let (mut snap, mut prior) = (in_article_page(A), Prior::default());
+        snap.ld_json.push(r#"{"@type":"VideoObject","duration":"PT2M"}"#.into());
+        change(&mut r, id, &mut snap, &mut prior);
+        r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::Delivered));
+        let res = go(&r, Some(snap), &prior).await;
+        assert!(matches!(res, LadderResult::Delivered { .. }), "{res:?}");
+        assert_eq!(r.fake.downloads()[0].2, judged_as(5));
+    }
+    for approvals in [0, 5] {
+        let (r, _) = trusted_rig(approvals, 5);
+        // Queued with another signature.
+        queue_sibling(&r, &format!("{A}?token=0a1b2c3d4e5f"));
+        let mut snap = in_article_page(A);
+        snap.ld_json.push(r#"{"@type":"VideoObject","duration":"PT2M"}"#.into());
+        will_hold(&r);
+        let res = go(&r, Some(snap), &Prior::default()).await;
+        assert!(matches!(res, LadderResult::Held { .. }), "{approvals} approvals: {res:?}");
+        assert_eq!((r.fake.downloads()[0].2, why_held(&r).as_deref()), (hold_mode(), Some("recipe")), "{approvals} approvals");
+    }
+}
+
+/// The other side of the doubts: a candidate refused for what it is was looked at, the job's own
+/// link is no other video, and a sibling's other video is none of this one.
+#[tokio::test]
+async fn a_candidate_that_was_looked_at_is_no_doubt() {
+    type Change = fn(&mut Rig, &mut PageSnapshot, &mut Prior);
+    let cases: [(&str, Change); 3] = [
+        ("too short", |r, s, _| {
+            beside(s);
+            r.fake.probe.lock().unwrap().insert(C.into(), Ok(info(3.0)));
+        }),
+        ("the job's own link", |_, s, p| {
+            s.ld_json.push(format!(r#"{{"@type":"VideoObject","contentUrl":"{PAGE}"}}"#));
+            p.tried.push(Tried { url: PAGE.into(), referer: Some(PAGE.into()) });
+        }),
+        ("a sibling with another video", |r, _, _| queue_sibling(r, B)),
+    ];
+    for (name, change) in cases {
+        let (mut r, _) = trusted_rig(0, 5);
+        let (mut snap, mut prior) = (in_article_page(A), Prior::default());
+        change(&mut r, &mut snap, &mut prior);
+        r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::Delivered));
+        let res = go(&r, Some(snap), &prior).await;
+        assert!(matches!(res, LadderResult::Delivered { .. }), "{name}: {res:?}");
+        assert_eq!(r.fake.downloads()[0].2, judged_as(32), "{name}");
+    }
+}
+
+/// KEY: the engine held a judged video for its sound: the attempt no longer says that a delivery
+/// is under way, the engine's reason stays, and MCR's rejection then teaches the recipe.
+#[tokio::test]
+async fn a_judged_video_the_engine_held_loses_its_marker() {
+    let (r, _) = trusted_rig(0, 5);
+    let (repo, id, db) = (r.repo.clone(), r.job.id, r._dir.0.join("omni.db"));
+    *r.fake.at_download.lock().unwrap() = Some(Box::new(move || {
+        assert!(repo.hold_output(id, OWNER, "temp/held/x/clip.mxf", 10, "ab", Some(9.0), Utc::now()).unwrap());
+        assert!(repo.set_held_why(id, OWNER, "no_sound").unwrap());
+        // The run's own end is not written: only the cleared marker can say `held` later.
+        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TRIGGER no_end BEFORE UPDATE OF finished_at ON repair_attempts BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+    }));
+    r.fake.script.lock().unwrap().push_back(Ok(RunOutcome::Held));
+    let res = go(&r, Some(in_article_page(A)), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::Held { .. }), "{res:?}");
+    assert_eq!(r.fake.downloads()[0].2, judged_as(32));
+    assert_eq!(why_held(&r).as_deref(), Some("no_sound"));
+    assert_ne!(attempt_outcome(&r._dir.0.join("omni.db"), r.job.id).as_deref(), Some("auto_delivering"));
+    assert!(!events(&r).iter().any(|m| m.contains("χωρίς έγκριση")));
+}
+
+/// A retry of a job whose judged run failed is judged again: with nothing changed as before, and
+/// with a rejection of the recipe since, held.
+#[tokio::test]
+async fn a_retry_after_a_failed_judged_run_is_judged_again() {
+    let (r, id) = trusted_rig(0, 5);
+    r.fake.script.lock().unwrap().push_back(Err(ErrorCode::PipelineFailed));
+    let res = go(&r, Some(in_article_page(A)), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::NothingVerified), "{res:?}");
+    let db = r._dir.0.join("omni.db");
+    assert_ne!(attempt_outcome(&db, r.job.id).as_deref(), Some("auto_delivering"));
+    // Rejected on the site in a way that leaves the recipe in use there.
+    r.repo.recipe_event(id, DOMAIN, Event::AutoDelivered, Utc::now()).unwrap();
+    let n = rusqlite::Connection::open(&db).unwrap().execute("UPDATE recipe_sites SET rejections = 1 WHERE recipe_id = ?", [id]).unwrap();
+    assert_eq!(n, 1);
+    will_hold(&r);
+    let res = go(&r, Some(in_article_page(A)), &Prior::default()).await;
+    assert!(matches!(res, LadderResult::Held { .. }), "{res:?}");
+    let modes: Vec<DeliveryMode> = r.fake.downloads().into_iter().map(|d| d.2).collect();
+    assert_eq!(modes, [judged_as(32), hold_mode()]);
+}
+
+/// KEY: a crash after the rename of a judged delivery (the run's future is dropped inside the
+/// pipeline): recovery completes the job and it is an automatic delivery, with «Λάθος βίντεο».
+#[tokio::test]
+async fn a_crash_after_the_rename_of_a_judged_delivery_is_an_automatic_delivery() {
+    let (r, _) = trusted_rig(0, 5);
+    let (repo, id) = (r.repo.clone(), r.job.id);
+    *r.fake.at_download.lock().unwrap() = Some(Box::new(move || {
+        assert!(repo.set_stage(id, OWNER, omni_core::models::JobStage::Archive).unwrap());
+        panic!("the daemon died here");
+    }));
+    let ctx = RepairCtx { repo: r.repo.clone(), cfg: r.ctx.cfg.clone(), env: r.fake.clone() };
+    let job = r.job.clone();
+    let died = tokio::spawn(async move { run(&ctx, &job, OWNER, PAGE, Some(in_article_page(A)), &Prior::default(), &CancellationToken::new()).await }).await;
+    assert!(died.unwrap_err().is_panic());
+    let db = r._dir.0.join("omni.db");
+    assert_eq!(attempt_outcome(&db, id).as_deref(), Some("auto_delivering"));
+    rusqlite::Connection::open(&db).unwrap().execute("UPDATE queue SET lease_owner = 'host:1:0' WHERE id = ?", [id]).unwrap();
+    assert_eq!(r.repo.recover_on_startup("host").unwrap(), 0, "it is finished, not requeued");
+    assert_eq!(r.repo.get_job(id).unwrap().unwrap().status, JobStatus::Completed);
+    assert_eq!(attempt_outcome(&db, id).as_deref(), Some("auto_delivered"));
+    assert_eq!(r.repo.wrong_video_after_auto_delivery(id, "desk", Utc::now()).unwrap(), omni_core::repository::WrongVideoOutcome::Recorded);
 }

@@ -7,7 +7,8 @@
 //! records what it would have used (shadow) or downloads the best verified
 //! candidate through the unchanged pipeline in `DeliveryMode::Hold`, so MCR
 //! approves it before anything reaches the watchfolder (`DeliveryMode::Deliver`
-//! only for a recipe MCR has approved enough times on the site, P10.16a). Never creates a
+//! only for a recipe MCR has approved enough times on the site, P10.16a; `Judged` when
+//! the evidence stands in for those approvals, P28.2). Never creates a
 //! job, never sets a status (the worker does), writes nothing once the lease
 //! is gone, and spends a bounded time (`repair.budget_secs`) before the download.
 
@@ -22,6 +23,7 @@ use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use omni_broadcast::auto_decision::{judge_repaired, Decision, RepairEvidence, Why};
 use omni_broadcast::downloader::{Downloader, LinkInfo};
 use omni_broadcast::errors::ErrorCode;
 use omni_broadcast::card::{self, ImageEvidence, ImageSource};
@@ -135,7 +137,8 @@ pub fn site_code(code: ErrorCode) -> ErrorCode {
 pub enum LadderResult {
     /// The best verified video was downloaded, checked and is held for MCR.
     Held { recipe_hash: String },
-    /// A recipe MCR trusts on this site found it: the video is in the watchfolder, unapproved (P10.16a).
+    /// A recipe MCR trusts on this site found it, or the evidence was good (P28.2): the video is
+    /// in the watchfolder, unapproved (P10.16a).
     Delivered { recipe_hash: String },
     /// As `Delivered`, but the watchfolder did not answer: the made and verified
     /// video waits for it (P11.2a), and the attempt stays `auto_delivering`.
@@ -191,6 +194,8 @@ pub struct RepairCfg {
     pub held_max_bytes: u64,
     /// MCR approvals of a recipe on a site after which its video skips the hold (0 = never).
     pub auto_deliver_after_approvals: i64,
+    /// Good evidence takes the place of those approvals, and of an unknown player's (P28.2).
+    pub auto_approve: bool,
     pub llm: LlmCfg,
     /// Networks the job path may request although they are internal (`security.egress_allow_networks`, P2.12).
     pub egress_allow: omni_core::net::CidrSet,
@@ -849,6 +854,11 @@ enum Phase {
         live: Option<String>,
         /// A live page load was tried (it may have failed): the one live load is spent.
         live_tried: bool,
+        /// An ad server named a media file on a page that was looked at, the live one too.
+        ad_media: bool,
+        /// What the search met beside the verified ones was not all looked at (P28.2): one of
+        /// those may be the story's video.
+        unjudged: bool,
     },
 }
 
@@ -866,6 +876,9 @@ struct Acc {
     ran: Vec<Ran>,
     /// The budget cut the search short.
     cut: bool,
+    /// An address the normal path had tried was left out, or a recipe gave no answer: what the
+    /// gate sees may not be all the page has (P28.2).
+    missed: bool,
 }
 
 /// Take one recipe's outcome on `page` (the passive page, or the one the live
@@ -874,6 +887,7 @@ fn absorb(
     ctx: &RepairCtx,
     acc: &mut Acc,
     prior: &Prior,
+    orig_url: &str,
     r: &RankedRecipe,
     page: &PageSnapshot,
     outcome: RecipeOutcome,
@@ -883,12 +897,15 @@ fn absorb(
     match outcome {
         RecipeOutcome::Media { url, referer } => {
             let url = omni_core::net::parse_public_url(&url).map(|(u, _)| u.to_string()).unwrap_or(url);
-            let already = prior.tried.iter().any(|t| equal_address(&t.url, &url) && t.referer == referer)
-                || prior.rejected_by_mcr.iter().any(|u| equal_address(u, &url));
-            // Not the recipe fault: the normal path tried this address, or
-            // MCR rejected it before (the desk records that itself), or called
-            // it a wrong video on this site: dropped before the gate.
-            if already || prior.skipped(&url) {
+            // Not the recipe fault: MCR rejected this address before (the desk records
+            // that itself), or called it a wrong video on this site: dropped before the gate.
+            if prior.rejected_by_mcr.iter().any(|u| equal_address(u, &url)) || prior.skipped(&url) {
+                return;
+            }
+            // Nor when the normal path tried it. Its video failed there, and may be the
+            // story's; only the job's own link says nothing.
+            if prior.tried.iter().any(|t| equal_address(&t.url, &url) && t.referer == referer) {
+                acc.missed |= !equal_address(orig_url, &url);
                 return;
             }
             acc.by_url.entry(url.clone()).or_insert_with(|| (r.id, r.hash.clone()));
@@ -907,8 +924,11 @@ fn absorb(
         // A live recipe is never passed here; nothing to learn from it.
         RecipeOutcome::NeedsLivePage => {}
         // Not the recipe's fault: another evaluation held the one permit, or time ran out.
-        RecipeOutcome::Rejected(why) if why == "busy" => {}
-        RecipeOutcome::Rejected(why) if why == "deadline exceeded" => acc.cut = acc.cut || Instant::now() >= deadline,
+        RecipeOutcome::Rejected(why) if why == "busy" => acc.missed = true,
+        RecipeOutcome::Rejected(why) if why == "deadline exceeded" => {
+            acc.missed = true;
+            acc.cut = acc.cut || Instant::now() >= deadline;
+        }
         RecipeOutcome::NoValue { .. } | RecipeOutcome::Rejected(_) => no_candidate(ctx, r.id, domain),
     }
 }
@@ -1020,7 +1040,7 @@ async fn find_and_verify(
             } else if run.elapsed.is_none() {
                 acc.cut = true;
             } else {
-                absorb(ctx, &mut acc, prior, r, &snap, run.outcome, domain, deadline);
+                absorb(ctx, &mut acc, prior, orig_url, r, &snap, run.outcome, domain, deadline);
             }
         }
     }
@@ -1032,6 +1052,7 @@ async fn find_and_verify(
     let mut live_note: Option<String> = None;
     let mut live_facts: Option<GateFacts> = None;
     let mut live_tried = false;
+    let mut live_read = 0;
     let left = deadline.saturating_duration_since(Instant::now());
     // The gate keeps its own share of the budget: the live load never takes it.
     if let (Some((first, _)), true) = (live.first(), left >= LIVE_MIN_LEFT + GATE_RESERVE) {
@@ -1065,6 +1086,7 @@ async fn find_and_verify(
                     for (r, parsed) in &live {
                         if recipe::action_key(&recipe::live_actions(parsed)) == key {
                             no_candidate(ctx, r.id, domain);
+                            live_read += 1;
                         }
                     }
                 }
@@ -1086,15 +1108,18 @@ async fn find_and_verify(
                             o = recipe::run_after_live(parsed, &lsnap, env.fetcher(), slice) => o,
                             _ = cancel.cancelled() => return Phase::Lost,
                         };
-                        absorb(ctx, &mut acc, prior, r, &lsnap, outcome, domain, deadline);
+                        absorb(ctx, &mut acc, prior, orig_url, r, &lsnap, outcome, domain, deadline);
+                        live_read += 1;
                     }
                 }
             }
         }
     }
-    let Acc { cands, by_url, ran, mut cut } = acc;
+    // No budget for the one load, a load that failed, or other actions than its own.
+    acc.missed |= live_read < live.len();
+    let Acc { cands, by_url, ran, mut cut, missed } = acc;
     if cands.is_empty() {
-        return Phase::Found { verified: Vec::new(), recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried };
+        return Phase::Found { verified: Vec::new(), recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried, ad_media: false, unjudged: false };
     }
     if lost(ctx, job.id, owner, cancel) {
         return Phase::Lost;
@@ -1131,7 +1156,8 @@ async fn find_and_verify(
         cut = true;
     }
     record_misses(ctx, &ran, &verified, &rejected, domain);
-    Phase::Found { verified, recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried }
+    let unjudged = cut || missed || rejected.iter().any(|r| !r.was_looked_at());
+    Phase::Found { verified, recipes: by_url, cut, snap: Box::new(Arc::unwrap_or_clone(snap)), live: live_note, live_tried, ad_media: !facts.ad_media.is_empty(), unjudged }
 }
 
 /// Run the ladder once for a failed web job.
@@ -1692,19 +1718,19 @@ async fn ladder(
     )
     .await
     .unwrap_or(Phase::Exhausted);
-    let (mut verified, recipes, mut cut, snap, live_used) = match phase {
+    let (mut verified, recipes, mut cut, snap, live_used, ad_media, unjudged) = match phase {
         Phase::Lost => return LadderResult::Lost,
         Phase::Exhausted => return LadderResult::Exhausted,
         Phase::NoPage => {
             end.outcome = Some("no_page".into());
             return LadderResult::NothingVerified;
         }
-        Phase::Found { verified, recipes, cut, snap, live, live_tried } => {
+        Phase::Found { verified, recipes, cut, snap, live, live_tried, ad_media, unjudged } => {
             let used = live_tried;
             if let Some(note) = live {
                 end.rung = Some(note);
             }
-            (verified, recipes, cut, snap, used)
+            (verified, recipes, cut, snap, used, ad_media, unjudged)
         }
     };
     if lost(ctx, job_id, owner, cancel) {
@@ -1796,6 +1822,13 @@ async fn ladder(
     let restore = |ctx: &RepairCtx| {
         let _ = ctx.repo.set_leased_extraction_method(job_id, owner, job.extraction_method.as_deref());
     };
+    let unmark = |mode: DeliveryMode| {
+        if let (true, Some(attempt_id)) = (mode.may_deliver(), attempt) {
+            if let Err(e) = ctx.repo.clear_attempt_auto_delivering(attempt_id) {
+                warn!("Job #{job_id}: the automatic-delivery marker could not be cleared: {e:#}");
+            }
+        }
+    };
     for (index, v) in verified.iter().enumerate().take(MAX_DOWNLOADS) {
         // The method names the recipe behind the candidate being downloaded now.
         let (mut recipe_id, mut recipe_hash) = recipes.get(&v.candidate.url).cloned().unwrap_or((0, String::new()));
@@ -1807,14 +1840,25 @@ async fn ladder(
         // A video the model found is never trusted: only a stored recipe that has earned it.
         // A job MCR sent back for a new download after an automatic delivery is held.
         let resent = ctx.repo.job_auto_delivery_superseded(job_id).unwrap_or(true);
-        let trust_recipe = if from_llm.is_none() && !resent { Some((recipe_id, recipe_hash.as_str())) } else { None };
+        // Nor is a video another job of this article has: it would air twice.
+        let already_queued = queued_as_sibling(ctx, job_id, &v.candidate.url);
+        let trust_recipe = if from_llm.is_none() && !resent && !already_queued { Some((recipe_id, recipe_hash.as_str())) } else { None };
         let (mut mode, trusted_approvals) = mode_for(ctx, &domain, trust_recipe);
+        // One that has not earned it yet is judged from the evidence (P28.2).
+        let mut why = None;
+        if !mode.may_deliver() {
+            let around = Around { resent, already_queued, only_verified: verified.len() == 1 && !unjudged, ad_media };
+            (mode, why) = judged_mode(ctx, job_id, &domain, (recipe_id, recipe_hash.as_str()), from_llm.is_some(), v, &around);
+        }
         // Before the pipeline can reach the watchfolder, the attempt says an automatic delivery
         // is under way: a crash after the rename still leaves the marker for the recovery (P10.16b).
         // Without the marker the video is held, never delivered unrecorded.
-        if matches!(mode, DeliveryMode::Deliver) {
+        if mode.may_deliver() {
             let marked = match attempt {
-                Some(attempt_id) => ctx.repo.mark_attempt_auto_delivering(attempt_id, recipe_id, &recipe_hash, &domain, &v.candidate.url),
+                Some(attempt_id) => ctx
+                    .repo
+                    .clear_auto_player(job_id, owner)
+                    .and_then(|()| ctx.repo.mark_attempt_auto_delivering(attempt_id, recipe_id, &recipe_hash, &domain, &v.candidate.url)),
                 None => Err(anyhow::anyhow!("no repair attempt is open")),
             };
             if let Err(e) = marked {
@@ -1823,7 +1867,16 @@ async fn ladder(
             }
         }
         let url = match hold_one(ctx, job, owner, &v.candidate.url, v.candidate.referer.clone(), &method, mode, cancel).await {
-            HoldStep::Held { url } => url,
+            HoldStep::Held { url } => {
+                // A judged video that ended held was not delivered: its marker goes.
+                unmark(mode);
+                if let Some(why) = why {
+                    if let Err(e) = ctx.repo.set_held_why(job_id, owner, why.as_str()) {
+                        warn!("Job #{job_id}: why the video waits could not be recorded: {e:#}");
+                    }
+                }
+                url
+            }
             HoldStep::Delivered { url } => {
                 let host = host_of(&v.candidate.url);
                 auto_delivered(ctx, job_id, recipe_id, &domain, trusted_approvals, &host, v.duration_secs);
@@ -1847,11 +1900,7 @@ async fn ladder(
             HoldStep::ClipWait(wait) => {
                 // The video is found and nothing was delivered: no next candidate, and no
                 // automatic-delivery marker, since a person decides now.
-                if let (DeliveryMode::Deliver, Some(attempt_id)) = (mode, attempt) {
-                    if let Err(e) = ctx.repo.clear_attempt_auto_delivering(attempt_id) {
-                        warn!("Job #{job_id}: the automatic-delivery marker could not be cleared: {e:#}");
-                    }
-                }
+                unmark(mode);
                 end.recipe_id = (recipe_id != 0).then_some(recipe_id);
                 end.recipe_hash = (!recipe_hash.is_empty()).then(|| recipe_hash.clone());
                 end.next_index = index as i64;
@@ -1859,11 +1908,7 @@ async fn ladder(
             }
             HoldStep::Skipped | HoldStep::Failed => {
                 // This candidate never reached the watchfolder: its marker must not outlive it.
-                if let (DeliveryMode::Deliver, Some(attempt_id)) = (mode, attempt) {
-                    if let Err(e) = ctx.repo.clear_attempt_auto_delivering(attempt_id) {
-                        warn!("Job #{job_id}: the automatic-delivery marker could not be cleared: {e:#}");
-                    }
-                }
+                unmark(mode);
                 continue;
             }
             HoldStep::Lost => return LadderResult::Lost,
@@ -2024,7 +2069,12 @@ async fn next_step(
     // MCR is reviewing this job: a next choice is always held, whatever the recipe's trust (P10.16a).
     let mode = DeliveryMode::Hold { hold_hours: ctx.cfg.hold_hours, held_max_bytes: ctx.cfg.held_max_bytes };
     let held_url = match hold_one(ctx, job, owner, url, referer, &method, mode, cancel).await {
-        HoldStep::Held { url } => url,
+        HoldStep::Held { url } => {
+            if let Err(e) = ctx.repo.set_held_why(job_id, owner, Why::WrongBefore.as_str()) {
+                warn!("Job #{job_id}: why the video waits could not be recorded: {e:#}");
+            }
+            url
+        }
         // Hold never delivers (`hold_one` reports that as a stop), so it never waits for the watchfolder.
         HoldStep::Delivered { .. } | HoldStep::Parked { .. } => return NextResult::Failed,
         // A next choice is held, and has no earlier choice of a piece: never asked about.
@@ -2078,23 +2128,94 @@ fn mode_for(ctx: &RepairCtx, domain: &str, recipe: Option<(i64, &str)>) -> (Deli
     }
 }
 
-/// A trusted recipe's video is in the watchfolder: score the use (not an approval),
-/// and leave a job note and an audit row saying why MCR was not asked.
+/// Whether the video at `url` is one of the job's siblings, in whatever state (P28.2): the
+/// article's other videos have their own jobs. `true` also when the store cannot say.
+fn queued_as_sibling(ctx: &RepairCtx, job_id: i64, url: &str) -> bool {
+    use omni_broadcast::article::{queued_children, remaining_after_queued};
+    match ctx.repo.jobs_with_children(job_id) {
+        Ok(jobs) => remaining_after_queued(&[url.to_string()], &queued_children(&jobs, job_id)).1,
+        Err(e) => {
+            warn!("Job #{job_id}: its queued siblings could not be read, the video is held: {e:#}");
+            true
+        }
+    }
+}
+
+/// What is known beside the candidate itself, for [`judged_mode`].
+struct Around {
+    /// MCR sent the job back after an automatic delivery.
+    resent: bool,
+    /// The video is queued as a sibling of the job.
+    already_queued: bool,
+    /// No other candidate passed the gate, and none was left unlooked at.
+    only_verified: bool,
+    ad_media: bool,
+}
+
+/// The delivery mode for a repaired candidate that no trusted recipe gave (P28.2), and why it
+/// is held when it is: judged from the gate's checks, the page and MCR's earlier decisions
+/// ([`omni_broadcast::auto_decision::judge_repaired`]). What cannot be read counts against it.
+fn judged_mode(
+    ctx: &RepairCtx,
+    job_id: i64,
+    domain: &str,
+    (recipe_id, recipe_hash): (i64, &str),
+    from_llm: bool,
+    v: &Verified,
+    around: &Around,
+) -> (DeliveryMode, Option<Why>) {
+    let (hold_hours, held_max_bytes) = (ctx.cfg.hold_hours, ctx.cfg.held_max_bytes);
+    let stored = recipe_id != 0 && !recipe_hash.is_empty();
+    let record = if stored {
+        ctx.repo.recipe_record_on(recipe_id, recipe_hash, domain).unwrap_or_else(|e| {
+            warn!("Recipe #{recipe_id}: its record on {domain} could not be read, the video is held: {e:#}");
+            None
+        })
+    } else {
+        None
+    };
+    let wrong_before = around.resent
+        || ctx.repo.job_had_wrong_video(job_id).unwrap_or_else(|e| {
+            warn!("Job #{job_id}: its earlier decisions could not be read, the video is held: {e:#}");
+            true
+        });
+    let decision = judge_repaired(&RepairEvidence {
+        auto_approve: ctx.cfg.auto_approve,
+        after_approvals: ctx.cfg.auto_deliver_after_approvals,
+        stored_recipe: record.is_some(),
+        by_model: from_llm || record.is_some_and(|r| r.by_model),
+        wrong_before,
+        recipe_rejected: record.is_some_and(|r| r.rejected),
+        already_queued: around.already_queued,
+        checks_ok: !v.checks.is_empty() && v.checks.iter().all(|c| c.ok),
+        in_article: v.candidate.in_article,
+        length_matched: v.checks.iter().any(|c| c.name == "length" && c.ok),
+        only_verified: around.only_verified,
+        ad_media: around.ad_media,
+        duration_secs: v.duration_secs,
+    });
+    match decision {
+        Decision::Auto { min_secs } => (DeliveryMode::Judged { min_secs, hold_hours, held_max_bytes }, None),
+        Decision::Hold(why) => (DeliveryMode::Hold { hold_hours, held_max_bytes }, why),
+    }
+}
+
+/// A repaired video is in the watchfolder without approval: score the use (not an approval),
+/// and leave a job note and an audit row saying why MCR was not asked. `approvals`: the trusted
+/// recipe's on the site; `None`: the evidence decided (P28.2).
 fn auto_delivered(ctx: &RepairCtx, job_id: i64, recipe_id: i64, domain: &str, approvals: Option<i64>, host: &str, duration: f64) {
-    let n = approvals.unwrap_or(0);
     if let Err(e) = ctx.repo.recipe_event(recipe_id, domain, Event::AutoDelivered, Utc::now()) {
         warn!("Job #{job_id}: the automatic delivery could not be scored: {e:#}");
     }
-    note(
-        ctx,
-        job_id,
-        "INFO",
-        &format!("Παραδόθηκε χωρίς έγκριση: έμπιστη συνταγή ({n} εγκρίσεις στο site) · {host} ({})", mm_ss(duration)),
-    );
-    if let Err(e) = ctx.repo.log_audit("INFO", "REPAIR", &format!("Job #{job_id}: delivered without approval by recipe #{recipe_id} on {domain} ({n} MCR approvals, no rejection)")) {
+    let (said, reason) = match approvals {
+        Some(n) => (format!("έμπιστη συνταγή ({n} εγκρίσεις στο site)"), format!("{n} MCR approvals, no rejection")),
+        None => ("τα στοιχεία της σελίδας συμφωνούν".to_string(), "the page's evidence agrees, no rejection".to_string()),
+    };
+    note(ctx, job_id, "INFO", &format!("Παραδόθηκε χωρίς έγκριση: {said} · {host} ({})", mm_ss(duration)));
+    if let Err(e) = ctx.repo.log_audit("INFO", "REPAIR", &format!("Job #{job_id}: delivered without approval by recipe #{recipe_id} on {domain} ({reason})")) {
         warn!("Job #{job_id}: the audit row could not be written: {e:#}");
     }
-    info!("Job #{job_id}: delivered without approval, recipe #{recipe_id} is trusted on {domain} ({n} approvals)");
+    info!("Job #{job_id}: delivered without approval, recipe #{recipe_id} on {domain} ({reason})");
 }
 
 /// A video that waited for the watchfolder has been delivered and its job
@@ -2125,7 +2246,9 @@ pub fn after_waiting_delivery(ctx: &RepairCtx, job_id: i64) {
         warn!("Job #{job_id}: the automatic delivery names no recipe or site; not scored");
         return;
     };
-    let approvals = ctx.repo.recipe_site_approvals(recipe_id, &domain).ok();
+    // Fewer approvals than trust takes: the evidence decided (P28.2).
+    let min = ctx.cfg.auto_deliver_after_approvals.max(1);
+    let approvals = ctx.repo.recipe_site_approvals(recipe_id, &domain).ok().filter(|n| *n >= min);
     let host = attempt.held_url.as_deref().map(host_of).unwrap_or_default();
     let duration = ctx.repo.get_job(job_id).ok().flatten().map(|j| j.duration_secs).unwrap_or(0.0);
     auto_delivered(ctx, job_id, recipe_id, &domain, approvals, &host, duration);
@@ -2204,7 +2327,7 @@ async fn hold_one(
     match ctx.env.download(repaired, owner, referer, cancel, mode).await {
         Ok(RunOutcome::Held) => HoldStep::Held { url: url.to_string() },
         Ok(RunOutcome::ClipWait(wait)) => HoldStep::ClipWait(wait),
-        Ok(RunOutcome::Delivered) if mode == DeliveryMode::Deliver => HoldStep::Delivered { url: url.to_string() },
+        Ok(RunOutcome::Delivered) if mode.may_deliver() => HoldStep::Delivered { url: url.to_string() },
         Ok(RunOutcome::Delivered) => {
             // Hold never delivers; if it ever did, say so loudly and stop.
             warn!("Job #{job_id}: a held repair download reported a delivery; stopping the ladder");

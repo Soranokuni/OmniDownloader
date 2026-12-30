@@ -844,6 +844,15 @@ pub struct RepairConfig {
     /// negative value reads as 0.
     #[serde(default = "default_auto_deliver_after_approvals")]
     pub auto_deliver_after_approvals: i64,
+    /// A video of an unknown player, or of a recipe not yet trusted, goes to the
+    /// watchfolder by itself when the evidence is good (P28.2). Off: it waits
+    /// for MCR until the player or the recipe has its approvals.
+    #[serde(default = "default_auto_approve")]
+    pub auto_approve: bool,
+}
+
+fn default_auto_approve() -> bool {
+    true
 }
 
 fn default_auto_deliver_after_approvals() -> i64 {
@@ -904,6 +913,7 @@ impl Default for RepairConfig {
             llm_reasoning_effort: default_repair_llm_effort(),
             llm_max_calls_per_day: default_repair_llm_calls_per_day(),
             auto_deliver_after_approvals: default_auto_deliver_after_approvals(),
+            auto_approve: default_auto_approve(),
         }
     }
 }
@@ -2574,6 +2584,9 @@ mod tests {
         assert_eq!(never.repair.auto_deliver_after_approvals, 0);
         let three: AppConfig = serde_json::from_str(r#"{"repair":{"auto_deliver_after_approvals":3}}"#).unwrap();
         assert_eq!(three.repair.auto_deliver_after_approvals, 3);
+        assert!(old.repair.auto_approve && AppConfig::default().repair.auto_approve, "a missing key is on (P28.2)");
+        let off: AppConfig = serde_json::from_str(r#"{"repair":{"auto_approve":false}}"#).unwrap();
+        assert!(!off.repair.auto_approve);
     }
 
     #[test]

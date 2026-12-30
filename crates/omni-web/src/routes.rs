@@ -605,6 +605,8 @@ fn held_for_desk(extras: &DeskExtras, job: &omni_core::models::Job) -> serde_jso
             "duration": h.duration,
             "created_at": h.created_at.map(omni_core::timestamps::format),
             "expires_at": h.expires_at.map(omni_core::timestamps::format),
+            // Why it waits (`auto_decision::Why`, P28.2); null: not recorded.
+            "why": h.why,
             "preview": std::path::Path::new(&h.path).parent().map(preview_flags),
         }),
         _ => serde_json::Value::Null,
@@ -652,9 +654,14 @@ fn repair_for_desk(state: &AppState, extras: &DeskExtras, job: &omni_core::model
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// The Completed card's provenance of a video a trusted recipe delivered without
-/// approval (P10.16a): `null` for every other completed job.
+/// The Completed card's provenance of a video that was delivered without approval, by an
+/// unnamed player MCR has not approved (P28.2) or by a recipe (P10.16a): `null` for every
+/// other completed job.
 fn auto_delivered_for_desk(extras: &DeskExtras, job: &omni_core::models::Job) -> serde_json::Value {
+    // The latest run's delivery; an attempt beside it is an earlier run's.
+    if let Some(player) = extras.players.get(&job.id) {
+        return crate::repair_card::build_player_delivered(player).unwrap_or(serde_json::Value::Null);
+    }
     let Some(attempt) = extras.attempts.get(&job.id) else {
         return serde_json::Value::Null;
     };
@@ -1341,10 +1348,11 @@ pub async fn api_reject_job(
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
-/// «Λάθος βίντεο» on a video a trusted recipe delivered without approval
+/// «Λάθος βίντεο» on a video a recipe delivered without approval
 /// (P10.16a): the recipe is rejected on that site (trust revoked at once) and the
 /// address skipped, as for a held video. The file is already in the watchfolder and
 /// is never touched here; MCR removes it from Dalet. Pressing again changes nothing.
+/// A video of an unnamed player (P28.2): the player's host is rejected instead.
 pub async fn api_wrong_video(
     RequireMcr(principal): RequireMcr,
     AxumPath(job_id): AxumPath<i64>,
@@ -1359,7 +1367,7 @@ pub async fn api_wrong_video(
         WrongVideoOutcome::NotAutoDelivered => Err(ApiError::new(
             StatusCode::CONFLICT,
             "NOT_AUTO_DELIVERED",
-            "Αυτό το βίντεο δεν παραδόθηκε αυτόματα από έμπιστη συνταγή.",
+            "Αυτό το βίντεο δεν παραδόθηκε χωρίς έγκριση.",
         )),
         WrongVideoOutcome::AlreadyDone => Ok(Json(serde_json::json!({ "status": "ok", "already": true }))),
         WrongVideoOutcome::Recorded => {

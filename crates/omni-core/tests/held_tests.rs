@@ -583,9 +583,9 @@ fn approving_a_player_hold_trusts_its_host() -> Result<()> {
     let dir = TempDir::new()?;
     let repo = repo(&dir);
     let id = held_from_player(&repo, 1, PLAYER);
-    assert!(!repo.player_host_trusted(PLAYER)?, "nothing is trusted before MCR decides");
+    assert_eq!(repo.player_host_approved(PLAYER)?, None, "nothing is trusted before MCR decides");
     assert!(repo.approve_held(id, SHA, "mcr@desk.test")?);
-    assert!(repo.player_host_trusted(PLAYER)?, "one approval trusts the host");
+    assert_eq!(repo.player_host_approved(PLAYER)?, Some(true), "one approval trusts the host");
     let list = repo.list_player_hosts()?;
     assert_eq!(list.len(), 1);
     let h = &list[0];
@@ -605,14 +605,14 @@ fn a_rejection_untrusts_the_host_and_a_later_approval_trusts_it_again() -> Resul
     assert!(repo.approve_held(a, SHA, "mcr@desk.test")?);
     let b = held_from_player(&repo, 2, PLAYER);
     assert!(repo.reject_held(b, "other", "Not this one", "mcr@desk.test")?);
-    assert!(!repo.player_host_trusted(PLAYER)?, "one rejection untrusts at once");
+    assert_eq!(repo.player_host_approved(PLAYER)?, Some(false), "one rejection untrusts at once");
     let h = repo.list_player_hosts()?.remove(0);
     assert_eq!((h.approvals, h.rejections, h.last_decision.as_str(), h.last_job_id), (1, 1, "rejected", Some(b)));
     assert!(!h.trusted());
     assert!(has_event(&repo, b, &format!("MCR rejected a video from the player at {PLAYER}")));
     let c = held_from_player(&repo, 3, PLAYER);
     assert!(repo.approve_held(c, SHA, "mcr@desk.test")?);
-    assert!(repo.player_host_trusted(PLAYER)?, "a later approval trusts it again");
+    assert_eq!(repo.player_host_approved(PLAYER)?, Some(true), "a later approval trusts it again");
     assert_eq!(repo.list_player_hosts()?[0].approvals, 2);
     Ok(())
 }
@@ -623,9 +623,9 @@ fn only_that_exact_host_is_trusted() -> Result<()> {
     let repo = repo(&dir);
     let id = held_from_player(&repo, 1, PLAYER);
     assert!(repo.approve_held(id, SHA, "mcr@desk.test")?);
-    assert!(repo.player_host_trusted(PLAYER)?);
+    assert_eq!(repo.player_host_approved(PLAYER)?, Some(true));
     for other in ["x.player.example-video.test", "example-video.test", "other-player.test", ""] {
-        assert!(!repo.player_host_trusted(other)?, "{other} is not the approved host");
+        assert_eq!(repo.player_host_approved(other)?, None, "{other} is not the approved host");
     }
     Ok(())
 }
@@ -682,7 +682,7 @@ fn an_expired_player_hold_teaches_nothing() -> Result<()> {
     let id = held_from_player(&repo, 1, PLAYER);
     assert!(repo.expire_held(id, Utc::now())?);
     assert!(repo.list_player_hosts()?.is_empty());
-    assert!(!repo.player_host_trusted(PLAYER)?);
+    assert_eq!(repo.player_host_approved(PLAYER)?, None);
     Ok(())
 }
 
@@ -693,8 +693,8 @@ fn an_ip_literal_player_is_never_recorded() -> Result<()> {
     let id = held_from_player(&repo, 1, "127.0.0.1");
     assert!(repo.approve_held(id, SHA, "mcr@desk.test")?);
     assert!(repo.list_player_hosts()?.is_empty());
-    assert!(!repo.player_host_trusted("127.0.0.1")?);
-    assert!(!repo.player_host_trusted("[::1]")?);
+    assert_eq!(repo.player_host_approved("127.0.0.1")?, None);
+    assert_eq!(repo.player_host_approved("[::1]")?, None);
     Ok(())
 }
 
@@ -704,10 +704,10 @@ fn forget_removes_the_host_once() -> Result<()> {
     let repo = repo(&dir);
     let id = held_from_player(&repo, 1, PLAYER);
     assert!(repo.approve_held(id, SHA, "mcr@desk.test")?);
-    assert!(repo.player_host_trusted(PLAYER)?);
+    assert_eq!(repo.player_host_approved(PLAYER)?, Some(true));
     assert!(repo.forget_player_host(PLAYER)?);
     assert!(!repo.forget_player_host(PLAYER)?, "already gone");
-    assert!(!repo.player_host_trusted(PLAYER)?);
+    assert_eq!(repo.player_host_approved(PLAYER)?, None);
     assert!(repo.list_player_hosts()?.is_empty());
     Ok(())
 }

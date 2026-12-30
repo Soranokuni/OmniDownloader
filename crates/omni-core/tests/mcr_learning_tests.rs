@@ -592,7 +592,7 @@ fn a_player_hold_never_teaches_a_stale_repair_attempt() -> Result<()> {
     assert!(r.repo.approve_held(a, &sha(), "desk")?);
     assert_eq!(r.repo.recipe_site_approvals(rid, DOMAIN)?, 0, "the recipe learned nothing");
     assert_eq!(attempt_decision(a), None, "the stale attempt has no decision");
-    assert!(r.repo.player_host_trusted("player.example-video.test")?);
+    assert_eq!(r.repo.player_host_approved("player.example-video.test")?, Some(true));
     let b = player_hold(2);
     assert!(r.repo.reject_held(b, "wrong_video", "no", "desk")?);
     assert_eq!(attempt_decision(b), None);
@@ -638,12 +638,12 @@ fn next_on_a_player_hold_untrusts_the_player_and_teaches_no_recipe() -> Result<(
     };
     let a = player_hold(1);
     assert!(r.repo.approve_held(a, &sha(), "desk")?);
-    assert!(r.repo.player_host_trusted(PLAYER)?, "trusted before «next»");
+    assert_eq!(r.repo.player_host_approved(PLAYER)?, Some(true), "trusted before «next»");
 
     let b = player_hold(2);
     assert_eq!(r.repo.next_candidate(b, &sha(), "desk", Utc::now())?, Some(1));
     assert_eq!(r.repo.get_job(b)?.unwrap().status, JobStatus::Pending);
-    assert!(!r.repo.player_host_trusted(PLAYER)?, "«next» untrusts the player");
+    assert_eq!(r.repo.player_host_approved(PLAYER)?, Some(false), "«next» untrusts the player");
     let h = r.repo.list_player_hosts()?.remove(0);
     assert_eq!((h.approvals, h.rejections, h.last_decision.as_str(), h.last_job_id), (1, 1, "rejected", Some(b)));
     assert!(r.skips().is_empty(), "no skip from a player hold");

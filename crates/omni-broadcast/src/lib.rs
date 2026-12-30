@@ -1,4 +1,5 @@
 pub mod article;
+pub mod auto_decision;
 pub mod cookie_file;
 pub mod card;
 pub mod clip_gate;
