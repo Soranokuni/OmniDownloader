@@ -1,12 +1,105 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.5.0 (2026-12-22)  
+**Latest version:** 1.6.0 (2026-12-30)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.6.0
+
+**Date:** 2026-12-30
+
+The on-air output format did not change. The folders did not change. To
+upgrade, run the new Setup on the server
+([Administrator Guide](ADMIN_GUIDE.md) §2.2). The database and the settings of
+version 1.5.0 stay. The service makes a backup of the database at the first
+start.
+
+**After the upgrade, these things are different without a change of a
+setting:**
+
+- a download with a missing part is not delivered: the system tries it again
+  (§2);
+- a job that a crash or a restart stopped does not start again without a limit
+  (§2);
+- the history gives a warning for a source without sound or with a hole (§2).
+
+The button «Ingest στο Dalet» (§4) is off until the administrator sets it to
+on.
+
+### 1. Posts of Facebook, Instagram and X
+
+- The system finds each video of an Instagram or X post, also when the post
+  starts with photos. Each video becomes one job (`1A`, `1B`, …).
+- The system downloads the videos of a public Facebook post with an album, also
+  in a public group. It never takes a video of a different post on that page.
+- A post that has no video says so: only photos, only a link, or a sign-in is
+  necessary. Before, some of these jobs gave a wrong reason.
+- The system does not look for a video on the page of a platform. Before, a
+  post with only a link could give the video of a different person.
+
+### 2. Downloads you can trust
+
+- When a part of a video does not arrive, the attempt fails and the system
+  tries again. Before, the video could have a hole and no message.
+- When the source itself has a hole, the system delivers the video. The history
+  shows a warning with the time of the hole.
+- When the source has no sound, the system delivers the video with silent
+  tracks, as before. The history now shows a warning.
+- When you ask for "the first 2 videos" of an article, the system counts each
+  video one time. Before, it could deliver the same video two times.
+- When a platform refuses downloads for some time, its jobs wait in the queue.
+  The videos of the other sites continue.
+- A job that a crash, a restart or the sleep of the computer stopped starts
+  again only while it has attempts and is not older than the limit (2 hours).
+  After that, it goes to «Χρειάζονται έλεγχο».
+
+### 3. Videos attached to a mail
+
+- The system keeps the attached file while its job waits for a person.
+- When the download of an attachment fails, the system tries again for 2 hours.
+  Then the card tells you what to do.
+
+### 4. «Ingest στο Dalet» (experimental, off by default)
+
+- The administrator can set a folder that Dalet reads. The button «Έγινε
+  ingest» then becomes **«Ingest στο Dalet»**: the system copies the file into
+  that folder. Then it moves the original into `Ingested`.
+- The original moves only after the copy is complete. The system never replaces
+  and never deletes a file in the folder of Dalet.
+- If a copy fails, the original stays in its folder and the card shows the
+  reason.
+
+Refer to the Administrator Guide, §5.3a, and to the User Guide, §4.4.
+
+### 5. The desk and the Admin pages
+
+- The header and the tabs stay on the screen when you scroll.
+- «Αναίρεση» does not start the sound for the video that you bring back.
+- A double click does not close the question that it opened.
+- The videos that the system offers show the end of their address, so you can
+  tell them apart.
+- A wide table in **Admin** scrolls in its own card. The page does not move to
+  the side.
+- The test of a folder answers in the language of the page.
+
+### 6. Under the hood
+
+- The database library (SQLite 3.54.1) and the browser library are new. This
+  closes the security notice RUSTSEC-2026-0459.
+
+### Known limits
+
+- «Ingest στο Dalet» was tested with a folder on a local disk, not with a real
+  Dalet folder on the network. Test it with one video before you use it.
+- The system makes one copy to Dalet at a time. A copy has no time limit: a
+  network folder that does not answer holds the copies that wait.
+- The system cannot download a Facebook post that needs a sign-in.
 
 ---
 
