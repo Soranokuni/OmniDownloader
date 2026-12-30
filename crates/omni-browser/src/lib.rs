@@ -8,6 +8,7 @@ pub mod glomex;
 pub mod http_fetcher;
 pub mod pages;
 pub mod player_family;
+pub mod playlist;
 pub mod recipe;
 pub mod repair_llm;
 pub mod signin;

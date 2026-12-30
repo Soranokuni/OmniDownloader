@@ -30,7 +30,8 @@ fn browser_installed() -> bool {
 type Seen = Arc<StdMutex<Vec<(String, Option<String>)>>>;
 
 /// A site of `pages` (path, HTML) on `ip`; `/media/*` answers as a manifest or
-/// a file, `/hang*` never answers. `{{BASE}}` is its own address.
+/// a file, `/hang*` never answers. `{{BASE}}` is its own address. A page that is an HLS
+/// playlist is answered as one; `302 /path` sends on.
 async fn site(ip: &str, pages: Vec<(&'static str, String)>) -> Option<(String, Seen)> {
     let Ok(listener) = tokio::net::TcpListener::bind(ip).await else {
         eprintln!("WARNING: skipping article video test -- {ip} cannot be bound");
@@ -57,8 +58,14 @@ async fn site(ip: &str, pages: Vec<(&'static str, String)>) -> Option<(String, S
 
 fn respond(path: &str, page: Option<String>) -> Response {
     let cors = (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-    if let Some(html) = page {
-        return ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
+    match page {
+        Some(to) if to.starts_with("302 ") => return (StatusCode::FOUND, [(header::LOCATION, to[4..].to_string()), (cors.0, "*".into())]).into_response(),
+        Some(text) if text.starts_with("#EXTM3U") => return ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), cors], text).into_response(),
+        Some(html) => return ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response(),
+        None => {}
+    }
+    if path.starts_with("/id/") {
+        return StatusCode::NOT_FOUND.into_response();
     }
     if path.ends_with(".m3u8") {
         return ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), cors], "#EXTM3U\n#EXT-X-VERSION:3\n").into_response();
@@ -325,6 +332,39 @@ async fn an_unnamed_players_stream_is_read_out_of_its_frame() {
     assert!(!m.frame_of.contains_key(&page));
 }
 
+/// KEY (P28.2): the article's player never answers, and a sidebar's player on the same host plays
+/// another story's video: that video is not the article's.
+#[tokio::test]
+async fn a_sidebar_players_stream_is_not_credited_to_the_articles_player_on_its_host() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let Some((player, seen)) = site("[::1]:0", vec![("/player/2", PLAYER.into())]).await else { return };
+    let html = article(&format!("<iframe width=\"640\" height=\"360\" src=\"{player}/hang/1\"></iframe>"))
+        .replace("</main>", &format!("</main><aside><iframe width=\"300\" height=\"200\" src=\"{player}/player/2\"></iframe></aside>"));
+    let Some((base, _)) = site("127.0.0.1:0", vec![("/page", html)]).await else { return };
+    let m = sniff(&format!("{base}/page"), 6).await;
+    assert!(seen.lock().unwrap().iter().any(|(p, _)| p == "/media/framed/master.m3u8"), "the sidebar played nothing: the test proves nothing");
+    assert_eq!(m.all_streams, [format!("{player}/hang/1")]);
+    assert!(m.frame_of.is_empty(), "{:?}", m.frame_of);
+}
+
+/// The other side of it: a player sent on to another address of its host is still the article's.
+#[tokio::test]
+async fn a_player_that_was_sent_on_still_gives_its_stream() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let Some((player, _)) = site("[::1]:0", vec![("/go/1", "302 /player/1".into()), ("/player/1", PLAYER.into())]).await else { return };
+    let html = article(&format!("<iframe width=\"640\" height=\"360\" src=\"{player}/go/1\"></iframe>"));
+    let Some((base, _)) = site("127.0.0.1:0", vec![("/page", html)]).await else { return };
+    let m = sniff(&format!("{base}/page"), 6).await;
+    let stream = format!("{player}/media/framed/master.m3u8");
+    assert_eq!(m.frame_of.get(&stream), Some(&format!("{player}/go/1")), "{:?}", m.all_streams);
+}
+
 /// The player's own page, opened with the article as referer: its click-to-play
 /// box is pressed, its canonical (the site's whole video page) not followed.
 #[tokio::test]
@@ -386,4 +426,147 @@ async fn a_banner_rule_of_the_site_does_not_drop_the_articles_own_video() {
     let m = sniff(&format!("{base}/page"), 5).await;
     assert_eq!(own(&m, &base), ["/uploads/own.mp4"]);
     assert!(!m.all_streams.iter().any(|u| u.contains("/banners/")), "{:?}", m.all_streams);
+}
+
+/// The case of P28.1: the player's master is at an address without `.m3u8` and sent on to the
+/// real one; the frame then asks for one rendition's picture and for its sound apart.
+const CASE_MASTER: &str = "#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"audio\"
+480p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"audio\"
+1080p/video.m3u8
+";
+
+/// A player that asks for these paths one after another, whatever comes of each. No address is
+/// written whole in the markup.
+fn hls_player(paths: &[&str]) -> String {
+    let asks: String = paths.iter().map(|p| format!("await get('{p}');")).collect();
+    format!(
+        "<video width=\"600\" height=\"340\"></video><script>(async () => {{
+         const get = (p) => fetch('{{{{BASE}}}}' + p).catch(() => {{}}); {asks} }})();</script>"
+    )
+}
+
+fn hls_children(pages: &mut Vec<(&'static str, String)>, id: &str) {
+    for f in ["480p/video", "audio/audio"] {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n0.m4s\n#EXT-X-ENDLIST\n";
+        pages.push((Box::leak(format!("/{id}/{f}.m3u8").into_boxed_str()), text.into()));
+    }
+}
+
+/// The article page with one frame of a player whose site serves `pages`; the player's base.
+async fn framed(first: &str, mut pages: Vec<(&'static str, String)>) -> Option<(String, Seen, DiscoveredMedia)> {
+    pages.push(("/player/1", format!("<!doctype html><html><body>{}</body></html>", hls_player(&[first, "/id/480p/video.m3u8", "/id/audio/audio.m3u8", "/id/480p/init.mp4", "/id/audio/init.mp4"]))));
+    hls_children(&mut pages, "id");
+    let (player, seen) = site("[::1]:0", pages).await?;
+    let html = article(&format!("<iframe width=\"640\" height=\"360\" src=\"{player}/player/1\"></iframe>"));
+    let (base, _) = site("127.0.0.1:0", vec![("/page", html)]).await?;
+    let m = sniff(&format!("{base}/page"), 6).await;
+    Some((player, seen, m))
+}
+
+#[tokio::test]
+async fn a_players_master_takes_the_place_of_one_rendition_without_sound() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let pages = vec![("/api/video", "302 /id/playlist.m3u8".to_string()), ("/id/playlist.m3u8", CASE_MASTER.into())];
+    let Some((player, seen, m)) = framed("/api/video?slug=x", pages).await else { return };
+    let (page, master) = (format!("{player}/player/1"), format!("{player}/id/playlist.m3u8"));
+    assert_eq!(m.all_streams, [page.clone(), master.clone()], "the player's page is still asked first");
+    assert_eq!(m.frame_of, [(master.clone(), page.clone())].into());
+    assert!(m.meta[&master].frame && m.meta[&master].in_article == Some(true), "{:?}", m.meta);
+    assert_eq!((m.players.frame_pages.clone(), m.players.picture_only.len()), (vec![page.clone()], 0));
+    // Ours is the request with the player's whole page as referer.
+    assert!(seen.lock().unwrap().contains(&("/api/video".to_string(), Some(page.clone()))));
+
+    // The player's page opened by itself says the same.
+    let alone = StreamSniffer::extract_frame(&page, "http://127.0.0.1:4444/a/story", 6).await.media.unwrap();
+    assert_eq!((alone.all_streams.clone(), alone.players.picture_only.len()), (vec![master], 0));
+}
+
+/// The master cannot be read, and what is at a usual name beside it is another video's.
+#[tokio::test]
+async fn a_rendition_without_its_master_stays_and_is_said_to_have_no_sound() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let other = CASE_MASTER.replace("480p/", "other/480p/").replace("audio/audio", "other/audio/audio");
+    let Some((player, seen, m)) = framed("/api/video?slug=x", vec![("/id/playlist.m3u8", other)]).await else { return };
+    let (page, rendition) = (format!("{player}/player/1"), format!("{player}/id/480p/video.m3u8"));
+    assert!(seen.lock().unwrap().iter().any(|(p, _)| p == "/id/playlist.m3u8"), "the usual name was tried");
+    assert_eq!(m.all_streams, [page.clone(), rendition.clone()], "no sound alone, no master of another video");
+    assert_eq!(m.players.picture_only, std::slice::from_ref(&rendition));
+    let alone = StreamSniffer::extract_frame(&page, "http://127.0.0.1:4444/a/story", 6).await.media.unwrap();
+    assert_eq!((alone.all_streams, alone.players.picture_only), (vec![rendition.clone()], vec![rendition]));
+}
+
+/// Nothing the player asked for is the master, but the usual name beside the rendition is.
+#[tokio::test]
+async fn a_master_at_a_usual_name_is_taken_when_it_names_the_rendition() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let Some((player, _, m)) = framed("/api/other", vec![("/id/playlist.m3u8", CASE_MASTER.into())]).await else { return };
+    assert_eq!(m.all_streams, [format!("{player}/player/1"), format!("{player}/id/playlist.m3u8")]);
+}
+
+/// The page's own player: a master with no `.m3u8` in its address, one ordinary master, and two
+/// videos, each with its own.
+#[tokio::test]
+async fn the_pages_own_masters_stand_for_their_renditions() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let absolute = CASE_MASTER.replace("480p/", "/id/480p/").replace("1080p/", "/id/1080p/").replace("audio/audio", "/id/audio/audio");
+    let mut pages = vec![
+        ("/own", article(&hls_player(&["/api/video?slug=x", "/id/480p/video.m3u8", "/id/audio/audio.m3u8"]))),
+        ("/api/video", absolute),
+        ("/one", article(&hls_player(&["/one/master.m3u8"]))),
+        ("/one/master.m3u8", CASE_MASTER.into()),
+        ("/two", article(&hls_player(&["/b/master.m3u8", "/b/480p/video.m3u8", "/b/audio/audio.m3u8", "/a/master.m3u8", "/a/480p/video.m3u8", "/a/audio/audio.m3u8"]))),
+        ("/a/master.m3u8", CASE_MASTER.into()),
+        ("/b/master.m3u8", CASE_MASTER.into()),
+    ];
+    for id in ["id", "a", "b"] {
+        hls_children(&mut pages, id);
+    }
+    let Some((base, seen)) = site("127.0.0.1:0", pages).await else { return };
+    let found = |m: &DiscoveredMedia| -> Vec<String> { m.all_streams.iter().map(|u| u.replace(&base, "")).collect() };
+    let m = sniff(&format!("{base}/own"), 6).await;
+    assert_eq!(found(&m), ["/api/video?slug=x"]);
+    assert!(m.players.picture_only.is_empty() && m.players.frame_pages.is_empty(), "{:?}", m.players);
+    assert_eq!(m.players.streams, m.all_streams, "still the page's own manifest");
+    let before = seen.lock().unwrap().len();
+    let m = sniff(&format!("{base}/one"), 6).await;
+    assert_eq!(found(&m), ["/one/master.m3u8"]);
+    let asked: Vec<String> = seen.lock().unwrap()[before..].iter().map(|(p, _)| p.clone()).filter(|p| p.contains("m3u8")).collect();
+    assert_eq!(asked, ["/one/master.m3u8"; 2], "the page's request and one look at it, no guesses");
+    let m = sniff(&format!("{base}/two"), 6).await;
+    assert_eq!(found(&m), ["/b/master.m3u8", "/a/master.m3u8"]);
+}
+
+/// Two player pages beside the page's own video: neither is a candidate, both are told of, in
+/// the order of the document.
+#[tokio::test]
+async fn the_player_pages_of_the_article_are_told_of_even_when_dropped() {
+    if !browser_installed() {
+        return;
+    }
+    let _t = turn().await;
+    let blank = || "<!doctype html><html><body><p>x</p></body></html>".to_string();
+    let Some((player, _)) = site("[::1]:0", vec![("/player/2", blank()), ("/player/1", blank())]).await else { return };
+    let frame = |n: u8| format!("<iframe width=\"640\" height=\"360\" src=\"{player}/player/{n}\"></iframe><p>{TEXT}</p>");
+    let html = article(&format!("{}{}{}<video width=\"640\" height=\"360\" src=\"{{{{BASE}}}}/media/own.mp4\"></video>", frame(2), frame(1), frame(2)));
+    let Some((base, _)) = site("127.0.0.1:0", vec![("/page", html)]).await else { return };
+    let m = sniff(&format!("{base}/page"), 5).await;
+    assert_eq!(m.all_streams, [format!("{base}/media/own.mp4")]);
+    assert_eq!(m.players.frame_pages, [format!("{player}/player/2"), format!("{player}/player/1")]);
 }

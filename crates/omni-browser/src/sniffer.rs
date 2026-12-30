@@ -22,6 +22,8 @@ use crate::error::BrowserError;
 use crate::browser::HeadlessBrowserManager;
 use crate::evidence::{vast_candidate, vast_media_files, Diagnostic, NetworkEntry, NetworkLog, PageSnapshot, DIAG_JS, PAGE_FACTS_JS};
 use crate::glomex;
+use crate::http_fetcher::HttpFetcher;
+use crate::playlist::{Group, Masters};
 use crate::recipe::LiveAction;
 use crate::vendor::{self, VendorPass};
 
@@ -199,6 +201,8 @@ const SETTLED_QUIET: Duration = Duration::from_secs(5);
 const FRAME_READ_LIMIT: Duration = Duration::from_secs(3);
 /// At most this many streams are taken from the unnamed players of a page.
 const FRAME_STREAMS_MAX: usize = 4;
+/// Left untouched at the end of a sniff by the search for masters (P28.1), for the reads after it.
+const CUT_MARGIN: Duration = Duration::from_secs(3);
 
 /// Press the next click-to-play player that the DOM script listed
 /// ([`PRESS_MAX`] at most). Fixed text. A press never takes the page elsewhere:
@@ -241,10 +245,22 @@ const PRESS_FRAME_JS: &str = press_js!("t.inside !== false");
 /// What an unnamed player's frame has asked for (P22.3), run inside the frame:
 /// its videos are started muted, as the page's own are, and the media addresses
 /// of its requests and video elements come back as JSON text, then those that
-/// may be a video ad's library or tag. Fixed text.
+/// may be a video ad's library or tag. Last, as `hints`, the addresses that may
+/// be the master of its first `.m3u8` (P28.1): an HLS source's, then what its
+/// scripts asked for before that one, nearest first. Fixed text.
 const FRAME_MEDIA_JS: &str = r#"
             (() => {
                 const urls = [];
+                const hints = [];
+                try {
+                    for (const s of Array.from(document.querySelectorAll('source[type*="mpegurl" i]'))) hints.push(s.src || '');
+                    for (const v of Array.from(document.querySelectorAll('video'))) hints.push(v.currentSrc || v.src || '');
+                    const asked = performance.getEntriesByType('resource');
+                    const first = asked.findIndex((e) => /^[^?#]+\.m3u8([?#]|$)/i.test(e.name));
+                    for (const e of asked.slice(0, Math.max(first, 0)).reverse()) {
+                        if (e.initiatorType === 'xmlhttprequest' || e.initiatorType === 'fetch') hints.push(e.name);
+                    }
+                } catch (e) {}
                 try {
                     for (const v of Array.from(document.querySelectorAll('video'))) {
                         try { v.muted = true; const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
@@ -254,10 +270,11 @@ const FRAME_MEDIA_JS: &str = r#"
                     for (const e of performance.getEntriesByType('resource')) urls.push(e.name);
                     for (const s of Array.from(document.scripts)) urls.push(s.src || '');
                 } catch (e) {}
-                const all = Array.from(new Set(urls)).filter((u) => /^https?:\/\//i.test(u) && u.length <= 2048);
+                const web = (list) => Array.from(new Set(list)).filter((u) => /^https?:\/\//i.test(u) && u.length <= 2048);
+                const all = web(urls);
                 const media = all.filter((u) => /^[^?#]+\.(m3u8|mpd|mp4)([?#]|$)/i.test(u)).slice(0, 40);
                 const ads = all.filter((u) => /ima3|imasdk|vast|vmap|vpaid|doubleclick|googlesyndication/i.test(u)).slice(0, 40);
-                return JSON.stringify(media.concat(ads));
+                return JSON.stringify(media.concat(ads, [{ hints: web(hints).slice(0, 40) }]));
             })()
         "#;
 
@@ -333,6 +350,14 @@ pub struct ArticlePlayers {
     /// an ad tag, blocked or not: a short file beside it may be the ad.
     #[serde(default)]
     pub video_ads: bool,
+    /// The unnamed player pages accepted in the article body (P28.1), in the
+    /// order of the document, each once, also those a later step drops.
+    #[serde(default)]
+    pub frame_pages: Vec<String>,
+    /// Streams in `all_streams` that are one rendition WITHOUT its sound
+    /// (P28.1): the player also asked for the sound apart, and no master was found.
+    #[serde(default)]
+    pub picture_only: Vec<String>,
 }
 
 /// Where on the page a stream was found (P3.14). Only an embed read from the
@@ -595,7 +620,8 @@ fn frame_only(m: DiscoveredMedia, frame_url: &str) -> Option<DiscoveredMedia> {
     let primary_stream = all_streams.first()?.clone();
     let meta = all_streams.iter().map(|u| (u.clone(), StreamMeta { in_article: Some(true), frame: true, ..Default::default() })).collect();
     let frame_of = all_streams.iter().map(|u| (u.clone(), frame_url.to_string())).collect();
-    let players = ArticlePlayers { video_ads: m.players.video_ads, ..Default::default() };
+    let picture_only = m.players.picture_only.iter().filter(|u| all_streams.contains(u)).cloned().collect();
+    let players = ArticlePlayers { video_ads: m.players.video_ads, picture_only, ..Default::default() };
     Some(DiscoveredMedia {
         primary_stream,
         all_streams,
@@ -621,6 +647,8 @@ struct PageVideos {
     alternatives: HashMap<String, String>,
     /// A video-ad script is in the markup.
     ads: bool,
+    /// The unnamed player pages, in the order of the document, taken or not (P28.1).
+    frames: Vec<String>,
 }
 
 /// The DOM script's count of the visible video elements. `None`: it gave none.
@@ -637,7 +665,26 @@ fn page_videos_in(items: &[Value]) -> Option<PageVideos> {
         }
     }
     let ads = v.get("scripts").map(texts).unwrap_or_default().iter().any(|u| is_video_ad_address(u));
-    Some(PageVideos { bare: n("bare")?, outside: n("outside")?, empty: n("empty")?, alternatives, ads })
+    let frames = items
+        .iter()
+        .filter(|i| i.get("type").and_then(Value::as_str) == Some("iframe_page"))
+        .filter_map(|i| i.get("url").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    Some(PageVideos { bare: n("bare")?, outside: n("outside")?, empty: n("empty")?, alternatives, ads, frames })
+}
+
+/// The player pages the article body holds ([`ArticlePlayers::frame_pages`]): those accepted as
+/// candidates, in the order of the last read of the document; one that has left it comes after.
+fn frame_pages(
+    list: &[(u32, String)],
+    meta: &HashMap<String, StreamMeta>,
+    frame_of: &HashMap<String, String>,
+    order: &[String],
+) -> Vec<String> {
+    let mut pages: Vec<String> =
+        list.iter().map(|(_, u)| u).filter(|u| meta.get(*u).is_some_and(|m| m.frame) && !frame_of.contains_key(*u)).cloned().collect();
+    pages.sort_by_key(|u| order.iter().position(|o| o == u).unwrap_or(usize::MAX));
+    pages
 }
 
 /// Whether `url` is a video-ad library or a video ad's tag (P22.3): Google's
@@ -667,13 +714,15 @@ fn is_video_ad_address(url: &str) -> bool {
 
 /// The manifests the page's own document requested that nothing on the page
 /// places (P22.3): a request of any frame inside it is not the article's player.
-fn unplaced_manifests(list: &[(u32, String)], meta: &HashMap<String, StreamMeta>, network: &[NetworkEntry]) -> Vec<String> {
+/// A master in the place of its renditions (P28.1) is one that they were.
+fn unplaced_manifests(list: &[(u32, String)], meta: &HashMap<String, StreamMeta>, network: &[NetworkEntry], masters: &Masters) -> Vec<String> {
     let Some(page_frame) = network.iter().find(|e| e.resource_type.as_deref() == Some("Document")).and_then(|e| e.frame_id.as_ref()) else {
         return Vec::new();
     };
+    let stood_for = |u: &str| masters.masters.iter().find(|(m, _)| m == u).map_or(&[][..], |(_, children)| children.as_slice());
     let manifest = |u: &str| {
         let path = u.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-        path.ends_with(".m3u8") || path.ends_with(".mpd")
+        path.ends_with(".m3u8") || path.ends_with(".mpd") || !stood_for(u).is_empty()
     };
     let unplaced = |u: &str| {
         meta.get(u).is_none_or(|m| m.in_article.is_none() && !m.embedded && !m.link && !m.contextual && !m.elsewhere && !m.declared && !m.frame)
@@ -681,20 +730,191 @@ fn unplaced_manifests(list: &[(u32, String)], meta: &HashMap<String, StreamMeta>
     list.iter()
         .map(|(_, u)| u)
         .filter(|u| manifest(u) && unplaced(u))
-        .filter(|u| network.iter().any(|e| e.url == **u && e.frame_id.as_ref() == Some(page_frame)))
+        .filter(|u| network.iter().any(|e| (e.url == **u || stood_for(u).contains(&e.url)) && e.frame_id.as_ref() == Some(page_frame)))
         .cloned()
         .collect()
 }
 
-/// The media addresses in a frame's answer to [`FRAME_MEDIA_JS`], manifests
-/// first (a file beside a manifest is as often a pre-roll), and whether the
-/// frame asked for a video ad.
-fn frame_media(answer: &str) -> (Vec<String>, bool) {
-    let mut urls: Vec<String> = serde_json::from_str(answer).unwrap_or_default();
+/// The `src` of every iframe, cut at [`FRAME_SRC_MAX`]; `null` for more than 200. Fixed text.
+const FRAME_SRCS_JS: &str = "(() => { const all = Array.from(document.querySelectorAll('iframe')); return all.length > 200 ? null : all.map(f => String(f.src || '').slice(0, 2048)); })()";
+const FRAME_SRC_MAX: usize = 2048;
+
+/// Whether two frame addresses are one, whatever their fragment.
+fn same_frame(a: &str, b: &str) -> bool {
+    let key = |u: &str| {
+        let u = u.split('#').next().unwrap_or("");
+        u.get(..FRAME_SRC_MAX).unwrap_or(u).to_string()
+    };
+    key(a) == key(b)
+}
+
+/// Which of the article's unnamed `players` the frame at `target_url` is (P28.2), so that what
+/// it played is credited to the article: the player at its very address; else the one that was
+/// sent on to it on its own host. That is known only when no iframe of the document asks for
+/// that address (`iframe_srcs`; `None`: they could not be read), and when on that host one
+/// player, one such frame and no other iframe are without their own: a second one may be a
+/// sidebar's, whose video is another story's. `targets`: every frame's address.
+fn player_of_target<'a>(target_url: &str, targets: &[String], players: &'a [String], iframe_srcs: Option<&[String]>) -> Option<&'a String> {
+    if let Some(p) = players.iter().find(|p| same_frame(p, target_url)) {
+        return Some(p);
+    }
+    let (srcs, host) = (iframe_srcs?, omni_core::urlnorm::player_host(target_url)?);
+    let here = |u: &str| omni_core::urlnorm::player_host(u).as_ref() == Some(&host);
+    let any = |list: &[String], u: &str| list.iter().any(|x| same_frame(x, u));
+    let sent_on = |t: &str| !any(players, t) && !any(srcs, t);
+    if !sent_on(target_url) || targets.iter().filter(|t| here(t) && sent_on(t)).count() != 1 {
+        return None;
+    }
+    // An iframe that is no player of the article and is not where it was sent.
+    if srcs.iter().any(|s| here(s) && !any(players, s) && !any(targets, s)) {
+        return None;
+    }
+    let mut waiting = players.iter().filter(|p| here(p) && !any(targets, p));
+    let player = waiting.next()?;
+    waiting.next().is_none().then_some(player)
+}
+
+/// What the frames of one unnamed player asked for ([`FRAME_MEDIA_JS`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FrameAsked {
+    /// Media addresses, manifests first (a file beside a manifest is as often a pre-roll).
+    urls: Vec<String>,
+    /// It asked for a video ad.
+    ads: bool,
+    /// Addresses that may be the master of its first `.m3u8` (P28.1), the likeliest first.
+    hints: Vec<String>,
+}
+
+impl FrameAsked {
+    /// A later answer: what it adds goes behind what is known.
+    fn add(&mut self, later: FrameAsked) {
+        self.ads |= later.ads;
+        for (known, new) in [(&mut self.urls, later.urls), (&mut self.hints, later.hints)] {
+            for u in new {
+                if known.len() < 80 && !known.contains(&u) {
+                    known.push(u);
+                }
+            }
+        }
+    }
+}
+
+/// A frame's answer to [`FRAME_MEDIA_JS`]: addresses, then an object with the hints.
+fn frame_media(answer: &str) -> FrameAsked {
+    let items: Vec<Value> = serde_json::from_str(answer).unwrap_or_default();
+    let texts = |items: &[Value]| -> Vec<String> { items.iter().filter_map(Value::as_str).map(str::to_string).collect() };
+    let mut urls = texts(&items);
     let ads = urls.iter().any(|u| is_video_ad_address(u));
     urls.retain(|u| StreamSniffer::score_stream_url(u) > 0);
     urls.sort_by_key(|u| std::cmp::Reverse(StreamSniffer::score_stream_url(u)));
-    (urls, ads)
+    let mut hints = items.iter().find_map(|i| i.get("hints")).and_then(Value::as_array).map(|h| texts(h)).unwrap_or_default();
+    hints.retain(|u| may_be_a_master(u));
+    FrameAsked { urls, ads, hints }
+}
+
+/// Whether an address says nothing against being a playlist served without its extension (P28.1).
+fn may_be_a_master(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let ext = path.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("", |(_, e)| e);
+    !matches!(
+        ext,
+        "m3u8" | "mpd" | "mp4" | "m4s" | "m4a" | "m4v" | "ts" | "aac" | "mp3" | "webm" | "mov" | "vtt" | "srt" | "js" | "css" | "json" | "xml" | "html"
+            | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "ico" | "woff" | "woff2" | "ttf"
+    )
+}
+
+/// What the page's own document asked for that may be the master of its first `.m3u8` (P28.1):
+/// what was answered as an HLS playlist (`answered`), else what its scripts asked for before it,
+/// nearest first.
+fn page_hints(answered: &[String], network: &[NetworkEntry]) -> Vec<String> {
+    let said: Vec<String> = answered.iter().filter(|u| may_be_a_master(u)).cloned().collect();
+    if !said.is_empty() {
+        return said;
+    }
+    let Some(first) = network.iter().position(|e| crate::playlist::is_m3u8(&e.url)) else { return Vec::new() };
+    let script = |e: &&NetworkEntry| e.resource_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("xhr") || t.eq_ignore_ascii_case("fetch"));
+    network[..first].iter().rev().filter(script).map(|e| e.url.clone()).filter(|u| may_be_a_master(u)).collect()
+}
+
+/// The HLS candidates by player (P28.1): the page's own first, then each unnamed player's.
+fn playlist_groups(
+    list: &[(u32, String)],
+    frame_of: &HashMap<String, String>,
+    frames: &HashMap<String, FrameAsked>,
+    page_url: &str,
+    hints: Vec<String>,
+) -> Vec<Group> {
+    let m3u8 = |u: &&String| crate::playlist::is_m3u8(u);
+    let mut groups = vec![Group { referer: page_url.to_string(), page: true, hints, ..Default::default() }];
+    for u in list.iter().map(|(_, u)| u).filter(m3u8) {
+        let Some(player) = frame_of.get(u) else {
+            groups[0].streams.push(u.clone());
+            continue;
+        };
+        if let Some(g) = groups.iter_mut().find(|g| !g.page && g.referer == *player) {
+            g.streams.push(u.clone());
+            continue;
+        }
+        let asked = frames.get(player).cloned().unwrap_or_default();
+        groups.push(Group {
+            referer: player.clone(),
+            page: false,
+            streams: vec![u.clone()],
+            hints: asked.hints,
+            asked: asked.urls.iter().filter(m3u8).cloned().collect(),
+        });
+    }
+    groups
+}
+
+/// Put each master in the place of the candidates it names (P28.1): where the first of them was,
+/// with their best score, their placement and their player. Sound alone and header files go.
+fn take_masters(
+    found: &Masters,
+    list: &mut Vec<(u32, String)>,
+    meta: &mut HashMap<String, StreamMeta>,
+    frame_of: &mut HashMap<String, String>,
+) {
+    for (master, children) in &found.masters {
+        let theirs = |u: &String| u == master || children.contains(u);
+        let Some(at) = list.iter().position(|(_, u)| theirs(u)) else { continue };
+        let best = list.iter().filter(|(_, u)| theirs(u)).map(|(s, _)| *s).max().unwrap_or(0);
+        let mut place = meta.get(master).copied();
+        for child in children.iter().filter_map(|u| meta.get(u)) {
+            place = Some(StreamMeta::merge_sighting(place, *child));
+        }
+        // A rendition known only from the network has no place, which ranks beside the article's own
+        // videos: its master is ranked no lower than it was, whatever the master's element says.
+        if place.is_some() && children.iter().any(|u| u != master && !meta.contains_key(u)) {
+            place = Some(StreamMeta::merge_sighting(place, StreamMeta::default()));
+        }
+        for u in children {
+            info!("StreamSniffer: {} is the master of {}", log_addr(master), log_addr(u));
+        }
+        let player = children.iter().find_map(|u| frame_of.get(u)).cloned();
+        list[at] = (best, master.clone());
+        let mut i = 0;
+        list.retain(|(_, u)| {
+            i += 1;
+            i - 1 == at || !theirs(u)
+        });
+        for u in children {
+            meta.remove(u);
+            frame_of.remove(u);
+        }
+        if let Some(m) = place {
+            meta.insert(master.clone(), m);
+        }
+        if let Some(p) = player {
+            frame_of.insert(master.clone(), p);
+        }
+    }
+    for u in found.audio.iter().chain(&found.headers).filter(|u| list.iter().any(|(_, x)| x == *u)).cloned().collect::<Vec<_>>() {
+        info!("StreamSniffer: {} is only a player's sound or a stream's header; not taken", log_addr(&u));
+        list.retain(|(_, x)| *x != u);
+        meta.remove(&u);
+        frame_of.remove(&u);
+    }
 }
 
 /// StreamSniffer uses headless Chrome via CDP to navigate complex news websites,
@@ -1298,6 +1518,7 @@ impl StreamSniffer {
         look: Look<'_>,
         embed_check: &mut EmbedCheck,
     ) -> Result<DiscoveredMedia> {
+        let opened = std::time::Instant::now();
         let pass = look.pass;
         // Open blank, install the blocker and every listener, and only then navigate: a
         // player that fetches its playlist the instant the page starts loading is otherwise missed.
@@ -1329,12 +1550,22 @@ impl StreamSniffer {
         // Passive record of what the page requested and got back (P10.1): `net_log`, made by the caller.
         let net_log_req = net_log.clone();
         let stop_flag_resp = stop_flag.clone();
+        // Where the page was answered with an HLS playlist, whatever the address looks like (P28.1).
+        let hls_answers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         if let Ok(mut response_events) = page.event_listener::<EventResponseReceived>().await {
             let net_log_resp = net_log.clone();
+            let hls_answers_resp = hls_answers.clone();
             tokio::spawn(async move {
                 while let Some(event) = response_events.next().await {
                     if stop_flag_resp.load(Ordering::Relaxed) {
                         break;
+                    }
+                    if event.response.mime_type.to_ascii_lowercase().contains("mpegurl") && event.response.url.len() <= 2048 {
+                        if let Ok(mut l) = hls_answers_resp.lock() {
+                            if l.len() < 40 && !l.contains(&event.response.url) {
+                                l.push(event.response.url.clone());
+                            }
+                        }
                     }
                     if let Ok(mut log) = net_log_resp.lock() {
                         log.on_response(
@@ -2185,8 +2416,8 @@ impl StreamSniffer {
         // The visible video elements at the last read, whether a video ad was asked for,
         // and what the unnamed players' frames asked for (P22.3).
         let mut page_videos: Option<PageVideos> = None;
-        let mut frame_ads = false;
         let mut frame_of: HashMap<String, String> = HashMap::new();
+        let mut frames_asked: HashMap<String, FrameAsked> = HashMap::new();
         match tokio::time::timeout(PAGE_CALL_LIMIT, page.evaluate(dom_embed_js)).await {
             Ok(Ok(eval)) => {
                 if let Some(arr) = eval.value().and_then(Value::as_array) {
@@ -2314,7 +2545,7 @@ impl StreamSniffer {
                     }
                 }
                 let left = timeout.saturating_sub(start.elapsed()).min(FRAME_READ_LIMIT);
-                let _ = tokio::time::timeout(left, Self::add_frame_streams(browser, &candidates, &dom_meta, &mut frame_of, &mut frame_ads)).await;
+                let _ = tokio::time::timeout(left, Self::add_frame_streams(browser, &page, &candidates, &dom_meta, &mut frame_of, &mut frames_asked)).await;
             }
 
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2354,12 +2585,30 @@ impl StreamSniffer {
             }
         }
 
+        // One rendition of a player, perhaps without its sound, gives its place to the
+        // player's master (P28.1). Never past what the sniff has left before it is cut.
+        let mut found_list = candidates.lock().await.clone();
+        let mut found_meta = dom_meta.lock().await.clone();
+        let order = page_videos.as_ref().map(|v| v.frames.clone()).unwrap_or_default();
+        let frame_pages = frame_pages(&found_list, &found_meta, &frame_of, &order);
+        let mut masters = Masters::default();
+        // A vendor pass takes only its vendor's own addresses.
+        if pass.is_none() && found_list.iter().any(|(_, u)| crate::playlist::is_m3u8(u)) {
+            let answered = hls_answers.lock().map(|l| l.clone()).unwrap_or_default();
+            let network = net_log.lock().map(|log| log.entries()).unwrap_or_default();
+            let groups = playlist_groups(&found_list, &frame_of, &frames_asked, target_url, page_hints(&answered, &network));
+            let overrun = if look.article.is_some() { FRAME_OVERRUN } else { SNIFF_OVERRUN };
+            let left = (timeout + overrun).saturating_sub(opened.elapsed() + CUT_MARGIN);
+            masters = crate::playlist::find_masters(&HttpFetcher::new(), &omni_core::egress_proxy::allow(), &groups, left).await;
+            take_masters(&masters, &mut found_list, &mut found_meta, &mut frame_of);
+        }
+
         // 10. Compile all streams and primary stream; the page's declared
         // video first takes the place of its smaller renditions (P21.7).
         let played: HashSet<String> =
             net_log.lock().map(|log| log.entries().into_iter().map(|e| e.url).collect()).unwrap_or_default();
         let (declared_list, declared_meta) =
-            supersede_renditions(candidates.lock().await.clone(), &*dom_meta.lock().await, &page_url, &played);
+            supersede_renditions(found_list, &found_meta, &page_url, &played);
         // The card names the article's unnamed players by host (P21.6d),
         // whether or not one is taken: the player's page, not its streams' servers.
         snapshot.frame_hosts = crate::evidence::frame_hosts(
@@ -2397,12 +2646,14 @@ impl StreamSniffer {
                 log_addr(best_url)
             );
 
-            let all_urls = sorted_candidates.iter().map(|(_, u)| u.clone()).collect();
+            let all_urls: Vec<String> = sorted_candidates.iter().map(|(_, u)| u.clone()).collect();
             let players = ArticlePlayers {
                 bare: page_videos.as_ref().filter(|v| v.outside == 0).map_or(0, |v| v.bare),
-                streams: unplaced_manifests(&sorted_candidates, &meta, &snapshot.network),
-                video_ads: ads_asked.load(Ordering::Relaxed) || frame_ads || page_videos.as_ref().is_some_and(|v| v.ads),
+                streams: unplaced_manifests(&sorted_candidates, &meta, &snapshot.network, &masters),
+                video_ads: ads_asked.load(Ordering::Relaxed) || frames_asked.values().any(|f| f.ads) || page_videos.as_ref().is_some_and(|v| v.ads),
                 alternatives: page_videos.map(|v| v.alternatives).unwrap_or_default(),
+                frame_pages,
+                picture_only: masters.picture_only.into_iter().filter(|u| all_urls.contains(u)).collect(),
             };
 
             Ok(DiscoveredMedia {
@@ -2462,6 +2713,13 @@ impl StreamSniffer {
         }
     }
 
+    /// The `src` of every iframe of the page's document. `None`: the page did not say in
+    /// time, or has too many to tell.
+    async fn iframe_srcs(page: &chromiumoxide::Page) -> Option<Vec<String>> {
+        let eval = tokio::time::timeout(Duration::from_secs(1), page.evaluate(FRAME_SRCS_JS)).await.ok()?.ok()?;
+        Some(eval.value()?.as_array()?.iter().filter_map(Value::as_str).map(str::to_string).collect())
+    }
+
     /// What the frames of the article's unnamed players asked for (P22.3).
     /// Such a frame lives in its own target, so its requests never reach the
     /// page's listeners; each is asked by a fixed script what it loaded. Its
@@ -2469,10 +2727,11 @@ impl StreamSniffer {
     /// yt-dlp reads that first, and takes the stream when it cannot.
     async fn add_frame_streams(
         browser: &Browser,
+        page: &chromiumoxide::Page,
         candidates: &Mutex<Vec<(u32, String)>>,
         meta: &Mutex<HashMap<String, StreamMeta>>,
         frame_of: &mut HashMap<String, String>,
-        frame_ads: &mut bool,
+        frames_asked: &mut HashMap<String, FrameAsked>,
     ) {
         use chromiumoxide::cdp::browser_protocol::target::{
             AttachToTargetParams, DetachFromTargetParams, EventReceivedMessageFromTarget, GetTargetsParams,
@@ -2492,17 +2751,12 @@ impl StreamSniffer {
             "params": { "expression": FRAME_MEDIA_JS, "returnByValue": true, "userGesture": true },
         })
         .to_string();
-        for info in targets.result.target_infos.iter().filter(|t| t.r#type == "iframe") {
-            // The player's page itself, or where it was redirected on its own host.
-            let host = omni_core::urlnorm::player_host(&info.url);
-            let same = |p: &&String| **p == info.url;
-            let Some(player) = players
-                .iter()
-                .find(same)
-                .or_else(|| players.iter().find(|p| host.is_some() && omni_core::urlnorm::player_host(p) == host))
-            else {
-                continue;
-            };
+        let frames: Vec<_> = targets.result.target_infos.iter().filter(|t| t.r#type == "iframe").collect();
+        let addresses: Vec<String> = frames.iter().map(|t| t.url.clone()).collect();
+        // Asked only for a frame that is not at a player's own address.
+        let srcs = if addresses.iter().all(|t| players.iter().any(|p| same_frame(p, t))) { None } else { Self::iframe_srcs(page).await };
+        for info in frames {
+            let Some(player) = player_of_target(&info.url, &addresses, &players, srcs.as_deref()) else { continue };
             let Ok(mut answers) = browser.event_listener::<EventReceivedMessageFromTarget>().await else { return };
             let mut attach = AttachToTargetParams::new(info.target_id.clone());
             attach.flatten = Some(false);
@@ -2527,8 +2781,9 @@ impl StreamSniffer {
                 None
             };
             let _ = browser.execute(DetachFromTargetParams { session_id: Some(session_id) }).await;
-            let (urls, ads) = frame_media(answer.as_deref().unwrap_or("[]"));
-            *frame_ads |= ads;
+            let asked = frame_media(answer.as_deref().unwrap_or("[]"));
+            let urls = asked.urls.clone();
+            frames_asked.entry(player.clone()).or_default().add(asked);
             for url in urls {
                 let mut m = meta.lock().await;
                 let mut list = candidates.lock().await;
@@ -2936,6 +3191,8 @@ fn pick_pass(first: Sniffed, second: Sniffed, pass: &VendorPass) -> Sniffed {
     let players = ArticlePlayers {
         alternatives: m1_players.alternatives,
         video_ads: m1_players.video_ads || m2.players.video_ads,
+        frame_pages: m1_players.frame_pages,
+        picture_only: m1_players.picture_only,
         ..Default::default()
     };
     let mut meta: HashMap<String, StreamMeta> = m2.meta.get(&best).map(|m| (best.clone(), *m)).into_iter().collect();
@@ -3373,7 +3630,7 @@ const ORPHAN_DECLARED_MAX_SCORE: u32 = 39;
 /// Query parameters (lower-cased) that only sign, time-limit or cache-bust an
 /// address, never name another file: left out of [`rendition_key`]. Every
 /// `x-amz-…` parameter is left out too.
-const VOLATILE_QUERY_KEYS: &[&str] = &[
+pub(crate) const VOLATILE_QUERY_KEYS: &[&str] = &[
     "token", "t", "e", "exp", "expires", "signature", "sig", "key-pair-id", "policy", "hdnts", "hdnea", "st", "md5",
     "hash", "auth", "_",
 ];
@@ -3539,6 +3796,39 @@ mod tests {
             mime: mime.map(str::to_string),
             resource_type: Some(kind.to_string()),
             frame_id: Some(frame.to_string()),
+        }
+    }
+
+    /// P28.2: whose video a frame played is said only when it can be known.
+    #[test]
+    fn a_frame_is_a_players_only_at_its_address_or_when_sent_on_alone() {
+        let at = |paths: &[&str]| paths.iter().map(|p| format!("https://player.example-video.test{p}")).collect::<Vec<String>>();
+        let one = |p: &str| at(&[p]).remove(0);
+        let whose = |target: &str, targets: &[&str], players: &[&str], srcs: Option<&[&str]>| {
+            let (players, srcs) = (at(players), srcs.map(at));
+            player_of_target(&one(target), &at(targets), &players, srcs.as_deref()).cloned()
+        };
+        // Its own address, whatever the document says and whatever the fragment.
+        assert_eq!(whose("/p/1#t=5", &["/p/1#t=5", "/p/2"], &["/p/2", "/p/1"], None), Some(one("/p/1")));
+        // Sent on, alone.
+        assert_eq!(whose("/embed/1", &["/embed/1"], &["/p/1"], Some(&["/p/1"])), Some(one("/p/1")));
+        assert_eq!(whose("/embed/1", &["/embed/1", "/p/2"], &["/p/1", "/p/2"], Some(&["/p/1", "/p/2"])), Some(one("/p/1")));
+        // A sidebar's iframe with its own src: beside the article's player, sent on or not there yet.
+        assert_eq!(whose("/side/9", &["/side/9"], &["/p/1"], Some(&["/p/1", "/side/9"])), None);
+        assert_eq!(whose("/side/9", &["/side/9", "/embed/1"], &["/p/1"], Some(&["/p/1", "/side/9"])), None);
+        assert_eq!(whose("/embed/1", &["/side/9", "/embed/1"], &["/p/1"], Some(&["/p/1", "/side/9"])), Some(one("/p/1")));
+        // Two frames sent on, or two players without their frame: which is whose is not known.
+        assert_eq!(whose("/embed/1", &["/embed/1", "/embed/9"], &["/p/1"], Some(&["/p/1", "/side/9"])), None);
+        assert_eq!(whose("/embed/1", &["/embed/1"], &["/p/1", "/p/2"], Some(&["/p/1", "/p/2"])), None);
+        // The sidebar's was sent on, and the article's is not there yet, or is at its address.
+        assert_eq!(whose("/embed/9", &["/embed/9"], &["/p/1"], Some(&["/p/1", "/side/9"])), None);
+        assert_eq!(whose("/embed/9", &["/embed/9", "/p/1"], &["/p/1"], Some(&["/p/1", "/side/9"])), None);
+        // The document could not be read.
+        assert_eq!(whose("/embed/1", &["/embed/1"], &["/p/1"], None), None);
+        // Another host's frame, and an address that is none.
+        let players = at(&["/p/1"]);
+        for other in ["https://ads.example.test/e/1", "about:blank", ""] {
+            assert_eq!(player_of_target(other, &[other.to_string()], &players, Some(&players)), None, "{other}");
         }
     }
 
@@ -5119,6 +5409,33 @@ mod tests {
         assert!(frame_meta.merged(frame_meta).frame);
         assert!(!frame_meta.merged(embed).frame);
         assert!(!embed.merged(frame_meta).frame);
+    }
+
+    /// P28.1: the player above the article's body is `Some(false)`, its rendition only a network
+    /// request. The master in the rendition's place stays ahead of the body's embed, and the page's own
+    /// video beside an unnamed frame, as the rendition was.
+    #[test]
+    fn a_master_is_ranked_no_lower_than_the_rendition_it_stands_for() {
+        let (master, child, embed) = ("https://cdn.example/id/master.m3u8", "https://cdn.example/id/720p/index.m3u8", "https://www.youtube.com/watch?v=iNtHeBoDy01");
+        let outside = StreamMeta { in_article: Some(false), ..Default::default() };
+        let inside = StreamMeta { in_article: Some(true), ..Default::default() };
+        let found = Masters { masters: vec![(master.into(), vec![child.into()])], ..Default::default() };
+        for other in [(embed, inside), (FRAME, StreamMeta { frame: true, ..inside })] {
+            for place in [outside, StreamMeta { elsewhere: true, ..outside }, StreamMeta { declared: true, ..Default::default() }] {
+                let mut list = vec![(100, master.to_string()), (100, child.to_string()), (95, other.0.to_string())];
+                let mut meta: HashMap<String, StreamMeta> = [(master.to_string(), place), (other.0.to_string(), other.1)].into();
+                take_masters(&found, &mut list, &mut meta, &mut HashMap::new());
+                let (list, meta) = frames_only_alone(list, meta);
+                let (sorted, _) = final_candidates(list, &meta);
+                assert_eq!(sorted[0].1, master, "{} {place:?}", other.0);
+                assert!(!sorted.iter().any(|(_, u)| u == child || u == FRAME), "{sorted:?}");
+            }
+        }
+        // Both placed outside: it stays behind the article's own.
+        let mut list = vec![(100, master.to_string()), (100, child.to_string()), (95, embed.to_string())];
+        let mut meta: HashMap<String, StreamMeta> = [(master.to_string(), outside), (child.to_string(), outside), (embed.to_string(), inside)].into();
+        take_masters(&found, &mut list, &mut meta, &mut HashMap::new());
+        assert_eq!(final_candidates(list, &meta).0[0].1, embed);
     }
 
     #[test]

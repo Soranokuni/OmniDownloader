@@ -168,6 +168,68 @@ impl HttpFetcher {
         bail!("too many redirects")
     }
 
+    /// A small text a player's page asked for (P28.1), with that page as referer, and the
+    /// address it was answered at. The rule is the sniffing browser's own (what `allow` admits
+    /// it may reach too), checked and pinned at every hop. Never a cookie.
+    pub(crate) async fn get_with_referer(
+        &self,
+        url: &str,
+        referer: &str,
+        allow: &omni_core::net::CidrSet,
+        deadline: Instant,
+        cap: usize,
+    ) -> Result<(String, Vec<u8>)> {
+        // As a header it has no fragment, and the parser has escaped everything else.
+        let referer = Url::parse(referer).ok().map(|mut u| {
+            u.set_fragment(None);
+            u.to_string()
+        });
+        let mut current = Url::parse(url).map_err(|_| anyhow!("not an address"))?;
+        for _hop in 0..=MAX_REDIRECTS {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("no time left");
+            }
+            let checked = omni_core::net::check_public(current.as_str(), allow, left).await.map_err(|e| anyhow!("fetch refused: {e}"))?;
+            let host = current.host_str().unwrap_or("").to_string();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("no time left");
+            }
+            let mut builder = reqwest::Client::builder().redirect(Policy::none()).timeout(left).user_agent(crate::browser::current_user_agent());
+            if !checked.addrs.is_empty() {
+                builder = builder.resolve_to_addrs(&host, &checked.addrs);
+            }
+            let strip = |e: reqwest::Error| anyhow!("{host}: {}", e.without_url());
+            let mut request = builder.build().map_err(strip)?.get(current.clone());
+            if let Some(r) = &referer {
+                request = request.header(reqwest::header::REFERER, r);
+            }
+            let mut resp = request.send().await.map_err(strip)?;
+            if resp.status().is_redirection() {
+                current = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|l| current.join(l).ok())
+                    .ok_or_else(|| anyhow!("redirect without a usable address"))?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                bail!("{host} answered {}", resp.status().as_u16());
+            }
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(strip)? {
+                if body.len() + chunk.len() > cap {
+                    bail!("{host}: the answer is larger than {cap} bytes");
+                }
+                body.extend_from_slice(&chunk);
+            }
+            return Ok((current.to_string(), body));
+        }
+        bail!("too many redirects")
+    }
+
     /// The raw bytes of an article picture (P10.11b): same rule as a recipe
     /// fetch, but up to 2 MiB, and 10 s for the whole fetch (every hop and
     /// resolve), so a slow picture leaves time for the next candidate. The
