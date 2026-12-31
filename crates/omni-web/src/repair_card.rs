@@ -3,7 +3,7 @@
 //! against the page's, and the article-picture evidence. Built from the held
 //! repair attempt alone; hosts only, never a full address.
 
-use omni_core::repository::RepairAttempt;
+use omni_core::repository::{PlayerDelivery, RepairAttempt};
 use serde_json::{json, Value};
 
 /// `found` for the card: `shipped` | `recipe` | `llm` | `other`.
@@ -79,10 +79,25 @@ pub fn build_auto_delivered(attempt: &RepairAttempt, approvals: i64) -> Option<V
     let source_host = attempt.held_url.as_deref().and_then(|u| omni_core::net::parse_public_url(u).ok()).map(|(_, h)| h);
     Some(json!({
         "auto_delivered": true,
+        "by": "recipe",
         "recipe_approvals": approvals,
         "source_host": source_host,
         "wrong_video": attempt.mcr_decision.as_deref() == Some("rejected"),
     }))
+}
+
+/// The Completed card's `repair` object for a video an unnamed player gave without approval
+/// (P28.2). `None` once MCR approved that player: its videos are then as any other's.
+pub fn build_player_delivered(player: &PlayerDelivery) -> Option<Value> {
+    (!player.approved).then(|| {
+        json!({
+            "auto_delivered": true,
+            "by": "player",
+            "recipe_approvals": Value::Null,
+            "source_host": player.host,
+            "wrong_video": player.wrong_video,
+        })
+    })
 }
 
 /// The card's `repair` object with how many verified candidates MCR could still
@@ -134,6 +149,17 @@ mod tests {
     }
 
     #[test]
+    fn a_players_card_names_its_host_until_mcr_approved_that_player() {
+        let mut p = PlayerDelivery { host: "player.example-video.test".into(), wrong_video: false, approved: false };
+        let want = |wrong: bool| json!({"auto_delivered": true, "by": "player", "recipe_approvals": null, "source_host": "player.example-video.test", "wrong_video": wrong});
+        assert_eq!(build_player_delivered(&p), Some(want(false)));
+        p.wrong_video = true;
+        assert_eq!(build_player_delivered(&p), Some(want(true)));
+        p.approved = true;
+        assert_eq!(build_player_delivered(&p), None);
+    }
+
+    #[test]
     fn the_card_describes_the_held_candidate_not_the_first_one() {
         let v = build(&attempt(), Some("admin"), 4).unwrap();
         assert_eq!(v["source_host"], "cdn.news.example");
@@ -150,6 +176,7 @@ mod tests {
         let mut a = attempt();
         a.outcome = Some("auto_delivered".into());
         let v = build_auto_delivered(&a, 6).unwrap();
+        assert_eq!(v["by"], "recipe");
         assert_eq!((v["auto_delivered"].clone(), v["recipe_approvals"].clone(), v["wrong_video"].clone()), (json!(true), json!(6), json!(false)));
         assert_eq!(v["source_host"], "cdn.news.example");
         assert!(!v.to_string().contains("SECRET"));

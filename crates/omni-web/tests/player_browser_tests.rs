@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use omni_browser::browser::HeadlessBrowserManager;
@@ -57,19 +57,44 @@ async fn page_in_frame(AxumPath(name): AxumPath<String>, Query(query): Query<Has
     Html(html).into_response()
 }
 
+/// A held video's preview, by ranges as the server's: a minute of silence, which a `<video>` plays; its contact sheet, a picture.
+async fn preview(AxumPath((_, kind)): AxumPath<(i64, String)>, headers: HeaderMap) -> Response {
+    if kind != "video" {
+        return ([(header::CONTENT_TYPE, "image/svg+xml")], "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='270'/>").into_response();
+    }
+    let (rate, len) = (8000u32, 60 * 8000u32);
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((36 + len).to_le_bytes());
+    wav.extend(*b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    // PCM, one channel, 8 bits.
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(rate.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend([1, 0, 8, 0]);
+    wav.extend(*b"data");
+    wav.extend(len.to_le_bytes());
+    wav.resize(wav.len() + len as usize, 128);
+    let total = wav.len();
+    let from = headers.get(header::RANGE).and_then(|r| r.to_str().ok()?.strip_prefix("bytes=")?.split('-').next()?.parse().ok()).unwrap_or(0usize).min(total - 1);
+    let range = format!("bytes {from}-{}/{total}", total - 1);
+    (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_TYPE, "audio/wav".to_string()), (header::ACCEPT_RANGES, "bytes".into()), (header::CONTENT_RANGE, range)], wav.split_off(from)).into_response()
+}
+
 /// What a framed page gets before its module: the faked server, no event stream, and a
 /// ResizeObserver by the clock, as a browser that only dumps the page draws no frames to run its own.
 const FAKE_SERVER: &str = "window.fetch = (...args) => parent.fakeFetch(...args);
 window.EventSource = class { close() {} };
 window.ResizeObserver = class {
-  constructor(changed) { this.changed = changed; }
+  constructor(changed) { this.changed = changed; this.timers = []; }
   observe(node) {
     let was = '';
-    setInterval(() => {
+    this.timers.push(setInterval(() => {
       const now = `${node.offsetWidth}/${node.offsetHeight}`;
       if (now !== was) { was = now; this.changed([]); }
-    }, 20);
+    }, 20));
   }
+  disconnect() { this.timers.splice(0).forEach(clearInterval); }
 };";
 
 fn unescaped(html: &str) -> String {
@@ -89,6 +114,7 @@ async fn passes_in_a_browser(what: &str, checks: &'static str) {
         .route("/fake.js", js(FAKE_SERVER))
         .route("/page/:name", get(page_in_frame))
         .route("/static/:name", get(asset))
+        .route("/api/jobs/:id/preview/:kind", get(preview))
         .route("/api/jobs/:id/source/strip", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], strip()) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}/", listener.local_addr().unwrap());

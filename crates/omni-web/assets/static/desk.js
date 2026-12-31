@@ -9,14 +9,14 @@
  */
 
 import { api, el, render, safeHref, icon } from '/static/app.js?v=11';
-import { toast, clearError } from '/static/toast.js?v=29';
-import { STATUS, isPhoto, needsAttention } from '/static/status.js?v=29';
-import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=41';
-import { undoToast, pressAnswered } from '/static/undo.js?v=30';
-import { confirmDialog } from '/static/dialog.js?v=29';
-import { openPlayer } from '/static/player.js?v=4';
+import { toast, clearError } from '/static/toast.js?v=30';
+import { STATUS, isPhoto, needsAttention } from '/static/status.js?v=30';
+import { waitingNow, expectOwn, forgetOwn } from '/static/notify.js?v=42';
+import { undoToast, pressAnswered } from '/static/undo.js?v=31';
+import { confirmDialog } from '/static/dialog.js?v=30';
+import { openPlayer } from '/static/player.js?v=5';
 import { rangeText, toFrames } from '/static/timecode.js?v=1';
-import { t, tn, has } from '/static/text.js?v=27';
+import { t, tn, has } from '/static/text.js?v=28';
 
 /** What a job is doing, for a person (`stage.<STAGE>` in text.el.js). */
 const STAGES = ['QUEUED', 'EXTRACT', 'DOWNLOAD', 'PROBE', 'TRANSCODE', 'REWRAP', 'VERIFY', 'DELIVER', 'ARCHIVE', 'DONE'];
@@ -1156,27 +1156,44 @@ export function confirmWrongVideo(name, what) {
   });
 }
 
-/** MCR says a video that a trusted recipe delivered without approval was the wrong one (P10.16a):
- *  the recipe loses its trust on that site. The file is already in Dalet and is never touched. */
+/** Delivered without approval from a player MCR has not approved yet (P28), not by a trusted recipe. */
+const byPlayer = (job) => !!job.repair && job.repair.by === 'player';
+
+/** MCR says a video that was delivered without approval was the wrong one (P10.16a, P28.3): the
+ *  trusted recipe loses its trust on that site, or the player's next videos wait for MCR. The file
+ *  is in the delivery folder and is never touched. */
 export async function wrongVideoJob(job, after) {
   const name = deliveredName(job);
-  if (!(await confirmWrongVideo(name, [t('desk.wrong.auto.body1'), t('desk.wrong.auto.body2')]))) return;
+  // Only one MCR marked «Έγινε ingest» is known to be in Dalet.
+  const [where, done] = job.ingested_at
+    ? [t('desk.wrong.auto.body2_ingested'), t('desk.wrong.auto.done_ingested')]
+    : [t('desk.wrong.auto.body2'), t('desk.wrong.auto.done')];
+  if (!(await confirmWrongVideo(name, [t(byPlayer(job) ? 'desk.wrong.player.body1' : 'desk.wrong.auto.body1'), where]))) return;
   try {
     await api(`/api/jobs/${job.id}/wrong-video`, { method: 'POST' });
-    toast(t('desk.wrong.auto.done'), 'ok');
+    toast(done, 'ok');
     after();
   } catch (e) { toast(e.message, 'bad'); }
 }
 
-/** The note of a delivery that skipped MCR's approval, with "Λάθος βίντεο" while MCR has not pressed it; null for other jobs. */
+/** The words of such a delivery: a new player with its site, or a trusted recipe with its approvals, if any. */
+function autoDeliveredText(repair) {
+  if (repair.by === 'player') return repair.source_host ? t('desk.auto.player', { host: repair.source_host }) : t('desk.auto.player_unknown');
+  const n = Number(repair.recipe_approvals) || 0;
+  return n > 0 ? t('desk.auto.note', { n }) : t('desk.auto.note_none');
+}
+
+/** The note of a delivery that skipped MCR's approval, with "Λάθος βίντεο" while MCR has not pressed
+ *  it; null for other jobs. A new player's note goes once MCR took the video or closed it; one MCR
+ *  called wrong says so for good, so that nobody else takes it. */
 export function autoDeliveredNode(job, after) {
   const repair = job && job.repair;
   if (!repair || repair.auto_delivered !== true) return null;
-  const n = Number(repair.recipe_approvals) || 0;
+  if (byPlayer(job) && !repair.wrong_video && (job.ingested_at || job.done_at)) return null;
   return el('div', { class: 'jc-found auto-delivered' },
-    el('span', {}, t('desk.auto.note', { n })),
+    el('span', {}, autoDeliveredText(repair)),
     repair.wrong_video
-      ? el('span', { class: 'badge bad gap-left' }, t('desk.auto.revoked'))
+      ? el('span', { class: 'badge bad gap-left' }, t(byPlayer(job) ? 'desk.auto.player_wrong' : 'desk.auto.revoked'))
       : el('button', {
         class: 'btn btn-danger gap-left', type: 'button',
         title: t('desk.auto.wrong_title'),

@@ -184,8 +184,9 @@ fn hls_player([master, level, ..]: [&str; 4]) -> String {
 }
 
 /// What a journalist's count makes of a page: the streams seen, the videos queued beside the job's
-/// own, and those offered.
-async fn counted(bin: &Path, dir: &Path, count: i64, body: &str, mut files: Vec<(&'static str, Vec<u8>)>) -> [Vec<String>; 3] {
+/// own, and those offered. `levels`: what the players ask for beside the master before each, which the
+/// sniff leaves out (P28.1); put back here, as when a master cannot be read.
+async fn counted(bin: &Path, dir: &Path, count: i64, levels: &[[&str; 4]], body: &str, mut files: Vec<(&'static str, Vec<u8>)>) -> [Vec<String>; 3] {
     omni_browser::adblock::UnifiedAdBlocker::init(dir.join("adblock"));
     files.push(("/a/story", page(body, "")));
     let port = site(files).await;
@@ -197,7 +198,13 @@ async fn counted(bin: &Path, dir: &Path, count: i64, body: &str, mut files: Vec<
     repo.enqueue(&new, DEFAULT_DEDUP_WINDOW_HOURS).unwrap();
     let mut job = repo.lease_job(OWNER, 180).unwrap().unwrap();
     let bundle = StreamSniffer::extract_media_bundle(&job.url, 5).await.unwrap();
-    let (streams, _) = split_other_stories(bundle.all_streams.clone(), &bundle.meta);
+    let (mut streams, _) = split_other_stories(bundle.all_streams.clone(), &bundle.meta);
+    for [master, level, ..] in levels {
+        let at = |path: &str| streams.iter().position(|u| u.ends_with(path));
+        assert!(at(level).is_none(), "a level beside its master: {streams:?}");
+        let master = at(master).unwrap_or_else(|| panic!("the player's master was not seen: {streams:?}"));
+        streams.insert(master + 1, format!("http://127.0.0.1:{port}{level}"));
+    }
     let (cancel, probes) = (CancellationToken::new(), omni_broadcast::downloader::ProbeCache::new());
     let facts = article_facts(&engine, &probes, &job, &bundle.primary_stream, &streams, PageLook::of(&bundle), &cancel).await;
     queue_article_siblings(&repo, OWNER, &mut job, &bundle.primary_stream, &streams, &facts);
@@ -217,8 +224,8 @@ async fn a_count_never_takes_a_level_of_the_same_video_for_the_next_one() {
     let dir = tempfile::tempdir().unwrap();
     let one = ["/mp4:web/one.mp4/playlist.m3u8", "/mp4:web/one.mp4/chunklist_w17.m3u8", "/mp4:web/one.mp4/init.mp4", "/mp4:web/one.mp4/part0.mp4"];
     let files = hls(&bin, dir.path(), 4, one).await;
-    let [seen, queued, offered] = counted(&bin, dir.path(), 2, &format!("{}{POST}", hls_player(one)), files).await;
-    assert!(seen.iter().any(|u| u == one[1]), "the player asked for no level, so the test proves nothing: {seen:?}");
+    let [seen, queued, offered] = counted(&bin, dir.path(), 2, &[one], &format!("{}{POST}", hls_player(one)), files).await;
+    assert!(seen.iter().any(|u| u == one[1]), "{seen:?}");
     assert_eq!(queued, ["https://x.com/someone/status/1900000000000000001"]);
     assert_eq!(offered, [one[1]]);
 }
@@ -230,7 +237,7 @@ async fn a_count_passes_over_an_address_that_is_gone() {
     let Some(bin) = tools(true) else { return };
     let dir = tempfile::tempdir().unwrap();
     let files = vec![("/media/one.mp4", clip(&bin, dir.path(), 4).await)];
-    let [seen, queued, offered] = counted(&bin, dir.path(), 2, &format!("{}{}{POST}", video("gone"), video("one")), files).await;
+    let [seen, queued, offered] = counted(&bin, dir.path(), 2, &[], &format!("{}{}{POST}", video("gone"), video("one")), files).await;
     assert!(seen.iter().any(|u| u == "/media/gone.mp4"), "the dead file was not seen, so the test proves nothing: {seen:?}");
     assert_eq!((queued, offered), (vec!["/media/one.mp4".to_string()], vec!["/media/gone.mp4".to_string()]));
 }
@@ -245,7 +252,7 @@ async fn a_count_takes_the_sites_second_hls_video() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = hls(&bin, dir.path(), 4, one).await;
         files.extend(hls(&bin, dir.path(), 7, two).await);
-        let [seen, queued, _] = counted(&bin, dir.path(), count, &format!("{}{}", hls_player(one), hls_player(two)), files).await;
+        let [seen, queued, _] = counted(&bin, dir.path(), count, &[one, two], &format!("{}{}", hls_player(one), hls_player(two)), files).await;
         assert!(seen.iter().any(|u| u == two[1]), "{seen:?}");
         assert_eq!(queued, [two[0]], "count {count}");
     }
@@ -319,8 +326,8 @@ fn the_player_page_is_opened_only_when_nothing_of_the_player_was_read() {
     assert_eq!(unread_frame_page(Some("https://x.com/i/status/1"), &frames[..1], &none), None);
 
     let src = include_str!("worker.rs");
-    assert!(src.contains("let (trust, frame_host) = frame_trust(repo, job_id, primary_is_frame, &player_page);"));
-    assert!(src.contains("let (trust, host) = frame_trust(repo, job_id, true, &page);"));
+    assert!(src.contains("primary_is_frame.then_some(PlayerSeen { page: &player_page, stream: &primary,"));
+    assert!(src.contains("let player = PlayerSeen { page: &page, stream: &stream,"));
 }
 
 /// A child of `parent` at `url`, leased, with the length its video had when it was queued.
@@ -414,35 +421,32 @@ fn a_file_beside_a_manifest_no_element_accounts_for_is_not_a_player() {
     assert_eq!(after(2), (true, false), "one element more than the manifests: which is whose is not known");
 }
 
-/// Review of P22.3, the open point: a known player's frame that gives only a pre-roll file.
+/// Review of P22.3, the open point: a known player's frame that gives only a pre-roll file. Its
+/// length is read from the downloaded file (P28.2).
 #[tokio::test]
 async fn a_known_players_short_file_waits_for_mcr_when_its_frame_asks_for_ads() {
     let Some(bin) = tools(false) else { return };
     let dir = tempfile::tempdir().unwrap();
-    let port = site(vec![("/spot.mp4", clip(&bin, dir.path(), 15).await), ("/story.mp4", clip(&bin, dir.path(), 40).await)]).await;
-    let repo = Repository::new(dir.path().join("omni.db")).unwrap();
-    let engine = engine(&repo, &bin, dir.path());
-    let ask = |file: &str, video_ads: bool| {
-        let url = format!("http://127.0.0.1:{port}/{file}");
-        let bundle = omni_browser::sniffer::DiscoveredMedia {
-            primary_stream: url.clone(),
-            all_streams: vec![url.clone()],
-            meta: Default::default(),
-            user_agent: "UA".into(),
-            referer: "https://www.example-news.gr/a/1".into(),
-            cookies: None,
-            frame_of: Default::default(),
-            players: ArticlePlayers { video_ads, ..Default::default() },
-        };
-        let engine = &engine;
-        async move { may_be_the_players_ad(engine, &omni_broadcast::downloader::ProbeCache::new(), 1, &url, &bundle, &CancellationToken::new()).await }
-    };
-    assert!(ask("spot.mp4", true).await);
-    assert!(ask("gone.mp4", true).await, "a length that is not known proves nothing");
-    assert!(!ask("story.mp4", true).await);
-    assert!(!ask("spot.mp4", false).await, "no ad was asked for: the player's approval stands");
-    let src = include_str!("worker.rs");
-    assert_eq!(src.matches("trust == FrameTrust::Trusted").count(), 2, "both ways a known player's video is taken ask");
+    for (secs, video_ads, waits) in [(15, true, Some(Why::Short)), (40, true, None), (15, false, None)] {
+        let file = dir.path().join(format!("sound{secs}.mp4"));
+        let (picture, sound) = (format!("testsrc=duration={secs}:size=160x120:rate=10"), format!("sine=duration={secs}"));
+        let args = ["-y", "-loglevel", "error", "-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file.to_string_lossy()].map(str::to_string);
+        let made = omni_core::process::run_capture(&bin.join("ffmpeg.exe"), args, Duration::from_secs(60)).await.unwrap();
+        assert!(made.success, "{}", made.stderr_tail);
+        let judged = auto_decision::judge_player(&PlayerEvidence {
+            auto_approve: true,
+            host: HostStanding::Approved,
+            page: "https://player.example-video.test/e/1",
+            stream: "https://cdn.example-video.test/spot.mp4",
+            frame_pages: &[],
+            picture_only: &[],
+            page_on_other_articles: false,
+            video_ads,
+        });
+        let Decision::Auto { min_secs } = judged else { panic!("{judged:?}") };
+        let probe = omni_broadcast::probe::probe(&bin.join("ffprobe.exe"), &file).await.unwrap();
+        assert_eq!(auto_decision::judge_source(&probe, min_secs), waits, "{secs} s, ads asked for: {video_ads}");
+    }
 }
 
 // ------------------------------------------------------------------ the same video for a second journalist (P22.4)
@@ -506,6 +510,7 @@ impl Twice {
                 hold_hours: 24,
                 held_max_bytes: 20 << 30,
                 auto_deliver_after_approvals: 5,
+                auto_approve: true,
                 llm: repair::LlmCfg::default(),
                 egress_allow: loopback(),
             },

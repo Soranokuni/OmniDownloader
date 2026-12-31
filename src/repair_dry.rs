@@ -384,7 +384,7 @@ fn ladder_verdict(mode: RepairMode, ladder: &Ladder) -> String {
             let what = match mode {
                 RepairMode::Off => "repair is off, so nothing would be tried",
                 RepairMode::Shadow => "shadow mode only records it",
-                RepairMode::Hold => "it would be downloaded and held for MCR's approval",
+                RepairMode::Hold => "it would be downloaded; it would be held for MCR's approval, or delivered when the evidence is good enough",
             };
             format!("The normal path fails; the ladder verified {} ({secs}); {what}.", best.address.split('/').next().unwrap_or("?"))
         }

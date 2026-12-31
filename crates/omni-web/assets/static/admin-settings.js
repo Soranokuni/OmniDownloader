@@ -5,10 +5,10 @@
  */
 
 import { api, el, render, toast, fmtTime } from '/static/app.js?v=11';
-import { runWizard } from '/static/wizard.js?v=41';
-import { sectionShown, probeText, probeError } from '/static/admin-common.js?v=31';
-import { confirmDialog } from '/static/dialog.js?v=29';
-import { t, language } from '/static/admin-text.js?v=30';
+import { runWizard } from '/static/wizard.js?v=42';
+import { sectionShown, probeText, probeError } from '/static/admin-common.js?v=32';
+import { confirmDialog } from '/static/dialog.js?v=30';
+import { t, language } from '/static/admin-text.js?v=31';
 
 const setupState = await api('/api/admin/settings').catch(() => null);
 const MODES = ['beginner', 'intermediate', 'it'];

@@ -69,6 +69,7 @@ impl Rig {
                 hold_hours: 24,
                 held_max_bytes: 20 << 30,
                 auto_deliver_after_approvals: 5,
+                auto_approve: true,
                 llm: repair::LlmCfg::default(),
                 egress_allow: loopback(),
             },

@@ -71,6 +71,17 @@ pub enum DeliveryMode {
     /// watchfolder is never touched. `held_max_bytes` caps everything held
     /// at once.
     Hold { hold_hours: i64, held_max_bytes: u64 },
+    /// Decided on the downloaded file, before anything is made of it (P28.2):
+    /// `Hold` when it has no sound, no known length or less than `min_secs`
+    /// ([`crate::auto_decision::judge_source`]), else `Deliver`.
+    Judged { min_secs: u32, hold_hours: i64, held_max_bytes: u64 },
+}
+
+impl DeliveryMode {
+    /// Whether a run asked for this may reach the watchfolder.
+    pub fn may_deliver(self) -> bool {
+        !matches!(self, DeliveryMode::Hold { .. })
+    }
 }
 
 /// How a run that returned `Ok` ended (P10.5). The worker parks or
@@ -2129,12 +2140,33 @@ impl BroadcastEngine {
         // (P17.38); a failed probe is PROBE_FAILED below, with no
         // measurement, no encoder and no room check.
         let probed = transcoder.probe_for_transcode(job_id, &downloaded_file).await;
+        // Judged once, on this file; what follows sees only Deliver or Hold (P28.2).
+        let (delivery, held_why) = match delivery {
+            DeliveryMode::Judged { min_secs, hold_hours, held_max_bytes } => {
+                let against = probed.as_ref().ok().map(|p| crate::auto_decision::judge_source(p, min_secs));
+                match against {
+                    Some(None) => (DeliveryMode::Deliver, None),
+                    // Not readable: the run ends PROBE_FAILED below.
+                    None => (DeliveryMode::Hold { hold_hours, held_max_bytes }, None),
+                    Some(Some(why)) => {
+                        let said = match why {
+                            crate::auto_decision::Why::NoSound => "The downloaded video has no sound",
+                            _ => "The downloaded video is short or does not say its length",
+                        };
+                        info!("Job #{job_id}: {said}; it waits for MCR approval");
+                        let _ = self.repo.record_event(job_id, "WARN", Some(JobStage::Transcode), &format!("{said}; it waits for MCR approval"));
+                        (DeliveryMode::Hold { hold_hours, held_max_bytes }, Some(why))
+                    }
+                }
+            }
+            decided => (decided, None),
+        };
         // A video over the limit waits here for the desk, before any encode (P23.3);
         // one over 3 hours nobody is asked about is refused (P17.66): it would only
         // end TRANSCODE_TIMEOUT after 3 hours of work.
         let ask = match delivery {
             DeliveryMode::Deliver => self.clip_gate.as_ref().map(|g| g.ask_over_mins()),
-            DeliveryMode::Hold { .. } => None,
+            DeliveryMode::Hold { .. } | DeliveryMode::Judged { .. } => None,
         };
         // The very file the desk chose from, not a new download of the link. A locker page's
         // file is fetched again by every run, whatever its address here looks like.
@@ -2374,6 +2406,13 @@ impl BroadcastEngine {
         if let DeliveryMode::Hold { hold_hours, held_max_bytes } = delivery {
             self.hold_final(job_id, owner, &final_temp_mxf, &slug, duration, hold_hours, held_max_bytes, &job_temp, cancel.as_ref())
                 .await?;
+            if let Some(why) = held_why {
+                match self.repo.set_held_why(job_id, owner, why.as_str()) {
+                    Ok(true) => {}
+                    Ok(false) => warn!("Job #{job_id}: no longer ours; why its video waits is not recorded"),
+                    Err(e) => warn!("Job #{job_id}: why its video waits could not be recorded: {e:#}"),
+                }
+            }
             return Ok(RunOutcome::Held);
         }
 

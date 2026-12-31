@@ -1,12 +1,76 @@
 # OmniDownloader — Release notes
 
-**Latest version:** 1.6.0 (2026-12-30)  
+**Latest version:** 1.7.0 (2026-12-30)  
 **Greek version:** [RELEASE_NOTES.el.md](RELEASE_NOTES.el.md)
 
 If the two languages are different, the English text applies.
 
 The newest version is first. The section of version 1.0.0 describes the full
 product.
+
+---
+
+## Version 1.7.0
+
+**Date:** 2026-12-30
+
+The on-air output format did not change. The folders did not change. To
+upgrade, run the new Setup on the server
+([Administrator Guide](ADMIN_GUIDE.md) §2.2). The database and the settings of
+version 1.6.0 stay. The service makes a backup of the database at the first
+start.
+
+**After the upgrade, these things are different without a change of a
+setting:**
+
+- most videos of an unknown player do not wait for approval (§1);
+- a repaired video can go to the delivery folder without five approvals, when
+  the evidence agrees (§1). This applies only when the repair is set to `hold`;
+- a file without sound from a player waits for approval, also when MCR approved
+  that player before (§1).
+
+### 1. Fewer approvals
+
+- Before, each video from a player that the system did not know waited for
+  approval. Now the system looks at the evidence and delivers the video by
+  itself.
+- The system asks MCR only when there is a doubt:
+  - the file has no sound, or only the picture was found;
+  - the video is very short and can be an advertisement;
+  - the player does not show one specific video;
+  - the article has players from different sites;
+  - MCR rejected the last video from that player.
+- The card tells you why the video waits.
+- A video that was delivered in this way shows the button «Λάθος βίντεο». Press
+  it when the video is wrong: the next videos from that player wait for
+  approval.
+- A video that the language model found always waits. A long video waits for
+  your choice, as before.
+- To go back to approvals only, set `repair.auto_approve` to `false`
+  (Administrator Guide, §5.5).
+
+### 2. Full quality from more players
+
+- Some players hide the address of the full video. The system then found one
+  low-quality version of the picture, without sound. Now it finds the full
+  list and takes the best picture together with its sound.
+
+### 3. Approval in the Email tab
+
+- Open a video that waits, and its preview opens in the same place. The buttons
+  «Κατέβασμα» and «Λάθος βίντεο» are on the same card.
+- The video that you watch continues when the list is updated.
+- The button «Έγκριση → Dalet» is now **«Κατέβασμα»**: it puts the file into the
+  delivery folder. It never copied the file to Dalet.
+
+Refer to the User Guide, §4.5.
+
+### Known limits
+
+- The system knows a video by what the page and the file show. It does not
+  know what the picture shows. A wrong video is possible: use «Λάθος βίντεο».
+- When an article has more than one unknown player from the same site, the
+  system takes the video of the first one. The history shows a warning.
 
 ---
 

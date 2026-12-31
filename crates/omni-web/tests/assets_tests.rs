@@ -378,24 +378,24 @@ fn a_failed_sign_in_shows_the_servers_message_not_session_expired() {
 fn desk_modules_have_one_url_each_and_mcr_handles_job_events_in_place() {
     let assets = all_assets();
     for (module, version) in [
-        ("desk.js", 46),
-        ("inbox.js", 55),
-        ("approval.js", 41),
-        ("notify.js", 41),
-        ("mcr.js", 85),
-        ("status.js", 29),
+        ("desk.js", 47),
+        ("inbox.js", 56),
+        ("approval.js", 42),
+        ("notify.js", 42),
+        ("mcr.js", 86),
+        ("status.js", 30),
         ("status.css", 16),
-        ("worklist.js", 28),
-        ("undo.js", 30),
-        ("dialog.js", 29),
-        ("keys.js", 27),
-        ("sound.js", 26),
-        ("board.js", 24),
-        ("user.js", 41),
-        ("toast.js", 29),
-        ("text.js", 27),
-        ("text.el.js", 27),
-        ("player.js", 4),
+        ("worklist.js", 29),
+        ("undo.js", 31),
+        ("dialog.js", 30),
+        ("keys.js", 28),
+        ("sound.js", 27),
+        ("board.js", 25),
+        ("user.js", 42),
+        ("toast.js", 30),
+        ("text.js", 28),
+        ("text.el.js", 28),
+        ("player.js", 5),
         ("timecode.js", 1),
     ] {
         let needle = format!("/static/{module}?v=");
@@ -661,9 +661,9 @@ fn mcr_lists_are_reconciled_not_rebuilt_every_refresh() {
     let quick_sig = head.split("const quickSig = ").nth(1).and_then(|s| s.split(";\n").next()).expect("a quick-button signature");
     assert!(!quick_sig.contains("e.jobs"), "the quick buttons are rebuilt on a video's progress: {quick_sig}");
     let job = function_body(inbox, "paintJob");
-    assert!(job.contains("keepFocus(card, () => card.replaceChildren(...parts));") && !job.contains("hadFocus"), "a video card keeps only its name's focus");
+    assert!(job.contains("keepFocus(card, () => reconcile(card, parts));") && !job.contains("hadFocus"), "a video card keeps only its name's focus");
     // P19.3: a card's live receipt is drawn in its place, under the same focus keeper.
-    assert!(function_body(inbox, "paintRail").contains("keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));"), "the rail drops the focus");
+    assert!(function_body(inbox, "paintRail").contains("keepFocus(rail, () => reconcile(rail, withReceipts(nodes)));"), "the rail drops the focus");
     let sync = function_body(mcr, "syncKeyedList");
     assert!(sync.contains("const focused = focusAddress(host);") && sync.contains("restoreFocus(host, focused);"), "the keyed lists drop a focused button");
     assert!(sync.contains("(prev.sig === s || underPress(prev.node))"), "a card is rebuilt under a pressed pointer");
@@ -1101,7 +1101,7 @@ fn the_desk_uses_no_native_dialogs() {
     assert!(function_body(&desk, "wrongVideoJob").contains("await confirmWrongVideo("), "«Λάθος βίντεο» (delivered) does not ask");
     let approval = code("approval.js");
     assert!(
-        approval.contains("await confirmDialog({") && approval.contains("confirm: t('approval.approve')") && words["approval.approve"] == "Έγκριση → Dalet",
+        approval.contains("await confirmDialog({") && approval.contains("confirm: t('approval.approve')") && words["approval.approve"] == "Κατέβασμα",
         "approve does not ask in the dialog"
     );
     assert_eq!(approval.matches("await confirmWrongVideo(").count(), 2, "«Λάθος βίντεο» and «Επόμενη επιλογή» do not ask like the delivered card");
@@ -1137,7 +1137,7 @@ fn the_desk_uses_no_native_dialogs() {
         builder.contains("end.push(el('div', { class: moreActs(job, opts).length ? 'menu-wrap' : 'menu-wrap narrow-only' }, menuButton("),
         "«Περισσότερα ▾» is not the menu helper's button"
     );
-    assert!(function_body(&code("inbox.js"), "jobCard").contains("if (ev.target.closest('button, input, a, summary, details, .menu')) return;"), "a press in a card's menu selects the card");
+    assert!(function_body(&code("inbox.js"), "jobCard").contains("if (ev.target.closest('button, input, a, summary, details, .menu, .held-view')) return;"), "a press in a card's menu selects the card");
 }
 
 /// P19.3: the answer where the click was. The acted row becomes a one-line receipt (`.row-receipt`,
@@ -1877,7 +1877,7 @@ fn the_desk_works_from_the_keyboard() {
     assert!(function_body(&keys, "menuOpen").contains("document.querySelector('[role=\"menu\"]:not([hidden])')"), "an open menu is not seen");
     // Z: the newest live undo, nothing when there is none; never Ctrl+Z (the guard).
     let z = handler.find("if (key === 'z') { if (undoLast()) ev.preventDefault(); return; }").expect("Z does not call undoLast");
-    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=30';"), "keys.js does not reach undoLast");
+    assert!(keys.contains("import { undoLast } from '/static/undo.js?v=31';"), "keys.js does not reach undoLast");
     assert!(code("undo.js").contains("export function undoLast() {"), "undo.js lost undoLast");
     // E: only on the focused card itself (not a button in its row), through the card's declared act.
     let own = handler.find("if (!here || ev.target !== here.node) return;").expect("the card keys act on any focus");
@@ -3065,8 +3065,8 @@ fn the_journalist_page_opens_no_event_stream() {
 fn the_user_panel_posts_to_its_own_endpoint_and_is_imported_at_v21() {
     let assets = all_assets();
     let page = assets.get("user.html").expect("user.html shipped");
-    assert!(page.contains("/static/user.js?v=41"), "user.html does not import user.js?v=41");
-    assert!(!page.contains("/static/user.js?v=40"), "user.html still imports the old user.js");
+    assert!(page.contains("/static/user.js?v=42"), "user.html does not import user.js?v=42");
+    assert!(!page.contains("/static/user.js?v=41"), "user.html still imports the old user.js");
 
     let js = assets.get("static/user.js").expect("user.js shipped");
     let code: Vec<&str> = js.lines().filter(|l| !is_comment(l)).collect();
@@ -3143,8 +3143,8 @@ fn the_journalist_page_signs_out_of_every_device_after_asking() {
 fn the_first_run_password_card_ships_with_admin_v46_and_login_v7() {
     let assets = all_assets();
     let admin = assets.get("admin.html").expect("admin.html shipped");
-    assert!(admin.contains("/static/admin.js?v=72"), "admin.html does not import admin.js?v=72");
-    assert!(!admin.contains("/static/admin.js?v=71"), "admin.html still imports the old admin.js");
+    assert!(admin.contains("/static/admin.js?v=73"), "admin.html does not import admin.js?v=73");
+    assert!(!admin.contains("/static/admin.js?v=72"), "admin.html still imports the old admin.js");
     let login = assets.get("login.html").expect("login.html shipped");
     assert!(login.contains("/static/login.js?v=12"), "login.html does not import login.js?v=12");
     assert!(!login.contains("/static/login.js?v=11\""), "login.html still imports the old login.js");
@@ -3269,7 +3269,7 @@ fn the_setup_wizard_is_one_module_with_no_innerhtml_and_no_external_origin() {
             versions.insert(rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
         }
     }
-    assert_eq!(versions, ["41".to_string()].into(), "wizard.js is imported under different versions");
+    assert_eq!(versions, ["42".to_string()].into(), "wizard.js is imported under different versions");
     let admin = assets.get("static/admin.js").expect("admin.js shipped");
     assert!(admin.contains("runWizard"), "admin.js never starts the wizard");
     let page = assets.get("admin.html").expect("admin.html shipped");
@@ -4757,7 +4757,7 @@ fn a_video_card_reads_the_same_on_every_tab() {
     assert!(function_body(&mcr, "onLiveMessage").contains("if (menuOpenIn(entry.node)) return;"), "a progress event shuts an open menu");
     let paint = function_body(&inbox, "paintJob");
     assert!(paint.contains("if (!force && menuOpenIn(card)) return;\n  closeMenuIn(card);"), "the opened mail rebuilds a card under its menu:\n{paint}");
-    assert!(function_body(&inbox, "paintRail").contains("closeMenuIn(rail);\n  keepFocus(rail, () => rail.replaceChildren(...withReceipts(nodes)));\n  reapMenu();"), "the rail leaves a card's menu behind");
+    assert!(function_body(&inbox, "paintRail").contains("closeMenuIn(rail);\n  keepFocus(rail, () => reconcile(rail, withReceipts(nodes)));\n  reapMenu();"), "the rail leaves a card's menu behind");
     // (c) A line or button acts on the job as it is at the click; the gate is checked again there.
     assert!(builder.contains("const now = current();\n    if (!now || !offers(act, now, opts)) {\n      after();\n      return;\n    }"), "a stale card acts:\n{builder}");
     assert!(builder.contains("() => moreItems(current() || job),"), "the menu is made from the job the card was drawn with");
@@ -5873,4 +5873,27 @@ fn a_mails_own_undo_and_the_wizards_probe_are_wired() {
     assert!(!step.contains("r.message") && step.contains("advice.hidden = !/^DENIED/.test((S.watch.answer && S.watch.answer.code) || '');"), "the advice still looks for English words");
     // A pass is for the path that was asked about, not for one typed meanwhile.
     assert!(step.contains("body: { path: text }") && step.contains("S.watch = text === path.value ?"), "a passing test is credited to another path:\n{step}");
+}
+
+/// P28.3: approving puts the file into the delivery folder; taking it into Dalet is another step. No
+/// word of an approval promises Dalet, and every reason the server gives for asking has its line.
+/// Negative control: `approval.approve` back to «Έγκριση → Dalet», or a `why` line removed → fails.
+#[test]
+fn no_word_of_an_approval_promises_dalet() {
+    let assets = all_assets();
+    let words = desk_dictionary(&assets);
+    for (key, text) in &words {
+        let approval = key.starts_with("approval.") || key.starts_with("notify.held.") || key.starts_with("desk.auto.") || key.starts_with("desk.wrong.player.");
+        if approval || ["board.held", "keys.approve", "mail.job.to_review", "desk.wrong.auto.body2", "desk.wrong.auto.done"].contains(&key.as_str()) {
+            assert!(!text.contains("Dalet"), "`{key}` promises Dalet: {text}");
+        }
+    }
+    let approval = assets.get("static/approval.js").expect("approval.js shipped");
+    for why in ["no_sound", "short", "picture_only", "no_id", "several_players", "rejected_before", "recipe", "llm", "wrong_before"] {
+        let line = words.get(&format!("approval.why.{why}")).unwrap_or_else(|| panic!("no line for the reason {why}"));
+        assert!(!line.is_empty() && approval.contains(&format!("'{why}'")), "approval.js does not know the reason {why}");
+    }
+    // One approve and one reject on the desk: the mail's card has approval.js's own.
+    assert_eq!(assets.values().map(|s| s.matches("/approve`").count()).sum::<usize>(), 1, "a second approve request");
+    assert_eq!(assets.values().map(|s| s.matches("/reject`").count()).sum::<usize>(), 1, "a second reject request");
 }

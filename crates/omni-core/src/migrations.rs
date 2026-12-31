@@ -1234,6 +1234,18 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         ALTER TABLE queue ADD COLUMN ingest_copy_code TEXT;
         "#,
     ),
+    (
+        59,
+        // P28.2: `auto_player_host`: the unnamed player whose video this job's run delivers without
+        // approval, written before the delivery and cleared by every new download run.
+        // `auto_player_wrong`: 1 once MCR called such a video of the job wrong.
+        // `held_outputs.why`: why the video waits (`auto_decision::Why`); NULL: not recorded.
+        r#"
+        ALTER TABLE queue ADD COLUMN auto_player_host TEXT;
+        ALTER TABLE queue ADD COLUMN auto_player_wrong INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE held_outputs ADD COLUMN why TEXT;
+        "#,
+    ),
 ];
 
 /// Pragmas that are per connection, so every pooled connection runs them from
@@ -2961,5 +2973,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(empty, 1);
+    }
+
+    /// P28.2: jobs and held videos of before it have no player's delivery and no reason.
+    #[test]
+    fn migration_player_deliveries_start_empty_and_keep_the_rows() {
+        let this = MIGRATIONS.iter().find(|(_, sql)| sql.contains("ADD COLUMN auto_player_host")).map(|(v, _)| *v).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        current_version(&conn).unwrap();
+        for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < this) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, 'x')", rusqlite::params![v]).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO queue (id, url, slug, journalist, keyword, status) VALUES (7, 'https://site.example/v', '1_ANNA_X', 'ANNA', 'X', 'AWAITING_APPROVAL');
+             INSERT INTO held_outputs (job_id, path, bytes, sha256, created_at, expires_at) VALUES (7, 'temp/held/7/1.mxf', 10, 'ab', '2026-12-01T10:00:00Z', '2026-12-02T10:00:00Z');",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut conn, None).unwrap(), target_version());
+        let row: (String, Option<String>, i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT q.status, q.auto_player_host, q.auto_player_wrong, h.sha256, h.why FROM queue q JOIN held_outputs h ON h.job_id = q.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("AWAITING_APPROVAL".into(), None, 0, "ab".into(), None));
     }
 }

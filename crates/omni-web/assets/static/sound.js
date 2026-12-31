@@ -6,7 +6,7 @@
  *   person     something needs a person (or is late) G5 E5, falling
  *   health     a health check got worse, or the service stopped answering
  *                                                     A4 A4 E4, low
- *   held       a video waits for «Έγκριση → Dalet»   E5 A5, a two-tone call
+ *   held       a video waits for approval           E5 A5, a two-tone call
  *
  * and a reminder, repeated every N minutes while something has waited for a
  * person longer than N minutes (notify.js decides when; the sound is the
@@ -20,8 +20,8 @@
  */
 
 import { el } from '/static/app.js?v=11';
-import { t } from '/static/text.js?v=27';
-import { infoDialog } from '/static/dialog.js?v=29';
+import { t } from '/static/text.js?v=28';
+import { infoDialog } from '/static/dialog.js?v=30';
 
 const PREF_KEY = 'omni.mcr.sound';
 // Before P12.9 there was only on/off: 'off' there still means silence.

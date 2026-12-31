@@ -1,6 +1,7 @@
 /* «Για έγκριση» (plan P10.7): the videos made and checked but held back until
  * MCR has watched them. Each is a card with the preview, the contact sheet and
- * the buttons that send it to Dalet or throw it away.
+ * the buttons that put it into the delivery folder or throw it away. The opened
+ * mail's card of such a video (inbox.js, P28.3) has the same buttons and preview.
  *
  * Unlike the review cards, these are NOT rebuilt every 5 s: a playing video
  * would restart. Cards are kept by job id; a refresh adds the new ones,
@@ -10,12 +11,12 @@
  */
 
 import { api, el, fmtDuration, safeHref } from '/static/app.js?v=11';
-import { toast } from '/static/toast.js?v=29';
-import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=46';
-import { confirmDialog, infoDialog } from '/static/dialog.js?v=29';
-import { navCard } from '/static/keys.js?v=27';
-import { statusBadge } from '/static/status.js?v=29';
-import { t, tn } from '/static/text.js?v=27';
+import { toast } from '/static/toast.js?v=30';
+import { fileName, clock, confirmWrongVideo, scrollBehavior } from '/static/desk.js?v=47';
+import { confirmDialog, infoDialog } from '/static/dialog.js?v=30';
+import { navCard } from '/static/keys.js?v=28';
+import { statusBadge } from '/static/status.js?v=30';
+import { t, tn } from '/static/text.js?v=28';
 
 const cards = new Map(); // job id -> { node, job, expiry }
 let wantedFocus = null;
@@ -160,9 +161,21 @@ function mediaNode(job, held) {
   return el('div', { class: 'ap-media' }, el('p', { class: 'note' }, t('approval.no_preview')));
 }
 
-function buildCard(job, ctx) {
+/** The reasons the server gives for asking (`held.why`) that have a line (`approval.why.<why>`). */
+const WHY = ['no_sound', 'short', 'picture_only', 'no_id', 'several_players', 'rejected_before', 'recipe', 'llm', 'wrong_before'];
+
+/** Why MCR is asked about a held video, in one line; empty for an old row or an unknown reason (P28.3). */
+export function heldWhy(held) {
+  return held && WHY.includes(held.why) ? t(`approval.why.${held.why}`) : '';
+}
+
+/**
+ * What a held video's buttons send, one for its approval card and its card in the opened mail
+ * (P28.3). `asks()`: whether «Κατέβασμα» asks first. `ctx`: refresh(); sent(), optional: told after
+ * an answer that leaves the buttons off, to give the focus a place.
+ */
+function heldActs(job, ctx, asks) {
   const held = job.held || {};
-  const href = safeHref(job.url);
   const buttons = [];
   const mk = (cls, text, handler) => {
     const b = el('button', { class: cls, type: 'button' }, text);
@@ -183,6 +196,8 @@ function buildCard(job, ctx) {
       if (!sent) {
         for (const b of buttons) b.disabled = false;
         if (!document.activeElement || document.activeElement === document.body) pressed.focus();
+      } else if (ctx.sent && (document.activeElement === pressed || document.activeElement === document.body)) {
+        ctx.sent();
       }
     }
   };
@@ -205,7 +220,7 @@ function buildCard(job, ctx) {
   };
 
   const approve = mk('btn btn-primary', t('approval.approve'), guarded(async () => {
-    if (!(await confirmDialog({
+    if (asks() && !(await confirmDialog({
       title: t('approval.approve.title', { name: fileName(job) }),
       body: t('approval.approve.body'),
       confirm: t('approval.approve'),
@@ -228,6 +243,74 @@ function buildCard(job, ctx) {
     if (!(await confirmWrongVideo(fileName(job), [t('approval.wrong.body1'), t('approval.wrong.body2')]))) return false;
     return reject('wrong_video');
   }));
+  return { mk, guarded, done, failedAction, reject, approve, wrong, status };
+}
+
+/** Free the player: without this the browser keeps the connection, and the server the file. */
+function letGo(media) {
+  for (const m of media.querySelectorAll('video, audio')) {
+    m.pause();
+    m.removeAttribute('src');
+    m.load();
+  }
+}
+
+/**
+ * A held video in the opened mail (P28.3): «Προεπισκόπηση», «Κατέβασμα», «Λάθος βίντεο» and, while
+ * shown, the video over its contact sheet. inbox.js keeps the node across redraws for as long as the
+ * file is the same (`sha`). Nothing is loaded before `show(true)`, and all of it is let go by
+ * `show(false)`. `ctx`: as heldActs, plus toggle() (the button was pressed), details() (to the
+ * approval card).
+ */
+export function heldPanel(job, ctx) {
+  const held = job.held;
+  let media = null;
+  // The person sees this very video: «Κατέβασμα» asks nothing more.
+  let seen = false;
+  const watching = () => {
+    const player = seen && media ? media.querySelector('video, audio') : null;
+    return !!player && !player.error;
+  };
+  const { approve, wrong, status } = heldActs(job, ctx, () => !watching());
+  approve.dataset.act = 'approve';
+  wrong.dataset.act = 'wrong';
+  const view = el('div', { class: 'held-view', id: `held-view-${job.id}`, hidden: true });
+  const toggle = el('button', {
+    class: 'btn', type: 'button', 'data-act': 'held-preview', 'aria-expanded': 'false', 'aria-controls': view.id,
+    onClick: () => ctx.toggle(),
+  }, t('action.preview'));
+  const details = el('button', { class: 'btn btn-quiet', type: 'button', 'data-act': 'details', onClick: () => ctx.details() }, t('approval.details'));
+  const node = el('div', { class: 'held-panel' },
+    el('div', { class: 'jc-actions' },
+      el('div', { class: 'act-next' }, toggle, approve),
+      el('div', { class: 'act-end' }, wrong)),
+    status,
+    view);
+  return {
+    node,
+    sha: held.sha256,
+    /** Open or close the preview; `known`: false when it opens on a file the person did not ask to see. */
+    show(on, known = true) {
+      if (on === !!media) return;
+      seen = on && known;
+      if (on) {
+        media = mediaNode(job, held);
+        view.append(media, el('div', { class: 'jc-actions' }, details));
+      } else {
+        letGo(media);
+        media = null;
+        view.replaceChildren();
+      }
+      view.hidden = !on;
+      toggle.setAttribute('aria-expanded', String(on));
+    },
+  };
+}
+
+function buildCard(job, ctx) {
+  const held = job.held || {};
+  const href = safeHref(job.url);
+  const { mk, guarded, done, failedAction, reject, approve, wrong, status } = heldActs(job, ctx, () => true);
   // «Επόμενη επιλογή»: only while the repair verified another video after this
   // one. The held one counts as wrong; the next is downloaded and held again.
   const repair = job.repair || null;
@@ -260,6 +343,7 @@ function buildCard(job, ctx) {
   const history = ctx.historyPanel(job);
   const media = mediaNode(job, held);
   const expiry = el('span', { class: 'note' }, expiryText(held.expires_at));
+  const why = heldWhy(held);
 
   const node = el('div', { class: 'card attention stack ap-card', 'data-job': String(job.id), tabindex: '-1' },
     el('div', { class: 'job-head' },
@@ -272,6 +356,7 @@ function buildCard(job, ctx) {
           ctx.mailLink(job),
         )),
       statusBadge({ status: 'AWAITING_APPROVAL' })),
+    why ? el('p', { class: 'ap-warn ap-why' }, why) : null,
     media,
     pvArticle(job, held, repair, media.querySelector('video')),
     pvChecks(repair),
@@ -354,7 +439,7 @@ function pvFacts(job, held, repair) {
   return [
     el('span', {}, length),
     repair && repair.source_host ? el('span', {}, t('approval.source', { host: repair.source_host })) : null,
-    repair && repair.short_clip ? el('span', { class: 'ap-warn' }, t('approval.short_clip')) : null,
+    repair && repair.short_clip && held.why !== 'short' ? el('span', { class: 'ap-warn' }, t('approval.short_clip')) : null,
     el('span', {}, foundText(repair, job.extraction_method)),
   ];
 }

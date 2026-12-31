@@ -43,6 +43,10 @@ const PROBE_TIMEOUT_DETAIL: &str = "Έληξε ο χρόνος ελέγχου";
 const RESOLVE_TIMEOUT_DETAIL: &str = "Λήξη χρόνου στην ανάλυση";
 /// The platform is limiting requests, or cooling down after it did (P11.4).
 const PROBE_RATE_LIMITED_DETAIL: &str = "Δεν κρίθηκε: η πλατφόρμα περιορίζει προσωρινά τους ελέγχους";
+/// The last word of a check that could not reach the address (a 403, a 5xx, a dropped
+/// connection), or its host: see [`Rejected::was_looked_at`].
+const NOT_REACHED: &str = "απέτυχε";
+const NOT_RESOLVED: &str = "δεν αναλύθηκε ή δείχνει σε μη δημόσια διεύθυνση";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -112,6 +116,13 @@ impl Rejected {
             }
             _ => false,
         }
+    }
+
+    /// The candidate was read and refused for what it is (too short, live, an
+    /// advertisement, another length). `false` also when its address or host did not
+    /// answer: conclusive against its recipe, but it may be the story's video (P28.2).
+    pub fn was_looked_at(&self) -> bool {
+        self.is_conclusive() && self.checks.last().is_some_and(|c| !c.detail.ends_with(NOT_REACHED) && !c.detail.ends_with(NOT_RESOLVED))
     }
 }
 
@@ -381,7 +392,7 @@ async fn check_one(
                 return Err(checks);
             }
             Ok(Err(_)) => {
-                checks.push(check("egress", false, format!("Το {host} δεν αναλύθηκε ή δείχνει σε μη δημόσια διεύθυνση")));
+                checks.push(check("egress", false, format!("Το {host} {NOT_RESOLVED}")));
                 return Err(checks);
             }
             Ok(Ok(addrs)) => {
@@ -420,7 +431,7 @@ async fn check_one(
         Ok(Err(why)) => {
             debug!("repair gate: probe of {host} failed");
             let _ = why;
-            checks.push(check("probe", false, format!("Ο έλεγχος του {host} απέτυχε")));
+            checks.push(check("probe", false, format!("Ο έλεγχος του {host} {NOT_REACHED}")));
             return Err(checks);
         }
         Ok(Ok(i)) => i,
@@ -614,6 +625,23 @@ mod tests {
         assert!(!rejected(vec![]).is_conclusive());
         assert!(!rejected(vec![check("probe", true, "ok")]).is_conclusive());
         assert!(!rejected(vec![check("probe", false, format!("{PROBE_RATE_LIMITED_DETAIL} (a.example)"))]).is_conclusive(), "rate limited");
+    }
+
+    /// P28.2: the story's video may be the one that did not answer. Through the real gate, so
+    /// the texts the answer is read from are the ones it writes.
+    #[tokio::test]
+    async fn a_candidate_that_could_not_be_read_was_not_looked_at() {
+        let p = FakeProber::new(&[("https://cdn.example.org/short.mp4", 3.0, 720), ("https://cdn.example.org/small.mp4", 60.0, 100)]);
+        let cands = ["https://cdn.example.org/short.mp4", "https://cdn.example.org/small.mp4", "https://cdn.example.org/refused.mp4"].map(cand).into();
+        let (_, rejected) = run_gate(cands, &facts(), &p).await;
+        let looked = |part: &str| rejected.iter().find(|r| r.candidate.url.contains(part)).map(|r| (r.is_conclusive(), r.was_looked_at()));
+        assert_eq!(looked("short"), Some((true, true)));
+        assert_eq!(looked("small"), Some((true, true)));
+        assert_eq!(looked("refused"), Some((true, false)), "{rejected:?}");
+        let mut f = facts();
+        f.observed_hosts.insert("gone.example.org".into());
+        let (_, rejected) = run_gate(vec![cand("https://gone.example.org/a.mp4")], &f, &p).await;
+        assert_eq!((rejected[0].is_conclusive(), rejected[0].was_looked_at()), (true, false), "{rejected:?}");
     }
 
     /// P11.4 review round 1: a probe refused as a rate limit, or not started

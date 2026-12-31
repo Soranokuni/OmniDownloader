@@ -4,10 +4,10 @@
  * is ours. Each check is `[name, async () => …]`; a throw is a failure. */
 
 import * as tc from '/static/timecode.js?v=1';
-import { openPlayer } from '/static/player.js?v=4';
-import { eventText, eventClass } from '/static/desk.js?v=46';
-import { dialogOpen } from '/static/dialog.js?v=29';
-import { t } from '/static/text.js?v=27';
+import { openPlayer } from '/static/player.js?v=5';
+import { eventText, eventClass } from '/static/desk.js?v=47';
+import { dialogOpen } from '/static/dialog.js?v=30';
+import { t } from '/static/text.js?v=28';
 
 const same = (got, want, what = '') => {
   const [a, b] = [JSON.stringify(got), JSON.stringify(want)];

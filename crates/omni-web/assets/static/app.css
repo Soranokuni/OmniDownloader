@@ -1347,6 +1347,19 @@ td .jc-actions { margin-top: 0; justify-content: flex-end; }
 .ap-ok .ap-mark { color: var(--ok); }
 .ap-bad .ap-mark { color: var(--bad); }
 .ap-warn { color: var(--warn); font-weight: 600; }
+.ap-why { margin-bottom: 0; }
+/* The same video in the opened mail (P28.3): why it waits, its buttons, and in the rail's width the
+ * video over its contact sheet. The video has its place before it loads, so nothing moves under it. */
+.held-panel > .note:not(:empty) { display: block; margin-top: 8px; }
+.held-view { margin-top: 10px; cursor: default; }
+.held-view .ap-media { flex-direction: column; flex-wrap: nowrap; gap: 8px; }
+.held-view .ap-video { aspect-ratio: 16 / 9; }
+.held-view .ap-sheet-btn { width: 100%; }
+.held-view .ap-sheet { display: block; }
+/* Delivered without approval: the words and «Λάθος βίντεο» wrap, never cut off by the card. */
+.auto-delivered { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; white-space: normal; overflow: visible; }
+.auto-delivered .gap-left { margin-left: 0; }
+.jcard .auto-delivered .btn { min-height: 28px; padding: 4px 10px; font-size: 12.5px; line-height: 1.2; }
 
 /* ---------- videos that are late (P11.3b) ---------- */
 

@@ -2051,7 +2051,7 @@ async fn wrong_video_revokes_the_trust_once_and_never_touches_the_delivered_file
     assert_eq!(job.status, JobStatus::Completed);
     assert_eq!(job.file_path.as_deref(), Some(file.to_string_lossy().as_ref()));
     assert!(app.repo.get_recent_audit_logs(5)?.iter().any(|a| a.message.contains(&format!("Job #{id}")) && a.message.contains("wrong video")));
-    assert!(app.repo.get_job_events(id, 50)?.iter().any(|e| e.message.contains("Dalet")));
+    assert!(app.repo.get_job_events(id, 50)?.iter().any(|e| e.message.contains("φάκελο παράδοσης")));
 
     // Pressed again, nothing more happens; the card now says it was pressed.
     let events_before = app.repo.get_job_events(id, 50)?.len();
@@ -3675,5 +3675,46 @@ async fn the_dismissal_routes_are_behind_the_csrf_guard() -> Result<()> {
         let (status, json) = app.send("POST", uri, &app.mcr_token, Some(body)).await?;
         assert_eq!(status, StatusCode::OK, "{uri}: {json}");
     }
+    Ok(())
+}
+
+// ---- a player's video delivered without approval, and why a video waits (P28.2) ----
+
+#[tokio::test]
+async fn wrong_video_on_a_players_delivery_rejects_the_player_and_the_list_shows_it() -> Result<()> {
+    const PLAYER: &str = "player.example-video.test";
+    let app = App::new()?;
+    let new = omni_core::models::NewJob::new("https://news.example/story-1", "1_NIKOLAOU_AUTO", "NIKOLAOU");
+    let id = app.repo.enqueue(&new, omni_core::repository::DEFAULT_DEDUP_WINDOW_HOURS)?.job_id();
+    app.repo.lease_job("test-worker", 180)?.expect("pending job leases");
+    assert!(app.repo.set_auto_player(id, "test-worker", PLAYER)?);
+    assert!(app.repo.finish(id, "test-worker", JobStatus::Completed, None, None, Some("watch/1.mxf"))?);
+
+    let card = |wrong: bool| json!({"auto_delivered": true, "by": "player", "recipe_approvals": null, "source_host": PLAYER, "wrong_video": wrong});
+    let (_, one) = app.send("GET", &format!("/api/jobs/{id}"), &app.mcr_token, None).await?;
+    assert_eq!(one["job"]["repair"], card(false), "{one}");
+    let (_, list) = app.send("GET", "/api/jobs?view=completed", &app.mcr_token, None).await?;
+    assert_eq!(list["jobs"][0]["repair"], card(false), "{list}");
+
+    for already in [false, true] {
+        let (status, json) = app.send("POST", &format!("/api/jobs/{id}/wrong-video"), &app.mcr_token, None).await?;
+        assert_eq!((status, json["already"].clone()), (StatusCode::OK, json!(already)), "{json}");
+        assert_eq!(app.repo.player_host_approved(PLAYER)?, Some(false));
+        assert_eq!(app.repo.list_player_hosts()?[0].rejections, 1);
+    }
+    let (_, one) = app.send("GET", &format!("/api/jobs/{id}"), &app.mcr_token, None).await?;
+    assert_eq!(one["job"]["repair"], card(true), "{one}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_video_says_why_it_waits() -> Result<()> {
+    let app = App::new()?;
+    let id = held_job(&app, 1)?;
+    let (_, json) = app.send("GET", &format!("/api/jobs/{id}"), &app.mcr_token, None).await?;
+    assert!(json["job"]["held"].as_object().unwrap().contains_key("why") && json["job"]["held"]["why"].is_null(), "an old hold: {json}");
+    rusqlite::Connection::open(app._dir.path().join("omni.db"))?.execute("UPDATE held_outputs SET why = 'no_id' WHERE job_id = ?", [id])?;
+    let (_, json) = app.send("GET", &format!("/api/jobs/{id}"), &app.mcr_token, None).await?;
+    assert_eq!(json["job"]["held"]["why"], "no_id", "{json}");
     Ok(())
 }

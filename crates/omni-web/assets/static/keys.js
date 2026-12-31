@@ -2,7 +2,7 @@
  *
  *   J / ↓   next card of the list on screen       K / ↑   previous card
  *   Enter   open the card (its «Περισσότερα», or the held video's history)
- *   R       «Δοκιμή ξανά» on the card             A       «Έγκριση → Dalet» (asks first)
+ *   R       «Δοκιμή ξανά» on the card             A       «Κατέβασμα» of a held video (asks first)
  *   E       «Απόρριψη» of the focused mail (P19.8; «Έγινε ingest» has no key: it moves files)
  *   Z       «Αναίρεση» of the newest live action, on any tab; again: the one before
  *   /       the search of the tab                 ?       this list, in a window
@@ -19,9 +19,9 @@
  */
 
 import { el } from '/static/app.js?v=11';
-import { t } from '/static/text.js?v=27';
-import { infoDialog, dialogOpen } from '/static/dialog.js?v=29';
-import { undoLast } from '/static/undo.js?v=30';
+import { t } from '/static/text.js?v=28';
+import { infoDialog, dialogOpen } from '/static/dialog.js?v=30';
+import { undoLast } from '/static/undo.js?v=31';
 
 const actions = new WeakMap();
 let scope = () => null;

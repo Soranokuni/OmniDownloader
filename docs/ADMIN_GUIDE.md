@@ -1605,11 +1605,48 @@ model.
 |---|---|
 | `off` | The service operates as without repair. A `config.json` from before this version with no mode has this value. |
 | `shadow` (default of a new installation) | The service records what repair *can* do. **Admin → Sites → Repair report (30 days)** shows it. Use this mode for one or two weeks first. When repair can have fixed 3 or more jobs in the last 14 days, the **Repair in shadow** card on the **Overview** shows **Switch repair to hold**. One click saves it to `config.json`. It applies from the next job, without a restart. The audit log records it. |
-| `hold` | Repair runs. A video that it finds waits for MCR approval. The service deletes the video if MCR does not approve it in `hold_hours` (24) of open MCR desk time. Time with no desk open, or with the service stopped, does not count. The desk shows a reminder every 30 minutes while a video waits. The only exception is a trusted recipe (below). |
+| `hold` | Repair runs. A video that it finds waits for MCR approval. The service deletes the video if MCR does not approve it in `hold_hours` (24) of open MCR desk time. Time with no desk open, or with the service stopped, does not count. The desk shows a reminder every 30 minutes while a video waits. The exceptions are good evidence and a trusted recipe (below). |
 
 **Optional model step.** Set `repair.llm_enabled = true` with an explicit
 `repair.llm_model`. The maximum is `llm_max_calls_per_day` (15) calls. First,
 make one call manually with **Admin → Sites → Test URL** and **Use the model**.
+
+**The service decides in place of a person.** `repair.auto_approve` (default
+**on**, also in an old `config.json`) controls this. The service sends a video
+to the watchfolder without approval when the evidence is good. It asks MCR only
+when there is a doubt. Restart the service after you change this value.
+
+A video from an unknown player goes directly to the watchfolder when all of
+these are true:
+
+- The address of the player contains an identifier of one video.
+- The article shows no player from a different site.
+- The site does not show the same player address in its other articles. (This
+  condition is not applicable to a player that MCR approved.)
+- MCR did not reject the last video from that player.
+- MCR did not reject a video of this job. After «Λάθος βίντεο» and «Νέα λήψη»,
+  the new video waits, also from an approved player.
+- The file has sound, and its length is known and at least 5 seconds. When the
+  page asked for video advertising, the minimum is 32 seconds.
+
+A repaired video goes directly to the watchfolder when all of these are true:
+
+- A saved recipe found it, not the model. MCR did not reject this recipe on this
+  site.
+- MCR did not reject a video of this job.
+- The video is not already in the queue as a different job of the same article.
+- All the checks are good, and the video is in the article.
+- Its length is the length that the page gives. If the page gives no length, it
+  is the only video that passed the checks, the page showed no advertisement
+  file, and it is longer than 31 seconds.
+- The file has sound.
+
+All other videos wait. The desk shows the reason. When such a video is wrong,
+press «Λάθος βίντεο»: the next videos from that player or recipe then wait for
+MCR. Remove the file from Dalet manually.
+
+Set `repair.auto_approve` to `false` to go back to approvals only: each unknown
+player and each recipe then waits until MCR approves it.
 
 **Trusted recipes deliver by themselves.** `repair.auto_deliver_after_approvals`
 (default **5**, `0` = never) controls this.
@@ -1642,24 +1679,28 @@ recipe that already downloads when MCR rejects a different job still goes to
 Dalet. After a rejection, check the deliveries from that site for the next few
 minutes.
 
-To go back to "nothing repaired gets to Dalet without MCR", set `0`.
+To go back to "nothing repaired gets to Dalet without MCR", set `0`. This also
+stops the repaired videos with good evidence.
 
 **Players learned from MCR.** An article can show its video in a player from a
 different site that the service does not know. The video from such a player
-waits for MCR approval.
+is judged as above. When `repair.auto_approve` is off, it waits for MCR approval.
 
-- When MCR approves it, the next videos from that exact player host go
-  directly to the watchfolder. The job log shows a line that names the host.
+- When MCR approves one, the next videos from that exact player host go
+  directly to the watchfolder, also when the address has no identifier. The job
+  log shows a line that names the host. A file with no sound, or with a length
+  that is not known, waits.
 - Each rejection, for any reason, makes the videos from that host wait again.
   «Επόμενη επιλογή» is also a rejection. A later approval trusts the host
   again.
 - **Admin → Sites → Video players learned from MCR** lists the hosts. Use
-  **Forget** to remove one. Its next video then waits for MCR again.
-- Repaired videos and «Επόμενη επιλογή» always wait for approval.
+  **Forget** to remove one. Its next video is then from an unknown player.
+- An approval of a player does not apply to repaired videos. «Επόμενη επιλογή»
+  always waits for approval.
 
-The `0` setting above does not stop the learned players. Only an MCR rejection
-or **Forget** (Admin → Sites → Video players learned from MCR) makes the videos
-of a player wait for MCR again.
+The `0` setting above does not stop the players. The videos of a player wait
+again only after an MCR rejection, or when `repair.auto_approve` is off and you
+**Forget** the player.
 
 CAUTION: The service checks the trust when the browser chooses the video. A job
 from the same player that already downloads when MCR rejects a different job

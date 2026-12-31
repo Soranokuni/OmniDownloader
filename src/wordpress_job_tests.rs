@@ -132,8 +132,9 @@ async fn site_with(page: String, ytdl: Vec<String>, files: Vec<(&'static str, Ve
     (port, opened)
 }
 
+/// `[::1]` too: the allowance is the whole process's, and `player_job_tests` needs it beside these.
 fn loopback() -> omni_core::net::CidrSet {
-    omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string()]).unwrap()
+    omni_core::net::CidrSet::parse(&["127.0.0.0/8".to_string(), "::1/128".to_string()]).unwrap()
 }
 
 /// `bin\`, or `None` with a warning when it or the browser is missing.
@@ -189,6 +190,7 @@ impl Rig {
                 hold_hours: 24,
                 held_max_bytes: 20 << 30,
                 auto_deliver_after_approvals: 5,
+                auto_approve: true,
                 llm: repair::LlmCfg::default(),
                 egress_allow: loopback(),
             },

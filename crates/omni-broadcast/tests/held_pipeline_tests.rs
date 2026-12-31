@@ -369,3 +369,52 @@ async fn a_deliver_only_job_hands_back_its_download_slot_and_needs_no_encoder() 
     assert_eq!(downloads.available_permits(), 1);
     assert_eq!(watchfolder_files(&r).len(), 1);
 }
+
+// ---- judged on the downloaded file (P28.2) ----
+
+/// Run a job whose source is `secs` long, judged with `min_secs`.
+async fn judged(r: &Rig, name: &str, secs: u32, sound: bool, min_secs: u32) -> (i64, RunOutcome) {
+    let source = r.root.join("attachments").join("1").join(name);
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let mut args = vec!["-y".to_string(), "-v".into(), "error".into(), "-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=size=640x360:rate=25:duration={secs}")];
+    if sound {
+        args.extend(["-f", "lavfi", "-i", &format!("sine=frequency=1000:sample_rate=48000:duration={secs}"), "-c:a", "aac"].map(str::to_string));
+    }
+    if name == "live.mkv" {
+        args.extend(["-f", "matroska", "-live", "1"].map(str::to_string));
+    }
+    args.extend(["-c:v".to_string(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into(), source.to_string_lossy().into_owned()]);
+    let made = omni_core::process::run(&r.ffmpeg, &args, omni_core::process::RunOpts::new(std::time::Duration::from_secs(120))).await.unwrap();
+    assert!(made.success, "{}", made.stderr_tail);
+    let mut job = NewJob::new("attachment://m1@example.gr/1", SLUG, "DIMITRIOU");
+    job.status = JobStatus::ManualDownload;
+    job.extraction_method = Some("attachment".into());
+    let id = r.repo.enqueue(&job, DEFAULT_DEDUP_WINDOW_HOURS).unwrap().job_id();
+    assert!(r.repo.attach_source(id, &source.to_string_lossy()).unwrap());
+    let job = r.repo.lease_job("w1", 180).unwrap().unwrap();
+    let mode = DeliveryMode::Judged { min_secs, hold_hours: 24, held_max_bytes: 20 << 30 };
+    (id, r.engine.process_job_mode(job, "w1", None, None, None, None, mode).await.expect("the run succeeds"))
+}
+
+/// KEY: no sound, shorter than asked, or a file that does not say its length: held with the reason, the watchfolder empty.
+#[tokio::test]
+async fn a_judged_video_with_no_sound_or_too_short_is_held_and_says_why() {
+    for (name, secs, sound, min_secs, why) in [("source.mp4", 3, false, 0, "no_sound"), ("source.mp4", 3, true, 5, "short"), ("live.mkv", 6, true, 0, "short")] {
+        let Some(r) = rig() else { return };
+        let (id, outcome) = judged(&r, name, secs, sound, min_secs).await;
+        assert_eq!(outcome, RunOutcome::Held, "{why}");
+        assert!(watchfolder_files(&r).is_empty(), "{why}: {:?}", watchfolder_files(&r));
+        assert_eq!(r.repo.waiting_held(id).unwrap().expect("a waiting row").why.as_deref(), Some(why));
+        assert!(r.repo.get_job_events(id, 100).unwrap().iter().any(|e| e.level == "WARN" && e.message.ends_with("it waits for MCR approval")), "{why}");
+    }
+}
+
+/// Control: with sound and long enough it goes out as any other, and nothing is held.
+#[tokio::test]
+async fn a_judged_video_with_sound_and_length_is_delivered() {
+    let Some(r) = rig() else { return };
+    let (id, outcome) = judged(&r, "source.mp4", 6, true, 5).await;
+    assert_eq!(outcome, RunOutcome::Delivered);
+    assert_eq!(watchfolder_files(&r), vec![format!("{SLUG}.mxf")]);
+    assert!(r.repo.get_held(id).unwrap().is_none());
+}

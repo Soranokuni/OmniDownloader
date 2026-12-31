@@ -2680,6 +2680,7 @@ async fn run_daemon(
                 hold_hours: config.repair.hold_hours,
                 held_max_bytes: config.repair.held_max_gb.saturating_mul(1024 * 1024 * 1024),
                 auto_deliver_after_approvals: config.repair.auto_deliver_after_approvals.max(0),
+                auto_approve: config.repair.auto_approve,
                 llm: repair_llm_cfg,
                 egress_allow: config.security.egress_allow_networks(),
             },

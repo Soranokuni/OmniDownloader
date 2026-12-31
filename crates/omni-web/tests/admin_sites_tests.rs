@@ -311,7 +311,7 @@ async fn the_new_post_routes_refuse_a_request_without_the_panel_marker() -> Resu
         let (status, _) = app.send_with("POST", &uri, body, false).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
-    assert!(app.repo.player_host_trusted("player.example-video.test")?, "the refused forget removed nothing");
+    assert_eq!(app.repo.player_host_approved("player.example-video.test")?, Some(true), "the refused forget removed nothing");
     let list = app.repo.list_recipes(chrono::Utc::now())?;
     assert_eq!(list.len(), 1, "the refused import stored nothing");
     assert!(list[0].sites.is_empty() && list[0].state != "retired", "and nothing else changed");
@@ -651,11 +651,11 @@ async fn the_learned_players_are_listed_and_forget_removes_one_once() -> Result<
         let (status, _) = app.send("POST", &format!("/api/admin/player-hosts/{bad}/forget"), None).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
     }
-    assert!(app.repo.player_host_trusted("player.example-video.test")?, "a refused forget removes nothing");
+    assert_eq!(app.repo.player_host_approved("player.example-video.test")?, Some(true), "a refused forget removes nothing");
 
     let (status, _) = app.send("POST", "/api/admin/player-hosts/Player.Example-Video.test/forget", None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(!app.repo.player_host_trusted("player.example-video.test")?);
+    assert_eq!(app.repo.player_host_approved("player.example-video.test")?, None);
     let (_, after) = app.send("GET", "/api/admin/player-hosts", None).await?;
     assert_eq!(after["hosts"], json!([]));
     let (status, _) = app.send("POST", "/api/admin/player-hosts/player.example-video.test/forget", None).await?;
